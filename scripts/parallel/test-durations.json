@@ -79,6 +79,7 @@
         "tests/Unit/Config/ServerPortsConfigTest.php": 0.003,
         "tests/Unit/Console/CliCommandRegistrationTest.php": 0.345,
         "tests/Unit/Console/Commands/MigrateCommandTest.php": 0.007,
+        "tests/Unit/Console/Commands/OAuthClientRegisterSecretTest.php": 0.046,
         "tests/Unit/Console/Commands/SmokeJwtCommandTest.php": 0.003,
         "tests/Unit/Console/Commands/UserCommandOutputByteMatrixTest.php": 0.07,
         "tests/Unit/Console/Commands/UserCreateCommandTest.php": 0.037,
