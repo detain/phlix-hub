@@ -65,7 +65,10 @@ final class TunnelManager implements TunnelManagerInterface
      * @param StructuredLogger          $logger        Structured logger for relay events.
      * @param EnrollmentJwtService|null $jwtService    Enrollment-JWT validator passed to each tunnel
      *                                                 so HELLO frames are cryptographically verified.
-     *                                                 Null (test-only) skips validation.
+     *                                                 Null fails closed: every tunnel built without a
+     *                                                 validator refuses every HELLO and closes (the
+     *                                                 production DI container always injects the real
+     *                                                 service — see HubServicesProvider).
      * @param float                     $reconnectDrainGraceSeconds Grace window (seconds) an incumbent
      *                                                 tunnel keeps draining in-flight requests after a
      *                                                 VALIDATED reconnect displaces it (H-R6). `<= 0`

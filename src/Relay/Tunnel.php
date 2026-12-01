@@ -94,10 +94,11 @@ final class Tunnel implements TunnelInterface
      * @param RelayWireCodecInterface      $codec      Wire codec for frame encoding/decoding.
      * @param StructuredLogger             $logger     Structured logger for relay events.
      * @param string|null                  $tunnelId   Optional tunnel UUID (generated if null).
-     * @param EnrollmentJwtService|null    $jwtService Enrollment-JWT validator. When provided, the
-     *                                                 HELLO's enrollment_jwt is cryptographically
-     *                                                 verified before the tunnel activates. Null
-     *                                                 (test-only) skips validation.
+     * @param EnrollmentJwtService|null    $jwtService Enrollment-JWT validator. The HELLO's
+     *                                                 enrollment_jwt is cryptographically verified
+     *                                                 before the tunnel activates. Null fails closed:
+     *                                                 every HELLO is refused and the tunnel closed
+     *                                                 (production DI always injects the real service).
      * @param RelayProxyManager|null       $proxyManager Receives HTTP_RESPONSE frames for the
      *                                                    HTTP-over-relay proxy. Null disables proxying.
      */
@@ -502,7 +503,18 @@ final class Tunnel implements TunnelInterface
         // valid token proves the connecting server is the one the hub minted
         // for this server_id. Without this check any client could open a tunnel
         // by guessing a server_id (the previous behaviour — trusted blindly).
-        if ($this->jwtService !== null && !$this->validateHelloJwt((string) $hello['enrollment_jwt'])) {
+        // Fail closed: a tunnel with no validator wired refuses every HELLO —
+        // the absence of a validator is a wiring error, not a licence to admit.
+        if ($this->jwtService === null) {
+            $this->logger->warning('Relay: HELLO rejected: no enrollment-JWT validator configured, closing tunnel', [
+                'server_id' => $this->serverId,
+                'tunnel_id' => $this->tunnelId,
+            ]);
+            $this->close('unauthorized');
+            return;
+        }
+
+        if (!$this->validateHelloJwt((string) $hello['enrollment_jwt'])) {
             $this->logger->warning('Relay: HELLO enrollment_jwt failed validation, rejecting tunnel', [
                 'server_id' => $this->serverId,
                 'tunnel_id' => $this->tunnelId,
@@ -604,11 +616,13 @@ final class Tunnel implements TunnelInterface
      * @param string $jwt The enrollment JWT from the HELLO payload.
      *
      * @return bool True when the token is valid and scoped to this server_id.
+     *              Fail-closed: with no validator wired nothing can be proven,
+     *              so nothing is admitted.
      */
     private function validateHelloJwt(string $jwt): bool
     {
         if ($this->jwtService === null) {
-            return true;
+            return false;
         }
 
         $kid = JwtHeader::kid($jwt);

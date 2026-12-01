@@ -96,9 +96,49 @@ final class RelayWorkerTest extends TestCase
         $this->sessionManager->method('registerServer')->willReturn('session-123');
 
         $this->codec = new FrameDecoder();
-        $this->tunnelManager = new TunnelManager($this->sessionManager, $this->codec, $this->logger);
+        $this->tunnelManager = new TunnelManager(
+            $this->sessionManager,
+            $this->codec,
+            $this->logger,
+            $this->selfDecodingJwtService(),
+        );
 
         RelayWorker::reset();
+    }
+
+    /**
+     * Permissive enrollment-JWT validator (S-tunnel-14: a null validator now
+     * fails closed, so HELLO-activating tests must wire one): echoes the
+     * token's own payload, so any token built by enrollmentJwtFor() binds to
+     * the server_id it carries.
+     */
+    private function selfDecodingJwtService(): \Phlix\Hub\Hub\EnrollmentJwtService
+    {
+        $jwtService = $this->createMock(\Phlix\Hub\Hub\EnrollmentJwtService::class);
+        $jwtService->method('validateEnrollmentJwt')->willReturnCallback(
+            static function (string $jwt, string $kid): ?array {
+                $parts = explode('.', $jwt);
+                $raw = base64_decode(strtr($parts[1] ?? '', '-_', '+/'), true);
+                $decoded = $raw === false ? null : json_decode($raw, true);
+
+                return is_array($decoded) ? $decoded : null;
+            },
+        );
+
+        return $jwtService;
+    }
+
+    /**
+     * A syntactically valid enrollment JWT (header kid + payload server_id)
+     * for the self-decoding validator above.
+     */
+    private function enrollmentJwtFor(string $serverId): string
+    {
+        $b64 = static fn (string $s): string => rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
+
+        return $b64('{"alg":"EdDSA","kid":"k1"}')
+            . '.' . $b64('{"server_id":"' . $serverId . '"}')
+            . '.' . $b64('signature');
     }
 
     protected function tearDown(): void
@@ -163,7 +203,7 @@ final class RelayWorkerTest extends TestCase
         // Exactly the bytes the server's RelayMessageFramer::encodeHello emits.
         $helloJson = (string) json_encode([
             'type' => 'hello',
-            'enrollment_jwt' => 'jwt.value.here',
+            'enrollment_jwt' => $this->enrollmentJwtFor('server-uuid-aaa'),
             'server_id' => 'server-uuid-aaa',
         ], JSON_THROW_ON_ERROR);
 
@@ -713,7 +753,7 @@ final class RelayWorkerTest extends TestCase
     {
         return (string) json_encode([
             'type' => 'hello',
-            'enrollment_jwt' => 'jwt.value.here',
+            'enrollment_jwt' => $this->enrollmentJwtFor($serverId),
             'server_id' => $serverId,
         ], JSON_THROW_ON_ERROR);
     }

@@ -87,11 +87,13 @@ class TunnelTest extends TestCase
             $this->sessionManager,
             $this->codec,
             $this->logger,
+            null,
+            $this->permissiveJwtService('server-123'),
         );
 
         $helloPayload = json_encode([
             'type' => 'hello',
-            'enrollment_jwt' => 'jwt.test.test',
+            'enrollment_jwt' => $this->jwtWithKid('k1'),
             'server_id' => 'server-123',
         ]);
 
@@ -100,6 +102,34 @@ class TunnelTest extends TestCase
 
         $this->assertSame(Tunnel::STATUS_ACTIVE, $tunnel->status);
         $this->assertSame($sessionId, $tunnel->relaySessionId);
+    }
+
+    /**
+     * S-tunnel-14 fail-closed pin: a tunnel constructed with NO enrollment-JWT
+     * validator must refuse every HELLO — close('unauthorized'), never
+     * registerServer, never send HELLO_ACK. The old "null skips validation"
+     * affordance admitted tunnels whenever the validator was unwired.
+     */
+    public function testHelloWithNullJwtServiceFailsClosed(): void
+    {
+        $this->sessionManager->expects($this->never())->method('registerServer');
+        $this->serverWs->expects($this->never())->method('send');
+
+        $tunnel = new Tunnel(
+            'server-123',
+            $this->serverWs,
+            $this->sessionManager,
+            $this->codec,
+            $this->logger,
+        );
+
+        $tunnel->onServerMessage((string) json_encode([
+            'type' => 'hello',
+            'enrollment_jwt' => $this->jwtWithKid('k1'),
+            'server_id' => 'server-123',
+        ]));
+
+        $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel->status);
     }
 
     public function testTunnelClosesOnMalformedHello(): void
@@ -619,6 +649,21 @@ class TunnelTest extends TestCase
             . '.' . $b64('signature');
     }
 
+    /**
+     * A permissive EnrollmentJwtService double: any JWT whose header carries a
+     * kid validates and binds to $serverId. Tests that activate a tunnel via
+     * the HELLO wire path wire one explicitly — the null-validator arm now
+     * fails closed (S-tunnel-14), so a null service can no longer admit.
+     */
+    private function permissiveJwtService(string $serverId): \Phlix\Hub\Hub\EnrollmentJwtService
+    {
+        $jwtService = $this->createMock(\Phlix\Hub\Hub\EnrollmentJwtService::class);
+        $jwtService->method('validateEnrollmentJwt')
+            ->willReturn(['server_id' => $serverId]);
+
+        return $jwtService;
+    }
+
     public function testHelloWithValidJwtActivatesTunnel(): void
     {
         $jwt = $this->jwtWithKid('k1');
@@ -732,14 +777,14 @@ class TunnelTest extends TestCase
             $this->codec,
             $this->logger,
             null,
-            null,
+            $this->permissiveJwtService('server-123'),
             $proxyManager,
         );
 
         // Activate.
         $tunnel->onServerMessage((string) json_encode([
             'type' => 'hello',
-            'enrollment_jwt' => 'a.b.c',
+            'enrollment_jwt' => $this->jwtWithKid('k1'),
             'server_id' => 'server-123',
         ]));
 
@@ -795,12 +840,12 @@ class TunnelTest extends TestCase
             $this->codec,
             $this->logger,
             null,
-            null,
+            $this->permissiveJwtService('server-123'),
             $proxyManager,
         );
         $victim->onServerMessage((string) json_encode([
             'type' => 'hello',
-            'enrollment_jwt' => 'a.b.c',
+            'enrollment_jwt' => $this->jwtWithKid('k1'),
             'server_id' => 'server-123',
         ]));
 
@@ -814,12 +859,12 @@ class TunnelTest extends TestCase
             $this->codec,
             $this->logger,
             null,
-            null,
+            $this->permissiveJwtService('server-evil'),
             $proxyManager,
         );
         $attacker->onServerMessage((string) json_encode([
             'type' => 'hello',
-            'enrollment_jwt' => 'a.b.c',
+            'enrollment_jwt' => $this->jwtWithKid('k1'),
             'server_id' => 'server-evil',
         ]));
 

@@ -27,12 +27,14 @@ use Workerman\MySQL\Connection;
 /**
  * Wiring guard for the relay tunnel's enrollment-JWT validation seam.
  *
- * {@see Tunnel::validateHelloJwt()} treats a NULL {@see EnrollmentJwtService}
- * as "skip validation" (documented test-only affordance — the constructor
- * parameter defaults to null for hand-built tunnels). The nullable seam is
- * exactly the shape a wiring regression loves: if the container ever started
- * threading null into the :8802 tunnel path, every HELLO would validate by
- * default and the guard would fail OPEN with zero test signal.
+ * {@see Tunnel::validateHelloJwt()} fails CLOSED on a NULL
+ * {@see EnrollmentJwtService}: a tunnel without a validator refuses every
+ * HELLO (S-tunnel-14 retired the old "null skips validation" affordance).
+ * The nullable seam is still exactly the shape a wiring regression loves:
+ * if the container ever started threading null into the :8802 tunnel path,
+ * every HELLO would be refused — fail-closed keeps the trust boundary intact
+ * but turns a wiring break into a relay outage, which is why this guard
+ * exists.
  *
  * This pins the two production facts:
  *   1. the {@see HubServicesProvider} TunnelManager factory resolves a REAL

@@ -154,16 +154,26 @@ final class ServerProxyControllerTest extends TestCase
         $sessionManager = $this->createMock(RelaySessionManager::class);
         $sessionManager->method('registerServer')->willReturn('sess-1');
 
+        // S-tunnel-14: a null validator now fails closed, so HELLO-activating
+        // fixtures wire a permissive double (fixed return — the token is only
+        // checked for a parseable header kid before the service is consulted).
+        $jwtService = $this->createMock(\Phlix\Hub\Hub\EnrollmentJwtService::class);
+        $jwtService->method('validateEnrollmentJwt')
+            ->willReturn(['server_id' => $serverId]);
+
+        $b64 = static fn (string $s): string => rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
         $tunnel = new Tunnel(
             $serverId,
             $serverWs,
             $sessionManager,
             new FrameDecoder(),
             $this->createMock(StructuredLogger::class),
+            null,
+            $jwtService,
         );
         $tunnel->onServerMessage((string) json_encode([
             'type' => 'hello',
-            'enrollment_jwt' => 'a.b.c',
+            'enrollment_jwt' => $b64('{"alg":"EdDSA","kid":"k1"}') . '.' . $b64('{}') . '.' . $b64('signature'),
             'server_id' => $serverId,
         ]));
 
