@@ -1,5 +1,5 @@
 {
-    "generatedFrom": "faabd065 + SRV-METRICS-A13 two new Unit files serial junit (clean-checkout bless), pcov + TXMUTEX-B retrofit single-row insert (measured from serial Unit junit; full-cache bless reverted to keep the CI-pcov rows byte-stable) + FX-HUB law test single-row insert (clean-checkout serial junit bless 0.727s warm) + V059-HUB RowMapAdoptionTest single-row insert (serial junit 0.005s, swoole-loaded recipe)",
+    "generatedFrom": "faabd065 + SRV-METRICS-A13 two new Unit files serial junit (clean-checkout bless), pcov + TXMUTEX-B retrofit single-row insert (measured from serial Unit junit; full-cache bless reverted to keep the CI-pcov rows byte-stable) + FX-HUB law test single-row insert (clean-checkout serial junit bless 0.727s warm) + V059-HUB RowMapAdoptionTest single-row insert (serial junit 0.005s, swoole-loaded recipe) + S-hub-identity-16 ClientRegistryListAllTest single-row insert (0.014s, targeted --log-junit for the new file alone)",
     "unit": {
         "tests/Common/Database/MigrationRunnerTest.php": 0.023,
         "tests/Health/HealthControllerTest.php": 0.007,
@@ -273,6 +273,7 @@
         "tests/Unit/OAuth/OAuthScopesTest.php": 0.002,
         "tests/Unit/OAuth/PkceTest.php": 0.002,
         "tests/Unit/OAuth/TokenStorageHashingTest.php": 0.003,
+        "tests/Unit/OAuth/ClientRegistryListAllTest.php": 0.014,
         "tests/Unit/Relay/ClientConnectionTest.php": 0.009,
         "tests/Unit/Relay/ClientRelayWorkerTest.php": 0.029,
         "tests/Unit/Relay/ClientRelayWorkerTlsPostureTest.php": 0.007,

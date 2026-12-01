@@ -35,7 +35,9 @@ use function implode;
  * and still be refused by every endpoint. Showing only what `find()` accepts
  * would hide exactly the rows an operator is looking for.
  *
- * No secret and no secret HASH is printed — see `listAll()`.
+ * No secret and no secret HASH is printed — `listAll()` never even selects
+ * the hash column (S-hub-identity-16), so one cannot reach the console
+ * through this path even by a future rendering slip.
  *
  * @package Phlix\Hub\Console\Commands
  * @since   S286 (OAuth resource server, admin surface and prune timer)

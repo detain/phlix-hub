@@ -264,7 +264,12 @@ final class OAuthClientRegistry
      * registration failing rather than the row being unusable.
      *
      * `client_secret_hash` is never selected. A hash is still a credential
-     * verifier, and an operator listing has no use for one.
+     * verifier, and an operator listing has no use for one — unlike
+     * {@see find()}, which legitimately reads it because the hash is what a
+     * built {@see OAuthClient} verifies secrets against. The promise was
+     * prose only until S-hub-identity-16 (the SELECT beneath it still listed
+     * the column); both directions of the distinction are now pinned by
+     * `ClientRegistryListAllTest`.
      *
      * @return list<array{
      *     client_id: string,
@@ -281,7 +286,7 @@ final class OAuthClientRegistry
         /** @var mixed $rows */
         $rows = $this->db->query(
             'SELECT id, client_id, name, redirect_uris, allowed_scopes, is_confidential,'
-                . ' client_secret_hash, disabled_at'
+                . ' disabled_at'
                 . ' FROM oauth_clients ORDER BY client_id ASC',
         );
 
