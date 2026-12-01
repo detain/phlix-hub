@@ -1,5 +1,5 @@
 {
-    "generatedFrom": "338d78df serial junit, pcov",
+    "generatedFrom": "338d78df serial junit, pcov + S-hub-identity-26 TlsProbeServerTest single-row insert (1.820s, serial per-file junit measured pre-bless; forward-fix of the row the 338d78df regen predates)",
     "unit": {
         "tests/Common/Database/MigrationRunnerTest.php": 0.039,
         "tests/Health/HealthControllerTest.php": 0.018,
@@ -12,6 +12,7 @@
         "tests/Unit/Alexa/CertFetcherBoundsPinTest.php": 0.001,
         "tests/Unit/Alexa/ChainVerificationTest.php": 0.001,
         "tests/Unit/Alexa/CurlCertChainFetcherTimeoutTest.php": 6.398,
+        "tests/Unit/Alexa/TlsProbeServerTest.php": 1.82,
         "tests/Unit/ApplicationDbCeilingTest.php": 0.018,
         "tests/Unit/ApplicationMaintenanceResponseTest.php": 0.002,
         "tests/Unit/ApplicationRateLimitResponseTest.php": 0.002,
