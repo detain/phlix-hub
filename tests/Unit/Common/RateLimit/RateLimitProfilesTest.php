@@ -6,6 +6,7 @@ namespace Phlix\Hub\Tests\Unit\Common\RateLimit;
 
 use PHPUnit\Framework\TestCase;
 use Phlix\Hub\Common\RateLimit\RateLimitProfiles;
+use ReflectionClass;
 
 /**
  * Unit tests for {@see RateLimitProfiles}.
@@ -86,6 +87,82 @@ final class RateLimitProfilesTest extends TestCase
         // into a red, so bumping the number without adding the matching
         // `testDefaultsContains…Profile` below defeats it.
         self::assertCount(16, $defaults);
+    }
+
+    /**
+     * S-hub-edge-32 (review phlix-hub-edge-040): the class header prose states
+     * the profile total ("thirteen of the sixteen surfaces") and enumerates
+     * every surface in its "Each surface (...)" list — prose that silently
+     * rotted twice (fifteen-era arithmetic survived M-HUB-23's sixteenth
+     * profile unrotated only because nothing bound the words to the code).
+     * This pin makes that impossible: the docblock's stated totals must equal
+     * the LIVE defaults() count minus the three genuinely-global DbRateLimiter
+     * surfaces, and every container id must appear in the header enumeration.
+     * Adding a profile without updating the header reddens this test in the
+     * same commit that would have rotted the prose.
+     */
+    public function testTheHeaderProseMatchesTheLiveCatalogue(): void
+    {
+        $doc = (new ReflectionClass(RateLimitProfiles::class))->getDocComment();
+        self::assertIsString($doc);
+        // Flatten the comment: drop the `*` gutter markers, squeeze whitespace.
+        $flat = (string) preg_replace('/\s+/', ' ', str_replace('*', ' ', $doc));
+
+        self::assertSame(
+            1,
+            preg_match('/for ([\w-]+) of the ([\w-]+) surfaces/', $flat, $m),
+            'the header no longer states the per-worker split in the "for X of the Y surfaces" form this pin parses',
+        );
+
+        $words = [
+            'eleven' => 11, 'twelve' => 12, 'thirteen' => 13, 'fourteen' => 14,
+            'fifteen' => 15, 'sixteen' => 16, 'seventeen' => 17, 'eighteen' => 18,
+            'nineteen' => 19, 'twenty' => 20, 'twenty-one' => 21, 'twenty-two' => 22,
+        ];
+        self::assertArrayHasKey(
+            $m[1],
+            $words,
+            "header per-worker word '{$m[1]}' is outside the pin's word map — extend it deliberately",
+        );
+        self::assertArrayHasKey(
+            $m[2],
+            $words,
+            "header total word '{$m[2]}' is outside the pin's word map — extend it deliberately",
+        );
+
+        $defaults = RateLimitProfiles::defaults();
+        $global = count(array_intersect_key(
+            $defaults,
+            array_flip([RateLimitProfiles::LOGIN, RateLimitProfiles::MCP, RateLimitProfiles::SIGNUP]),
+        ));
+        self::assertSame(3, $global, 'the three DB-backed global surfaces must all still be registered');
+
+        self::assertCount(
+            $words[$m[2]],
+            $defaults,
+            'the header states a profile total that defaults() does not register — update the prose with the catalogue',
+        );
+        self::assertSame(
+            $words[$m[1]],
+            count($defaults) - $global,
+            'the header per-worker count no longer equals the live total minus the global surfaces',
+        );
+
+        self::assertSame(
+            1,
+            preg_match('/Each surface \((.*?)\) gets its OWN limiter/s', $flat, $l),
+            'the header no longer enumerates surfaces in the "Each surface (...) '
+            . 'gets its OWN limiter" form this pin parses',
+        );
+        foreach (array_keys($defaults) as $id) {
+            $surface = str_replace('_', '-', substr((string) $id, strlen('rate_limiter.')));
+            // Case-insensitive: the prose spells the acronym "JWKS" while the
+            // container suffix is lowercase 'jwks'.
+            self::assertNotFalse(
+                stripos($l[1], $surface),
+                "the header's surface enumeration is missing '{$surface}' (container id {$id})",
+            );
+        }
     }
 
     /**

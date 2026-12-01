@@ -17,17 +17,23 @@ namespace Phlix\Hub\Common\RateLimit;
  *
  * Each surface (login / proxy / heartbeat / JWKS / relay-connect / client-mount /
  * mcp / alexa / signup / server-claims / federation-connect / federation-frame /
- * invite-redeem / syncplay-mount / client-relay-token)
+ * invite-redeem / syncplay-mount / client-relay-token / client-request-create)
  * gets its OWN limiter instance registered
  * under the matching `rate_limiter.<surface>` container id — a single shared
  * login-grade limiter is wrong for everything but login (HB-4.6).
  * {@see defaults()} maps each container id to the `config/server.php`
  * `rate_limit.<key>` override key plus the per-worker default `{max, window}`.
  *
- * Thresholds are PER-WORKER for twelve of the fifteen surfaces (count rotated by
- * M-HUB-22, which added `client_relay_token`). `proxy`, `heartbeat`,
- * `jwks`, `alexa`, `server_claims`, `invite_redeem` and `client_relay_token`
- * are enforced on the
+ * The surface list and the per-worker/global split stated below are pinned
+ * against the live catalogue by
+ * {@see \Phlix\Hub\Tests\Unit\Common\RateLimit\RateLimitProfilesTest::testTheHeaderProseMatchesTheLiveCatalogue}
+ * — a profile added without a matching header update goes red the same commit
+ * (this prose rotted silently twice before the pin existed).
+ *
+ * Thresholds are PER-WORKER for thirteen of the sixteen surfaces (count rotated
+ * by M-HUB-23, which added `client_request_create`). `proxy`, `heartbeat`,
+ * `jwks`, `alexa`, `server_claims`, `invite_redeem`, `client_relay_token` and
+ * `client_request_create` are enforced on the
  * `HUB_WORKERS` HTTP
  * workers, so each keeps an INDEPENDENT per-worker counter and the effective
  * soft-global limit is roughly `max × HUB_WORKERS` (mirrors HB-3.4);
@@ -56,7 +62,10 @@ namespace Phlix\Hub\Common\RateLimit;
  * (e.g. ~20 / 900 with 4 workers, first 429 near attempt ~9) while every surface
  * used the worker-local {@see RateLimiter} (HB-4.6 "Option B"). This closed the
  * one surface where per-worker weakening was a genuine brute-force concern; the
- * other nine stay worker-local (soft-global) by design.
+ * surfaces that stayed worker-local did so (soft-global) by design — and only
+ * `login`, `mcp` and `signup` ended up on the DB-backed side (see the
+ * EXCEPTIONS paragraph above; the live split is pinned by the prose test named
+ * above).
  *
  * @package Phlix\Hub\Common\RateLimit
  */
