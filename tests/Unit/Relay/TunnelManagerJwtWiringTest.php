@@ -112,8 +112,9 @@ final class TunnelManagerJwtWiringTest extends TestCase
         $prop->setAccessible(true);
         $jwtService = $prop->getValue($manager);
 
-        // The law: NOT null. A null here flips validateHelloJwt() into its
-        // test-only skip branch for EVERY production tunnel.
+        // The law: NOT null. A null here makes every tunnel fail closed —
+        // refusing every HELLO (S-tunnel-14), so a wiring break becomes a
+        // silent relay outage instead of silent admission.
         self::assertInstanceOf(
             EnrollmentJwtService::class,
             $jwtService,
