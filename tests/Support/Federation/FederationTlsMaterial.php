@@ -1,8 +1,9 @@
 <?php
 
 /**
- * Throwaway TLS material + free-port reservation for the real-TLS federation
- * dial E2E (tests/Unit/Federation/FederationMasterTlsDialTest.php).
+ * Throwaway TLS material + child-side port claiming for the real-TLS
+ * federation/relay dial E2Es (tests/Unit/Federation/FederationMasterTlsDialTest.php,
+ * tests/Unit/Relay/RelayWorkerTlsHandshakeE2ETest.php).
  *
  * Everything is generated IN-PROCESS with ext-openssl — no openssl CLI
  * dependency, no committed key files, nothing that outlives the test tmp dir.
@@ -62,26 +63,94 @@ final class FederationTlsMaterial
     }
 
     /**
-     * Reserve (bind-then-release) an ephemeral loopback port for the child
-     * TLS listener. Workerman v5.2.2 exposes no getSocket() on Worker, so the
-     * parent picks the port deterministically and passes it as an argument.
+     * A candidate loopback port for a child TLS listener — NOT a reservation.
+     *
+     * Deliberately never binds anything: an ephemeral-range pick handed to a
+     * child that does the binding keeps the CLAIM inside the child (finding
+     * phlix-hub-tunnel-020). The previous bind-then-release reservePort()
+     * released the port back to the kernel between the parent's probe and the
+     * child's listen(), and a concurrent binder could land in that window and
+     * steal it. Here a collision is instead retried — the same wait-and-retry
+     * posture tests/Unit/Scripts/WaitForFreePortsTest.php pins for
+     * scripts/wait-for-free-ports.sh.
      */
-    public static function reservePort(): int
+    public static function pickPortCandidate(): int
     {
-        $socket = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
-        if ($socket === false) {
-            throw new RuntimeException("reservePort: cannot bind loopback: $errstr");
+        return random_int(49152, 65534);
+    }
+
+    /**
+     * Spawn-and-claim loop that makes the child's own bind the port claim.
+     *
+     * Protocol per attempt: clear the markers, pick a candidate, call $spawn
+     * (which must launch the child bound to that exact port and leave its
+     * stdout/stderr in $logPath), then wait for the ready marker the child
+     * writes only AFTER a successful bind. A child that dies reporting
+     * 'Address already in use' lost a benign race against some other binder —
+     * reap it and retry with a fresh candidate (bounded by $attempts). Any
+     * other death, or a timeout with the child still silent, throws with the
+     * caller's diagnostics appended; the process is reaped before every throw.
+     *
+     * @param callable(int): resource $spawn        launches the child on the candidate port
+     * @param callable(resource): void $stop        reaps one spawned child (group kill + proc_close)
+     * @param callable(): string $diagnostics       caller-side failure context (log tails, markers)
+     *
+     * @return array{port: int, process: resource} the claimed port and its live child
+     */
+    public static function claimPortThroughChild(
+        callable $spawn,
+        string $readyPath,
+        string $logPath,
+        callable $stop,
+        callable $diagnostics,
+        int $attempts = 5,
+        float $readyTimeoutSeconds = 15.0,
+    ): array {
+        for ($attempt = 1; $attempt <= $attempts; $attempt++) {
+            @unlink($readyPath);
+            @unlink($logPath);
+            clearstatcache(true, $readyPath);
+
+            $port = self::pickPortCandidate();
+            $process = $spawn($port);
+
+            $deadline = microtime(true) + $readyTimeoutSeconds;
+            while (!file_exists($readyPath)) {
+                if (microtime(true) >= $deadline) {
+                    break;
+                }
+
+                if (!proc_get_status($process)['running']) {
+                    break;
+                }
+
+                usleep(50_000);
+            }
+
+            if (file_exists($readyPath)) {
+                return ['port' => $port, 'process' => $process];
+            }
+
+            $log = is_file($logPath) ? (string) file_get_contents($logPath) : '';
+            $alive = proc_get_status($process)['running'];
+
+            if (!$alive && preg_match('/address already in use/i', $log) === 1) {
+                $stop($process);
+                continue;
+            }
+
+            if ($alive) {
+                $stop($process);
+                throw new RuntimeException(
+                    "child never became ready on port $port within {$readyTimeoutSeconds}s: " . $diagnostics()
+                );
+            }
+
+            $stop($process);
+            throw new RuntimeException("child died during startup on port $port: " . $diagnostics());
         }
 
-        $name = (string) stream_socket_get_name($socket, false);
-        fclose($socket);
-
-        $port = (int) substr($name, (int) strrpos($name, ':') + 1);
-        if ($port <= 0) {
-            throw new RuntimeException("reservePort: could not read back port from '$name'");
-        }
-
-        return $port;
+        throw new RuntimeException("no free port candidate survived $attempts attempts");
     }
 
     /**

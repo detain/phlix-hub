@@ -175,8 +175,7 @@ final class FederationMasterTlsDialTest extends TestCase
      */
     public function testHttpsMasterOverRealTlsCompletesCeremonyAndSwapsDataFrames(): void
     {
-        $port = FederationTlsMaterial::reservePort();
-        $this->spawnChild($port);
+        $port = $this->spawnChild();
 
         $offers = [];
         $auditCalls = [];
@@ -313,8 +312,7 @@ final class FederationMasterTlsDialTest extends TestCase
      */
     public function testUntrustedCaKillsTheDialAtTheHandshakeAndReArmsTheChain(): void
     {
-        $port = FederationTlsMaterial::reservePort();
-        $this->spawnChild($port);
+        $port = $this->spawnChild();
 
         $peerRow = $this->masterPeerRow($port);
 
@@ -413,7 +411,39 @@ final class FederationMasterTlsDialTest extends TestCase
         ];
     }
 
-    private function spawnChild(int $port): void
+    /**
+     * Launch the child TLS master and hand back the port it ACTUALLY claimed.
+     *
+     * The child's bind is the claim (finding phlix-hub-tunnel-020): the parent
+     * never probes-and-releases a reservation, so there is no free-rebind
+     * window for a concurrent lane to steal the port between here and the
+     * child's listen(). Collisions self-heal inside the claim protocol.
+     */
+    private function spawnChild(): int
+    {
+        try {
+            $claim = FederationTlsMaterial::claimPortThroughChild(
+                fn (int $port) => $this->launchTlsMasterChild($port),
+                $this->dir . '/ready',
+                $this->dir . '/child.log',
+                fn ($proc) => $this->killChildProcess($proc),
+                fn (): string => $this->diagnostics(),
+            );
+        } catch (RuntimeException $e) {
+            self::fail($e->getMessage());
+        }
+
+        $this->childProcess = $claim['process'];
+
+        return $claim['port'];
+    }
+
+    /**
+     * One launch of the real-TLS master child on one candidate port.
+     *
+     * @return resource the proc_open handle
+     */
+    private function launchTlsMasterChild(int $port)
     {
         $script = dirname(__DIR__, 2) . '/Support/Federation/tls_federation_master_server.php';
         if (!is_file($script)) {
@@ -445,21 +475,39 @@ final class FederationMasterTlsDialTest extends TestCase
             throw new RuntimeException('could not spawn the TLS master child process');
         }
 
-        $this->childProcess = $proc;
+        return $proc;
+    }
 
-        $deadline = microtime(true) + 15.0;
-        while (!file_exists($this->dir . '/ready')) {
-            if (microtime(true) >= $deadline) {
-                self::fail('TLS master child never became ready: ' . $this->diagnostics());
+    /**
+     * @param resource $proc a handle from launchTlsMasterChild()
+     */
+    private function killChildProcess($proc): void
+    {
+        // The child was launched through setsid, so its pid doubles as
+        // the process-group id: one signal covers the workerman master
+        // AND its forked TLS worker.
+        $status = proc_get_status($proc);
+        if ($status['running']) {
+            posix_kill(-(int) $status['pid'], SIGTERM);
+
+            $deadline = microtime(true) + 5.0;
+            while (microtime(true) < $deadline) {
+                clearstatcache();
+                $recheck = proc_get_status($proc);
+                if (!$recheck['running']) {
+                    break;
+                }
+
+                usleep(50_000);
             }
 
-            $status = proc_get_status($proc);
-            if (!$status['running']) {
-                self::fail('TLS master child died during startup: ' . $this->diagnostics());
+            $recheck = proc_get_status($proc);
+            if ($recheck['running']) {
+                posix_kill(-(int) $recheck['pid'], SIGKILL);
             }
-
-            usleep(50_000);
         }
+
+        proc_close($proc);
     }
 
     private function stopChild(): void
@@ -468,31 +516,7 @@ final class FederationMasterTlsDialTest extends TestCase
             return;
         }
 
-        $status = proc_get_status($this->childProcess);
-        if ($status['running']) {
-            // The child was launched through setsid, so its pid doubles as
-            // the process-group id: one signal covers the workerman master
-            // AND its forked TLS worker.
-            posix_kill(-(int) $status['pid'], SIGTERM);
-
-            $deadline = microtime(true) + 5.0;
-            while (microtime(true) < $deadline) {
-                clearstatcache();
-                $recheck = proc_get_status($this->childProcess);
-                if (!$recheck['running']) {
-                    break;
-                }
-
-                usleep(50_000);
-            }
-
-            $recheck = proc_get_status($this->childProcess);
-            if ($recheck['running']) {
-                posix_kill(-(int) $recheck['pid'], SIGKILL);
-            }
-        }
-
-        proc_close($this->childProcess);
+        $this->killChildProcess($this->childProcess);
         $this->childProcess = null;
     }
 

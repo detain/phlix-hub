@@ -77,8 +77,7 @@ final class RelayWorkerTlsHandshakeE2ETest extends TestCase
 
     public function testStrictWssClientCompletesTlsUpgradeAndReceivesTheRealHelloVerdict(): void
     {
-        $port = FederationTlsMaterial::reservePort();
-        $this->spawnChild($port);
+        $port = $this->spawnChild();
 
         $socket = $this->strictDial($port, $this->certs['ca']);
 
@@ -135,8 +134,7 @@ final class RelayWorkerTlsHandshakeE2ETest extends TestCase
 
     public function testUntrustedCaDialDiesAtTheHandshakeAndTheListenerSurvivesWhole(): void
     {
-        $port = FederationTlsMaterial::reservePort();
-        $this->spawnChild($port);
+        $port = $this->spawnChild();
 
         // The verification-is-real pin: same listener, same strict knobs, but
         // anchored to an UNRELATED CA — it must die at the handshake.
@@ -351,7 +349,40 @@ final class RelayWorkerTlsHandshakeE2ETest extends TestCase
         return "\x81" . chr(0x80 | $len) . $mask . $masked;
     }
 
-    private function spawnChild(int $port): void
+    /**
+     * Launch the child TLS relay listener and hand back the port it ACTUALLY
+     * claimed.
+     *
+     * The child's bind is the claim (finding phlix-hub-tunnel-020): the parent
+     * never probes-and-releases a reservation, so there is no free-rebind
+     * window for a concurrent lane to steal the port between here and the
+     * child's listen(). Collisions self-heal inside the claim protocol.
+     */
+    private function spawnChild(): int
+    {
+        try {
+            $claim = FederationTlsMaterial::claimPortThroughChild(
+                fn (int $port) => $this->launchTlsRelayChild($port),
+                $this->dir . '/ready',
+                $this->dir . '/child.log',
+                fn ($proc) => $this->killChildProcess($proc),
+                fn (): string => $this->diagnostics(),
+            );
+        } catch (RuntimeException $e) {
+            self::fail($e->getMessage());
+        }
+
+        $this->childProcess = $claim['process'];
+
+        return $claim['port'];
+    }
+
+    /**
+     * One launch of the real-TLS relay child on one candidate port.
+     *
+     * @return resource the proc_open handle
+     */
+    private function launchTlsRelayChild(int $port)
     {
         $script = dirname(__DIR__, 2) . '/Support/Relay/tls_relay_child_server.php';
         if (!is_file($script)) {
@@ -380,21 +411,38 @@ final class RelayWorkerTlsHandshakeE2ETest extends TestCase
             throw new RuntimeException('could not spawn the TLS relay child process');
         }
 
-        $this->childProcess = $proc;
+        return $proc;
+    }
 
-        $deadline = microtime(true) + 15.0;
-        while (!file_exists($this->dir . '/ready')) {
-            if (microtime(true) >= $deadline) {
-                self::fail('TLS relay child never became ready: ' . $this->diagnostics());
+    /**
+     * @param resource $proc a handle from launchTlsRelayChild()
+     */
+    private function killChildProcess($proc): void
+    {
+        // setsid: the child pid doubles as the process-group id — one
+        // signal covers the workerman master AND its forked TLS worker.
+        $status = proc_get_status($proc);
+        if ($status['running']) {
+            posix_kill(-(int) $status['pid'], SIGTERM);
+
+            $deadline = microtime(true) + 5.0;
+            while (microtime(true) < $deadline) {
+                clearstatcache();
+                $recheck = proc_get_status($proc);
+                if (!$recheck['running']) {
+                    break;
+                }
+
+                usleep(50_000);
             }
 
-            $status = proc_get_status($proc);
-            if (!$status['running']) {
-                self::fail('TLS relay child died during startup: ' . $this->diagnostics());
+            $recheck = proc_get_status($proc);
+            if ($recheck['running']) {
+                posix_kill(-(int) $recheck['pid'], SIGKILL);
             }
-
-            usleep(50_000);
         }
+
+        proc_close($proc);
     }
 
     private function stopChild(): void
@@ -403,30 +451,7 @@ final class RelayWorkerTlsHandshakeE2ETest extends TestCase
             return;
         }
 
-        $status = proc_get_status($this->childProcess);
-        if ($status['running']) {
-            // setsid: the child pid doubles as the process-group id — one
-            // signal covers the workerman master AND its forked TLS worker.
-            posix_kill(-(int) $status['pid'], SIGTERM);
-
-            $deadline = microtime(true) + 5.0;
-            while (microtime(true) < $deadline) {
-                clearstatcache();
-                $recheck = proc_get_status($this->childProcess);
-                if (!$recheck['running']) {
-                    break;
-                }
-
-                usleep(50_000);
-            }
-
-            $recheck = proc_get_status($this->childProcess);
-            if ($recheck['running']) {
-                posix_kill(-(int) $recheck['pid'], SIGKILL);
-            }
-        }
-
-        proc_close($this->childProcess);
+        $this->killChildProcess($this->childProcess);
         $this->childProcess = null;
     }
 
