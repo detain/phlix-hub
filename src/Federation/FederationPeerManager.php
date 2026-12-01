@@ -37,9 +37,10 @@ use Workerman\Timer;
  *      `{scheme}://{master-host}[:{port}]/relay/federation/{leaf_hub_id}` —
  *      scheme and port come from the configured peer URL (M-8).
  *   2. Sends the `hub_hello` JSON text frame on connect
- *   3. Handles `hub_hello_ack`: stores the session, then cross-checks the
- *      reported `master_hub_id` against the master peer's bound identity —
- *      binding it on first use when none is known.
+ *   3. Handles `hub_hello_ack`: the H-4 proof is checked FIRST (below); once
+ *      the signature verifies, the reported `master_hub_id` is cross-checked
+ *      against the master peer's bound identity — binding it on first use
+ *      when none is known — and only then is the session stored.
  *      H-4 law: the ack is CRYPTOGRAPHICALLY verified FIRST. Its Ed25519
  *      signature over the canonical {session_id, master_hub_id, nonce}
  *      string must check against the master peer row's registered public

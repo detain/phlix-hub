@@ -58,7 +58,8 @@ use const JSON_THROW_ON_ERROR;
  * {@see RelayProxyBridge} which round-trips it through the relay-ws worker (the
  * process that owns the tunnel) and returns the server's response.
  *
- * Scope: read-only traffic only, with one narrowly-scoped write exception.
+ * Scope: read-only browse/playback/image traffic plus a fixed, per-action
+ * anchored set of write exceptions.
  *
  * Allowed reads:
  *   - JSON browse: libraries, media lists, detail, search, music library.
@@ -67,14 +68,20 @@ use const JSON_THROW_ON_ERROR;
  *   - Image reads for inline browse renders: chapter thumbnails,
  *     artwork/posters, user avatars (S238).
  *
- * The one write exception: starting an on-demand transcode
- * (`POST /api/v1/media/{id}/transcode`). A player needs it before it can
- * stream an incompatible title.
+ * The write exceptions (HB-3.1 + S63, enumerated by the POST/PUT/DELETE
+ * keys of {@see self::BROWSE_SCOPE_PATTERNS}): transcode-start;
+ * watched/unwatched; favorite add/remove; playlist create;
+ * rating/like/poster PUT; rating DELETE; cast play/pause/stop/seek;
+ * DLNA pause/stop/seek. Transcode-start is the one a player needs before
+ * it can stream an incompatible title; the rest are the user-data and
+ * transport-control actions relayed per action, never by prefix.
  *
  * Enforcement: {@see self::BROWSE_SCOPE_ALLOWLIST} pins the GET path
  * prefixes; {@see self::BROWSE_SCOPE_PATTERNS} pins the exact, anchored
  * patterns (the direct-play byte stream, the HEAD probe, and the write
- * actions). Every other mutating method/path fails closed.
+ * actions). Each write is an anchored single-`[^/]+`-segment per-action
+ * PCRE; traversal is refused before any map consult; every other
+ * mutating method/path fails closed 403 `proxy.scope_denied`.
  *
  * @package Phlix\Hub\Http\Controllers
  * @since 0.10.0
@@ -337,7 +344,8 @@ final class ServerProxyController
 
     /**
      * Exact-match scope patterns for the narrow set of NON-prefix routes the
-     * proxy may forward — currently the single permitted write.
+     * proxy may forward — including every write it admits: the transcode-START
+     * below and the HB-3.1 / S63 per-action set enumerated under it.
      *
      * The prefix-based {@see self::BROWSE_SCOPE_ALLOWLIST} cannot express a route
      * whose variable segment sits in the MIDDLE of the path. Starting an
