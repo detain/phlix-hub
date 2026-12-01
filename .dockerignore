@@ -14,6 +14,16 @@
 # ⚠ `public/assets/app/` — the BUILT Vue SPA — is deliberately NOT excluded:
 # src/Http/ViteAssets.php serves the shell from there and the image does not
 # run a node build.
+#
+# S-hub-once-21 added the `tests` / `docs` / `web-ui/tests` exclusions below.
+# The runtime reads none of them: a grep census over start.php, bin/, config/,
+# docker/ and src/ finds `tests/...` and `docs/websockets.md` ONLY inside
+# docblocks and comments (never a file read), and no CI job executes tests
+# inside the image — ci.yml runs phpunit and the mcp-e2e suite from the
+# checkout on the runner, and docker.yml's `docker-boot-gate` boots the image
+# and probes /health, the relay binds and /app via scripts/docker-boot-smoke.sh,
+# which touches no tests/ or docs/ path in-container. tests/ alone was 36.1 MB
+# baked into the 427,804,012-byte baseline image (measured locally 2026-12-01).
 # ============================================================================
 
 .git
@@ -33,6 +43,13 @@ vendor
 web-ui/node_modules
 web-ui/src
 web-ui/dist
+web-ui/tests
+
+# Test + documentation trees (S-hub-once-21, see header): pure host-side
+# material — the daemon, the entrypoint and every in-container probe read
+# nothing under either path.
+tests
+docs
 
 # Test/analysis artefacts.
 coverage-report
@@ -48,4 +65,6 @@ var
 # private key) into image layers via `COPY .`.
 config/*.pem
 *.pem
-!tests/fixtures/**/*.pem
+# (S-hub-once-21: the old `!tests/fixtures/**/*.pem` re-inclusion is gone with
+# its subject — tests/ is now excluded wholesale, so the Alexa fixture cert
+# can no longer reach the image, which is where it was never read anyway.)
