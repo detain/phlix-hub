@@ -173,8 +173,10 @@ final class AuthMiddleware
         // hot, the shape is a small in-worker TTL cache like the
         // user-existence probe below — but a family-liveness variant is only
         // admissible if the revocation writers themselves invalidate the
-        // entry (TokenSessionRepository::revokeFamily and the user-FK
-        // CASCADE deletes, src/Auth/ surfaces): a TTL-only window
+        // entry (TokenSessionRepository::revokeSession — the sole revoke
+        // writer, called by the family-wide reuse revoke and per-device
+        // logout in src/Auth/AuthManager.php — and the user-FK CASCADE
+        // deletes, src/Auth/ surfaces): a TTL-only window
         // re-introduces staleness on exactly the decision CP-029 made
         // immediate, and the live-read pin above would (correctly) turn red.
         // Unlike the existence probe, no cache ships here by law, so no
