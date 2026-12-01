@@ -375,13 +375,84 @@ final class FederationHubRepositoryTest extends TestCase
 
         $db->expects(self::once())
             ->method('query')
-            ->with(self::stringContains('SELECT p.*'))
+            ->with(self::stringContains('SELECT p.id'))
             ->willReturn($peers);
 
         $repo = new FederationHubRepository($db);
         $result = $repo->getAllPeers();
 
         self::assertSame($peers, $result);
+    }
+
+    /**
+     * tunnel-034: getAllPeers must enumerate columns explicitly — the old
+     * `SELECT p.*` wildcard silently shipped migration 050's generated
+     * `public_key_hash` lookup index into every row (and would ship every
+     * future column the same way). Both arms are pinned: the SQL text never
+     * mentions the wildcard or the generated column, and the returned row
+     * key list is pinned WITHOUT public_key_hash so the projection surface
+     * can only grow through a deliberate edit to this pin.
+     */
+    public function testGetAllPeersEnumeratesColumnsAndNeverExportsGeneratedHash(): void
+    {
+        $row = [
+            'id' => 'peer-1',
+            'name' => 'Peer Hub A',
+            'url' => 'https://peer-a.example.com',
+            'public_key' => 'key-a',
+            'leaf_hub_id' => 'leaf-own-hub-id',
+            'relay_enabled' => 1,
+            'admin_delegation_enabled' => 0,
+            'status' => 'connected',
+            'last_seen_at' => '2026-01-01 00:00:00',
+            'last_connected_at' => '2026-01-01 00:00:00',
+            'created_at' => '2026-01-01 00:00:00',
+            'updated_at' => '2026-01-01 00:00:00',
+            'shared_library_count' => '4',
+        ];
+
+        /** @var list<string> $sqls */
+        $sqls = [];
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::once())
+            ->method('query')
+            ->willReturnCallback(function (string $sql) use (&$sqls, $row): array {
+                $sqls[] = $sql;
+                return [$row];
+            });
+
+        $repo = new FederationHubRepository($db);
+        $peers = $repo->getAllPeers();
+
+        self::assertCount(1, $peers);
+
+        // SQL arm: no wildcard, no generated-column export.
+        $sql = $sqls[0];
+        self::assertStringNotContainsString('p.*', $sql);
+        self::assertStringNotContainsString('public_key_hash', $sql);
+
+        // Row arm: the projection key list is pinned exactly, and the
+        // generated hash column is explicitly absent.
+        self::assertSame(
+            [
+                'id',
+                'name',
+                'url',
+                'public_key',
+                'leaf_hub_id',
+                'relay_enabled',
+                'admin_delegation_enabled',
+                'status',
+                'last_seen_at',
+                'last_connected_at',
+                'created_at',
+                'updated_at',
+                'shared_library_count',
+            ],
+            array_keys($peers[0]),
+            'getAllPeers row keys are list-pinned WITHOUT public_key_hash',
+        );
+        self::assertArrayNotHasKey('public_key_hash', $peers[0]);
     }
 
     public function testGetConnectedPeersReturnsOnlyConnected(): void

@@ -275,17 +275,30 @@ class FederationHubRepository
     /**
      * Get all registered peers.
      *
+     * tunnel-034 non-export law: the projection enumerates columns
+     * explicitly — never `SELECT p.*`. Migration 050 added the STORED
+     * generated column `public_key_hash` purely as the byte-exact lookup
+     * index for {@see getPeerByPublicKey()}; it is an internal schema
+     * artifact and must never ride the row shape into the admin
+     * projection surface (the wildcard silently started shipping it, and
+     * would ship every future column the same way). The returned row key
+     * list is pinned in tests/Unit/Federation/FederationHubRepositoryTest.php:
+     * adding a column to federation_peers means updating that pin
+     * deliberately, not inheriting it by wildcard.
+     *
      * @return array<int, array<string, mixed>>
      */
     public function getAllPeers(): array
     {
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
-            'SELECT p.*,
-                    (SELECT COUNT(*) FROM federation_library_shares fls
-                     WHERE fls.peer_id = p.id AND fls.status = \'active\') AS shared_library_count
-             FROM federation_peers p
-             ORDER BY p.name',
+            'SELECT p.id, p.name, p.url, p.public_key, p.leaf_hub_id, p.relay_enabled, '
+            . 'p.admin_delegation_enabled, p.status, p.last_seen_at, p.last_connected_at, '
+            . 'p.created_at, p.updated_at, '
+            . "(SELECT COUNT(*) FROM federation_library_shares fls "
+            . "WHERE fls.peer_id = p.id AND fls.status = 'active') AS shared_library_count "
+            . 'FROM federation_peers p '
+            . 'ORDER BY p.name',
         );
 
         return $rows;
