@@ -17,10 +17,15 @@ portable across both engines.
 That portability is exactly the migration contract: `MigrationRunner` states that
 migration files use plain MySQL 8 / MariaDB-portable DDL, so a shipped `.sql` that
 uses `VALUES()` in an ODKU clause is **intentional**, not oversight. Runtime PHP code
-takes the other side of the split: every live upsert goes through the shared
-`UpsertSyntax::adapt()` kernel, which engine-detects (HUB-S14 in
-`src/Common/Database/PhlixMySQLConnection.php`) and emits the warning-clean row-alias
-arm on MySQL while keeping `VALUES()` only where the target engine demands it.
+takes the other side of the split: every live upsert that reads back an inserted column
+value in its ODKU arms goes through the shared `UpsertSyntax::adapt()` kernel, which
+engine-detects (HUB-S14 in `src/Common/Database/PhlixMySQLConnection.php`) and emits the
+warning-clean row-alias arm on MySQL while keeping `VALUES()` only where the target
+engine demands it. The one raw runtime ODKU outside that kernel — the login-rate-limit
+counter upsert in `src/Common/RateLimit/DbRateLimiter.php` — is safe by construction,
+not by routing: its ODKU arms are `IF()`/arithmetic expressions with no `VALUES()`
+column reference, so it can never emit Warning 1287 on either engine. A future
+re-verify pass auditing raw ODKU sites should confirm that construction holds.
 
 ## The immutability rule for applied migrations
 

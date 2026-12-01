@@ -2157,7 +2157,7 @@ phlix-hub/
 ├── bin/              # bin/phlix CLI entry script (webman/console)
 ├── config/          # Environment-driven config (auth, database, federation, hub, invite, logger, metrics, process, requests, server, updates)
 ├── docker/           # docker-entrypoint.sh + php.ini (image bits; the image boots start.php directly)
-├── docs/            # websockets.md (:8802-:8805 surfaces) + ui-asset-rebuild.md (@phlix/ui re-pin runbook)
+├── docs/            # websockets.md (:8802-:8805 surfaces) + ui-asset-rebuild.md (@phlix/ui re-pin runbook) + db-migration-debt.md (VALUES()-deprecation duty roster)
 ├── migrations/      # Idempotent SQL migrations
 ├── openapi.yaml     # HTTP surface description (linted with redocly.yaml)
 ├── public/
