@@ -84,6 +84,18 @@ use const WNOHANG;
  * by the Swoole runtime, so it holds only while ext-swoole is loaded — `start.php`
  * merely warns when it is absent, and `Timer::sleep()` then blocks for real.
  *
+ * ### Two-sided coverage of the swoole dependency (phlix-hub-edge-054)
+ * A load test whose only no-swoole behaviour is a skip proves nothing in a job
+ * that never had swoole. Following the repo convention established by
+ * {@see \Phlix\Hub\Tests\Unit\Runtime\CoroutineHooksTest}, this file is
+ * therefore TWO-SIDED: the scheduler arm (forked child, ticker) runs for real
+ * wherever ext-swoole is loaded and self-skips with a pointer otherwise, and
+ * the degraded arm
+ * {@see self::testDegradedPacingBlocksTheProcessAndStillKeepsTheCap()} is the
+ * mirror — it pins that WITHOUT the scheduler the cap is still realised, but it
+ * is bought by BLOCKING the process inside `body()` for the pacing window. One
+ * arm or the other always executes; the file is never merely skipped.
+ *
  * ### Why the measurement runs in a forked child
  * Xdebug installs a `zend_observer` fcall begin/end pair in EVERY mode that
  * needs to know which function is executing — including `xdebug.mode=coverage`,
@@ -140,8 +152,30 @@ final class ConnectionResponseSinkThrottleLoadTest extends TestCase
     {
         parent::setUp();
 
+        $this->previousEventLoopClass = Worker::$eventLoopClass;
+    }
+
+    protected function tearDown(): void
+    {
+        Worker::$eventLoopClass = $this->previousEventLoopClass;
+
+        parent::tearDown();
+    }
+
+    /**
+     * Venue guard for the scheduler arm: the coroutine measurement can only run
+     * where ext-swoole (plus the fork trio) exists. Where it cannot, the skip
+     * names the degraded arm of this file that DOES run on such hosts — the
+     * two-sided pattern keeping a no-swoole job from silently proving nothing.
+     */
+    private function requireSchedulerArm(): void
+    {
         if (!extension_loaded('swoole')) {
-            $this->markTestSkipped('ext-swoole is required to exercise the production Timer::sleep() pacing path.');
+            $this->markTestSkipped(
+                'ext-swoole is required to exercise the production Timer::sleep() pacing path; on this '
+                . 'host the degraded arm testDegradedPacingBlocksTheProcessAndStillKeepsTheCap() asserts '
+                . 'the same law instead.',
+            );
         }
 
         // The coroutine run has to happen in a forked child — see the class
@@ -158,15 +192,7 @@ final class ConnectionResponseSinkThrottleLoadTest extends TestCase
             }
         }
 
-        $this->previousEventLoopClass = Worker::$eventLoopClass;
         Worker::$eventLoopClass = SwooleEventLoop::class;
-    }
-
-    protected function tearDown(): void
-    {
-        Worker::$eventLoopClass = $this->previousEventLoopClass;
-
-        parent::tearDown();
     }
 
     /**
@@ -177,6 +203,8 @@ final class ConnectionResponseSinkThrottleLoadTest extends TestCase
      */
     public function testThrottledProxyBodyRealisesItsCapOnARealClock(): void
     {
+        $this->requireSchedulerArm();
+
         $measurement = $this->measureInForkedChild();
         $result = $measurement['streams'];
         $ticks = $measurement['ticks'];
@@ -253,6 +281,75 @@ final class ConnectionResponseSinkThrottleLoadTest extends TestCase
             300,
             $ticks,
             "the pacing wait blocked the scheduler (only {$ticks} ticks) — {$detail}",
+        );
+    }
+
+    /**
+     * The degraded side of the class-docblock corollary, pinned as a behavioural
+     * arm (phlix-hub-edge-054): on a host WITHOUT ext-swoole `start.php` only
+     * warns, so `Worker::$eventLoopClass` stays unset and
+     * {@see \Workerman\Timer::sleep()} falls through to `usleep()`. The throttle
+     * law must still hold there — the cap realises, but it buys its pacing by
+     * BLOCKING the process. Self-skips wherever the extension is loaded, naming
+     * the scheduler arm that runs instead, so one arm or the other always proves.
+     */
+    public function testDegradedPacingBlocksTheProcessAndStillKeepsTheCap(): void
+    {
+        if (extension_loaded('swoole')) {
+            $this->markTestSkipped(
+                'This host has ext-swoole loaded; the degraded (blocking) arm is unreachable — '
+                . 'testThrottledProxyBodyRealisesItsCapOnARealClock() measures the yielding scheduler path '
+                . 'for real here. This case executes fully on non-swoole venues, the only places the '
+                . 'blocking fallback exists.',
+            );
+        }
+
+        // The degraded production state itself: no coroutine driver registered,
+        // so every pacing wait takes the vendor usleep() fall-through.
+        Worker::$eventLoopClass = null;
+
+        $slowestBody = 0.0;
+        $result = $this->streamThrottled(
+            self::CAP_BPS,
+            static function (float $seconds) use (&$slowestBody): void {
+                $slowestBody = max($slowestBody, $seconds);
+            },
+        );
+
+        $capBytes = self::CAP_BPS / 8.0;
+        $expected = self::FRAGMENTS * self::FRAGMENT_BYTES;
+        $rate = $result['bytes'] / max($result['seconds'], 1.0e-6);
+
+        $detail = sprintf(
+            'degraded throttle: %d B in %.4f s = %.0f B/s (cap %.0f B/s) | slowest body() call: %.4f s',
+            $result['bytes'],
+            $result['seconds'],
+            $rate,
+            $capBytes,
+            $slowestBody,
+        );
+
+        // 1. Every byte still reached the socket, and still under its cap — the
+        //    same analytic head-start ceiling the scheduler arm asserts against.
+        $this->assertSame($expected, $result['bytes'], "degraded: not all bytes reached the socket — {$detail}");
+        $headStartCeiling = $capBytes * ($expected / ($expected - self::FRAGMENT_BYTES)) * 1.02;
+        $this->assertLessThanOrEqual($headStartCeiling, $rate, "degraded throttle OVER-delivered — {$detail}");
+
+        // 2. The pacing wait was REAL elapsed time in THIS process: roughly a
+        //    second of wall clock to move a second's worth of capped bytes.
+        //    (Floor looser than the scheduler arm's 0.70: blocking sleep
+        //    overshoots under load, and an undershoot here would mean the wait
+        //    never happened.)
+        $this->assertGreaterThanOrEqual($capBytes * 0.60, $rate, "degraded throttle UNDER-delivered — {$detail}");
+
+        // 3. The wait landed INSIDE a synchronous body() call — the direct
+        //    "blocked the worker" fact the scheduler arm can only prove by the
+        //    absence of ticker stalls. A mid-stream fragment's analytic debt is
+        //    FRAGMENT_BYTES / cap = 0.05 s (plus the 1 ms floor); assert it.
+        $this->assertGreaterThanOrEqual(
+            (self::FRAGMENT_BYTES / $capBytes) * 0.8,
+            $slowestBody,
+            "no body() call carried the pacing wait in-process — {$detail}",
         );
     }
 
@@ -420,10 +517,12 @@ final class ConnectionResponseSinkThrottleLoadTest extends TestCase
      * window contains no free burst and the figure is the sustained rate.
      *
      * @param int $capBps Cap in bits/sec; `0` = Unlimited (no bucket).
+     * @param (callable(float): void)|null $onBodySeconds Optional probe called
+     *                                                    with the REAL seconds each individual `body()` call took.
      *
      * @return array{bytes:int, seconds:float}
      */
-    private function streamThrottled(int $capBps): array
+    private function streamThrottled(int $capBps, ?callable $onBodySeconds = null): array
     {
         $connection = new class extends TcpConnection {
             public int $bytes = 0;
@@ -468,7 +567,11 @@ final class ConnectionResponseSinkThrottleLoadTest extends TestCase
 
         $startNs = hrtime(true);
         for ($i = 0; $i < self::FRAGMENTS; $i++) {
+            $bodyStartNs = hrtime(true);
             $sink->body($fragment);
+            if ($onBodySeconds !== null) {
+                $onBodySeconds((hrtime(true) - $bodyStartNs) / 1_000_000_000);
+            }
         }
         $elapsed = (hrtime(true) - $startNs) / 1_000_000_000;
         $sink->end();

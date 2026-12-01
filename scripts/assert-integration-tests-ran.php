@@ -87,6 +87,26 @@ const ALLOWED_SKIPS = [
     . 'class is covered by the requireSwoole-gated cases, which really run on CI. '
     . 'Note the polarity: this skip means the extension is PRESENT — the opposite '
     . 'of the missing-service lie this gate hunts.',
+
+    // Pinned exactly as the JUnit report assembles it (same convention as the
+    // entry above): the degraded (no-ext-swoole) arm of the throttle LOAD test,
+    // added with the two-sided skip pattern (phlix-hub-edge-054). The key is
+    // written as a literal concatenation only to keep the line inside 120
+    // characters — it evaluates to the same `Class::method` string.
+    'Phlix\\Hub\\Tests\\Unit\\Http\\ConnectionResponseSinkThrottleLoadTest::'
+    . 'testDegradedPacingBlocksTheProcessAndStillKeepsTheCap'
+    => 'Unavoidable BY BRANCH REACHABILITY, not by venue luck: the CI PHPUnit job '
+    . 'always loads ext-swoole (setup-php `extensions:` list in '
+    . '.github/workflows/ci.yml, enforced by its "Verify swoole + uv loaded" step), '
+    . 'and this case pins the NO-swoole degraded arm of the throttle pacing path — '
+    . 'Timer::sleep() falling through to a blocking usleep() — a branch UNREACHABLE '
+    . 'wherever the extension is loaded, so the test skips itself by design there '
+    . '(its own markTestSkipped message says so). It executes fully on non-swoole '
+    . 'venues, the only places the blocking fallback can be observed; the '
+    . 'swoole-LOADED side of the same class is the forked scheduler case '
+    . 'testThrottledProxyBodyRealisesItsCapOnARealClock, which really runs on CI. '
+    . 'Note the polarity: this skip means the extension is PRESENT — the opposite '
+    . 'of the missing-service lie this gate hunts.',
 ];
 
 $reportPath = $argv[1] ?? (dirname(__DIR__) . '/junit.xml');
