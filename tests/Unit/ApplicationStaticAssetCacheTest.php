@@ -8,6 +8,7 @@ use Phlix\Hub\Application;
 use Phlix\Hub\Http\Response;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
+use ReflectionProperty;
 use Phlix\Hub\Tests\Support\Narrow;
 
 /**
@@ -292,6 +293,83 @@ final class ApplicationStaticAssetCacheTest extends TestCase
         $missing = sys_get_temp_dir() . '/phlix_asset_does_not_exist_' . uniqid('', true);
 
         $this->assertFalse($this->invokeStaticFileMemo($missing));
+    }
+
+    private function invokeRealPathMemo(string $path): string|false
+    {
+        $method = new ReflectionMethod(Application::class, 'getRealPathMemo');
+        $method->setAccessible(true);
+
+        /** @var string|false $result */
+        $result = $method->invoke(null, $path);
+
+        return $result;
+    }
+
+    private function realPathMemoSize(): int
+    {
+        $property = new ReflectionProperty(Application::class, 'realPathMemo');
+
+        /** @var array<string, string|false> $memo */
+        $memo = $property->getValue();
+
+        return count($memo);
+    }
+
+    /**
+     * phlix-hub-edge-003: the realpath memo caches misses (false entries) like
+     * it caches hits, so a flood of distinct 404 candidate paths is the growth
+     * vector. Pump >2 full caps of distinct non-existent paths through
+     * getRealPathMemo(): the map must fill to STATIC_FILE_MEMO_MAX exactly,
+     * clear-on-overflow, and never sit above the cap (same posture as
+     * getStaticFileMemo). Mutation teeth: strip the cap arm and the per-pump
+     * invariant breaks past $cap; the exact-max leg also convicts a refusal-to-
+     * insert variant that would silently keep the map below the cap forever.
+     */
+    public function testRealPathMemoCapsTheMissCacheUnderAPathFlood(): void
+    {
+        $cap = (new \ReflectionClass(Application::class))->getConstant('STATIC_FILE_MEMO_MAX');
+        $this->assertIsInt($cap);
+
+        $prefix = sys_get_temp_dir() . '/phlix_realpath_flood_' . uniqid('', true) . '_';
+        $flood = 2 * $cap + 7;
+
+        $maxSeen = 0;
+        for ($i = 0; $i < $flood; $i++) {
+            $entry = $this->invokeRealPathMemo($prefix . $i);
+            $size = $this->realPathMemoSize();
+            if ($entry !== false || $size > $cap) {
+                $this->fail(
+                    "realpath memo invariant broke at pump step $i "
+                    . '(entry=' . var_export($entry, true) . ", size=$size, cap=$cap)",
+                );
+            }
+            $maxSeen = max($maxSeen, $size);
+        }
+
+        // Non-vacuity: the flood engaged the bound exactly (an uncapped map
+        // would have peaked at $flood plus prior entries, not at $cap).
+        $this->assertSame($cap, $maxSeen);
+        $this->assertLessThanOrEqual($cap, $this->realPathMemoSize());
+    }
+
+    /**
+     * Capping must not degrade the memo into a pass-through: a resolved hit
+     * stays served from the map (no fresh realpath syscall) even after the
+     * file itself is gone — the same staleness posture the stat memo pins.
+     */
+    public function testRealPathMemoStillMemoizesHitsAfterCapping(): void
+    {
+        $tmp = tempnam(sys_get_temp_dir(), 'phlix_rp_');
+        $this->assertIsString($tmp);
+
+        $first = $this->invokeRealPathMemo($tmp);
+        $this->assertSame(realpath($tmp), $first);
+
+        unlink($tmp);
+
+        $second = $this->invokeRealPathMemo($tmp);
+        $this->assertSame($first, $second, 'the memo must answer from the map, not re-syscall');
     }
 
     // ---- R20-03 static deny list ------------------------------------------

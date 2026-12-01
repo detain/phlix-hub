@@ -199,7 +199,26 @@ final class Application
     }
 
     /**
+     * Backing store for {@see self::getRealPathMemo()}: candidate path =>
+     * resolved realpath, or false when the path did not exist. Declared as a
+     * class property (rather than a function-local static) so the resident
+     * bound is inspectable by the unit pin; lives for the worker's life and is
+     * capped by the same {@see self::STATIC_FILE_MEMO_MAX} ceiling as the stat
+     * memo it feeds (phlix-hub-edge-003).
+     *
+     * @var array<string, string|false>
+     */
+    private static array $realPathMemo = [];
+
+    /**
      * Per-worker realpath() memo — avoids repeated syscalls for hot static paths.
+     *
+     * Hits and misses (false entries) are both cached, so a flood of distinct
+     * 404 candidate paths must not grow the map without limit in a resident
+     * Workerman worker: the map is bounded by {@see self::STATIC_FILE_MEMO_MAX}
+     * with the same clear-on-overflow posture as {@see self::getStaticFileMemo()}
+     * — at worst a cleared memo forces a re-resolve of live entries, never an
+     * incorrect answer.
      *
      * @param string $path Filesystem path to resolve.
      *
@@ -207,13 +226,14 @@ final class Application
      */
     private static function getRealPathMemo(string $path): string|false
     {
-        /** @var array<string, string|false> $memo */
-        static $memo = [];
-        if (isset($memo[$path])) {
-            return $memo[$path];
+        if (array_key_exists($path, self::$realPathMemo)) {
+            return self::$realPathMemo[$path];
+        }
+        if (count(self::$realPathMemo) >= self::STATIC_FILE_MEMO_MAX) {
+            self::$realPathMemo = [];
         }
 
-        return $memo[$path] = realpath($path);
+        return self::$realPathMemo[$path] = realpath($path);
     }
 
     /**
