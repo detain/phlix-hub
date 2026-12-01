@@ -39,6 +39,21 @@ namespace Phlix\Hub\Alexa;
  * not called at all — the bounds above cover the cold path and the attacker-
  * driven path (a caller that varies the cert URL to force a miss).
  *
+ * ## Status: an accepted, documented residual
+ *
+ * The shape of this fetch — synchronous cURL running inside a resident
+ * worker's event loop, worst case a ~7 s loop freeze on a cold-cache fetch
+ * from a fully hostile peer — is a KNOWN, ACCEPTED, DOCUMENTED residual, not
+ * an oversight. The durable cure is to move the fetch behind an async HTTP
+ * client (workerman/http-client) or coroutine isolation (Swoole); that
+ * migration is an OWNER-GATED follow-up and deliberately NOT part of this
+ * class's discipline. What IS in scope here is the bound discipline: every
+ * bound stays numeric, small, and pinned. {@see \Phlix\Hub\Tests\Unit\Alexa\CertFetcherBoundsPinTest}
+ * asserts the connect 2 s / transfer 5 s / 64 KiB values straight from the
+ * constants below, so widening any of them is a red, deliberate decision —
+ * never silent drift. The behavioral proofs (that the bounds actually fire)
+ * live in {@see \Phlix\Hub\Tests\Unit\Alexa\CurlCertChainFetcherTimeoutTest}.
+ *
  * ## Why redirects are refused
  *
  * The caller validates the URL against Amazon's documented cert host BEFORE
