@@ -58,17 +58,23 @@ use const JSON_THROW_ON_ERROR;
  * {@see RelayProxyBridge} which round-trips it through the relay-ws worker (the
  * process that owns the tunnel) and returns the server's response.
  *
- * Scope: read-only traffic only — JSON browse (libraries, media lists, detail,
- * search, music library) PLUS playback reads (HLS/DASH playlists + segments, the
- * direct-play byte stream, and transcode-job status polling) PLUS the image reads
- * inline browse renders (chapter thumbnails, artwork/posters and user avatars —
- * S238) — with ONE
- * narrowly-scoped write exception: starting an on-demand transcode
- * (`POST /api/v1/media/{id}/transcode`), which a player needs before it can
- * stream an incompatible title. See {@see self::BROWSE_SCOPE_ALLOWLIST} for the
- * GET path prefixes and {@see self::BROWSE_SCOPE_PATTERNS} for the exact,
- * anchored patterns (the direct-play byte stream, the HEAD probe, and the write
- * actions); every other mutating method/path fails closed.
+ * Scope: read-only traffic only, with one narrowly-scoped write exception.
+ *
+ * Allowed reads:
+ *   - JSON browse: libraries, media lists, detail, search, music library.
+ *   - Playback reads: HLS/DASH playlists and segments, the direct-play byte
+ *     stream, transcode-job status polling.
+ *   - Image reads for inline browse renders: chapter thumbnails,
+ *     artwork/posters, user avatars (S238).
+ *
+ * The one write exception: starting an on-demand transcode
+ * (`POST /api/v1/media/{id}/transcode`). A player needs it before it can
+ * stream an incompatible title.
+ *
+ * Enforcement: {@see self::BROWSE_SCOPE_ALLOWLIST} pins the GET path
+ * prefixes; {@see self::BROWSE_SCOPE_PATTERNS} pins the exact, anchored
+ * patterns (the direct-play byte stream, the HEAD probe, and the write
+ * actions). Every other mutating method/path fails closed.
  *
  * @package Phlix\Hub\Http\Controllers
  * @since 0.10.0

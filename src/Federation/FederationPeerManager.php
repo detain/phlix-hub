@@ -37,28 +37,29 @@ use Workerman\Timer;
  *      `{scheme}://{master-host}[:{port}]/relay/federation/{leaf_hub_id}` —
  *      scheme and port come from the configured peer URL (M-8).
  *   2. Sends the `hub_hello` JSON text frame on connect
- *   3. Handles `hub_hello_ack` (stores session; cross-checks the reported
- *      `master_hub_id` against the master peer's bound identity when one is
- *      known, binding it on first use). H-4: the ack is CRYPTOGRAPHICALLY
- *      verified first — its Ed25519 signature over the canonical
- *      {session_id, master_hub_id, nonce} string must check against the
- *      master peer row's registered public key before ANY of its claims are
- *      trusted; a forged/unsigned ack closes the link with backoff. On
- *      acceptance the leaf answers with `hub_hello_auth`, proving possession of
- *      THIS hub's registered private key over {session_id, nonce,
- *      leaf_hub_id} (canonicals shared with the master via
- *      {@see FederationHandshake}).
+ *   3. Handles `hub_hello_ack`: stores the session, then cross-checks the
+ *      reported `master_hub_id` against the master peer's bound identity —
+ *      binding it on first use when none is known.
+ *      H-4 law: the ack is CRYPTOGRAPHICALLY verified FIRST. Its Ed25519
+ *      signature over the canonical {session_id, master_hub_id, nonce}
+ *      string must check against the master peer row's registered public
+ *      key before ANY of its claims are trusted. A forged or unsigned ack
+ *      closes the link with backoff. On acceptance the leaf answers with
+ *      `hub_hello_auth`, proving possession of THIS hub's registered
+ *      private key over {session_id, nonce, leaf_hub_id}. The canonical
+ *      strings are shared with the master via {@see FederationHandshake}.
  *   4. Sends HEARTBEAT (generic binary) every 15 seconds once verified
- *   5. Handles incoming DATA envelopes (library-share offers/revocations,
- *      admin-delegation payloads) — every inbound frame runs through the
- *      guarded seam in R2 order: shape gate first, then the shared :8805
- *      frame budget ({@see self::guardIncomingFrame()}, review
- *      hub__exploiter M3; validate-then-charge — a malformed frame drops
- *      FREE and can never spend a peer's budget) before dispatch, and
- *      payloads are refused before the channel is
- *      verified (H-4 leaf-side gate); admin delegations additionally run
- *      validation-before-write against the authenticated channel identity
- *      and the local users table (R17-07)
+ *   5. Handles incoming DATA envelopes: library-share offers and
+ *      revocations, and admin-delegation payloads. Three gates, in order:
+ *      R2 guarded seam — every inbound frame passes the shape gate FIRST,
+ *      then charges the shared :8805 frame budget
+ *      ({@see self::guardIncomingFrame()}, review hub__exploiter M3)
+ *      before dispatch. This is validate-then-charge: a malformed frame
+ *      drops FREE and can never spend a peer's budget.
+ *      H-4 leaf-side gate — payloads are refused before the channel is
+ *      verified.
+ *      R17-07 — admin delegations additionally run validation-before-write
+ *      against the authenticated channel identity and the local users table.
  *   6. Auto-reconnects with exponential backoff on disconnect — never after
  *      a deliberate disconnectFromMaster() (M-7); while federation is
  *      disabled the chain PARKS at the capped backoff (one gated re-check
