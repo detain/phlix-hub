@@ -65,7 +65,7 @@ npx --yes @redocly/cli lint openapi.yaml              # HTTP surface description
 
 ## Versioning
 
-SemVer. Bump `Phlix\Hub\Version::VERSION` in lockstep with the git tag and the `CHANGELOG.md` heading.
+SemVer. Bump `Phlix\Hub\Version::VERSION` in lockstep with the git tag and the `CHANGELOG.md` heading. `tests/Unit/VersionLockstepGuardTest.php` pins the `VERSION` constant, the root `VERSION` marker file, and the newest released CHANGELOG heading to one value. Tag ritual (drift measured 2026-12-02): the sole release tag `v1.0.0` (c3450faa-era) carries `Version::VERSION = '0.1.0'` and the 0.2.0/0.4.0/0.5.0 releases were never tagged — cut the tag at the next release in the same ritual as the version+heading bump; reconciling the v1.0.0-vs-0.x series naming stays an owner call, never a fix-lane tag move.
 
 <!-- caliber:managed:pre-commit -->
 ## Caliber pre-commit sync
