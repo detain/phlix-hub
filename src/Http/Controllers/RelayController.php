@@ -70,8 +70,9 @@ final class RelayController
         // silent miss — and with `?? ''` it degrades to "no token" rather than
         // erroring, which made this gate reject unconditionally in production
         // while its unit tests, which hand-set the mixed-case key, stayed green.
-        // getHeader() compares with strcasecmp() and is correct whatever the
-        // boundary does. See tests/Unit/Http/RawHeaderIndexGateTest.php.
+        // getHeader() uppercases the query name and indexes that bag directly,
+        // so it is correct whatever case the caller types. See
+        // tests/Unit/Http/RawHeaderIndexGateTest.php.
         $authHeader = $request->getHeader('Authorization') ?? '';
         if (!str_starts_with($authHeader, 'Bearer ')) {
             return (new Response())->error(401, 'auth.required', 'UNAUTHORIZED', [

@@ -154,7 +154,7 @@ final class UserThrottleRouteRegistrationTest extends TestCase
             // AuthMiddleware::extractToken() reads the pre-parsed $bearerToken
             // (Request::fromWorkerman()/fromGlobals() populate it from the
             // Authorization header), so set both to mirror a real request.
-            $request->headers['authorization'] = 'Bearer ' . $token;
+            $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
             $request->bearerToken              = $token;
         }
         return $request;

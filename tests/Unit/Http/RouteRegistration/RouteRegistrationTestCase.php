@@ -254,7 +254,7 @@ abstract class RouteRegistrationTestCase extends TestCase
             // AuthMiddleware::extractToken() reads the pre-parsed $bearerToken
             // (populated by Request::fromWorkerman()/fromGlobals() from the
             // Authorization header); set both to mirror a real request.
-            $request->headers['authorization'] = 'Bearer ' . $token;
+            $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
             $request->bearerToken              = $token;
         }
 
@@ -268,7 +268,7 @@ abstract class RouteRegistrationTestCase extends TestCase
     protected function hubProtocolRequest(string $method, string $url, ?string $userId = null): Request
     {
         $request = $this->request($method, $url, $userId);
-        $request->headers[HubProtocolMiddleware::HEADER_NAME] = HubProtocolMiddleware::REQUIRED_VERSION;
+        $request->headers[strtoupper(HubProtocolMiddleware::HEADER_NAME)] = HubProtocolMiddleware::REQUIRED_VERSION;
 
         return $request;
     }

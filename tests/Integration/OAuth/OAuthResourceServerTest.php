@@ -799,7 +799,7 @@ final class OAuthResourceServerTest extends RealDatabaseTestCase
         $request->path   = self::USERINFO_PATH;
 
         if ($bearer !== null) {
-            $request->headers['authorization'] = 'Bearer ' . $bearer;
+            $request->headers['AUTHORIZATION'] = 'Bearer ' . $bearer;
             $request->bearerToken              = $bearer;
         }
 

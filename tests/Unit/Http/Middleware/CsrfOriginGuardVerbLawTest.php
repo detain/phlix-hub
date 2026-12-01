@@ -79,7 +79,8 @@ final class CsrfOriginGuardVerbLawTest extends TestCase
         if ($host !== null) {
             $headers['Host'] = $host;
         }
-        $request->headers = $headers;
+        // Mirror ingress key normalisation: real bags are SCREAMING-keyed (S-hub-edge-10).
+        $request->headers = array_change_key_case($headers, CASE_UPPER);
 
         return $request;
     }

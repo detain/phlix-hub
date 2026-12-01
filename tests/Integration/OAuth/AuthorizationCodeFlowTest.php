@@ -1055,7 +1055,7 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
         $code = $this->obtainCode();
 
         $request = $this->tokenRequest($code, ['client_id' => '', 'client_secret' => '']);
-        $request->headers['authorization'] = 'Basic ' . base64_encode(self::CLIENT_ID . ':' . self::SECRET);
+        $request->headers['AUTHORIZATION'] = 'Basic ' . base64_encode(self::CLIENT_ID . ':' . self::SECRET);
 
         $response = $this->controller->token($request);
         self::assertSame(200, $response->statusCode);
@@ -1067,12 +1067,12 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
         $code = $this->obtainCode();
 
         $request = $this->tokenRequest($code, ['client_id' => '', 'client_secret' => '']);
-        $request->headers['authorization'] = 'Basic ' . base64_encode(self::CLIENT_ID . ':wrong');
+        $request->headers['AUTHORIZATION'] = 'Basic ' . base64_encode(self::CLIENT_ID . ':wrong');
 
         self::assertSame(401, $this->controller->token($request)->statusCode);
 
         // Control: the same header with the right secret.
-        $request->headers['authorization'] = 'Basic ' . base64_encode(self::CLIENT_ID . ':' . self::SECRET);
+        $request->headers['AUTHORIZATION'] = 'Basic ' . base64_encode(self::CLIENT_ID . ':' . self::SECRET);
         self::assertSame(200, $this->controller->token($request)->statusCode);
     }
 

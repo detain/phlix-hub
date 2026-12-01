@@ -88,7 +88,7 @@ final class ServerProxyAdmissionEnvelopeTest extends TestCase
         $req->method = 'GET';
         $req->path = '/api/v1/servers/srv-1/proxy/api/v1/libraries';
         $req->userId = 'user-1';
-        $req->headers = ['Accept' => 'application/json'];
+        $req->headers = ['ACCEPT' => 'application/json'];
         return $req;
     }
 

@@ -72,7 +72,7 @@ final class ServerClaimRateLimitTest extends TestCase
         $request->method = 'POST';
         $request->path = '/api/v1/server-claims/new';
         $request->remoteIp = self::CLIENT_IP;
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->body = [
             'serverName' => 'RL Server',
             'version' => '0.12.0',

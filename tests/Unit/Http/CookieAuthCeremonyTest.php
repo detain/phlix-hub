@@ -132,7 +132,8 @@ final class CookieAuthCeremonyTest extends TestCase
         $request = new Request();
         $request->method = $method;
         $request->path = $path;
-        $request->headers = $headers;
+        // Mirror ingress key normalisation: real bags are SCREAMING-keyed (S-hub-edge-10).
+        $request->headers = array_change_key_case($headers, CASE_UPPER);
         $request->body = $body;
         $request->remoteIp = '203.0.113.7';
 

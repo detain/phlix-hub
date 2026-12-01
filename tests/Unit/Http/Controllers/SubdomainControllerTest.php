@@ -15,7 +15,7 @@ use Phlix\Hub\Common\Logger\StructuredLogger;
 use Workerman\MySQL\Connection;
 
 /**
- * ⚠ S205 — `createRequest()` below assigns `$request->headers['Authorization']`
+ * ⚠ S205 — `createRequest()` below assigns `$request->headers['AUTHORIZATION']`
  * on a bare `new Request()`, which SKIPS the case normalisation every real
  * request goes through, so these tests can never detect a header read that
  * misses in production. They stayed green while both bearer gates rejected
@@ -157,7 +157,7 @@ class SubdomainControllerTest extends TestCase
         $request->path = '/api/v1/servers/test/subdomain';
         $request->body = $body;
         if ($authHeader !== null) {
-            $request->headers['Authorization'] = $authHeader;
+            $request->headers['AUTHORIZATION'] = $authHeader;
         }
         return $request;
     }

@@ -276,8 +276,8 @@ final class EnvelopeWireCorpusTest extends TestCase
         $request = new Request();
         $request->method = 'OPTIONS';
         $request->headers = [
-            'origin' => 'https://hub.example.test',
-            'access-control-request-headers' => 'authorization, content-type',
+            'ORIGIN' => 'https://hub.example.test',
+            'ACCESS-CONTROL-REQUEST-HEADERS' => 'authorization, content-type',
         ];
 
         $response = $policy->preflightResponse($request, ['POST', 'GET']);
@@ -305,7 +305,7 @@ final class EnvelopeWireCorpusTest extends TestCase
 
         $request = new Request();
         $request->method = 'OPTIONS';
-        $request->headers = ['origin' => 'https://evil.example.test'];
+        $request->headers = ['ORIGIN' => 'https://evil.example.test'];
 
         $response = $policy->preflightResponse($request, ['POST']);
 
@@ -326,7 +326,7 @@ final class EnvelopeWireCorpusTest extends TestCase
 
         $request = new Request();
         $request->method = 'GET';
-        $request->headers = ['origin' => 'https://hub.example.test'];
+        $request->headers = ['ORIGIN' => 'https://hub.example.test'];
 
         $base = Application::rateLimitResponse(new RateLimitException(resetAt: 1));
         $decorated = $policy->decorate($request, $base);
@@ -369,7 +369,7 @@ final class EnvelopeWireCorpusTest extends TestCase
 
         $request = new Request();
         $request->method = 'GET';
-        $request->headers = ['origin' => 'https://evil.example.test'];
+        $request->headers = ['ORIGIN' => 'https://evil.example.test'];
 
         $base = Application::rateLimitResponse(new RateLimitException(resetAt: 1));
         $decorated = $policy->decorate($request, $base);

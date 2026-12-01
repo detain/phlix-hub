@@ -31,8 +31,10 @@ use SplFileInfo;
  * The rule is deliberately NOT "the literal must be uppercase". Uppercasing the
  * literal fixes the symptom and leaves the trap armed for the next reader, who
  * has no way to know the array is normalised. The rule is that the raw bag is
- * not indexed by literal at all: `getHeader()` is case-insensitive
- * (`strcasecmp`) and therefore correct whatever the boundary does.
+ * not indexed by literal at all: `getHeader()` uppercases the query name and
+ * indexes the normalised bag directly (S-hub-edge-10), so it is correct
+ * whatever case the caller types — provided the ingress normalisation this
+ * gate exists to protect keeps holding.
  *
  * `$this->headers[...]` is exempt: inside `Request`/`Response` the bag is the
  * object's own storage and those classes are where the normalisation lives.

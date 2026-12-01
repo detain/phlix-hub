@@ -73,7 +73,8 @@ final class CookieDualEmitTest extends TestCase
         $request->method = 'POST';
         $request->path = $path;
         $request->body = $body;
-        $request->headers = $headers;
+        // Mirror ingress key normalisation: real bags are SCREAMING-keyed (S-hub-edge-10).
+        $request->headers = array_change_key_case($headers, CASE_UPPER);
         $request->remoteIp = '203.0.113.7';
 
         return $request;

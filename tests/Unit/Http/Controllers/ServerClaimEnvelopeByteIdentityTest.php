@@ -88,7 +88,7 @@ final class ServerClaimEnvelopeByteIdentityTest extends TestCase
         $request->method = 'POST';
         $request->path = '/api/v1/server-claims/new';
         $request->remoteIp = self::CLIENT_IP;
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->body = [
             'serverName' => 'Env Server',
             'version' => '0.12.0',
@@ -244,7 +244,7 @@ final class ServerClaimEnvelopeByteIdentityTest extends TestCase
             $handler->expects(self::never())->method('handleNewClaim');
         };
         $badProto = $this->newClaimRequest();
-        $badProto->headers['Accept-Phlix-Protocol'] = 'v0';
+        $badProto->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v0';
         $this->assertEnvelopeByteIdenticalToPreM12(
             $wrongProto,
             fn (ServerClaimController $c): Response => $c->newClaim($badProto),

@@ -244,7 +244,7 @@ final class AuditLoggerContainerBindingTest extends RealDatabaseTestCase
         $request = new Request();
         $request->method = 'GET';
         $request->path = self::AUDIT_LOGS_PATH;
-        $request->headers['authorization'] = 'Bearer ' . $token;
+        $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
         $request->bearerToken = $token;
 
         $response = $router->dispatch($request);

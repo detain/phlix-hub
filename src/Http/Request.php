@@ -235,7 +235,7 @@ class Request
                 continue;
             }
             if (str_starts_with($key, 'HTTP_')) {
-                $header = str_replace('_', '-', substr($key, 5));
+                $header = strtoupper(str_replace('_', '-', substr($key, 5)));
                 $headers[$header] = $value;
             }
         }
@@ -343,18 +343,19 @@ class Request
     /**
      * Get a header by name (case-insensitive).
      *
-     * @param string $name Header name.
+     * The bag is keyed SCREAMING-KEBAB-CASE at ingress: both
+     * {@see collectHeadersFromWorkerman()} and {@see parseHeadersFromServer()}
+     * uppercase every key, so uppercasing the query name and reading the
+     * hashmap directly is the whole of case-insensitivity (S-hub-edge-10 —
+     * formerly a `strcasecmp` linear scan over the bag).
+     *
+     * @param string $name Header name, any case.
      *
      * @return string|null Header value or null when missing.
      */
     public function getHeader(string $name): ?string
     {
-        foreach ($this->headers as $key => $value) {
-            if (strcasecmp($key, $name) === 0) {
-                return $value;
-            }
-        }
-        return null;
+        return $this->headers[strtoupper($name)] ?? null;
     }
 
     /**

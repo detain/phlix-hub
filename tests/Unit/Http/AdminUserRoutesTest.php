@@ -209,7 +209,7 @@ final class AdminUserRoutesTest extends TestCase
         $req->path = $path;
         $req->body = $body;
         if ($userId !== null) {
-            $req->headers['x-test-user'] = $userId;
+            $req->headers['X-TEST-USER'] = $userId;
         }
         return $req;
     }

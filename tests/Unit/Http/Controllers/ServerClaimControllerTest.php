@@ -25,7 +25,7 @@ final class ServerClaimControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/server-claims/new';
-        $request->headers['Accept-Phlix-Protocol'] = 'v2';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v2';
         $request->body = [
             'serverName' => 'Test',
             'version' => '0.11.0',
@@ -83,7 +83,7 @@ final class ServerClaimControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/server-claims/new';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->body = [];
 
         $response = $controller->newClaim($request);
@@ -138,7 +138,7 @@ final class ServerClaimControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/server-claims/new';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->rawBody = $raw;
         $request->body = $payload;
 
@@ -163,7 +163,7 @@ final class ServerClaimControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/server-claims/new';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->rawBody = str_repeat('x', 16384);
         $request->body = [];
 
@@ -189,7 +189,7 @@ final class ServerClaimControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/server-claims/new';
-        $request->headers['Accept-Phlix-Protocol'] = 'v0';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v0';
         $request->rawBody = $raw;
         $request->body = [];
 
@@ -217,7 +217,7 @@ final class ServerClaimControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/server-claims/new';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $body = [
             'serverName' => 'My NAS',
             'version' => '0.12.0',
@@ -252,7 +252,7 @@ final class ServerClaimControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/server-claims/new';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->body = [
             'serverName' => 'Big Hosts',
             'version' => '0.12.0',
@@ -299,7 +299,7 @@ final class ServerClaimControllerTest extends TestCase
             $request = new Request();
             $request->method = 'POST';
             $request->path = '/api/v1/server-claims/new';
-            $request->headers['Accept-Phlix-Protocol'] = 'v1';
+            $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
             $request->body = [
                 // A shape the shared parser accepts (since shared 0.55 the
                 // parser itself refuses empty strings, so they never reach
@@ -347,7 +347,7 @@ final class ServerClaimControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/server-claims/new';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->body = [
             'serverName' => 'Floody',
             'version' => '0.12.0',

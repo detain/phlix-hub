@@ -211,7 +211,7 @@ final class AdminUpdatesRouteRegistrationTest extends TestCase
         $request->path   = $path;
         $request->body   = $body;
         if ($token !== null) {
-            $request->headers['authorization'] = 'Bearer ' . $token;
+            $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
             $request->bearerToken              = $token;
         }
 

@@ -113,7 +113,7 @@ final class QuotaRefusalHttpEnvelopeIntegrationTest extends RealDatabaseTestCase
         $request->method = 'GET';
         $request->path = '/api/v1/servers/srv-1/proxy/api/v1/libraries';
         $request->userId = self::USER_ID;
-        $request->headers = ['Accept' => 'application/json'];
+        $request->headers = ['ACCEPT' => 'application/json'];
 
         $response = $controller->proxy($request, ['id' => 'srv-1', 'path' => 'api/v1/libraries']);
 

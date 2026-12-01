@@ -42,7 +42,8 @@ final class CookieAuthFallbackTest extends TestCase
         $request = new Request();
         $request->method = 'GET';
         $request->path = '/api/v1/me';
-        $request->headers = $headers;
+        // Mirror ingress key normalisation: real bags are SCREAMING-keyed (S-hub-edge-10).
+        $request->headers = array_change_key_case($headers, CASE_UPPER);
 
         return $request;
     }

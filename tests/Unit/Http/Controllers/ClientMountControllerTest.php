@@ -20,7 +20,7 @@ use Phlix\Hub\Relay\ClientRelayWorker;
  * contract. The WS-upgrade handlers (onWebSocketConnect et al.) are covered by
  * {@see \Phlix\Hub\Tests\Unit\Relay\ClientRelayWorkerTest}.
  *
- * ⚠ S205 — these tests assign `$request->headers['Upgrade']` on a bare
+ * ⚠ S205 — these tests assign `$request->headers['UPGRADE']` on a bare
  * `new Request()`, which SKIPS the case normalisation every real request goes
  * through, so they can never detect a header read that misses in production.
  * They stayed green while the 501 branch below was unreachable for every real
@@ -77,7 +77,7 @@ final class ClientMountControllerTest extends TestCase
     public function testReturns501WhenWebSocketUpgradeRequested(): void
     {
         $request = new Request();
-        $request->headers['Upgrade'] = 'websocket';
+        $request->headers['UPGRADE'] = 'websocket';
 
         $response = $this->controller->handle($request, ['server_id' => 'server-uuid-bbb']);
 

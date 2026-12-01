@@ -146,4 +146,68 @@ final class RequestTest extends TestCase
 
         self::assertSame(['rating' => 8], $request->body);
     }
+
+    /**
+     * S-hub-edge-10: getHeader() uppercases the QUERY NAME and indexes the bag
+     * directly — every spelling of the same header resolves identically to the
+     * old strcasecmp linear scan's answers, absent headers included.
+     */
+    public function testGetHeaderIsCaseInsensitiveAcrossQueryNameSpelling(): void
+    {
+        $request = Request::fromWorkerman($this->workermanRequest('/ping', [
+            'content-type' => 'application/json',
+            'X-Forwarded-For' => '203.0.113.7',
+        ]));
+
+        foreach (['Content-Type', 'content-type', 'CONTENT-TYPE', 'CoNtEnT-tYpE'] as $spelling) {
+            self::assertSame('application/json', $request->getHeader($spelling), $spelling);
+        }
+        foreach (['X-Forwarded-For', 'x-forwarded-for', 'X-FORWARDED-FOR'] as $spelling) {
+            self::assertSame('203.0.113.7', $request->getHeader($spelling), $spelling);
+        }
+        foreach (['X-Nope', 'x-nope', 'X-NOPE'] as $spelling) {
+            self::assertNull($request->getHeader($spelling), $spelling);
+        }
+    }
+
+    /**
+     * The bag is keyed by the ingress transform only: a hand-planted
+     * non-uppercased entry is never consulted by getHeader().
+     */
+    public function testPlantedNonUppercasedBagEntryIsNotConsulted(): void
+    {
+        $request = new Request();
+        $request->headers['x-planted'] = 'yes';
+
+        self::assertNull($request->getHeader('X-Planted'));
+        self::assertNull($request->getHeader('x-planted'));
+
+        $request->headers['X-PLANTED'] = 'ok';
+        self::assertSame('ok', $request->getHeader('x-planted'));
+    }
+
+    /**
+     * The globals ingress normalizes keys the same way Workerman's does, even
+     * for a lowercase HTTP_* remainder (PHP populates $_SERVER case-blind but
+     * writes it mixed — S-hub-edge-10 makes the boundary explicit).
+     */
+    public function testGlobalsIngressNormalizesLowercaseRemainderKey(): void
+    {
+        $server = $_SERVER;
+        try {
+            $_SERVER = [
+                'REQUEST_METHOD' => 'GET',
+                'REQUEST_URI' => '/x',
+                'HTTP_x_weird' => 'v',
+            ];
+
+            $request = Request::fromGlobals();
+
+            self::assertArrayHasKey('X-WEIRD', $request->headers);
+            self::assertSame('v', $request->getHeader('X-Weird'));
+            self::assertSame('v', $request->getHeader('x-weird'));
+        } finally {
+            $_SERVER = $server;
+        }
+    }
 }

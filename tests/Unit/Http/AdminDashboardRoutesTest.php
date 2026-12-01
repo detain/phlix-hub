@@ -105,7 +105,7 @@ final class AdminDashboardRoutesTest extends TestCase
         $req->path = $path;
         $req->query = $query;
         if ($userId !== null) {
-            $req->headers['x-test-user'] = $userId;
+            $req->headers['X-TEST-USER'] = $userId;
         }
         return $req;
     }

@@ -1523,7 +1523,7 @@ final class McpControllerTest extends TestCase
             $request->bearerToken = $bearer;
         }
         foreach ($headers as $name => $value) {
-            $request->headers[$name] = $value;
+            $request->headers[strtoupper($name)] = $value;
         }
 
         return $request;

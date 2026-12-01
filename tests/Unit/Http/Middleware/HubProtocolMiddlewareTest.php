@@ -20,7 +20,7 @@ final class HubProtocolMiddlewareTest extends TestCase
         $middleware = new HubProtocolMiddleware();
 
         $request = new Request();
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
 
         $result = $middleware($request);
 
@@ -45,7 +45,7 @@ final class HubProtocolMiddlewareTest extends TestCase
         $middleware = new HubProtocolMiddleware();
 
         $request = new Request();
-        $request->headers['Accept-Phlix-Protocol'] = 'v2';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v2';
 
         $result = $middleware($request);
 
@@ -59,7 +59,7 @@ final class HubProtocolMiddlewareTest extends TestCase
         $middleware = new HubProtocolMiddleware();
 
         $request = new Request();
-        $request->headers['Accept-Phlix-Protocol'] = '';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = '';
 
         $result = $middleware($request);
 

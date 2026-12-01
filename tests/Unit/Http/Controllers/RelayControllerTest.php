@@ -20,7 +20,7 @@ use Phlix\Hub\Http\Request;
  * endpoint. These tests pin that contract along with the surrounding auth
  * gates (401 / 426 / 400).
  *
- * ⚠ S205 — these tests assign `$request->headers['Authorization']` on a bare
+ * ⚠ S205 — these tests assign `$request->headers['AUTHORIZATION']` on a bare
  * `new Request()`, which SKIPS the case normalisation every real request goes
  * through, so they can never detect a header read that misses in production.
  * They stayed green for the entire life of the defect. The header plumbing is
@@ -86,7 +86,7 @@ final class RelayControllerTest extends TestCase
     public function testReturns401WhenJwtInvalid(): void
     {
         $request = new Request();
-        $request->headers['Authorization'] = 'Bearer not.a.jwt';
+        $request->headers['AUTHORIZATION'] = 'Bearer not.a.jwt';
         $response = $this->controller->handle($request, ['id' => 'server-1']);
 
         self::assertSame(401, $response->statusCode);
@@ -98,7 +98,7 @@ final class RelayControllerTest extends TestCase
         $token = $this->jwtService->createEnrollmentJwt($serverId);
 
         $request = new Request();
-        $request->headers['Authorization'] = 'Bearer ' . $token;
+        $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
         $response = $this->controller->handle($request, ['id' => $serverId]);
 
         self::assertSame(426, $response->statusCode);
@@ -112,8 +112,8 @@ final class RelayControllerTest extends TestCase
         $token = $this->jwtService->createEnrollmentJwt($serverId);
 
         $request = new Request();
-        $request->headers['Authorization'] = 'Bearer ' . $token;
-        $request->headers['Upgrade'] = 'websocket';
+        $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
+        $request->headers['UPGRADE'] = 'websocket';
 
         $response = $this->controller->handle($request, ['id' => $serverId]);
 
@@ -154,8 +154,8 @@ final class RelayControllerTest extends TestCase
         $token = $this->jwtService->createEnrollmentJwt('server-uuid-ccc');
 
         $request = new Request();
-        $request->headers['Authorization'] = 'Bearer ' . $token;
-        $request->headers['Upgrade'] = 'websocket';
+        $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
+        $request->headers['UPGRADE'] = 'websocket';
 
         $response = $this->controller->handle($request, ['id' => 'a-different-server']);
 
@@ -176,8 +176,8 @@ final class RelayControllerTest extends TestCase
         try {
             $token = $this->jwtService->createEnrollmentJwt('server-uuid-tls');
             $request = new Request();
-            $request->headers['Authorization'] = 'Bearer ' . $token;
-            $request->headers['Upgrade'] = 'websocket';
+            $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
+            $request->headers['UPGRADE'] = 'websocket';
 
             $response = $this->controller->handle($request, ['id' => 'server-uuid-tls']);
             $body = $this->decodeJsonBody($response->body);
@@ -212,8 +212,8 @@ final class RelayControllerTest extends TestCase
         try {
             $token = $this->jwtService->createEnrollmentJwt('server-uuid-plain');
             $request = new Request();
-            $request->headers['Authorization'] = 'Bearer ' . $token;
-            $request->headers['Upgrade'] = 'websocket';
+            $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
+            $request->headers['UPGRADE'] = 'websocket';
 
             $response = $this->controller->handle($request, ['id' => 'server-uuid-plain']);
             $body = $this->decodeJsonBody($response->body);
@@ -247,7 +247,7 @@ final class RelayControllerTest extends TestCase
             $token = $this->jwtService->createEnrollmentJwt($serverId);
 
             $request = new Request();
-            $request->headers['Authorization'] = 'Bearer ' . $token;
+            $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
 
             $response = $this->controller->handle($request, ['id' => $serverId]);
 
@@ -284,7 +284,7 @@ final class RelayControllerTest extends TestCase
             $token = $this->jwtService->createEnrollmentJwt($serverId);
 
             $request = new Request();
-            $request->headers['Authorization'] = 'Bearer ' . $token;
+            $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
 
             $response = $this->controller->handle($request, ['id' => $serverId]);
 
@@ -315,8 +315,8 @@ final class RelayControllerTest extends TestCase
         $token = $this->jwtService->createEnrollmentJwt($serverId);
 
         $request = new Request();
-        $request->headers['Authorization'] = 'Bearer ' . $token;
-        $request->headers['Upgrade'] = 'websocket';
+        $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
+        $request->headers['UPGRADE'] = 'websocket';
 
         $response = $this->controller->handle($request, ['id' => $serverId]);
 

@@ -20,9 +20,11 @@ use Workerman\Protocols\Http\Request as WorkermanRequest;
  * S205 — header reads pinned at the WORKERMAN BOUNDARY, not in the controller.
  *
  * Every other test of these three controllers builds `new Request()` and
- * hand-assigns `$request->headers['Authorization']`. That is precisely the
- * shape production can never produce, and it is why three bearer-token gates
- * rejected unconditionally on the live hub while their tests stayed green:
+ * hand-assigns `$request->headers['AUTHORIZATION']`. A bare hand-written bag
+ * skips the boundary transforms below entirely; before S-hub-edge-10 its
+ * mixed-case keys were precisely the shape production could never produce —
+ * which is why three bearer-token gates rejected unconditionally on the live
+ * hub while their tests stayed green:
  *
  *   wire bytes
  *     -> Workerman\Protocols\Http\Request::parseHeaders()  // strtolower()

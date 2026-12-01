@@ -259,7 +259,7 @@ final class ErrorPromotionFramesTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/servers/srv-1/heartbeat';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->serverId = 'srv-2';
         $request->body = [];
 
@@ -616,7 +616,7 @@ final class ErrorPromotionFramesTest extends TestCase
         $protocolRequest = new Request();
         $protocolRequest->method = 'POST';
         $protocolRequest->path = '/api/v1/server-claims/new';
-        $protocolRequest->headers['Accept-Phlix-Protocol'] = 'v1';
+        $protocolRequest->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $protocolRequest->body = [];
 
         self::assertGateFrame(
@@ -692,7 +692,7 @@ final class ErrorPromotionFramesTest extends TestCase
     {
         $request = new Request();
         $request->method = 'POST';
-        $request->headers['Authorization'] = 'Bearer ' . $token;
+        $request->headers['AUTHORIZATION'] = 'Bearer ' . $token;
 
         return $request;
     }

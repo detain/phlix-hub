@@ -41,7 +41,7 @@ final class ServerControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/servers/srv-1/heartbeat';
-        $request->headers['Accept-Phlix-Protocol'] = 'v2';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v2';
         $request->body = [];
 
         $response = $controller->heartbeat($request, ['id' => 'srv-1']);
@@ -57,7 +57,7 @@ final class ServerControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/servers/srv-1/heartbeat';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->serverId = 'srv-2';
         $request->body = [];
 
@@ -85,7 +85,7 @@ final class ServerControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/servers/srv-1/heartbeat';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->serverId = 'srv-1';
         $request->bearerToken = 'enrollment-jwt';
         $request->body = [
@@ -143,7 +143,7 @@ final class ServerControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/servers/srv-1/renew';
-        $request->headers['Accept-Phlix-Protocol'] = 'v2';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v2';
 
         $response = $controller->renew($request, ['id' => 'srv-1']);
 
@@ -158,7 +158,7 @@ final class ServerControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/servers/srv-1/renew';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->serverId = 'srv-2';
 
         $response = $controller->renew($request, ['id' => 'srv-1']);
@@ -178,7 +178,7 @@ final class ServerControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/servers/srv-1/renew';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->serverId = 'srv-1';
         $request->bearerToken = 'current-jwt';
 
@@ -202,7 +202,7 @@ final class ServerControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/servers/srv-1/renew';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->serverId = 'srv-1';
         $request->bearerToken = 'expired-jwt';
 
@@ -222,7 +222,7 @@ final class ServerControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/servers/srv-1/renew';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->serverId = 'srv-1';
         $request->bearerToken = 'mismatch-jwt';
 
@@ -268,7 +268,7 @@ final class ServerControllerTest extends TestCase
         $request = new Request();
         $request->method = 'POST';
         $request->path = '/api/v1/servers/srv-1/heartbeat';
-        $request->headers['Accept-Phlix-Protocol'] = 'v1';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
         $request->serverId = 'srv-1';
         $request->bearerToken = 'enrollment-jwt';
         $request->body = $this->heartbeatBodyWithLibraries($libraries);

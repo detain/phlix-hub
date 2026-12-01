@@ -135,7 +135,7 @@ final class AdminSettingsRoutesTest extends TestCase
         $req->method = 'GET';
         $req->path = $path;
         if ($userId !== null) {
-            $req->headers['x-test-user'] = $userId;
+            $req->headers['X-TEST-USER'] = $userId;
         }
         return $req;
     }
@@ -152,7 +152,7 @@ final class AdminSettingsRoutesTest extends TestCase
         $req->path = $path;
         $req->body = $body;
         if ($userId !== null) {
-            $req->headers['x-test-user'] = $userId;
+            $req->headers['X-TEST-USER'] = $userId;
         }
         return $req;
     }

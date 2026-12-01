@@ -91,7 +91,7 @@ final class ServerProxyControllerTest extends TestCase
         $req->method = $method;
         $req->path = '/api/v1/servers/srv-1/proxy/api/v1/libraries';
         $req->userId = $userId;
-        $req->headers = ['Accept' => 'application/json'];
+        $req->headers = ['ACCEPT' => 'application/json'];
         return $req;
     }
 
@@ -101,7 +101,9 @@ final class ServerProxyControllerTest extends TestCase
     private function requestWith(string $method, ?string $userId, array $headers): Request
     {
         $req = $this->request($method, $userId);
-        $req->headers = $headers;
+        // Mirror the ingress key normalisation: real bags are SCREAMING-keyed
+        // (S-hub-edge-10), so a mixed-case caller key is uppercased here.
+        $req->headers = array_change_key_case($headers, CASE_UPPER);
         return $req;
     }
 
@@ -1096,7 +1098,7 @@ final class ServerProxyControllerTest extends TestCase
             $req->method = $method;
             $req->path = '/api/v1/servers/srv-1/proxy/' . $tail;
             $req->userId = 'user-1';
-            $req->headers = ['Accept' => 'application/json'];
+            $req->headers = ['ACCEPT' => 'application/json'];
             return $router->dispatch($req);
         };
 
@@ -6144,13 +6146,16 @@ final class ServerProxyControllerTest extends TestCase
         $sent = $forwarded['headers'];
         $this->assertSame(
             'bytes=1000-1999',
-            $sent['Range'] ?? null,
+            $sent['RANGE'] ?? null,
             'Range must be forwarded verbatim: without it every <video> seek silently '
-            . 'restarts the whole download while playback still appears to work',
+            . 'restarts the whole download while playback still appears to work. The '
+            . 'forwarded NAME is SCREAMING because that is the only shape the ingress '
+            . 'boundary produces (S-hub-edge-10); header names are case-insensitive.',
         );
-        // Succeeding controls beside the claim.
-        $this->assertArrayNotHasKey('Authorization', $sent, 'the hub credential is not the server\'s');
-        $this->assertArrayNotHasKey('Cookie', $sent, 'the hub cookie is not the server\'s');
+        // Succeeding controls beside the claim — asserted against the SCREAMING
+        // input shape the ingress hands the forwarder, so strip regressions bite.
+        $this->assertArrayNotHasKey('AUTHORIZATION', $sent, 'the hub credential is not the server\'s');
+        $this->assertArrayNotHasKey('COOKIE', $sent, 'the hub cookie is not the server\'s');
         $this->assertSame('user-1', $sent['X-Phlix-Relay-User'] ?? null, 'the forged trust marker must be overwritten');
     }
 

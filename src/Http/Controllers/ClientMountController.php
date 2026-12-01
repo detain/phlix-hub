@@ -169,8 +169,8 @@ final class ClientMountController
         // Workerman boundary (Workerman lowercases, collectHeadersFromWorkerman()
         // then uppercases), so the literal 'Upgrade' never matched and this
         // branch fired for every caller — the 501 steer below was unreachable.
-        // getHeader() compares with strcasecmp(). See
-        // tests/Unit/Http/RawHeaderIndexGateTest.php.
+        // getHeader() uppercases the query name and indexes that bag directly.
+        // See tests/Unit/Http/RawHeaderIndexGateTest.php.
         // SH-081 (hub__copywriter #4): the steer family speaks ONE canonical
         // sentence — identical template here and in RelayController, modulo the
         // surface noun and the credential phrase. The 426 leg previously said
