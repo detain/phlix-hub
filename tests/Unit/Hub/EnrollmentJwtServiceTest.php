@@ -304,6 +304,83 @@ final class EnrollmentJwtServiceTest extends TestCase
         );
     }
 
+    /**
+     * tunnel-051: the header is parsed BEFORE any signature work, so it rides
+     * a small explicit depth cap (4) instead of the seam's 512 default. The
+     * 513-deep bracket bomb — even correctly signed under the hub's active key
+     * with a fully conforming payload, so only the parse itself can refuse it
+     * — lands on the parser's depth error as 'malformed', pre-signature.
+     */
+    public function testClassifyDeeplyNestedHeaderBombIsMalformedBeforeSignature(): void
+    {
+        $kid = $this->keyManager->getKid();
+        $token = $this->forgeSignedTokenRawHeader(
+            str_repeat('[', 513) . str_repeat(']', 513),
+            'server-bomb',
+        );
+
+        self::assertSame('malformed', $this->service->classifyEnrollmentJwt($token, $kid));
+        self::assertNull($this->service->validateEnrollmentJwt($token, $kid));
+    }
+
+    /**
+     * tunnel-051 discriminator: a header nested beyond the cap (depth 10,
+     * under the 512 default, over the explicit 4) but otherwise perfectly
+     * pin-valid and correctly signed MUST NOT reach 'valid' — the cap is what
+     * rejects it. Pairing the same token with a corrupted signature proves the
+     * ordering: the verdict is the parser's 'malformed', never 'bad_signature',
+     * so the deep document is refused before sodium verification runs.
+     */
+    public function testClassifyPinValidHeaderNestedOverCapIsMalformedNotBadSignature(): void
+    {
+        $kid = $this->keyManager->getKid();
+        $deep = str_repeat('[', 9) . '"x"' . str_repeat(']', 9);
+        $headerJson = '{"alg":"EdDSA","typ":"JWT","kid":' . json_encode($kid, JSON_THROW_ON_ERROR)
+            . ',"jku":' . $deep . '}';
+
+        $signed = $this->forgeSignedTokenRawHeader($headerJson, 'server-deep-header');
+        self::assertSame('malformed', $this->service->classifyEnrollmentJwt($signed, $kid));
+        self::assertNull($this->service->validateEnrollmentJwt($signed, $kid));
+
+        $parts = explode('.', $signed);
+        self::assertCount(3, $parts);
+        $sig = $parts[2];
+        $mid = (int) floor(strlen($sig) / 2);
+        $parts[2] = substr($sig, 0, $mid) . ($sig[$mid] === 'A' ? 'B' : 'A') . substr($sig, $mid + 1);
+        $corrupted = implode('.', $parts);
+        self::assertSame('malformed', $this->service->classifyEnrollmentJwt($corrupted, $kid));
+    }
+
+    /**
+     * Forge a JWT from a RAW header JSON string with a VALID Ed25519 signature
+     * over header+payload and a fully conforming enrollment payload, so only
+     * the header parse itself can reject the token (tunnel-051 pins).
+     */
+    private function forgeSignedTokenRawHeader(string $headerJson, string $serverId): string
+    {
+        $b64 = static fn (string $d): string => rtrim(strtr(base64_encode($d), '+/', '-_'), '=');
+        $now = time();
+        $payload = [
+            'iss' => 'phlix-hub',
+            'sub' => $serverId,
+            'aud' => 'server',
+            'exp' => $now + 3600,
+            'iat' => $now,
+            'kid' => $this->keyManager->getKid(),
+            'hub_base_url' => 'https://hub.example.com',
+            'server_id' => $serverId,
+        ];
+        $h = $b64($headerJson);
+        $p = $b64((string) json_encode($payload, JSON_THROW_ON_ERROR));
+        $keyPair = $this->keyManager->getOrCreateKeyPair();
+        $privateKey = $keyPair['private'];
+        if ($privateKey === '') {
+            self::fail('the key manager must return a non-empty private key');
+        }
+        $sig = sodium_crypto_sign_detached("{$h}.{$p}", $privateKey);
+        return "{$h}.{$p}." . $b64($sig);
+    }
+
     public function testClassifyOverDeepPayloadSegmentWithValidSignatureIsMalformed(): void
     {
         // Depth-exceeded rides the seam's documented rethrow into the same

@@ -201,9 +201,20 @@ class EnrollmentJwtService
         // forged token can't downgrade to `alg:none` or swap in a different
         // algorithm (alg-confusion). We only ever sign enrollment JWTs with
         // EdDSA, so reject anything else outright.
+        //
+        // The header is unauthenticated bytes, so it is parsed at a small
+        // explicit depth — {@see JwtHeader::kid()}'s cap-2 precedent, widened
+        // to 4 (the estate's small-cap idiom) which still admits only three
+        // bracket levels, far below the seam's 512 default. Every header this
+        // hub mints is a flat {alg,typ,kid} object, so deeper nesting is a
+        // structural impossibility for legitimate tokens: the seam's
+        // depth-exhaustion rethrow lands on 'malformed' BEFORE the signature
+        // check, instead of letting a hostile document drive recursive-descent
+        // parsing on the unauthenticated path — or, with alg/typ/kid crafted
+        // to pass, push the request all the way into sodium verification.
         try {
             /** @var mixed $header */
-            $header = Json::decodeInbound(Base64Url::decode($headerEncoded, true));
+            $header = Json::decodeInbound(Base64Url::decode($headerEncoded, true), 4);
         } catch (\JsonException) {
             return ['payload' => null, 'reason' => 'malformed'];
         }
