@@ -8,7 +8,7 @@ Agent brief for `phlix-hub`: the multi-server cloud directory + reverse-tunnel r
 php start.php start            # HTTP :8800, relay :8802 (servers) / :8803 (clients), SyncPlay :8804, federation :8805
 php bin/phlix migrate          # apply migrations/*.sql via MigrationRunner
 php bin/phlix oauth:client:register            # OAuth client admin (also oauth:client:list / oauth:client:disable)
-./vendor/bin/phpunit           # PHPUnit 10 — testsuites Unit, Integration, E2E
+./vendor/bin/phpunit           # PHPUnit ^12.5 — testsuites Unit, Integration, E2E
 ./vendor/bin/phpstan analyze --no-progress   # level 9, no baseline
 ./vendor/bin/psalm --no-progress             # psalm.xml: src+scripts @ errorLevel 1 (no baseline)
 ./vendor/bin/psalm --no-progress --config=psalm-tests.xml  # psalm-tests.xml: tests/ @ measured errorLevel 5 (S444 split)
