@@ -157,6 +157,28 @@ final class AuthMiddleware
         // same invalid_token challenge any dead credential gets; no new
         // envelope, no oracle. A claim-less (pre-055) token never consults
         // the store: its path is the historical one, byte-ident.
+        //
+        // Cost posture (phlix-hub-edge-033 — recorded as posture, not defect):
+        // this liveness read is deliberately PER-REQUEST and uncached, the
+        // middleware half of the store's CP-024-lineage live-read law. The
+        // measured cost is exactly one indexed-PK SELECT per family-bearing
+        // authenticated request (isSessionActive reads `status` by the
+        // CHAR(36) PRIMARY KEY of auth_token_sessions, migration 055) — one
+        // InnoDB primary-key lookup, one round trip, no join. The immediacy
+        // it buys is the security property the arm exists for: a revoked
+        // family answers the next request refused, zero-tolerance, pinned by
+        // TokenSessionFamilyTest::testAccessFamilyReadIsLiveEveryRequest.
+        //
+        // Micro-TTL escape hatch (NOT shipped): if the probe ever measures
+        // hot, the shape is a small in-worker TTL cache like the
+        // user-existence probe below — but a family-liveness variant is only
+        // admissible if the revocation writers themselves invalidate the
+        // entry (TokenSessionRepository::revokeFamily and the user-FK
+        // CASCADE deletes, src/Auth/ surfaces): a TTL-only window
+        // re-introduces staleness on exactly the decision CP-029 made
+        // immediate, and the live-read pin above would (correctly) turn red.
+        // Unlike the existence probe, no cache ships here by law, so no
+        // bounded-latency disclosure is owed.
         $sessionId = $lineage['session_id'];
         if (
             $sessionId !== null
