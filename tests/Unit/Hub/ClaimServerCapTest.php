@@ -7,8 +7,13 @@ namespace Phlix\Hub\Tests\Unit\Hub;
 use InvalidArgumentException;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\RateLimit\RateLimiter;
 use Phlix\Hub\Hub\ClaimRequestHandler;
 use Phlix\Hub\Hub\Ed25519KeyManager;
+use Phlix\Hub\Hub\EnrollmentJwtService;
+use Phlix\Hub\Hub\HeartbeatHandler;
+use Phlix\Shared\Hub\ClaimRequest;
+use Phlix\Shared\Hub\HeartbeatDto;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Workerman\MySQL\Connection;
@@ -244,6 +249,96 @@ final class ClaimServerCapTest extends TestCase
         $this->handler(static fn (): int => 0)->handleClaimCode('DR4Q-7AXB', 'user-1');
         foreach ($this->statements as $sql) {
             self::assertStringNotContainsString('FROM users', $sql, 'cap-0 path is lock-free');
+        }
+    }
+
+    /**
+     * S-tunnel-23 (hub__tunnel-007): the claim gate and the heartbeat belt
+     * share ONE constant — ClaimRequestHandler::MAX_HOSTNAME_CANDIDATES.
+     * The same over-cap advertise list is REFUSED at the claim boundary
+     * (M-HUB-13, behavior unchanged) and TRIMMED to exactly that count at
+     * the heartbeat boundary, so the column a heartbeat rewrites can never
+     * grow longer than any claim could have seeded. Pinned by the constant,
+     * never a duplicated literal: moving the cap must keep both boundaries
+     * reading the same source.
+     */
+    public function testHeartbeatBeltAndClaimGateShareTheHostnameCap(): void
+    {
+        $cap = ClaimRequestHandler::MAX_HOSTNAME_CANDIDATES;
+        $over = [];
+        for ($i = 0; $i <= $cap; $i++) {
+            $over[] = 'host-' . $i . '.lan';
+        }
+
+        // Claim path: over-cap refuses with zero writes (unchanged).
+        $this->responder = static fn (string $sql, array $params): array => [];
+        try {
+            $this->handler(null)->handleNewClaim(new ClaimRequest(
+                serverName: 'Cap Parity Server',
+                version: '0.12.0',
+                publicKeysJwk: ['kty' => 'OKP', 'crv' => 'Ed25519', 'x' => 'aaa'],
+                hostnameCandidates: $over,
+                protocolVersion: 'v1',
+            ));
+            self::fail('Expected HOSTNAME_CANDIDATES_INVALID for an over-cap claim.');
+        } catch (InvalidArgumentException $e) {
+            self::assertSame('HOSTNAME_CANDIDATES_INVALID', $e->getMessage());
+        }
+        foreach ($this->statements as $sql) {
+            self::assertStringNotContainsString('INSERT INTO server_claims', $sql, 'claim refusal precedes any write');
+        }
+
+        // Heartbeat path: the identical over-cap list trims to exactly the
+        // shared cap on both hostname-carrying writes.
+        $serverId = 'server-cap-parity';
+        $writes = [];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use ($serverId, &$writes): mixed {
+                if (str_contains($sql, 'FOR UPDATE')) {
+                    return [['id' => $serverId]];
+                }
+                if (str_contains($sql, 'UPDATE servers') || str_contains($sql, 'INSERT INTO server_heartbeats')) {
+                    self::assertIsArray($params);
+                    $writes[] = $params;
+                }
+                return [];
+            },
+        );
+        $jwtService = new EnrollmentJwtService(
+            new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+            'https://hub.example.com',
+        );
+        $heartbeatHandler = new HeartbeatHandler(
+            $db,
+            $jwtService,
+            $this->createMock(StructuredLogger::class),
+            new RateLimiter(60, 30),
+        );
+        $heartbeatHandler->handle($serverId, $jwtService->createEnrollmentJwt($serverId), new HeartbeatDto(
+            serverId: $serverId,
+            version: '0.12.0',
+            timestamp: time(),
+            uptimeSeconds: 100,
+            activeSessions: 0,
+            activeTranscodes: 0,
+            hostnameCandidates: $over,
+            libraries: [],
+        ));
+
+        self::assertCount(2, $writes, 'both hostname-carrying writes must land');
+        foreach ($writes as $params) {
+            $persisted = json_decode(
+                (string) $params['hostname_candidates_json'],
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertSame(
+                array_slice($over, 0, $cap),
+                $persisted,
+                'heartbeat must persist exactly the shared cap many candidates, no longer',
+            );
         }
     }
 }

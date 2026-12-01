@@ -8,6 +8,7 @@ use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Auth\RateLimitException;
 use Phlix\Hub\Common\RateLimit\RateLimiter;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
+use Phlix\Hub\Hub\ClaimRequestHandler;
 use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Hub\Hub\HeartbeatHandler;
@@ -1022,5 +1023,129 @@ final class HeartbeatHandlerTest extends TestCase
         $history = $this->createHistoryHandler($db)->getHeartbeatHistory('server-1', 20);
 
         self::assertNull($history[0]['received_at']);
+    }
+
+    // ------------------------------------------------------------------
+    // S-tunnel-23 (hub__tunnel-007) — heartbeat hostname-candidates belt:
+    // an over-cap advertised list is TRIMMED (drop-excess + warn) to the
+    // shared ClaimRequestHandler::MAX_HOSTNAME_CANDIDATES before either
+    // write, never rejected — a heartbeat must not be silenced for a
+    // cosmetic over-advertisement — and must never persist a longer list
+    // than the claim path could ever have seeded.
+    // ------------------------------------------------------------------
+
+    /**
+     * Run one heartbeat, capturing the bind params of the two hostname-
+     * carrying writes (UPDATE servers / INSERT server_heartbeats).
+     *
+     * @param list<string>                     $hostnameCandidates
+     * @param array<string, array<string, mixed>> $writes
+     */
+    private function runHeartbeatCapturingWrites(
+        array $hostnameCandidates,
+        array &$writes,
+        StructuredLogger $logger,
+    ): void {
+        $serverId = 'server-hostname-belt';
+
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use ($serverId, &$writes): mixed {
+                if (str_contains($sql, 'FOR UPDATE')) {
+                    return [['id' => $serverId]];
+                }
+                if (str_contains($sql, 'UPDATE servers')) {
+                    self::assertIsArray($params);
+                    $writes['update_servers'] = $params;
+                }
+                if (str_contains($sql, 'INSERT INTO server_heartbeats')) {
+                    self::assertIsArray($params);
+                    $writes['insert_heartbeats'] = $params;
+                }
+                return [];
+            },
+        );
+
+        $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
+        $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
+        $handler = $this->createHandler($db, $jwtService, $logger);
+
+        $handler->handle($serverId, $jwtService->createEnrollmentJwt($serverId), new HeartbeatDto(
+            serverId: $serverId,
+            version: '0.11.0',
+            timestamp: time(),
+            uptimeSeconds: 100,
+            activeSessions: 0,
+            activeTranscodes: 0,
+            hostnameCandidates: $hostnameCandidates,
+            libraries: [],
+        ));
+    }
+
+    public function testHandleTrimsOverCapHostnameCandidatesAndWarns(): void
+    {
+        $cap = ClaimRequestHandler::MAX_HOSTNAME_CANDIDATES;
+        $reported = [];
+        for ($i = 0; $i <= $cap; $i++) {
+            $reported[] = 'host-' . $i . '.lan';
+        }
+
+        $warnContext = null;
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects(self::once())->method('warning')->willReturnCallback(
+            function (string $message, array $context = []) use (&$warnContext): void {
+                $warnContext = $context;
+            },
+        );
+
+        $writes = [];
+        $this->runHeartbeatCapturingWrites($reported, $writes, $logger);
+
+        self::assertIsArray($warnContext, 'the belt must warn once when it drops');
+        self::assertSame($cap + 1, $warnContext['reported'] ?? null);
+        self::assertSame($cap, $warnContext['cap'] ?? null);
+
+        $expected = array_slice($reported, 0, $cap);
+        foreach (['update_servers', 'insert_heartbeats'] as $statement) {
+            self::assertArrayHasKey($statement, $writes);
+            $json = $writes[$statement]['hostname_candidates_json'] ?? null;
+            self::assertIsString($json, $statement . ' must bind the hostname candidates JSON.');
+            $persisted = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+            self::assertSame(
+                $expected,
+                $persisted,
+                $statement . ' must persist exactly the first cap many candidates (order kept, excess dropped).',
+            );
+        }
+    }
+
+    public function testHandleWithinCapPersistsCandidatesUntouchedAndNeverWarns(): void
+    {
+        $cap = ClaimRequestHandler::MAX_HOSTNAME_CANDIDATES;
+        $reported = [];
+        for ($i = 0; $i < $cap; $i++) {
+            $reported[] = 'host-' . $i . '.lan';
+        }
+
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects(self::never())->method('warning');
+
+        $writes = [];
+        $this->runHeartbeatCapturingWrites($reported, $writes, $logger);
+
+        foreach (['update_servers', 'insert_heartbeats'] as $statement) {
+            self::assertArrayHasKey($statement, $writes);
+            $persisted = json_decode(
+                (string) $writes[$statement]['hostname_candidates_json'],
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+            self::assertSame(
+                $reported,
+                $persisted,
+                $statement . ': a boundary-legal (cap-many) advertise set must survive byte-identical.',
+            );
+        }
     }
 }

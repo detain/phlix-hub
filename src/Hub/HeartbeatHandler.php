@@ -165,7 +165,34 @@ class HeartbeatHandler
             );
         }
 
-        $hostnameJson = json_encode($heartbeat->hostnameCandidates, JSON_THROW_ON_ERROR);
+        // S-tunnel-23 (hub__tunnel-007): heartbeat hostname-candidates belt.
+        // The claim path bounds hostnameCandidates at
+        // ClaimRequestHandler::MAX_HOSTNAME_CANDIDATES (M-HUB-13) and
+        // servers.hostname_candidates_json is seeded from that validated
+        // list — but a heartbeat REWRITES the same column (and every
+        // server_heartbeats row) straight from the JWT-authenticated payload
+        // with no count bound, so an enrolled server could park an
+        // arbitrarily long array there on every beat. Cap parity: drop the
+        // excess at this boundary and warn — never reject, a heartbeat must
+        // not be silenced for an over-advertisement. Both writes below bind
+        // this one capped JSON. The root-cause list bound in phlix-shared
+        // HostGrammar is owned by that target's lane, deliberately not
+        // re-implemented here.
+        $hostnameCandidates = $heartbeat->hostnameCandidates;
+        $reportedCandidates = count($hostnameCandidates);
+        if ($reportedCandidates > ClaimRequestHandler::MAX_HOSTNAME_CANDIDATES) {
+            $this->logger->warning('Heartbeat hostname candidates exceed the shared claim-path cap; excess dropped', [
+                'server_id' => $serverId,
+                'reported'  => $reportedCandidates,
+                'cap'       => ClaimRequestHandler::MAX_HOSTNAME_CANDIDATES,
+            ]);
+            $hostnameCandidates = array_slice(
+                $hostnameCandidates,
+                0,
+                ClaimRequestHandler::MAX_HOSTNAME_CANDIDATES,
+            );
+        }
+        $hostnameJson = json_encode($hostnameCandidates, JSON_THROW_ON_ERROR);
 
         // Wrap the SELECT … FOR UPDATE existence check and the dependent
         // UPDATE/INSERT in an explicit transaction. Under autocommit the
