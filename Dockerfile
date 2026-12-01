@@ -54,7 +54,33 @@
 # run by the `docker-boot-gate` job in THIS repository's
 # .github/workflows/docker.yml on every pull request, against the PR's own ref.
 # ============================================================================
-ARG PHLIX_BASE_IMAGE=ghcr.io/detain/phlix-base:latest
+# ---------------------------------------------------------------------------
+# Immutable base-image pin (S-hub-once-25).
+#
+# `:latest` on this repository is a MOVING TAG — the phlix-server `docker-base`
+# job republishes it on that repo's master merges, so a manual `docker build .`
+# that resolves `:latest` silently pulls whatever the base happened to be at
+# that moment. The build is then not reproducible, and worse, it can be built
+# against a base that the boot gate and the published images were never tested
+# against. The default below is therefore the IMAGE-INDEX DIGEST of the
+# `:latest` that `docker buildx imagetools inspect ghcr.io/detain/phlix-base:latest`
+# resolved on 2026-12-01, cross-checked against the `docker pull` +
+# RepoDigests path (both return the same 64-hex digest, which is the same
+# agreement .github/workflows/docker.yml documents at its resolve step).
+#
+# CI does NOT depend on this default: .github/workflows/docker.yml resolves
+# `:latest` to a digest at run time (docker.yml, "Resolve the base image to an
+# immutable digest") and passes `--build-arg PHLIX_BASE_IMAGE=<digest>`, which
+# overrides whatever is written here. This pin exists purely so that local and
+# manual `docker build .` invocations are deterministic.
+#
+# OVERRIDING — to deliberately build against a different base (e.g. a freshly
+# pushed one, or after a planned base refresh), pass an explicit build arg;
+# do not "fix" the default below by re-tagging it to a newer digest outside a
+# reviewed base-update wave:
+#   docker build --build-arg PHLIX_BASE_IMAGE=ghcr.io/detain/phlix-base:latest .
+# ---------------------------------------------------------------------------
+ARG PHLIX_BASE_IMAGE=ghcr.io/detain/phlix-base@sha256:14f58297a66b225ad7add7d3aedfaec2271809940d5daaf6ca21bac0bd0b1a1a
 FROM ${PHLIX_BASE_IMAGE}
 
 # PHP overrides (Alpine layout — the official php:* image scans
