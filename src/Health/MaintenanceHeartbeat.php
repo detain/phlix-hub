@@ -11,6 +11,9 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Health;
 
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Common\Logger\StructuredLogger;
 use Throwable;
 
 /**
@@ -104,6 +107,19 @@ use Throwable;
  * reason, never as an exception: this object sits on the `/health` path and
  * must not be able to take it down.
  *
+ * ## Temp siblings are swept, and write failures are LOGGED
+ *
+ * Unique pid+sequence temp names have a cost: a kill between the write and the
+ * rename leaves the .tmp behind forever — and in the measured crash-loop above
+ * that was one orphan per minute, per looping worker. The construction of each
+ * instance therefore sweeps stale siblings of its own record
+ * ({@see STALE_TEMP_MAX_AGE_SECONDS} age gate, so a live coroutine's in-flight
+ * temp is never consumed). And the write path no longer fails silently: each
+ * suppressed filesystem call recovers its reason via error_clear_last() +
+ * error_get_last() and logs it to the hub channel — the @ remains, because a
+ * global set_error_handler swap is hostile to the other coroutines on the same
+ * worker (phlix-shared-009 lineage), but nothing is swallowed any more.
+ *
  * @package Phlix\Hub\Health
  * @since   S312
  */
@@ -165,6 +181,19 @@ final class MaintenanceHeartbeat
     public const string PUBLIC_ERROR_REDACTION = 'error_message_withheld_see_hub_logs';
 
     /**
+     * Minimum age before a temp sibling is considered an orphan worth removing.
+     *
+     * The live write→rename window is milliseconds, and the sweep interval is
+     * 60 seconds (maintenance.poll_seconds), so anything older than one sweep
+     * interval can only be a leftover from a crash between write and rename —
+     * or from a worker that died mid-write. A sibling inside the window is
+     * potentially a concurrent coroutine's in-flight write and is left alone.
+     * Crash-loop re-forks are spaced roughly a minute apart, so the next
+     * construction always sees past the window.
+     */
+    public const int STALE_TEMP_MAX_AGE_SECONDS = 60;
+
+    /**
      * The record this process owns, between writes. See the class docblock:
      * re-reading the file on every {@see recordSweep()} loses updates when two
      * sweep coroutines interleave.
@@ -177,15 +206,25 @@ final class MaintenanceHeartbeat
     private int $writeSequence = 0;
 
     /**
+     * Sink for write-path failures; resolved lazily so tests (and a hub whose
+     * logging config never loaded) never build a logger just to hold one.
+     */
+    private ?StructuredLogger $logger;
+
+    /**
      * @param string $path              Absolute path of the JSON record.
      * @param int    $staleAfterSeconds Seconds without a completed sweep before the verdict is DOWN.
      * @param bool   $enabled           Whether the maintenance worker is enabled at all.
+     * @param StructuredLogger|null $logger Optional sink for write-path failures; defaults to the hub channel.
      */
     public function __construct(
         private readonly string $path,
         private readonly int $staleAfterSeconds = self::DEFAULT_STALE_AFTER_SECONDS,
         private readonly bool $enabled = true,
+        ?StructuredLogger $logger = null,
     ) {
+        $this->logger = $logger;
+        $this->sweepStaleTempSiblings();
     }
 
     /**
@@ -497,31 +536,64 @@ final class MaintenanceHeartbeat
      * The uniqueness is the part that was measured wrong once — see the class
      * docblock. A pid alone is not unique across the coroutines of one process.
      *
-     * Silently gives up when the directory is not writable. A hub whose var/
-     * directory is read-only should not have its maintenance sweeps start
-     * throwing because of it — the resulting absent record already reads as
-     * DOWN, which is the honest answer.
+     * Write-path failures are LOGGED, not swallowed. The suppression here is
+     * deliberate (@ + error_clear_last/error_get_last capture): a
+     * set_error_handler swap is hostile to every other coroutine on the same
+     * worker (the phlix-shared-009 finding, TrashGuidesProvider precedent),
+     * and this class must survive a read-only var/ — a heartbeat that THROWS
+     * turns a maintenance sweep into a crash-loop, the exact failure this
+     * class exists to make visible. So a failed write logs the recovered
+     * reason and returns: the absent or stale record then reads as DOWN,
+     * which is the honest answer, and the log line says why.
      *
      * @param array<string, mixed> $record Record to persist.
      */
     private function write(array $record): void
     {
         $dir = dirname($this->path);
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0775, true);
+        if (!is_dir($dir) && !$this->createDirectory($dir)) {
+            return;
         }
 
         $json = json_encode($record, JSON_UNESCAPED_SLASHES);
         if (!is_string($json)) {
+            $this->logger()->error(
+                'MaintenanceHeartbeat: the record failed to encode; it was not written',
+                ['path' => $this->path, 'reason' => json_last_error_msg()],
+            );
+
             return;
         }
 
         $tmp = $this->tempPath();
+        error_clear_last();
         if (@file_put_contents($tmp, $json) === false) {
+            $this->logger()->error(
+                'MaintenanceHeartbeat: the temp write failed; the record was not updated',
+                ['tmp' => $tmp, 'path' => $this->path, 'reason' => $this->lastErrorReason()],
+            );
+
             return;
         }
-        if (!@rename($tmp, $this->path)) {
-            @unlink($tmp);
+
+        error_clear_last();
+        if (@rename($tmp, $this->path)) {
+            return;
+        }
+
+        $this->logger()->error(
+            'MaintenanceHeartbeat: the atomic rename failed; the record was not updated',
+            ['tmp' => $tmp, 'path' => $this->path, 'reason' => $this->lastErrorReason()],
+        );
+
+        // This temp file is now an orphan we know about: remove it here, or it
+        // waits for the next construction's sweep.
+        error_clear_last();
+        if (@unlink($tmp) === false) {
+            $this->logger()->warning(
+                'MaintenanceHeartbeat: the orphaned temp file could not be removed',
+                ['tmp' => $tmp, 'reason' => $this->lastErrorReason()],
+            );
         }
     }
 
@@ -547,6 +619,133 @@ final class MaintenanceHeartbeat
         $pid = getmypid();
 
         return $pid === false ? 0 : $pid;
+    }
+
+    /**
+     * mkdir for the record directory with the same log-don't-throw discipline
+     * as {@see write()}.
+     *
+     * Re-checks existence after a failed mkdir: when two forks race to create
+     * the directory the loser's mkdir fails with EEXIST, and the re-check
+     * turns that into the success it really is — not a spurious error log.
+     */
+    private function createDirectory(string $dir): bool
+    {
+        error_clear_last();
+        if (@mkdir($dir, 0775, true)) {
+            return true;
+        }
+
+        clearstatcache(true, $dir);
+        if (is_dir($dir)) {
+            return true;
+        }
+
+        $this->logger()->error(
+            'MaintenanceHeartbeat: the record directory is missing and could not be created',
+            ['dir' => $dir, 'path' => $this->path, 'reason' => $this->lastErrorReason()],
+        );
+
+        return false;
+    }
+
+    /**
+     * The message the suppressed call right above this one actually hit.
+     *
+     * error_get_last() is process-wide and sticky: it must only be consulted
+     * immediately after a failed @-suppressed call, with an error_clear_last()
+     * before that call, or the log line would carry an unrelated stale
+     * warning from another coroutine.
+     */
+    private function lastErrorReason(): string
+    {
+        $last = error_get_last();
+        $message = $last['message'] ?? null;
+
+        return is_string($message) && $message !== '' ? $message : 'unknown error';
+    }
+
+    /**
+     * Remove temp siblings from interrupted writes.
+     *
+     * The names embed pid+sequence so concurrent writers never collide — but
+     * they also never self-destruct: a kill between the temp write and the
+     * rename leaves a .tmp behind, and the measured crash-loop that motivated
+     * this class re-forked every 61 seconds, so a looping hub accumulated one
+     * orphan per minute indefinitely. The sweep runs at construction: every
+     * re-fork (and every fresh boot) reclaims the previous incarnation's
+     * debris, and the age gate keeps it from touching an in-flight sibling of
+     * a live coroutine — the write→rename window is milliseconds, so anything
+     * older than {@see STALE_TEMP_MAX_AGE_SECONDS} is a corpse, not a race.
+     *
+     * Names are matched against the record's own basename, so the sweep can
+     * never consume another component's temp files sharing the directory.
+     */
+    private function sweepStaleTempSiblings(): void
+    {
+        $dir = dirname($this->path);
+        if (!is_dir($dir)) {
+            return;
+        }
+
+        $entries = scandir($dir);
+        if ($entries === false) {
+            return;
+        }
+
+        $prefix = basename($this->path) . '.';
+        $cutoff = time() - self::STALE_TEMP_MAX_AGE_SECONDS;
+        $swept = [];
+        foreach ($entries as $entry) {
+            if (!str_starts_with($entry, $prefix) || !str_ends_with($entry, '.tmp')) {
+                continue;
+            }
+
+            $file = $dir . '/' . $entry;
+            clearstatcache(true, $file);
+            if (!is_file($file)) {
+                continue;
+            }
+
+            $mtime = filemtime($file);
+            if ($mtime === false || $mtime > $cutoff) {
+                continue;
+            }
+
+            error_clear_last();
+            if (@unlink($file) === false) {
+                $this->logger()->warning(
+                    'MaintenanceHeartbeat: an orphaned temp file could not be removed',
+                    ['tmp' => $file, 'reason' => $this->lastErrorReason()],
+                );
+                continue;
+            }
+
+            $swept[] = $entry;
+        }
+
+        if ($swept !== []) {
+            $this->logger()->info(
+                'MaintenanceHeartbeat: swept orphaned temp records left by interrupted writes',
+                ['swept' => $swept, 'max_age_seconds' => self::STALE_TEMP_MAX_AGE_SECONDS],
+            );
+        }
+    }
+
+    /**
+     * The sink write-path failures are logged to (hub channel by default).
+     */
+    private function logger(): StructuredLogger
+    {
+        $logger = $this->logger;
+        if ($logger !== null) {
+            return $logger;
+        }
+
+        $logger = LoggerFactory::get(LogChannels::HUB);
+        $this->logger = $logger;
+
+        return $logger;
     }
 
     /**

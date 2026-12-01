@@ -1,5 +1,5 @@
 {
-    "generatedFrom": "338d78df serial junit, pcov + S-hub-identity-26 TlsProbeServerTest single-row insert (1.820s, serial per-file junit measured pre-bless; forward-fix of the row the 338d78df regen predates)",
+    "generatedFrom": "338d78df serial junit, pcov + S-hub-identity-26 TlsProbeServerTest single-row insert (1.820s, serial per-file junit measured pre-bless; forward-fix of the row the 338d78df regen predates) + S-hub-once-09 MaintenanceHeartbeatTempHygieneTest single-row insert (0.006s, per-file junit measured pre-bless)",
     "unit": {
         "tests/Common/Database/MigrationRunnerTest.php": 0.039,
         "tests/Health/HealthControllerTest.php": 0.018,
@@ -113,6 +113,7 @@
         "tests/Unit/Federation/FederationPushChannelRoundTripTest.php": 0.026,
         "tests/Unit/Federation/FederationSessionManagerTest.php": 0.013,
         "tests/Unit/Federation/FederationWorkerBootBootstrapTest.php": 0.02,
+        "tests/Unit/Health/MaintenanceHeartbeatTempHygieneTest.php": 0.006,
         "tests/Unit/Http/AdminDashboardRoutesTest.php": 0.016,
         "tests/Unit/Http/AdminLogRoutesTest.php": 0.007,
         "tests/Unit/Http/AdminSettingsRoutesTest.php": 0.018,
