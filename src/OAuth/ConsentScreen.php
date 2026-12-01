@@ -140,11 +140,17 @@ final class ConsentScreen
             . '<meta name="viewport" content="width=device-width, initial-scale=1">'
             // A consent screen must never be framed: clickjacking it is exactly
             // how a user is made to click "Allow" on something they cannot see.
-            // The header is set on the Response as well; this meta CSP is the
-            // belt to that braces and survives a header being stripped by an
-            // intermediary.
+            // That defence is HEADER-ONLY: X-Frame-Options plus the CSP
+            // frame-ancestors header set in OAuthController::secure().
+            // Browsers IGNORE frame-ancestors arriving via <meta http-equiv>
+            // (CSP spec), so it is deliberately absent from the belt below:
+            // this meta CSP only backstops the directives <meta> can enforce
+            // (default-src, style-src, form-action), and those do survive an
+            // intermediary stripping the headers. Do not add frame-ancestors
+            // back into this payload — it would be inert and falsely
+            // advertise a framing belt that cannot exist.
             . '<meta http-equiv="Content-Security-Policy" content="default-src \'none\';'
-            . ' style-src \'unsafe-inline\'; form-action \'self\'; frame-ancestors \'none\'">'
+            . ' style-src \'unsafe-inline\'; form-action \'self\'">'
             . '<title>' . self::esc($title) . ' — Phlix</title>'
             . '<style>' . self::STYLE . '</style></head><body><main>' . $body . '</main></body></html>';
     }

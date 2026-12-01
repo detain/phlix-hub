@@ -102,15 +102,29 @@ final class ConsentScreenTest extends TestCase
         self::assertStringContainsString('&lt;img', $html);
     }
 
-    public function testTheScreenForbidsBeingFramedAndLoadsNothingExternal(): void
+    /**
+     * The meta CSP is the belt to the response headers — but only for the
+     * directives a <meta> can actually enforce. Per the CSP spec browsers
+     * IGNORE frame-ancestors arriving via http-equiv, so the framing defence
+     * is header-only (X-Frame-Options plus the CSP header set by
+     * OAuthController::secure(), pinned by AuthorizationCodeFlowTest). An
+     * inert meta copy must not return: it would advertise a belt that
+     * survives header stripping for a directive that never applies there.
+     */
+    public function testTheMetaBeltIsHonestAndTheScreenLoadsNothingExternal(): void
     {
         $html = ConsentScreen::render(self::client(), [OAuthScopes::PROFILE_READ], 'tk', '/oauth/authorize');
 
         // Clickjacking a consent screen is how a user is made to click "Allow"
-        // on something they cannot see.
-        self::assertStringContainsString("frame-ancestors 'none'", $html);
+        // on something they cannot see; the meta belt carries exactly what
+        // <meta> is able to enforce.
         self::assertStringContainsString("default-src 'none'", $html);
+        self::assertStringContainsString("style-src 'unsafe-inline'", $html);
         self::assertStringContainsString("form-action 'self'", $html);
+
+        // frame-ancestors lives in the headers only — never in this payload,
+        // where it is inert.
+        self::assertStringNotContainsString('frame-ancestors', $html);
 
         // Nothing is fetched from anywhere: no external stylesheet, script, or
         // image can be used to fingerprint or track the user mid-consent.
