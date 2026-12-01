@@ -11,6 +11,7 @@ use Phlix\Hub\Auth\RateLimitException;
 use Phlix\Hub\Auth\SignupsDisabledException;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\RateLimiter;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
@@ -334,6 +335,11 @@ final class AuthControllerTest extends TestCase
         self::assertStringContainsString('access_token', $response->body);
     }
 
+    /**
+     * S-hub-edge-21: a domain rejection answers with the CONSTANT wire
+     * sentence — the internal reason (here a password-policy string) must
+     * never reach the caller. Rotated from the old passthrough pin.
+     */
     public function testSignupJsonReturns400ValidationFailedOnInvalidInput(): void
     {
         $mgr = $this->authMgr();
@@ -352,7 +358,106 @@ final class AuthControllerTest extends TestCase
         /** @var array<string, mixed> $decoded */
         $decoded = json_decode($response->body, true);
         self::assertSame('validation_failed', $decoded['code']);
-        self::assertSame('Password must be at least 8 characters', $decoded['message']);
+        self::assertSame(AuthController::SIGNUP_REJECTED_MESSAGE, $decoded['message']);
+        self::assertStringNotContainsString('at least 8 characters', $response->body);
+    }
+
+    /**
+     * S-hub-edge-21 (phlix-hub-edge-024) — the oracle differential closed:
+     * a taken username and a taken email produce a BYTE-IDENTICAL 400 frame.
+     * Probing signup can never reveal which identity already has an account.
+     */
+    public function testSignupTakenUsernameAndTakenEmailAreWireIdentical(): void
+    {
+        $usernameTaken = $this->authMgr();
+        $usernameTaken->method('register')->willThrowException(
+            new InvalidArgumentException('Username already taken')
+        );
+        $emailTaken = $this->authMgr();
+        $emailTaken->method('register')->willThrowException(
+            new InvalidArgumentException('Email already registered')
+        );
+
+        $request = static function (): Request {
+            $request = new Request();
+            $request->method = 'POST';
+            $request->path = '/api/v1/auth/signup';
+            $request->remoteIp = '203.0.113.7';
+            $request->body = ['username' => 'alice', 'email' => 'a@example.com', 'password' => 'longenough'];
+            return $request;
+        };
+
+        $byUsername = $this->controller($usernameTaken)($request());
+        $byEmail = $this->controller($emailTaken)($request());
+
+        self::assertSame(400, $byUsername->statusCode);
+        self::assertSame(400, $byEmail->statusCode);
+        // Byte-compare: identical status, envelope headers, and body.
+        self::assertSame($byUsername->headers, $byEmail->headers);
+        self::assertSame($byUsername->body, $byEmail->body);
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($byUsername->body, true);
+        self::assertSame('validation_failed', $decoded['code']);
+        self::assertSame(AuthController::SIGNUP_REJECTED_MESSAGE, $decoded['message']);
+        self::assertSame(AuthController::SIGNUP_REJECTED_MESSAGE, $decoded['error']);
+        // Neither internal collision sentence may leak on any wire key.
+        self::assertStringNotContainsString('already taken', $byUsername->body);
+        self::assertStringNotContainsString('already registered', $byEmail->body);
+    }
+
+    /**
+     * S-hub-edge-21: the specific reason is NOT lost — it rides log-side on
+     * the auth channel. Captured via a temp stream-handler logger config;
+     * the frame on the wire stays the constant sentence.
+     */
+    public function testSignupRejectionReasonIsLoggedNotBroadcast(): void
+    {
+        $dir = sys_get_temp_dir() . '/phlix-hub-edge21-' . bin2hex(random_bytes(6));
+        mkdir($dir, 0700, true);
+        $logFile = $dir . '/auth.log';
+        $configFile = $dir . '/logger.php';
+        file_put_contents(
+            $configFile,
+            '<?php return ' . var_export([
+                'handlers' => [
+                    'cap' => ['type' => 'stream', 'path' => $logFile, 'level' => 'debug'],
+                ],
+            ], true) . ';'
+        );
+
+        LoggerFactory::reset();
+        LoggerFactory::init($configFile);
+
+        try {
+            $mgr = $this->authMgr();
+            $mgr->method('register')->willThrowException(
+                new InvalidArgumentException('Username already taken')
+            );
+
+            $request = new Request();
+            $request->method = 'POST';
+            $request->path = '/api/v1/auth/signup';
+            $request->remoteIp = '203.0.113.7';
+            $request->body = ['username' => 'alice', 'email' => 'a@example.com', 'password' => 'longenough'];
+
+            $response = $this->controller($mgr)($request);
+
+            // Wire: constant frame, no reason.
+            self::assertSame(400, $response->statusCode);
+            self::assertStringNotContainsString('already taken', $response->body);
+
+            // Log channel: the reason is there, with the attempt's username.
+            self::assertFileExists($logFile);
+            $log = (string) file_get_contents($logFile);
+            self::assertStringContainsString('Signup rejected', $log);
+            self::assertStringContainsString('Username already taken', $log);
+            self::assertStringContainsString('alice', $log);
+        } finally {
+            LoggerFactory::reset();
+            @unlink($logFile);
+            @unlink($configFile);
+            @rmdir($dir);
+        }
     }
 
     public function testSignupJsonReturns400MissingCredentialsWhenFieldAbsent(): void

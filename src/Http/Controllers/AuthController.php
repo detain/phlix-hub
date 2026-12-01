@@ -15,6 +15,8 @@ use InvalidArgumentException;
 use Phlix\Hub\Auth\AuthManager;
 use Phlix\Hub\Auth\RateLimitException;
 use Phlix\Hub\Auth\SignupsDisabledException;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Hub\CookiePolicy;
 use Phlix\Hub\Http\ControllerErrorFrames;
 use Phlix\Hub\Http\ControllerRequests;
@@ -64,6 +66,15 @@ use Phlix\Shared\Events\Auth\UserLoggedOut;
  */
 final class AuthController
 {
+    /**
+     * The ONE user-visible sentence every signup domain rejection answers
+     * with (S-hub-edge-21): deliberately carries no field name, no reason,
+     * and no hint about which submitted identity collided — those details
+     * exist only in the auth-channel log line the catch arm writes.
+     */
+    public const SIGNUP_REJECTED_MESSAGE =
+        'The submitted registration could not be completed. Please check the details and try again.';
+
     /** The one auth-cookie policy seam (see class docblock). */
     private CookiePolicy $cookiePolicy;
 
@@ -112,7 +123,11 @@ final class AuthController
      * Failure mapping: absent fields → 400 `auth.missing_credentials`;
      * registrations closed → 403 `auth.signups_disabled`; over the signup
      * budget → 429 `rate_limited`; everything the domain rejected (length,
-     * format, already-taken) → 400 `validation_failed`.
+     * format, already-taken) → 400 `validation_failed` carrying the constant
+     * {@see self::SIGNUP_REJECTED_MESSAGE} copy — the specific reason rides
+     * log-side on the auth channel only, never on the wire (S-hub-edge-21:
+     * a taken username and a taken email must be byte-indistinguishable to
+     * the caller, closing the account-enumeration oracle).
      */
     public function signupJson(Request $request): Response
     {
@@ -149,7 +164,20 @@ final class AuthController
             // Before InvalidArgumentException: a budget trip is 429, not 400.
             return self::rateLimited($e);
         } catch (InvalidArgumentException $e) {
-            return ControllerErrorFrames::errorFrame(400, 'validation_failed', $e->getMessage());
+            // S-hub-edge-21 (phlix-hub-edge-024): the signup domain rejects a
+            // request for several reasons and two of them (taken username,
+            // taken email) identify an EXISTING account. Echoing the specific
+            // prose let a prober turn any signup failure into an enumeration
+            // oracle. The reason is kept log-side on the auth channel — the
+            // wire answer is one constant frame for every domain rejection,
+            // so taken-username vs taken-email vs any other rejection are
+            // byte-identical to the caller.
+            LoggerFactory::get(LogChannels::AUTH)->warning('Signup rejected', [
+                'reason'   => $e->getMessage(),
+                'username' => $username,
+            ]);
+
+            return ControllerErrorFrames::errorFrame(400, 'validation_failed', self::SIGNUP_REJECTED_MESSAGE);
         }
     }
 
