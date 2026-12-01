@@ -8,7 +8,7 @@ Agent brief for `phlix-hub`: the multi-server cloud directory + reverse-tunnel r
 php start.php start            # HTTP :8800, relay :8802 (servers) / :8803 (clients), SyncPlay :8804, federation :8805
 php bin/phlix migrate          # apply migrations/*.sql via MigrationRunner
 php bin/phlix oauth:client:register            # OAuth client admin (also oauth:client:list / oauth:client:disable)
-./vendor/bin/phpunit           # PHPUnit ^12.5 — testsuites Unit, Integration, E2E
+./vendor/bin/phpunit           # PHPUnit 12.5 (see composer.json) — testsuites Unit, Integration, E2E
 ./vendor/bin/phpstan analyze --no-progress   # level 9, no baseline
 ./vendor/bin/psalm --no-progress             # psalm.xml: src+scripts @ errorLevel 1 (no baseline)
 ./vendor/bin/psalm --no-progress --config=psalm-tests.xml  # psalm-tests.xml: tests/ @ measured errorLevel 5 (S444 split)
@@ -24,12 +24,16 @@ Container, provisioning, and CI:
 ./scripts/docker-boot-smoke.sh phlix-hub-boot:local   # builds the image, boots it vs throwaway MySQL, probes /health + relay binds (the CI docker gate; no compose file exists)
 bash scripts/install.sh            # provision PHP deps + system prerequisites
 php scripts/run-migrations.php     # standalone CLI migration runner
-ls .github/workflows/              # CI pipelines: phpunit + phpstan + psalm + phpcs + mcp-e2e + docker
+ls .github/workflows/              # CI: ci.yml runs TWELVE jobs (enumerated under "CI gates" below) + docker.yml container gates
 php scripts/assert-required-extensions.php            # S258: every security-path extension is loaded
 php scripts/assert-coverage-report.php coverage.xml   # S316: the coverage artifact measured something
 php scripts/assert-mcp-e2e-ran.php junit-mcp.xml      # S329: the real MCP client SSE cases actually ran
 npx --yes @redocly/cli lint openapi.yaml              # HTTP surface description (config in redocly.yaml)
 ```
+
+## CI gates
+
+`.github/workflows/ci.yml` is the SSOT and runs **twelve jobs** (an earlier brief called this "six gates"; that list was never the real contract): `composer-validate` (`composer validate --strict --no-check-publish` + a tracked-private-key scan) · `openapi` (`npx --yes @redocly/cli@2.30.5 lint openapi.yaml`) · `snapshot-currency` (`php scripts/check-route-snapshot-currency.php ../phlix-server` — S332/S492 drift tripwire on the vendored server route manifest) · `phpcs` (S258 extension assert + `php scripts/assert-phpcs-corpus.php`, S299) · `phpstan` (`./vendor/bin/phpstan analyze --no-progress`) · `psalm` (`psalm.xml` + `psalm-tests.xml`, S444) · `phpunit` (`scripts/parallel/run-parallel-tests.php` over Unit+Integration, `assert-integration-tests-ran.php`, S316 coverage assert) · `composer-audit` (`php scripts/security-audit-check.php`) · `mcp-e2e` (`--testsuite E2E` + `php scripts/assert-mcp-e2e-ran.php junit-mcp.xml`, S329) · `cross-repo-paths` (`php scripts/assert-cross-repo-hub-paths.php ../phlix-server`, S204) · `ui-pin-skew` (`php scripts/report-ui-pin-skew.php` against live consumer pins + tag ladders, S181 — CI-only: it fetches the other repos) · `spa-bundle` (S253 — a fresh `web-ui` build must byte-match the committed `public/assets/app/`). `docker.yml` adds the container gates (`docker-boot-gate`, `docker-build`).
 
 ## Architecture
 
@@ -55,7 +59,7 @@ npx --yes @redocly/cli lint openapi.yaml              # HTTP surface description
 
 ## Before committing
 
-`composer install` clean → `phpunit` green → `phpstan` green → `phpcs` clean → `psalm` clean → `composer validate --strict` → `php scripts/security-audit-check.php` green. Fix code, never add a baseline.
+`composer install` clean → `phpunit` green → `phpstan` green → `phpcs` clean → `psalm` clean → `composer validate --strict` → `php scripts/security-audit-check.php` green → `npx --yes @redocly/cli lint openapi.yaml` clean → `php scripts/check-route-snapshot-currency.php ../phlix-server` and `php scripts/assert-cross-repo-hub-paths.php ../phlix-server` green (each needs a depth-1 clone of phlix-server at `../phlix-server`) → if anything under `web-ui/` changed: rebuild the SPA (`cd web-ui && NPM_CONFIG_USERCONFIG=/dev/null npm ci && npm run build`) and assert `git diff --exit-code -- public/assets/app/` (the S253 gate: the committed bundle must equal a fresh build). Fix code, never add a baseline.
 
 ⚠ **Never audit with a development-dependency exclusion.** That flag hid CVE-2026-67434 (HIGH) in `squizlabs/php_codesniffer` from CI for as long as the advisory existed — the job reported SUCCESS against a vulnerable lock. `scripts/security-audit-check.php` audits the whole lock, labels each finding `[require]`/`[require-dev]`, and prints the number of packages it examined. An advisory that genuinely cannot be actioned goes under `config.audit.ignore` in `composer.json` with a written reason, where the gate reports it as IGNORED — there is no baseline file.
 
@@ -64,7 +68,7 @@ npx --yes @redocly/cli lint openapi.yaml              # HTTP surface description
 SemVer. Bump `Phlix\Hub\Version::VERSION` in lockstep with the git tag and the `CHANGELOG.md` heading.
 
 <!-- caliber:managed:pre-commit -->
-## Before Committing
+## Caliber pre-commit sync
 
 **IMPORTANT:** Before every git commit, you MUST ensure Caliber syncs agent configs with the latest code changes.
 

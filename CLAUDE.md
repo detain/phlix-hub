@@ -10,7 +10,7 @@ php start.php start                           # HTTP :8800 + relay :8802/:8803 +
 php bin/phlix migrate                         # apply migrations/*.sql
 php bin/phlix smoke:jwt                        # JwtHandler<->JwtClaims roundtrip
 php bin/phlix oauth:client:register             # OAuth client admin (also oauth:client:list / oauth:client:disable)
-./vendor/bin/phpunit                           # tests (PHPUnit 12) — testsuites Unit, Integration, E2E
+./vendor/bin/phpunit                           # tests — PHPUnit 12.5 (see composer.json); testsuites Unit, Integration, E2E
 ./vendor/bin/phpstan analyze --no-progress     # level 9, no baseline
 ./vendor/bin/psalm --no-progress               # psalm.xml: src+scripts @ errorLevel 1, no baseline (S444)
 ./vendor/bin/psalm --no-progress --config=psalm-tests.xml  # psalm-tests.xml: tests/ @ measured errorLevel 5
@@ -30,12 +30,16 @@ php scripts/run-migrations.php                 # standalone CLI migration runner
 CI mirrors the local gates:
 
 ```bash
-ls .github/workflows/                          # CI pipelines: phpunit + phpstan + psalm + phpcs + mcp-e2e + docker
+ls .github/workflows/                          # CI: ci.yml runs TWELVE jobs (enumerated under "CI gates" below) + docker.yml container gates
 php scripts/assert-required-extensions.php     # S258: every security-path extension is loaded
 php scripts/assert-coverage-report.php coverage.xml   # S316: the coverage artifact measured something
 php scripts/assert-mcp-e2e-ran.php junit-mcp.xml      # S329: the real MCP client SSE cases actually ran
 npx --yes @redocly/cli lint openapi.yaml       # HTTP surface description (config in redocly.yaml)
 ```
+
+## CI gates
+
+`.github/workflows/ci.yml` is the SSOT and runs **twelve jobs** (an earlier brief called this "six gates"; that list was never the real contract): `composer-validate` (`composer validate --strict --no-check-publish` + a tracked-private-key scan) · `openapi` (`npx --yes @redocly/cli@2.30.5 lint openapi.yaml`) · `snapshot-currency` (`php scripts/check-route-snapshot-currency.php ../phlix-server` — S332/S492 drift tripwire on the vendored server route manifest) · `phpcs` (S258 extension assert + `php scripts/assert-phpcs-corpus.php`, S299) · `phpstan` (`./vendor/bin/phpstan analyze --no-progress`) · `psalm` (`psalm.xml` + `psalm-tests.xml`, S444) · `phpunit` (`scripts/parallel/run-parallel-tests.php` over Unit+Integration, `assert-integration-tests-ran.php`, S316 coverage assert) · `composer-audit` (`php scripts/security-audit-check.php`) · `mcp-e2e` (`--testsuite E2E` + `php scripts/assert-mcp-e2e-ran.php junit-mcp.xml`, S329) · `cross-repo-paths` (`php scripts/assert-cross-repo-hub-paths.php ../phlix-server`, S204) · `ui-pin-skew` (`php scripts/report-ui-pin-skew.php` against live consumer pins + tag ladders, S181 — CI-only: it fetches the other repos) · `spa-bundle` (S253 — a fresh `web-ui` build must byte-match the committed `public/assets/app/`). `docker.yml` adds the container gates (`docker-boot-gate`, `docker-build`).
 
 ## Architecture
 
@@ -49,7 +53,7 @@ npx --yes @redocly/cli lint openapi.yaml       # HTTP surface description (confi
 
 **DB**: `src/Common/Database/` — `PhlixMySQLConnection`, `ConnectionPool`, `PooledMySQLConnection`, `MigrationRunner`. **Rate limiting** (`src/Common/RateLimit/`): per-surface `RateLimiter` + shared DB-backed `DbRateLimiter` (login), `RateLimitProfiles`; IP-keyed surfaces resolve the real client address through `src/Common/Http/TrustedProxyResolver.php` (`TRUSTED_PROXIES`). **Relay metrics** (`src/Stats/Metrics/`): `MetricsRegistry`/`MetricsCollector`/`MetricsFlushService`. Logging: `src/Common/Logger/LoggerFactory::get(LogChannels::*)`. **Web UI**: the `/app` Vue SPA (`@phlix/hub-web-ui` consuming `@phlix/ui`, built to `public/assets/app/`, shell served via `src/Http/ViteAssets.php`) is the **only** UI. The legacy Smarty stack (`src/Common/WebPortal/PageRenderer.php`, `PageController`, `CsrfMiddleware`, `public/templates/`, `public/assets/js|css/`) and the `smarty/smarty` dependency were **removed**; legacy page paths 302-redirect to `/app` in `src/Application.php`.
 
-**Ops & tooling**: `docker/` holds `docker-entrypoint.sh` and `php.ini` for the container image (the image boots the Workerman daemon directly — the old `nginx.conf`/`supervisord.conf` were dead weight and deleted); `scripts/` holds `install.sh` (provisioning), `run-migrations.php` (standalone migrator outside the app loop), `add-headers.php` (idempotent file-level `@copyright`/`@license` docblocks) and the CI gate scripts (`assert-*.php`, `security-audit-check.php`, `docker-boot-smoke.sh`, `mcp-e2e-seed.php`); `.github/workflows/` runs the CI gates (PHPUnit/PHPStan/Psalm/phpcs, MCP E2E, docker). Agent context lives in `.opencode/` (`memory`, `skills`, `package.json`) and `.remember/`.
+**Ops & tooling**: `docker/` holds `docker-entrypoint.sh` and `php.ini` for the container image (the image boots the Workerman daemon directly — the old `nginx.conf`/`supervisord.conf` were dead weight and deleted); `scripts/` holds `install.sh` (provisioning), `run-migrations.php` (standalone migrator outside the app loop), `add-headers.php` (idempotent file-level `@copyright`/`@license` docblocks) and the CI gate scripts (`assert-*.php`, `security-audit-check.php`, `docker-boot-smoke.sh`, `mcp-e2e-seed.php`); `.github/workflows/` runs the twelve `ci.yml` gates enumerated under "CI gates" above plus the `docker.yml` container gates. Agent context lives in `.opencode/` (`memory`, `skills`, `package.json`) and `.remember/`.
 
 **Config**: `config/{server,database,logger,auth,updates}.php`. **API description**: `openapi.yaml` (linted with `redocly.yaml`) covers the `:8800` HTTP surface; `docs/websockets.md` covers the `:8802`/`:8803`/`:8804`/`:8805` WebSocket surfaces. **Shared types**: cross-repo DTOs live in the `Phlix\Shared\*` namespace (the shared composer package) — do not duplicate.
 
@@ -65,7 +69,7 @@ npx --yes @redocly/cli lint openapi.yaml       # HTTP surface description (confi
 @./AGENTS.md
 
 <!-- caliber:managed:pre-commit -->
-## Before Committing
+## Caliber pre-commit sync
 
 **IMPORTANT:** Before every git commit, you MUST ensure Caliber syncs agent configs with the latest code changes.
 
