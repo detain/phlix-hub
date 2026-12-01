@@ -71,6 +71,7 @@
         "tests/Unit/Config/AuthEnvSignupsTest.php": 0.005,
         "tests/Unit/Config/DatabaseConfigTest.php": 0.583,
         "tests/Unit/Config/DatabasePoolSizeEnvTest.php": 0.003,
+    "tests/Unit/Config/InviteDefaultExpiryConfigTest.php": 0.01,
         "tests/Unit/Config/LoggerConfigTest.php": 0.001,
         "tests/Unit/Config/ServerPortsConfigTest.php": 0.005,
         "tests/Unit/Console/CliCommandRegistrationTest.php": 0.322,
