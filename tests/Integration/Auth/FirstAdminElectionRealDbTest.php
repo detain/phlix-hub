@@ -247,9 +247,9 @@ final class FirstAdminElectionRealDbTest extends RealDatabaseTestCase
         // B retries against the committed truth: the INSERT IGNORE is now a
         // silent no-op, the read-back loses, and the rival lands as a plain
         // user — which is the fail-safe shape the design documents.
-        $retry = $this->auth->register('rival-two', 'rival2@example.test', self::PASSWORD);
+        $retry = $this->auth->register('rival_two', 'rival2@example.test', self::PASSWORD);
         self::assertIsString($retry['access_token'], 'the rival still registers normally');
-        self::assertSame(0, $this->isAdminOf('rival-two'), 'the post-commit loser is never crowned');
+        self::assertSame(0, $this->isAdminOf('rival_two'), 'the post-commit loser is never crowned');
         self::assertSame($ancestorId, $this->guardHolder(), 'the loser left the committed guard row untouched');
     }
 
