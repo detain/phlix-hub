@@ -1,0 +1,183 @@
+<?php
+
+/**
+ * Phlix hub component: Auth.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MPL-2.0
+ */
+
+declare(strict_types=1);
+
+namespace Phlix\Hub\Auth;
+
+use Phlix\Hub\Common\Database\KeySweeper;
+use Phlix\Hub\Common\Support\Ids;
+use Phlix\Shared\Auth\GrantConsume;
+use Throwable;
+use Workerman\MySQL\Connection;
+
+/**
+ * Token store for the self-service password-reset flow (Phase 1, finding
+ * phlix-hub-once-064) — the auth_password_resets table's only door.
+ *
+ * Rest-at-rest law: rows carry the SHA-256 hash of the presented secret,
+ * never the secret itself (same posture as password hashing one layer up:
+ * a table dump must mint no live credentials). {@see issue()} is the ONE
+ * point where the raw token exists in process memory and it returns that
+ * raw value to the caller precisely so AuthManager can surface it on the
+ * auth log channel for operator hand-off — Phase 1 has no mail transport,
+ * and the value is never persisted, never logged by this class, and never
+ * written into any response.
+ *
+ * Expiry and single-use are SQL-side facts, not caller-trusted state:
+ * {@see findByToken()} only ever matches rows unspent AND unexpired at the
+ * MySQL clock, and {@see consume()} wins-or-loses the atomic
+ * `consumed_at IS NULL` flip exactly like the refresh-grant ledger — two
+ * concurrent confirms of the same token cannot both rotate the secret.
+ *
+ * Live-read law (house rule for credential stores): no in-memory cache.
+ * Every read hits the database so a revoked/spent token is invisible the
+ * instant it changes state, on every worker.
+ *
+ * Not final so tests can substitute a double.
+ *
+ * @package Phlix\Hub\Auth
+ */
+class PasswordResetService
+{
+    /**
+     * Validity window of a minted token. One hour: long enough for the
+     * Phase-1 operator hand-off, short enough that a leaked log line is a
+     * decaying secret.
+     */
+    public const int RESET_TTL_SECONDS = 3600;
+
+    /** Retire spent/expired rows only after this much silence (janitor grace). */
+    private const int PRUNE_GRACE_SECONDS = 86400;
+
+    /** Rows deleted per KeySweeper batch (bounded work per wake). */
+    private const int PRUNE_BATCH_SIZE = 1000;
+
+    /** Entropy of the raw secret: 256 bits, hex-encoded to 64 chars. */
+    private const int TOKEN_BYTES = 32;
+
+    public function __construct(
+        private readonly Connection $db,
+    ) {
+    }
+
+    /**
+     * Mint a reset token for the account: the raw secret is RETURNED for the
+     * caller to surface (log hand-off only) and ONLY its hash is stored.
+     *
+     * Housekeeping runs before the write inside a swallow — a prune failure
+     * must never 500 a credential write (the TokenSessionRepository grant-mint
+     * law, restated here because the failure the log line records is always
+     * a transient condition).
+     */
+    public function issue(string $userId): string
+    {
+        try {
+            $this->pruneExpired();
+        } catch (Throwable $f) {
+            error_log(
+                '[phlix-hub][PasswordResetService] expiry prune failed during token mint; minting anyway:'
+                . ' ' . $f->getMessage(),
+            );
+        }
+
+        $rawToken = Ids::token(self::TOKEN_BYTES);
+
+        $this->db->query(
+            'INSERT INTO auth_password_resets (id, user_id, token_hash, expires_at)'
+            . ' VALUES (:id, :user_id, :token_hash, FROM_UNIXTIME(:expires_at))',
+            [
+                'id' => Ids::uuidV4(),
+                'user_id' => $userId,
+                'token_hash' => hash('sha256', $rawToken),
+                'expires_at' => time() + self::RESET_TTL_SECONDS,
+            ],
+        );
+
+        return $rawToken;
+    }
+
+    /**
+     * Match a presented raw token against live rows: unspent AND unexpired,
+     * decided by the MySQL clock at read time. Unknown, expired, and spent
+     * all return null — the collapse the caller's single failure message
+     * depends on.
+     *
+     * @return array{id: string, user_id: string}|null
+     */
+    public function findByToken(string $rawToken): ?array
+    {
+        /** @var mixed $rows */
+        $rows = $this->db->query(
+            'SELECT id, user_id FROM auth_password_resets'
+            . ' WHERE token_hash = :token_hash AND consumed_at IS NULL AND expires_at > NOW()',
+            ['token_hash' => hash('sha256', $rawToken)],
+        );
+
+        if (!is_array($rows) || !isset($rows[0]) || !is_array($rows[0])) {
+            return null;
+        }
+
+        /** @var mixed $id */
+        $id = $rows[0]['id'] ?? null;
+        /** @var mixed $userId */
+        $userId = $rows[0]['user_id'] ?? null;
+        if (!is_string($id) || $id === '' || !is_string($userId) || $userId === '') {
+            return null;
+        }
+
+        return ['id' => $id, 'user_id' => $userId];
+    }
+
+    /**
+     * Spend the matched row: the atomic `consumed_at IS NULL` flip, same
+     * verdict law as the refresh-grant ledger — a true return means THIS
+     * caller holds the exclusive right to rotate the secret; false means a
+     * concurrent confirm already spent it (or it vanished between read and
+     * write, which is equally final).
+     */
+    public function consume(string $id): bool
+    {
+        /** @var mixed $result */
+        $result = $this->db->query(
+            'UPDATE auth_password_resets SET consumed_at = NOW() WHERE id = :id AND consumed_at IS NULL',
+            ['id' => $id],
+        );
+
+        return GrantConsume::fromWriteVerdict($result)->won();
+    }
+
+    /**
+     * Retire every remaining unspent token of the account — once the secret
+     * rotates, tokens minted against the old loss must not survive to spend
+     * against the new one.
+     */
+    public function revokeOutstandingFor(string $userId): void
+    {
+        $this->db->query(
+            'UPDATE auth_password_resets SET consumed_at = NOW() WHERE user_id = :user_id AND consumed_at IS NULL',
+            ['user_id' => $userId],
+        );
+    }
+
+    /**
+     * Janitor: delete spent and expired rows past the grace window (hashed
+     * receipts are cheap to keep for audit tail-questions, but the table is
+     * a credential surface — it stays small on purpose).
+     */
+    public function pruneExpired(): int
+    {
+        $sweeper = new KeySweeper($this->db, 'auth_password_resets', self::PRUNE_BATCH_SIZE, 'id');
+        $pruned = $sweeper->sweep('expires_at < NOW() - INTERVAL ' . self::PRUNE_GRACE_SECONDS . ' SECOND');
+
+        return $pruned + $sweeper->sweep(
+            'consumed_at IS NOT NULL AND consumed_at < NOW() - INTERVAL ' . self::PRUNE_GRACE_SECONDS . ' SECOND',
+        );
+    }
+}

@@ -21,13 +21,14 @@ use Phlix\Shared\Events\Auth\UserCreated;
 use Phlix\Shared\Events\Auth\UserLoggedIn;
 use Phlix\Shared\Events\Auth\UserLoggedOut;
 use Psr\EventDispatcher\EventDispatcherInterface;
+use RuntimeException;
 use Throwable;
 use Workerman\MySQL\Connection;
 
 /**
  * Orchestrates the hub's user-account lifecycle: register, login, refresh,
- * logout, plus the race-free auto-promotion of the first registered user to
- * admin.
+ * logout, password reset (Phase 1), plus the race-free auto-promotion of the
+ * first registered user to admin.
  *
  * Each lifecycle method:
  *
@@ -132,6 +133,18 @@ class AuthManager
      *                                                          detection while every other
      *                                                          signal stayed green; pinned
      *                                                          by AuthTokenSessionWiringGuardTest.
+     * @param PasswordResetService|null     $passwordResets    Token store for the
+     *                                                          self-service recovery
+     *                                                          flow. Unlike the two
+     *                                                          stores above a null is
+     *                                                          SAFE: the manager then
+     *                                                          LAZILY builds one over
+     *                                                          its own $txn handle
+     *                                                          (same-connection init —
+     *                                                          structurally impossible
+     *                                                          to be silently unwired),
+     *                                                          so the provider pin-set
+     *                                                          is unchanged.
      */
     public function __construct(
         private readonly UserRepository $userRepository,
@@ -146,6 +159,7 @@ class AuthManager
         private readonly ?RefreshTokenRevocationService $revocations = null,
         ?callable $signupsDisabledResolver = null,
         private readonly ?TokenSessionRepository $tokenSessions = null,
+        ?PasswordResetService $passwordResets = null,
     ) {
         // `callable` is not a legal property type in PHP — the seam is stored
         // as a native \Closure, coerced at this boundary (review hub Major 34
@@ -153,6 +167,9 @@ class AuthManager
         $this->signupsDisabledResolver = $signupsDisabledResolver === null
             ? null
             : \Closure::fromCallable($signupsDisabledResolver);
+        // Mutable (not promoted): the lazy same-connection fallback below
+        // replaces a null — same storage pattern as the resolver seam.
+        $this->passwordResets = $passwordResets;
     }
 
     /**
@@ -165,6 +182,33 @@ class AuthManager
      * @var \Closure(): ?bool|null
      */
     private ?\Closure $signupsDisabledResolver;
+
+    /**
+     * Reset-token store — see the constructor documentation. Null means the
+     * lazy fallback: the first use builds it over this manager's own $txn
+     * connection handle.
+     */
+    private ?PasswordResetService $passwordResets;
+
+    /**
+     * The reset-token store, lazily built over the manager's own transactional
+     * handle when the provider did not pass one (see the constructor note).
+     *
+     * @throws RuntimeException When neither a store nor a connection exists —
+     *                          the recovery flow cannot run credential-less.
+     */
+    private function resets(): PasswordResetService
+    {
+        if ($this->passwordResets !== null) {
+            return $this->passwordResets;
+        }
+
+        if ($this->db === null) {
+            throw new RuntimeException('Password resets require the transactional connection — AuthManager was constructed without one.');
+        }
+
+        return $this->passwordResets = new PasswordResetService($this->db);
+    }
 
     /**
      * Build the per-IP login rate-limit bucket key. Empty/unknown IPs collapse
@@ -599,6 +643,145 @@ class AuthManager
             'self_service' => true,
         ]);
         $this->logger->info('User password changed', ['user_id' => $userId]);
+    }
+
+    /**
+     * Forgot-password leg (Phase 1, finding phlix-hub-once-064): start a
+     * recovery for an email address.
+     *
+     * There is no mail transport on the hub, so there is no email link to
+     * send: the raw token rides the auth log channel
+     * ({@see StructuredLogger::warning()}) for operator hand-off during
+     * rollout, and the README FAQ keeps the admin reset as the everyday
+     * fallback. The CALLER learns nothing either way — the controller emits
+     * the identical ack regardless of which arm ran, and this method never
+     * throws for an unknown address (throwing on one arm would be the
+     * enumeration oracle this whole surface exists to avoid).
+     *
+     * Enumeration collapse, including the limiter: an unknown (or empty)
+     * address consumes ONE login-budget unit — exactly what a failed login
+     * costs — so probing "does this email exist" through this door drains
+     * the same per-IP budget as guessing passwords, and a known address
+     * consumes none (a legitimate recovery must not be tax'd for existing).
+     * The audit row for the unknown arm carries only the hashed identifier
+     * fingerprint (login's unknown-user idiom).
+     *
+     * @param string $email    Account address as submitted (already trimmed
+     *                         by the controller; '' collapses to unknown).
+     * @param string $clientIp Real client IP the login limiter buckets on.
+     *
+     * @throws RateLimitException When the client IP exceeded the login budget.
+     */
+    public function requestPasswordReset(string $email, string $clientIp = ''): void
+    {
+        $this->checkRateLimit($clientIp);
+
+        $user = $email !== '' ? $this->userRepository->findByEmail($email) : null;
+        $userId = '';
+        if (is_array($user) && isset($user['id']) && is_string($user['id'])) {
+            $userId = $user['id'];
+        }
+
+        if ($userId === '') {
+            $this->recordFailedAttempt($clientIp);
+            $this->auditLogger->logFailedAuth('password_reset_unknown_email', [
+                'identifier_fp' => AuditLogger::identifierFingerprint($email),
+            ], $clientIp);
+
+            return;
+        }
+
+        $rawToken = $this->resets()->issue($userId);
+
+        // Phase-1 delivery: the ONLY outlet for the raw secret. Operator
+        // hand-off line — never the response body, never the database.
+        $this->logger->warning('Password reset token issued for operator hand-off (no mail transport)', [
+            'user_id' => $userId,
+            'token' => $rawToken,
+            'ttl_seconds' => PasswordResetService::RESET_TTL_SECONDS,
+        ]);
+        $this->logger->info('Password reset requested', ['user_id' => $userId]);
+    }
+
+    /**
+     * Confirm leg: spend a reset token and rotate the secret.
+     *
+     * Gates, in order:
+     *  1. login-budget peek (the limiter gate every credential-proof surface
+     *     on this hub runs first);
+     *  2. token proof — {@see PasswordResetService::findByToken()} only ever
+     *     matches unspent AND unexpired rows, so unknown/expired/spent all
+     *     collapse to ONE message here (and each miss consumes a budget unit
+     *     + audit row, exactly like a bad login proof: token probing drains
+     *     attacker budget, not nobody's);
+     *  3. password policy BEFORE spending — a typo on the new secret leaves
+     *     the token live for a retry, and the policy prose is already public
+     *     knowledge on /register;
+     *  4. atomic single-use spend — losing the race against a concurrent
+     *     confirm produces the same collapsed failure;
+     *  5. the write itself goes through {@see UserRepository::update()} so
+     *     the Argon2id SSOT hashes it (this manager never touches hashes);
+     *  6. retirement sweep — every OTHER outstanding token of the account is
+     *     spent and every active device session is revoked (reason
+     *     'password_reset'). This is deliberately STRICTER than both sibling
+     *     paths (changePassword and the admin reset touch no sessions): the
+     *     caller of this door has just proved the old secret is lost, so a
+     *     stolen logged-in session must die with the rotation. In-flight
+     *     access JWTs ride their short TTL — the revocation service has no
+     *     per-user bulk cut, the same honest scope limit changePassword
+     *     documents;
+     *  7. audit 'user.reset_password' marked self_service/reset_token, then
+     *     the logger line (changePassword's idiom).
+     *
+     * @param string $token       Raw reset secret from the hand-off channel.
+     * @param string $newPassword Plain replacement secret (8..4096 chars).
+     * @param string $clientIp    Real client IP the login limiter buckets on.
+     *
+     * @throws RateLimitException             When the client IP exceeded the login budget.
+     * @throws PasswordResetInvalidException  When the token is unknown/expired/spent.
+     * @throws InvalidArgumentException       When the new secret violates the policy.
+     */
+    public function completePasswordReset(string $token, string $newPassword, string $clientIp = ''): void
+    {
+        $this->checkRateLimit($clientIp);
+
+        $entry = $token !== '' ? $this->resets()->findByToken($token) : null;
+
+        if (!is_array($entry)) {
+            $this->recordFailedAttempt($clientIp);
+            $this->auditLogger->logFailedAuth('password_reset_token_invalid', [], $clientIp);
+
+            throw new PasswordResetInvalidException('Invalid or expired reset token');
+        }
+
+        $entryId = $entry['id'] ?? '';
+        $userId = $entry['user_id'] ?? '';
+
+        self::assertPasswordPolicy($newPassword);
+
+        if ($entryId === '' || $userId === '' || !$this->resets()->consume($entryId)) {
+            // Lost the atomic spend (concurrent confirm) or a malformed row:
+            // same collapse as the proof miss — the outcome is final either way.
+            $this->recordFailedAttempt($clientIp);
+            $this->auditLogger->logFailedAuth('password_reset_token_spent', [], $clientIp);
+
+            throw new PasswordResetInvalidException('Invalid or expired reset token');
+        }
+
+        $this->userRepository->update($userId, ['password' => $newPassword]);
+
+        $this->resets()->revokeOutstandingFor($userId);
+        if ($this->tokenSessions !== null) {
+            foreach ($this->tokenSessions->listActiveSessions($userId) as $session) {
+                $this->tokenSessions->revokeSession($session['id'], 'password_reset');
+            }
+        }
+
+        $this->auditLogger->logAdminAction($userId, 'user.reset_password', $userId, [
+            'self_service' => true,
+            'via' => 'reset_token',
+        ]);
+        $this->logger->info('Password reset completed', ['user_id' => $userId]);
     }
 
     /**

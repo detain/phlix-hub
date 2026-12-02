@@ -277,6 +277,14 @@ final class RouteManifest
                 'url' => '/api/v1/auth/logout', 'gate' => self::GATE_PUBLIC,
             ],
             [
+                'method' => 'POST', 'path' => '/api/v1/auth/password/forgot',
+                'url' => '/api/v1/auth/password/forgot', 'gate' => self::GATE_PUBLIC,
+            ],
+            [
+                'method' => 'POST', 'path' => '/api/v1/auth/password/reset',
+                'url' => '/api/v1/auth/password/reset', 'gate' => self::GATE_PUBLIC,
+            ],
+            [
                 'method' => 'POST', 'path' => '/api/v1/auth/refresh',
                 'url' => '/api/v1/auth/refresh', 'gate' => self::GATE_PUBLIC,
             ],

@@ -104,6 +104,9 @@ use Workerman\Worker;
  *  - `POST /api/v1/auth/logout`    — JSON logout (CP-011: cookie-sourced legs
  *    gated by the CP-012 Origin guard; no form-era POST /logout exists).
  *  - `POST /api/v1/auth/refresh`   — refresh access token.
+ *  - `POST /api/v1/auth/password/forgot` — start self-service recovery (public;
+ *    byte-identical ack either way, Phase 1 token hand-off is the log channel).
+ *  - `POST /api/v1/auth/password/reset`  — spend a reset token, set new secret.
  *  - `GET  /api/v1/me`             — current user JSON (protected).
  *  - `POST /api/v1/me/password`    — self-service password change (protected).
  *
@@ -778,6 +781,17 @@ final class Application
         $this->router->post('/api/v1/auth/login', static fn (Request $r): Response => $auth($r));
         $this->router->post('/api/v1/auth/logout', static fn (Request $r): Response => $auth($r));
         $this->router->post('/api/v1/auth/refresh', static fn (Request $r): Response => $auth($r));
+        // Self-service recovery (finding phlix-hub-once-064): both legs PUBLIC
+        // by necessity — the caller has lost their credential; the per-IP
+        // login budget is the abuse gate (AuthManager::requestPasswordReset).
+        $resetAuth = $this->container->get(\Phlix\Hub\Auth\AuthManager::class);
+        if (!$resetAuth instanceof \Phlix\Hub\Auth\AuthManager) {
+            throw new \RuntimeException('Container returned an unexpected AuthManager instance');
+        }
+
+        $reset = new \Phlix\Hub\Auth\PasswordResetController($resetAuth);
+        $this->router->post('/api/v1/auth/password/forgot', static fn (Request $r): Response => $reset->forgot($r));
+        $this->router->post('/api/v1/auth/password/reset', static fn (Request $r): Response => $reset->reset($r));
 
         // Protected pages + API.
         $authMiddleware = $this->resolveAuthMiddleware();

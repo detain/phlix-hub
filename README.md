@@ -1614,6 +1614,8 @@ owner decision so the next contributor does not rediscover it.
 | `POST` | `/api/v1/auth/login` | Obtain access + refresh tokens |
 | `POST` | `/api/v1/auth/refresh` | Exchange a refresh token |
 | `POST` | `/api/v1/auth/logout` | Invalidate session |
+| `POST` | `/api/v1/auth/password/forgot` | Start self-service recovery — mint a reset token for an email; byte-identical ack whether or not the account exists (no enumeration) |
+| `POST` | `/api/v1/auth/password/reset` | Spend a reset token + set the new password; retires the account's other tokens and device sessions |
 | `GET` | `/api/v1/auth/sessions` | List your active device sessions, newest-used first (protected); the row that minted the calling token is flagged `current` |
 | `DELETE` | `/api/v1/auth/sessions/{id}` | Revoke one of your device sessions (protected); foreign and unknown ids both answer 404, an already-revoked own session is an idempotent 204 |
 | `GET` | `/api/v1/me`, `/api/v1/auth/me` | Current user, incl. `is_admin` (protected) |
@@ -2063,12 +2065,18 @@ front-load, don't fight the throttle.
 
 ### Passwords: members and admin lockout
 
-There is **no self-service reset** — no mail transport exists to send a
-reset link. A member who forgets their password asks an admin: **Admin →
-Users → reset-password** (`POST /api/v1/admin/users/{id}/reset-password`),
-which GENERATES a fresh random password and returns it once in the response
-body (`new_password`) — there is nothing to "set" and nothing to email; the
-admin relays the value over their own trusted channel.
+There IS a self-service token flow (`POST /api/v1/auth/password/forgot` +
+`/reset`), but with **no mail transport** the raw token surfaces only on the
+**auth log channel** — so during rollout the practical door is still an
+admin: **Admin → Users → reset-password**
+(`POST /api/v1/admin/users/{id}/reset-password`), which GENERATES a fresh
+random password and returns it once in the response body (`new_password`) —
+there is nothing to "set" and nothing to email; the admin relays the value
+over their own trusted channel. The token flow is stricter where it matters:
+single-use, one-hour TTL, hashed at rest, and spending it revokes the
+account's other reset tokens and ALL active device sessions. The forgot leg
+never reveals whether an address exists — same ack either way. (Emailing the
+link is the future Phase-2 seam once a transport exists.)
 The admin who locked everyone else out (or was demoted) is recovered from the
 shell: `bin/phlix user:list` to find the account, `bin/phlix user:promote
 'username-or-email'` to restore admin (it toggles — `--revoke` demotes,

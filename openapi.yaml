@@ -1448,6 +1448,115 @@ paths:
                 $ref: "#/components/schemas/Error"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+  "/api/v1/auth/password/forgot":
+    post:
+      operationId: "post_api_v1_auth_password_forgot"
+      tags: ["Authentication"]
+      summary: "Start a self-service password recovery"
+      description: |-
+        Phase 1 of user-facing account recovery (finding phlix-hub-once-064): when an account matches
+        the address, a single-use reset token (one-hour TTL, stored only as a SHA-256 hash) is minted
+        for it. The hub has no mail transport, so the raw token surfaces ONLY on the auth log channel
+        for operator hand-off during rollout; the admin path
+        `POST /api/v1/admin/users/{id}/reset-password` remains the everyday fallback (README FAQ).
+        The RESPONSE is the same byte-identical `{message}` ack whether or not the address matches a
+        user — no enumeration oracle. Unknown addresses consume one unit of the shared per-IP login
+        budget (what a failed login costs); known addresses consume none. Rate-limited by the same
+        DB-backed limiter as login.
+      x-phlix-middleware: []
+      security: []
+      requestBody:
+        required: true
+        description: The account `email` to recover.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        "200":
+          description: >-
+            Acknowledged either way (identical body for known and unknown addresses).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+        "400":
+          description: >-
+            `email` is required. Code: `auth.missing_credentials`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  "/api/v1/auth/password/reset":
+    post:
+      operationId: "post_api_v1_auth_password_reset"
+      tags: ["Authentication"]
+      summary: "Spend a reset token, set the new password"
+      description: |-
+        Confirm leg of the self-service recovery flow: spends the token atomically (single-use;
+        expired and already-spent are the same failure), replaces the secret through the Argon2id
+        policy path, then retires the account's remaining reset tokens AND revokes its active
+        device sessions — deliberately stricter than the authenticated change and the admin reset,
+        because this door's caller has just proved the old secret is lost. In-flight access JWTs
+        ride their short TTL. Failures use the house error envelope `{error, code}` plus the legacy
+        top-level `message` key mirroring `error`. Rate-limited by the shared login budget; token
+        misses consume budget units exactly like failed logins.
+      x-phlix-middleware: []
+      security: []
+      requestBody:
+        required: true
+        description: The `token` from the hand-off channel plus the new `password`.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token:
+                  type: string
+                password:
+                  type: string
+                  format: password
+      responses:
+        "200":
+          description: >-
+            The secret was rotated (same `{message}` sentence the authenticated change emits).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+        "400":
+          description: >-
+            `token` and `password` are required, or the new secret violates the password policy
+            (the public 8..4096 rule; a policy miss leaves the token live for a retry). Codes:
+            `auth.missing_credentials`, `validation_failed`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: >-
+            Unknown, expired, or already-spent token (deliberately indistinguishable).
+            Code: `auth.invalid_credentials`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
   "/api/v1/auth/logout":
     post:
       operationId: "post_api_v1_auth_logout"

@@ -1,0 +1,306 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Phlix\Hub\Tests\Unit\Auth;
+
+use InvalidArgumentException;
+use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\TestCase;
+use Phlix\Hub\Auth\AuthManager;
+use Phlix\Hub\Auth\PasswordResetInvalidException;
+use Phlix\Hub\Auth\PasswordResetService;
+use Phlix\Hub\Auth\RateLimitException;
+use Phlix\Hub\Auth\TokenSessionRepository;
+use Phlix\Hub\Auth\UserRepository;
+use Phlix\Hub\Auth\JwtHandler;
+use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\RateLimit\RateLimiter;
+use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
+use Phlix\Hub\Common\RateLimit\RateLimitState;
+
+/**
+ * Unit tests for the password-reset legs of {@see AuthManager}
+ * (S-hub-once-16, finding phlix-hub-once-064).
+ *
+ * The laws pinned here are exactly the acceptance list: single-use (the
+ * consume verdict gates the write), TTL (owned by the store's SQL — see
+ * PasswordResetServiceTest), hashed-at-rest (store test), and NO USER
+ * ENUMERATION on the request leg — which here means the unknown arm is
+ * silent void AND costs the attacker one login-budget unit while the known
+ * arm costs none. Rate-gate-first ordering, policy-before-spend, the audit
+ * trail, and the post-rotation retirement sweep (other tokens + all device
+ * sessions, stricter than the change/admin siblings on purpose) are pinned
+ * alongside.
+ *
+ * @package Phlix\Hub\Tests\Unit\Auth
+ */
+final class AuthManagerPasswordResetTest extends TestCase
+{
+    private const SECRET = 'an-extra-long-test-secret-with-32-bytes-min';
+    private const IP = '203.0.113.7';
+    private const BUCKET = 'auth:login:203.0.113.7';
+
+    /** @return array{AuthManager, UserRepository&MockObject, AuditLogger&MockObject, StructuredLogger&MockObject, RateLimiter} */
+    private function manager(
+        ?PasswordResetService $resets,
+        ?TokenSessionRepository $sessions = null,
+    ): array {
+        $repo = $this->createMock(UserRepository::class);
+        $audit = $this->createMock(AuditLogger::class);
+        $logger = $this->createMock(StructuredLogger::class);
+        $limiter = new RateLimiter(windowSeconds: 900, maxAttempts: 5, cap: 1000);
+
+        $manager = new AuthManager(
+            $repo,
+            new JwtHandler(self::SECRET),
+            $audit,
+            $logger,
+            $limiter,
+            null,
+            null,
+            null,
+            true,
+            null,
+            null,
+            $sessions,
+            $resets,
+        );
+
+        return [$manager, $repo, $audit, $logger, $limiter];
+    }
+
+    private function limiterBlocking(): RateLimiterInterface&MockObject
+    {
+        $limiter = $this->createMock(RateLimiterInterface::class);
+        $limiter->method('peek')->willReturn(new RateLimitState(
+            count: 5,
+            remaining: 0,
+            resetAt: time() + 60,
+            limited: true,
+            limit: 5,
+        ));
+
+        return $limiter;
+    }
+
+    public function testRequestLegMintsForKnownAddressAndSpendsNoBudget(): void
+    {
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->expects(self::once())->method('issue')->with('u-1')->willReturn('raw-token-x');
+
+        [$manager, $repo, , $logger, $limiter] = $this->manager($resets);
+        $repo->method('findByEmail')->with('member@example.test')->willReturn(['id' => 'u-1']);
+        $logger->expects(self::once())->method('warning')->with(
+            'Password reset token issued for operator hand-off (no mail transport)',
+            ['user_id' => 'u-1', 'token' => 'raw-token-x', 'ttl_seconds' => PasswordResetService::RESET_TTL_SECONDS],
+        );
+
+        $manager->requestPasswordReset('member@example.test', self::IP);
+
+        self::assertSame(0, $limiter->peek(self::BUCKET)->count, 'a legitimate recovery is not taxed for existing');
+    }
+
+    public function testUnknownAddressCollapsesToSilentVoidAndCostsOneBudgetUnit(): void
+    {
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->expects(self::never())->method('issue');
+
+        [$manager, $repo, $audit, $logger, $limiter] = $this->manager($resets);
+        $repo->method('findByEmail')->willReturn(null);
+        $audit->expects(self::once())->method('logFailedAuth')->with(
+            'password_reset_unknown_email',
+            ['identifier_fp' => AuditLogger::identifierFingerprint('nobody@example.test')],
+            self::IP,
+        );
+        $logger->expects(self::never())->method('warning');
+
+        // Returns void — the controller answers the identical ack either way;
+        // nothing here may throw or differ observably on the unknown arm.
+        $manager->requestPasswordReset('nobody@example.test', self::IP);
+
+        self::assertSame(1, $limiter->peek(self::BUCKET)->count, 'enumeration probing drains the login budget');
+    }
+
+    public function testEmptyAddressSkipsTheLookupEntirely(): void
+    {
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->expects(self::never())->method('issue');
+
+        [$manager, $repo, $audit, , $limiter] = $this->manager($resets);
+        $repo->expects(self::never())->method('findByEmail');
+        $audit->expects(self::once())->method('logFailedAuth')
+            ->with('password_reset_unknown_email', self::anything(), self::IP);
+
+        $manager->requestPasswordReset('', self::IP);
+
+        self::assertSame(1, $limiter->peek(self::BUCKET)->count);
+    }
+
+    public function testRequestLegRunsTheRateGateBeforeAnyLookup(): void
+    {
+        $repo = $this->createMock(UserRepository::class);
+        $repo->expects(self::never())->method('findByEmail');
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->expects(self::never())->method('issue');
+
+        $manager = new AuthManager(
+            $repo,
+            new JwtHandler(self::SECRET),
+            $this->createMock(AuditLogger::class),
+            $this->createMock(StructuredLogger::class),
+            $this->limiterBlocking(),
+            null,
+            null,
+            null,
+            true,
+            null,
+            null,
+            null,
+            $resets,
+        );
+
+        $this->expectException(RateLimitException::class);
+        $manager->requestPasswordReset('member@example.test', self::IP);
+    }
+
+    public function testConfirmLegRotatesSpendsAndRetiresOnTheWinningVerdict(): void
+    {
+        $sessions = $this->createMock(TokenSessionRepository::class);
+        $sessions->method('listActiveSessions')->with('u-1')->willReturn([
+            ['id' => 's-1', 'created_at' => 'x', 'last_used_at' => 'x', 'device_type' => null, 'device_name' => null],
+        ]);
+        $sessions->expects(self::once())->method('revokeSession')->with('s-1', 'password_reset');
+
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('findByToken')->with('good-token')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
+        $resets->expects(self::once())->method('consume')->with('r-1')->willReturn(true);
+        $resets->expects(self::once())->method('revokeOutstandingFor')->with('u-1');
+
+        [$manager, $repo, $audit, $logger, $limiter] = $this->manager($resets, $sessions);
+        $repo->expects(self::once())->method('update')->with('u-1', ['password' => 'brand-new-secret']);
+        $audit->expects(self::once())->method('logAdminAction')->with(
+            'u-1',
+            'user.reset_password',
+            'u-1',
+            ['self_service' => true, 'via' => 'reset_token'],
+        );
+        $logger->expects(self::once())->method('info')->with('Password reset completed', ['user_id' => 'u-1']);
+
+        $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
+
+        self::assertSame(0, $limiter->peek(self::BUCKET)->count, 'a successful recovery spends no budget');
+    }
+
+    public function testPolicyIsCheckedBeforeTheTokenIsSpent(): void
+    {
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('findByToken')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
+        $resets->expects(self::never())->method('consume');
+
+        [$manager, $repo, $audit, , $limiter] = $this->manager($resets);
+        $repo->expects(self::never())->method('update');
+        $audit->expects(self::never())->method('logFailedAuth');
+
+        try {
+            $manager->completePasswordReset('good-token', 'short', self::IP);
+            self::fail('expected the public policy rejection');
+        } catch (InvalidArgumentException $e) {
+            self::assertSame('Password must be at least 8 characters', $e->getMessage());
+        }
+
+        // A typo must NOT burn the token or the budget: the owner retries.
+        self::assertSame(0, $limiter->peek(self::BUCKET)->count);
+    }
+
+    public function testUnknownTokenCollapsesToTheOneMessageAndSpendsBudget(): void
+    {
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('findByToken')->willReturn(null);
+        $resets->expects(self::never())->method('consume');
+
+        [$manager, $repo, $audit, , $limiter] = $this->manager($resets);
+        $repo->expects(self::never())->method('update');
+        $audit->expects(self::once())->method('logFailedAuth')->with('password_reset_token_invalid', [], self::IP);
+
+        try {
+            $manager->completePasswordReset('nope', 'brand-new-secret', self::IP);
+            self::fail('expected the collapsed invalid-token rejection');
+        } catch (PasswordResetInvalidException $e) {
+            // Unknown / expired / spent are ONE sentence — no state oracle.
+            self::assertSame('Invalid or expired reset token', $e->getMessage());
+        }
+
+        self::assertSame(1, $limiter->peek(self::BUCKET)->count);
+    }
+
+    public function testEmptyTokenNeverReachesTheStore(): void
+    {
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->expects(self::never())->method('findByToken');
+        $resets->expects(self::never())->method('consume');
+
+        [$manager, $repo, $audit,] = $this->manager($resets);
+        $repo->expects(self::never())->method('update');
+        $audit->expects(self::once())->method('logFailedAuth')->with('password_reset_token_invalid', [], self::IP);
+
+        $this->expectException(PasswordResetInvalidException::class);
+        $manager->completePasswordReset('', 'brand-new-secret', self::IP);
+    }
+
+    public function testLosingTheSpendRaceIsTheSameCollapseWithNoWrite(): void
+    {
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('findByToken')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
+        $resets->method('consume')->willReturn(false);
+
+        [$manager, $repo, $audit, , $limiter] = $this->manager($resets);
+        $repo->expects(self::never())->method('update');
+        $audit->expects(self::once())->method('logFailedAuth')->with('password_reset_token_spent', [], self::IP);
+
+        try {
+            $manager->completePasswordReset('double-spent', 'brand-new-secret', self::IP);
+            self::fail('expected the collapsed invalid-token rejection');
+        } catch (PasswordResetInvalidException $e) {
+            self::assertSame('Invalid or expired reset token', $e->getMessage());
+        }
+
+        self::assertSame(1, $limiter->peek(self::BUCKET)->count);
+    }
+
+    public function testRevokeSweepIsSkippedWhenNoSessionStoreIsWired(): void
+    {
+        // Sessions are optional (pre-055 wire); the token retirement still
+        // runs and the rotation still lands — no crash on a null store.
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('findByToken')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
+        $resets->method('consume')->willReturn(true);
+        $resets->expects(self::once())->method('revokeOutstandingFor')->with('u-1');
+
+        [$manager, $repo] = $this->manager($resets, null);
+        $repo->expects(self::once())->method('update')->with('u-1', ['password' => 'brand-new-secret']);
+
+        $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
+    }
+
+    public function testLazyFallbackNeedsTheConnection(): void
+    {
+        $repo = $this->createMock(UserRepository::class);
+        $repo->method('findByEmail')->willReturn(['id' => 'u-1']);
+
+        // No injected store AND no $txn connection: the lazy rail must fail
+        // LOUD (programming posture), never silently mint-less.
+        $manager = new AuthManager(
+            $repo,
+            new JwtHandler(self::SECRET),
+            $this->createMock(AuditLogger::class),
+            $this->createMock(StructuredLogger::class),
+            new RateLimiter(windowSeconds: 900, maxAttempts: 5, cap: 1000),
+        );
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('transactional connection');
+        $manager->requestPasswordReset('member@example.test', self::IP);
+    }
+}
