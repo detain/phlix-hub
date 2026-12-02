@@ -35,6 +35,21 @@ final class RecordingConnection extends Connection
     /** @var bool When true, {@see rollBackTrans()} throws (simulates a failed ROLLBACK on a broken socket). */
     public bool $rollbackThrows = false;
 
+    /**
+     * When true, the FIRST real (non-probe) query throws once — "server has
+     * gone away" — and the next real query succeeds. Mirrors the bounded
+     * one-shot gone-away recovery the raw {@see \Phlix\Hub\Common\Database\PhlixMySQLConnection}
+     * performs in production, so a harness can prove the pool's fresh-lease
+     * probe-skip keeps the recovery exactly one attempt deep (no pool-level
+     * re-loop) — the corpse-then-first-query leg of phlix-hub-edge-014.
+     * Default false: existing consumers (pool harness, SyncPlay suites) are
+     * unaffected.
+     */
+    public bool $firstQueryDies = false;
+
+    /** @var bool Internal latch: the once-only {@see $firstQueryDies} failure has been served. */
+    private bool $firstQueryFailureServed = false;
+
     /** @var int Times {@see closeConnection()} was invoked (FD-release accounting). */
     public int $closes = 0;
 
@@ -65,6 +80,10 @@ final class RecordingConnection extends Connection
             return [['1' => 1]];
         }
         $this->calls[] = 'query:' . $query;
+        if ($this->firstQueryDies && !$this->firstQueryFailureServed) {
+            $this->firstQueryFailureServed = true;
+            throw new \RuntimeException('server has gone away');
+        }
         return [];
     }
 

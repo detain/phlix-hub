@@ -55,14 +55,30 @@ $scenario = $argv[1] ?? '';
  *
  * @param list<RecordingConnection> $conns
  */
-$makePool = static function (int $maxSize, array &$conns, ?float $acquireTimeout = null): PooledMySQLConnection {
+$makePool = static function (
+    int $maxSize,
+    array &$conns,
+    ?float $acquireTimeout = null,
+    ?float $probeIdleAfter = null
+): PooledMySQLConnection {
     $next = 0;
     $factory = static function () use (&$conns, &$next): Connection {
         $conn = new RecordingConnection(++$next);
         $conns[] = $conn;
         return $conn;
     };
-    return new PooledMySQLConnection('h', 3306, 'u', 'p', 'db', $maxSize, 'utf8mb4', $factory, $acquireTimeout ?? 10.0);
+    return new PooledMySQLConnection(
+        'h',
+        3306,
+        'u',
+        'p',
+        'db',
+        $maxSize,
+        'utf8mb4',
+        $factory,
+        $acquireTimeout ?? 10.0,
+        $probeIdleAfter ?? 1.0
+    );
 };
 
 /** @param list<RecordingConnection> $conns */
@@ -214,7 +230,9 @@ switch ($scenario) {
         /** @var list<RecordingConnection> $conns */
         $conns = [];
         run(static function () use ($makePool, $findCall, &$conns): void {
-            $pool = $makePool(1, $conns);
+            // Same always-probe law as 'dead_evict': the blocking-arm corpse
+            // must still be retired (see the test's 'probe|close' assertion).
+            $pool = $makePool(1, $conns, null, 0.0);
             $leased = new Channel(1);
             $hold = new Channel(1);
             $done = new Channel(1);
@@ -333,7 +351,10 @@ switch ($scenario) {
         /** @var list<RecordingConnection> $conns */
         $conns = [];
         run(static function () use ($makePool, $findCall, &$conns): void {
-            $pool = $makePool(1, $conns);
+            // probeIdleAfter=0.0 keeps the historic probe-every-hand-off shape
+            // so the dead-eviction law stays observable despite the fresh-skip
+            // default; the fresh-skip positive arm is 'reuse' (default 1.0).
+            $pool = $makePool(1, $conns, null, 0.0);
             $d = new Channel(1);
             Coroutine::create(static function () use ($pool, $d): void {
                 $pool->query('SELECT A');
@@ -478,6 +499,73 @@ switch ($scenario) {
             echo $result . "\n";
             $hold->push(true); // let A finish so run() can exit
         });
+        break;
+
+    // phlix-hub-edge-014 positive arm: with a probeIdleAfter threshold, a lease
+    // that has been idle LONGER than the threshold is STILL probed before it is
+    // handed out (the fresh-skip only covers sub-threshold hand-offs). Built
+    // with a tiny 0.01 s threshold so the aged case is reached without a slow
+    // sleep: A releases, we sleep past 0.01 s, B pops → probe fires → the alive
+    // conn is reused (conns=1). Distinguishes the age gate from an unconditional
+    // skip. Stripping the `>= probeIdleAfter` comparison (making it always fresh)
+    // reddens this: the probe vanishes.
+    case 'probe_aged_probes':
+        /** @var list<RecordingConnection> $conns */
+        $conns = [];
+        run(static function () use ($makePool, &$conns): void {
+            $pool = $makePool(4, $conns, null, 0.01); // 10 ms age gate
+            $d = new Channel(1);
+            Coroutine::create(static function () use ($pool, $d): void {
+                $pool->query('SELECT A');
+                $d->push(true); // ends → conn0 returned to idle (stamped now)
+            });
+            $d->pop();
+            Coroutine::sleep(0.05); // conn0 now ages PAST the 10 ms gate
+            $d2 = new Channel(1);
+            Coroutine::create(static function () use ($pool, $d2): void {
+                $pool->query('SELECT B'); // aged → must probe, then reuse
+                $d2->push(true);
+            });
+            $d2->pop();
+        });
+        echo $dump($conns) . "\n";
+        break;
+
+    // phlix-hub-edge-014 risk arm: a freshly-returned lease SKIPS the probe, so
+    // a connection the DB dropped inside that sub-threshold window is handed to
+    // the lessee and only surfaces on its first REAL query. Records that the
+    // pool front detected the failure by the caller's own query — NOT by a
+    // probe (no 'probe' marker), and opened no replacement socket at its layer
+    // (conns stays 1): the bounded retry lives one layer down in the raw
+    // connection. Proves the fresh-skip does not silently swallow a corpse.
+    case 'corpse_rides_retry':
+        /** @var list<RecordingConnection> $conns */
+        $conns = [];
+        run(static function () use ($makePool, $findCall, &$conns): void {
+            $pool = $makePool(4, $conns, null, 1.0); // default fresh gate
+            $d = new Channel(1);
+            Coroutine::create(static function () use ($pool, $d): void {
+                $pool->query('SELECT A');
+                $d->push(true); // ends → conn0 idle, FRESH
+            });
+            $d->pop();
+            Coroutine::sleep(0.02); // still < 1.0 s → B's borrow will skip the probe
+            $conns[0]->firstQueryDies = true; // socket died in the fresh window
+            $threw = 'no';
+            $d2 = new Channel(1);
+            Coroutine::create(static function () use ($pool, $d2, &$threw): void {
+                try {
+                    $pool->query('SELECT B'); // fresh-skip → corpse handed out
+                } catch (\RuntimeException) {
+                    $threw = 'yes'; // surfaced on the first REAL query, bounded
+                }
+                $d2->push(true);
+            });
+            $d2->pop();
+            echo "threw={$threw}\n";
+            echo 'idxB=' . $findCall($conns, 'query:SELECT B') . "\n";
+        });
+        echo $dump($conns) . "\n";
         break;
 
     default:

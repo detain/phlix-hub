@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Common\Database;
 
+use Phlix\Hub\Common\Database\ConfigException;
 use Phlix\Hub\Common\Database\ConnectionPool;
 use Phlix\Hub\Tests\Support\InMemoryHubSettingsConnection;
 use PHPUnit\Framework\TestCase;
@@ -61,6 +62,63 @@ final class ConnectionPoolGuardTest extends TestCase
         }), 'memoised connection must be returned despite the empty path');
     }
 
+    public function testUnknownPoolNameThrowsConfigExceptionNamingThePool(): void
+    {
+        // phlix-hub-edge-048: with a config path SET (so the init guard above
+        // does not fire) but a name the config does not define, the old code
+        // read $config[$name] blind — a raw undefined-key warning, a null
+        // coerced on, and a silent fall-through to pool_enabled=false. The
+        // named ConfigException replaces that with one descriptive throw that
+        // names the bad pool and lists the pools that DO exist.
+        $configFile = tempnam(sys_get_temp_dir(), 'hubpool') . '.php';
+        file_put_contents(
+            $configFile,
+            "<?php\nreturn ['mysql' => ['pool_enabled' => false, 'pool_size' => 8]];\n"
+        );
+
+        try {
+            $this->withUninitialisedPool(
+                static function (): void {
+                    try {
+                        ConnectionPool::getConnection('does_not_exist');
+                        self::fail('an unknown pool name must throw, not fall through silently');
+                    } catch (ConfigException $e) {
+                        self::assertStringContainsString('does_not_exist', $e->getMessage());
+                        self::assertStringContainsString('mysql', $e->getMessage());
+                    }
+                },
+                $configFile
+            );
+        } finally {
+            unlink($configFile);
+        }
+    }
+
+    public function testNonArrayConfigThrowsConfigException(): void
+    {
+        // A config file that returns something other than an array (an
+        // accidental `return;`, a parse artifact) must fail loud the same way
+        // rather than letting `!array_key_exists` run against a non-array.
+        $configFile = tempnam(sys_get_temp_dir(), 'hubpool') . '.php';
+        file_put_contents($configFile, "<?php\nreturn null;\n");
+
+        try {
+            $this->withUninitialisedPool(
+                static function (): void {
+                    try {
+                        ConnectionPool::getConnection('mysql');
+                        self::fail('a non-array config must throw');
+                    } catch (ConfigException $e) {
+                        self::assertStringContainsString('must return an array', $e->getMessage());
+                    }
+                },
+                $configFile
+            );
+        } finally {
+            unlink($configFile);
+        }
+    }
+
     private static function poolConnections(): ReflectionProperty
     {
         $property = (new \ReflectionClass(ConnectionPool::class))->getProperty('connections');
@@ -77,7 +135,7 @@ final class ConnectionPoolGuardTest extends TestCase
      * @param callable(): T $body
      * @return T
      */
-    private function withUninitialisedPool(callable $body): mixed
+    private function withUninitialisedPool(callable $body, string $configPathValue = ''): mixed
     {
         $configPath = new ReflectionProperty(ConnectionPool::class, 'configPath');
         $instance = new ReflectionProperty(ConnectionPool::class, 'instance');
@@ -90,7 +148,7 @@ final class ConnectionPoolGuardTest extends TestCase
         /** @var array<string, mixed> $savedConnections */
         $savedConnections = $connections->getValue();
 
-        $configPath->setValue(null, '');
+        $configPath->setValue(null, $configPathValue);
         $instance->setValue(null, null);
         $connections->setValue(null, []);
 

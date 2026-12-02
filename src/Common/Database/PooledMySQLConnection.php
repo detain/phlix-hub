@@ -74,6 +74,27 @@ final class PooledMySQLConnection extends Connection
     /** @var float Seconds to wait for a connection before throwing "pool exhausted" (clamped to ≥ 0; 0 = fail immediately). */
     private float $acquireTimeout;
 
+    /**
+     * Minimum idle age (seconds) a released lease must reach before the next
+     * borrow pays the `SELECT 1` liveness probe again (clamped to ≥ 0; 0 =
+     * probe every hand-off, the historic behaviour). Freshly-returned sockets
+     * demonstrably served a query moments ago — re-probing them added one
+     * round-trip to EVERY pool hand-off (phlix-hub-edge-014).
+     *
+     * @var float
+     */
+    private float $probeIdleAfter;
+
+    /**
+     * When each currently-idle connection was pushed back, in hrtime seconds,
+     * keyed by spl_object_id. Written by the defer-release in {@see lease()},
+     * consumed (removed) by {@see shouldProbeIdleConnection()} on borrow.
+     * Cleared wholesale in {@see closeConnection()}.
+     *
+     * @var array<int, float>
+     */
+    private array $idleSince = [];
+
     /** @var array<int, Connection> Active leases: coroutine id → its connection. */
     private array $leases = [];
 
@@ -102,6 +123,10 @@ final class PooledMySQLConnection extends Connection
      * @param float                               $acquireTimeout Seconds to wait for a
      *        connection before throwing "pool exhausted" (clamped to ≥ 0; 0 = fail
      *        immediately). Default 10.0 preserves the historic behaviour.
+     * @param float                               $probeIdleAfter Minimum idle age in
+     *        seconds before a returned lease is liveness-probed again (clamped to ≥ 0;
+     *        0 = probe every hand-off). Default 1.0 skips the extra SELECT 1 round-trip
+     *        on the hottest reuse path (phlix-hub-edge-014).
      *
      * @psalm-suppress MissingParentConstructorCall Intentional: the front must
      *        not open a socket of its own; every query is delegated to a lease.
@@ -115,11 +140,13 @@ final class PooledMySQLConnection extends Connection
         int $maxSize = 8,
         string $charset = 'utf8mb4',
         ?callable $rawFactory = null,
-        float $acquireTimeout = 10.0
+        float $acquireTimeout = 10.0,
+        float $probeIdleAfter = 1.0
     ) {
         // Deliberately NOT calling parent::__construct() — see class docblock.
         $this->maxSize = max(1, $maxSize);
         $this->acquireTimeout = max(0.0, $acquireTimeout);
+        $this->probeIdleAfter = max(0.0, $probeIdleAfter);
         $this->rawFactory = \Closure::fromCallable($rawFactory ?? static function () use (
             $host,
             $port,
@@ -262,6 +289,7 @@ final class PooledMySQLConnection extends Connection
             $conn->closeConnection();
         }
         $this->leases = [];
+        $this->idleSince = [];
         $this->created = 0;
     }
 
@@ -324,6 +352,10 @@ final class PooledMySQLConnection extends Connection
                     return;
                 }
             }
+            // Age the connection on return (phlix-hub-edge-014): the borrow
+            // side compares this stamp against probeIdleAfter to decide
+            // whether the lease is fresh enough to skip the SELECT 1 probe.
+            $this->idleSince[spl_object_id($released)] = hrtime(true) / 1_000_000_000;
             $this->idle->push($released);
         });
 
@@ -364,16 +396,22 @@ final class PooledMySQLConnection extends Connection
         if (!$this->idle->isEmpty()) {
             /** @var Connection $conn */
             $conn = $this->idle->pop();
-            if (!$this->isConnectionAlive($conn)) {
-                // Dead connection removed from pool — not added back. Close it
-                // first so its (possibly not-fully-dead) socket FD is released
-                // immediately instead of lingering until GC; otherwise a burst
-                // of DB-side connection drops (idle timeout/failover) churns FDs.
-                $conn->closeConnection();
-                $this->created--;
-                return $this->acquire();
+            // Age-gated liveness (phlix-hub-edge-014): a lease returned moments
+            // ago demonstrably worked and skips the probe; one that has aged
+            // past probeIdleAfter still pays it. A rare corpse inside the fresh
+            // window rides the raw connection's bounded one-shot query retry
+            // (see isConnectionAlive() docs) instead of costing every reuse an
+            // extra round-trip.
+            if (!$this->shouldProbeIdleConnection($conn) || $this->isConnectionAlive($conn)) {
+                return $conn;
             }
-            return $conn;
+            // Dead connection removed from pool — not added back. Close it
+            // first so its (possibly not-fully-dead) socket FD is released
+            // immediately instead of lingering until GC; otherwise a burst
+            // of DB-side connection drops (idle timeout/failover) churns FDs.
+            $conn->closeConnection();
+            $this->created--;
+            return $this->acquire();
         }
 
         if ($this->created < $this->maxSize) {
@@ -399,19 +437,20 @@ final class PooledMySQLConnection extends Connection
                 $this->acquireTimeout
             ));
         }
-        // Liveness parity with the non-blocking arm above: the connection that
-        // is handed over here sat idle while its holder finished, and the DB
-        // may have closed it (idle timeout / failover) in exactly that window
-        // — the longer the waiter was parked, the likelier a corpse. Probe it
-        // before leasing; retire-and-retry keeps the waiter bounded (each
-        // retirement frees a created-slot, so the recursion ends at a live or
-        // fresh connection, or at the throw above).
-        if (!$this->isConnectionAlive($conn)) {
-            $conn->closeConnection();
-            $this->created--;
-            return $this->acquire();
+        // Liveness parity with the non-blocking arm above, by the same age law:
+        // the risk window is how long THIS connection sat idle since its holder
+        // released it (the stamp), not how long the waiter was parked — the DB
+        // reaps idle sockets (wait_timeout / failover), so an aged hand-off is
+        // probed and retired-and-retried (bounded: each retirement frees a
+        // created-slot, so the recursion ends at a live or fresh connection, or
+        // at the throw above), while a freshly-returned one rides the raw
+        // connection's bounded query retry like the non-blocking arm.
+        if (!$this->shouldProbeIdleConnection($conn) || $this->isConnectionAlive($conn)) {
+            return $conn;
         }
-        return $conn;
+        $conn->closeConnection();
+        $this->created--;
+        return $this->acquire();
     }
 
     /**
@@ -450,6 +489,16 @@ final class PooledMySQLConnection extends Connection
      * the next lessee would cause a cryptic "server has gone away" on the first
      * query. Running a cheap SELECT 1 round-trip detects this without requiring
      * a full reconnect.
+     *
+     * Post phlix-hub-edge-014 this probe is paid only by leases that have been
+     * idle at least {@see $probeIdleAfter} seconds (see
+     * {@see shouldProbeIdleConnection()}). A corpse inside the fresh window
+     * instead surfaces on its first real query and rides the bounded one-shot
+     * statement replay the raw {@see PhlixMySQLConnection::execute()} performs
+     * on a gone-away socket (reconnect + replay once, rethrow otherwise) —
+     * one rare recovery round-trip traded against an extra RTT on EVERY
+     * hot-path hand-off. The pool front itself never re-loops a failed query:
+     * the retry stays exactly one deep at the raw layer.
      */
     private function isConnectionAlive(Connection $conn): bool
     {
@@ -459,6 +508,28 @@ final class PooledMySQLConnection extends Connection
         } catch (\Throwable) {
             return false;
         }
+    }
+
+    /**
+     * Must a popped idle connection pay the SELECT 1 liveness probe?
+     *
+     * Fresh (idle age < probeIdleAfter) → skip it: the socket demonstrably
+     * served a query moments ago. Aged out → probe it. A connection with no
+     * recorded stamp is treated as AGED (fail-safe: probe whenever we cannot
+     * tell — every real defer-release writes the stamp before the push, so an
+     * unstamped borrow means an unexpected shape, not a fresh lease).
+     *
+     * The stamp is consumed on read: each hand-off consults it exactly once,
+     * which is also what keeps the map from growing across re-pools.
+     */
+    private function shouldProbeIdleConnection(Connection $conn): bool
+    {
+        $releasedAt = $this->idleSince[spl_object_id($conn)] ?? null;
+        unset($this->idleSince[spl_object_id($conn)]);
+        if ($releasedAt === null) {
+            return true;
+        }
+        return (hrtime(true) / 1_000_000_000) - $releasedAt >= $this->probeIdleAfter;
     }
 
     /**

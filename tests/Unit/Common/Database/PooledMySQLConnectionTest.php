@@ -193,14 +193,22 @@ final class PooledMySQLConnectionTest extends TestCase
     /**
      * Defer-release: a lease is returned to the idle pool when the coroutine
      * ends and reused by the next coroutine — exactly ONE physical connection
-     * across two sequential leases.
+     * across two sequential leases. And per phlix-hub-edge-014 the hand-off is
+     * FRESH (idle age < the 1.0 s default gate), so it SKIPS the SELECT 1
+     * liveness probe the historic pool paid on every reuse. The aged side of
+     * the law is {@see testAgedLeaseStillProbesBeforeHandOff()}.
      */
     public function testLeaseIsReturnedToIdleAndReusedAfterCoroutineEnds(): void
     {
         $out = $this->runHarness('reuse');
 
         self::assertStringContainsString('conns=1', $out, "expected a single reused connection\n{$out}");
-        self::assertStringContainsString('query:SELECT A|probe|query:SELECT B', $out, $out);
+        self::assertStringContainsString('query:SELECT A|query:SELECT B', $out, $out);
+        self::assertStringNotContainsString(
+            'probe',
+            $out,
+            "a freshly-returned lease must not pay the liveness round-trip\n{$out}"
+        );
     }
 
     /**
@@ -216,7 +224,10 @@ final class PooledMySQLConnectionTest extends TestCase
             $out,
             "a throwing coroutine must still release its lease for reuse\n{$out}",
         );
-        self::assertStringContainsString('query:SELECT A|probe|query:SELECT B', $out, $out);
+        // Fresh hand-off (edge-014): released 0.02 s before the borrow, under
+        // the 1.0 s default gate → reused WITHOUT the liveness probe.
+        self::assertStringContainsString('query:SELECT A|query:SELECT B', $out, $out);
+        self::assertStringNotContainsString('probe', $out, $out);
     }
 
     /**
@@ -230,9 +241,12 @@ final class PooledMySQLConnectionTest extends TestCase
 
         self::assertStringContainsString('idxB=0', $out, "B must reuse A's freed connection (index 0)\n{$out}");
         self::assertStringContainsString('conns=1', $out, "pool must NOT exceed maxSize=1\n{$out}");
-        // The blocking borrow must PROBE the connection it is handed — the same
-        // liveness law the non-blocking borrow has — before leasing it.
-        self::assertStringContainsString('query:SELECT A|probe|query:SELECT B', $out, $out);
+        // The connection is handed over FRESH (A's release stamps it, B pops
+        // the instant A frees) — so the blocking borrow skips the probe under
+        // the same age law as the non-blocking arm (edge-014). An AGED blocking
+        // hand-off still probes: testExhaustedPoolBlocksThenRetiresADeadHandedConnection.
+        self::assertStringContainsString('query:SELECT A|query:SELECT B', $out, $out);
+        self::assertStringNotContainsString('probe', $out, $out);
     }
 
     /**
@@ -291,8 +305,14 @@ final class PooledMySQLConnectionTest extends TestCase
         $out = $this->runHarness('txn_rollback');
 
         self::assertStringContainsString('conns=1', $out, $out);
-        // begin (A) → rollback (on dirty release) → probe + query (B reuses it).
-        self::assertStringContainsString('begin|query:SELECT A|rollback|probe|query:SELECT B', $out, $out);
+        // begin (A) → rollback (on dirty release) → query (B reuses it; the
+        // hand-off is fresh, so edge-014 skips the probe here too).
+        self::assertStringContainsString('begin|query:SELECT A|rollback|query:SELECT B', $out, $out);
+        self::assertStringNotContainsString(
+            'probe',
+            $out,
+            "a rolled-back fresh lease must not pay the probe on reuse\n{$out}"
+        );
     }
 
     /**
@@ -328,6 +348,127 @@ final class PooledMySQLConnectionTest extends TestCase
             'conn0_closes=1',
             $out,
             "the evicted dead connection must be closeConnection()'d (FD-churn fix)\n{$out}",
+        );
+    }
+
+    /**
+     * phlix-hub-edge-014, the aged side of the ledger: the fresh-skip is gated
+     * by IDLE AGE, not unconditional. A lease that sat idle past the pool's
+     * probeIdleAfter gate is still SELECT 1-probed before hand-off — long-idle
+     * sockets are exactly the ones MySQL's wait_timeout reaps. The fixture
+     * builds the pool with a 10 ms gate and sleeps past it, then proves the
+     * probe fired AND the (alive) connection was still reused: conns=1.
+     */
+    public function testAgedLeaseStillProbesBeforeHandOff(): void
+    {
+        $out = $this->runHarness('probe_aged_probes');
+
+        self::assertStringContainsString(
+            'conns=1',
+            $out,
+            "an aged ALIVE lease must be reused, not replaced\n{$out}"
+        );
+        self::assertStringContainsString(
+            'query:SELECT A|probe|query:SELECT B',
+            $out,
+            "an aged hand-off must still pay the liveness probe\n{$out}"
+        );
+    }
+
+    /**
+     * phlix-hub-edge-014's disclosed trade, pinned at the pool layer: when the
+     * fresh window lets a corpse through, the failure surfaces on the caller's
+     * FIRST REAL query — not on a probe (there is none: that is the whole
+     * saving), not swallowed, and without the pool re-looping or swapping a
+     * socket at its layer (idxB=0/conns=1). Recovery stays exactly one replay
+     * deep in the raw PhlixMySQLConnection::execute() gone-away path; this pin
+     * proves the pool front neither hides the corpse nor multiplies attempts.
+     */
+    public function testFreshCorpseSurfacesOnFirstRealQueryNotAProbe(): void
+    {
+        $out = $this->runHarness('corpse_rides_retry');
+
+        self::assertStringContainsString(
+            'threw=yes',
+            $out,
+            "the corpse failure must reach the caller, never silently\n{$out}"
+        );
+        self::assertStringContainsString('idxB=0', $out, "the pool must not swap in a replacement socket\n{$out}");
+        self::assertStringContainsString('conns=1', $out, $out);
+        self::assertStringNotContainsString('probe', $out, "fresh hand-off means NO probe round-trip\n{$out}");
+        self::assertStringContainsString(
+            'query:SELECT A|query:SELECT B',
+            $out,
+            "exactly one real-query attempt was recorded on the lease\n{$out}"
+        );
+    }
+
+    /**
+     * In-process knob pin (mirrors the acquireTimeout clamp law): the fresh
+     * window defaults to 1.0 s, and a negative gate clamps to 0.0 = probe
+     * every hand-off (the pre-edge-014 shape, kept selectable).
+     */
+    public function testProbeIdleAfterDefaultsToOneSecondAndClampsBelowZero(): void
+    {
+        $pool = $this->pool(fn (): Connection => $this->createMock(Connection::class));
+        $property = new \ReflectionProperty(PooledMySQLConnection::class, 'probeIdleAfter');
+
+        self::assertSame(1.0, $property->getValue($pool), 'the default fresh window is 1.0 s');
+
+        $alwaysProbe = new PooledMySQLConnection(
+            'h',
+            3306,
+            'u',
+            'p',
+            'db',
+            4,
+            'utf8mb4',
+            fn (): Connection => $this->createMock(Connection::class),
+            10.0,
+            -5.0
+        );
+        self::assertSame(
+            0.0,
+            $property->getValue($alwaysProbe),
+            'a negative gate clamps to always-probe, never negative'
+        );
+    }
+
+    /**
+     * The stamp law itself, branch for branch — the harness reaches the two
+     * timestamped branches only with sleeps, and never the fail-safe: an
+     * UNSTAMPED connection reads as AGED (probe when we cannot tell); a fresh
+     * stamp inside the window skips; the stamp is CONSUMED on read (one
+     * consult per hand-off, which is also what bounds the idleSince map); a
+     * stamp older than the gate probes again.
+     */
+    public function testIdleStampLawFailsSafeAgedAndConsumesOnRead(): void
+    {
+        $pool = $this->pool(fn (): Connection => $this->createMock(Connection::class));
+        $method = new \ReflectionMethod(PooledMySQLConnection::class, 'shouldProbeIdleConnection');
+        $stamps = new \ReflectionProperty(PooledMySQLConnection::class, 'idleSince');
+        $conn = $this->createStub(Connection::class);
+        $now = hrtime(true) / 1_000_000_000;
+
+        self::assertTrue(
+            $method->invoke($pool, $conn),
+            'no stamp → treated as aged → probe (fail-safe)'
+        );
+
+        $stamps->setValue($pool, [spl_object_id($conn) => $now]);
+        self::assertFalse(
+            $method->invoke($pool, $conn),
+            'fresh stamp inside the 1.0 s window → skip the probe'
+        );
+        self::assertTrue(
+            $method->invoke($pool, $conn),
+            'the stamp is consumed on read: a second borrow sees no stamp and probes'
+        );
+
+        $stamps->setValue($pool, [spl_object_id($conn) => $now - 60.0]);
+        self::assertTrue(
+            $method->invoke($pool, $conn),
+            'a stamp aged past the gate → probe'
         );
     }
 

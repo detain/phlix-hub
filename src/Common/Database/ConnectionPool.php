@@ -83,6 +83,35 @@ class ConnectionPool
              * @var array<string, array<string, scalar>> $config
              */
             $config = include self::$configPath;
+            // Fail loud, not loose (phlix-hub-edge-048): an unknown pool name
+            // used to read the array blind — a raw undefined-key warning, a
+            // null coerced onward, and a silent fall-through to
+            // pool_enabled=false (the single-socket shape) that surfaced the
+            // typo nowhere. Same contract as the init guard above: one clear
+            // named exception that says what to fix.
+            if (!is_array($config)) {
+                throw new ConfigException(sprintf(
+                    'ConnectionPool::getConnection() got %s from %s; the database config file'
+                        . ' must return an array of named connections.',
+                    get_debug_type($config),
+                    self::$configPath
+                ));
+            }
+            if (!array_key_exists($name, $config) || !is_array($config[$name])) {
+                $knownPools = array_map(
+                    static fn (int|string $poolKey): string => (string) $poolKey,
+                    array_keys($config)
+                );
+                throw new ConfigException(sprintf(
+                    'ConnectionPool::getConnection() was asked for pool name "%s", which %s does'
+                        . ' not define as a connection array%s. Fix the pool name or the config file.',
+                    $name,
+                    self::$configPath,
+                    $knownPools === []
+                        ? ' (it defines no pools at all)'
+                        : ' (known pools: ' . implode(', ', $knownPools) . ')'
+                ));
+            }
             /** @var array<string, scalar> $connConfig */
             $connConfig = $config[$name];
 
