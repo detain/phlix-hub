@@ -255,6 +255,32 @@ final class SharedUiControllerCspTest extends TestCase
     }
 
     /**
+     * S-hub-once-14 (hub-once-059): the 503 frame is a minimal VALID HTML
+     * document — doctype, lang, charset, and a `<title>` — not a bare
+     * fragment. The user-honest h1/p wording stays inside the body; zero
+     * build guidance rides the page (Minor 53 law, pinned by
+     * RuntimeNpmGuidanceStringsTest).
+     */
+    public function testUnavailablePageIsAValidHtmlDocument(): void
+    {
+        $root = $this->makeShellRoot(writeIndex: false);
+        $response = (new SharedUiController($root))->shell(new Request(), []);
+
+        self::assertSame(503, $response->statusCode);
+        self::assertSame('text/html; charset=utf-8', $response->headers['Content-Type'] ?? null);
+
+        $body = (string) $response->body;
+        self::assertStringStartsWith('<!DOCTYPE html>', $body);
+        self::assertStringContainsString('<html lang="en">', $body);
+        self::assertStringContainsString('<meta charset="utf-8">', $body);
+        self::assertStringContainsString('<title>503 — UI unavailable</title>', $body);
+        self::assertStringContainsString('</head>', $body);
+        self::assertStringContainsString('<h1>503 — UI unavailable</h1>', $body);
+        self::assertStringContainsString('</html>', $body);
+        self::assertStringNotContainsString('npm', $body, 'the document wrapper must not leak build guidance');
+    }
+
+    /**
      * HUB-m18 (review hub__fedev): an index.html whose `<head>` carries an
      * attribute does not match the bare-anchor regex. Silently returning the
      * UNSTAMPED shell would boot the SPA with guessed defaults — apiBase

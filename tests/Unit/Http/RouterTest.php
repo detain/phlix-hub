@@ -237,6 +237,86 @@ final class RouterTest extends TestCase
         );
     }
 
+    // --- S-hub-once-14 (hub-once-061): 404 content negotiation ---
+
+    /**
+     * Build a request carrying an explicit `Accept` header. The plain
+     * request() helper deliberately sets NO headers — that posture is what
+     * pins the JSON default for callers that never ask for HTML.
+     */
+    private function requestWithAccept(string $method, string $path, string $accept): Request
+    {
+        $r = $this->request($method, $path);
+        $r->headers['ACCEPT'] = $accept;
+        return $r;
+    }
+
+    public function testHtmlAcceptOnPagePathEmitsMinimalHtml404Document(): void
+    {
+        $router = new Router();
+        $router->get('/path', static fn (Request $r, array $p): Response => (new Response())->status(200));
+
+        $miss = $router->dispatch(
+            $this->requestWithAccept(
+                'GET',
+                '/serverss',
+                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+            )
+        );
+
+        self::assertSame(404, $miss->statusCode);
+        self::assertSame('text/html; charset=utf-8', $miss->headers['Content-Type'] ?? null);
+
+        $body = (string) $miss->body;
+        self::assertStringContainsString('<!DOCTYPE html>', $body);
+        self::assertStringContainsString('<title>404', $body);
+        self::assertStringNotContainsString('not_found', $body, 'the machine code never rides the human page');
+    }
+
+    public function testHtmlAcceptOnApiPathKeepsTheJsonEnvelope(): void
+    {
+        $router = new Router();
+
+        $miss = $router->dispatch($this->requestWithAccept('GET', '/api/v1/typo', 'text/html'));
+        self::assertSame(404, $miss->statusCode);
+        self::assertSame('application/json', $miss->headers['Content-Type'] ?? null);
+
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode((string) $miss->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame(
+            [
+                'error' => 'The requested resource was not found',
+                'code' => 'not_found',
+                'message' => 'The requested resource was not found',
+            ],
+            $decoded,
+            'the /api machine surface keeps the envelope even under Accept: text/html',
+        );
+    }
+
+    public function testNonGetVerbWithHtmlAcceptStillGetsJsonEnvelope(): void
+    {
+        $router = new Router();
+
+        // Fail-closed method gate: only GET/HEAD probes can reach the HTML
+        // arm; a hand-crafted POST (or any write verb) is machine-shaped.
+        $miss = $router->dispatch($this->requestWithAccept('POST', '/serverss', 'text/html'));
+        self::assertSame(404, $miss->statusCode);
+        self::assertSame('application/json', $miss->headers['Content-Type'] ?? null);
+    }
+
+    public function testPreflightDenialUnderHtmlAcceptStaysTheJsonDenyFrame(): void
+    {
+        $router = new Router();
+
+        // The OPTIONS arms answer through the same notFound(); the method
+        // gate keeps their documented byte-identical JSON denial absolute,
+        // whatever a probe puts in Accept.
+        $miss = $router->dispatch($this->requestWithAccept('OPTIONS', '/never/registered', 'text/html'));
+        self::assertSame(404, $miss->statusCode);
+        self::assertSame('application/json', $miss->headers['Content-Type'] ?? null);
+    }
+
     // --- Middleware returning response early ---
 
     public function testGroupMiddlewareCanReturnEarlyResponse(): void

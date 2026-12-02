@@ -47,6 +47,12 @@ final class SharedUiController
      * The one user-honest 503 frame for every bundle-serving failure, plus
      * the per-cause operator diagnostic that used to be the (mis)labelled page.
      *
+     * S-hub-once-14 (hub-once-059): the frame is a minimal VALID HTML
+     * document (doctype, lang, `<head>` with charset + `<title>`), not a
+     * bare fragment — a browser tab shows a titled error page, and user
+     * agents that key off document structure get a parseable one. The h1/p
+     * user wording is unchanged; guidance still never rides the body.
+     *
      * The diagnostic rides the estate logger (review minor, 2026-11-03), not
      * `error_log()`: the bare call bypassed the per-handler level routing and the
      * `HUB_LOG_DIR` / `HUB_LOG_LEVEL` seams the whole rest of the corpus respects,
@@ -70,9 +76,18 @@ final class SharedUiController
         return (new Response())
             ->status(503)
             ->html(
-                '<h1>503 — UI unavailable</h1>'
+                '<!DOCTYPE html>'
+                . '<html lang="en">'
+                . '<head>'
+                . '<meta charset="utf-8">'
+                . '<title>503 — UI unavailable</title>'
+                . '</head>'
+                . '<body>'
+                . '<h1>503 — UI unavailable</h1>'
                 . '<p>The hub web interface cannot be served right now. '
                 . 'If this persists, contact your hub administrator.</p>'
+                . '</body>'
+                . '</html>'
             );
     }
 

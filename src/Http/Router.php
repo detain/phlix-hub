@@ -247,7 +247,7 @@ class Router
         }
 
         if (!isset($this->routes[$method])) {
-            return $this->cors->decorate($request, $this->notFound());
+            return $this->cors->decorate($request, $this->notFound($request));
         }
 
         foreach ($this->routes[$method] as $pattern => $route) {
@@ -272,7 +272,7 @@ class Router
             }
         }
 
-        return $this->cors->decorate($request, $this->notFound());
+        return $this->cors->decorate($request, $this->notFound($request));
     }
 
     /**
@@ -311,12 +311,12 @@ class Router
     {
         $matched = $this->matchRoutesForPath($request->path);
         if ($matched === []) {
-            return $this->cors->decorate($request, $this->notFound());
+            return $this->cors->decorate($request, $this->notFound($request));
         }
 
         $origin = $request->getHeader('Origin');
         if ($origin !== null && $origin !== '' && !$this->cors->allowsOrigin($origin)) {
-            return $this->cors->decorate($request, $this->notFound());
+            return $this->cors->decorate($request, $this->notFound($request));
         }
 
         // Mirror dispatch(): path params land on the request BEFORE its chain
@@ -511,13 +511,64 @@ class Router
      * {@see \Phlix\Hub\Tests\Unit\Http\Controllers\MemberErrorProseTest}.
      * Key order (error, code, message) is the canonical envelope shape,
      * byte-pinned by RouterTest::testUnmatchedRouteEmitsTheUnifiedNotFoundEnvelope.
+     *
+     * S-hub-once-14 (hub-once-061) adds content negotiation WITHOUT moving
+     * that default: the JSON envelope answers every request that does not
+     * positively ask for HTML. Only a human-shaped page probe — GET or HEAD,
+     * an `Accept` naming `text/html`, and a path outside the `/api` machine
+     * namespace — gets the minimal HTML 404 document instead. Fail-closed
+     * corollaries (pinned by RouterTest): OPTIONS preflight denials and
+     * non-GET verbs keep the byte-identical JSON deny no matter what a
+     * hand-crafted probe sends, and `/api` paths keep the envelope even
+     * under `Accept: text/html`. Zero new wire codes: the HTML arm carries
+     * no code at all (it is not an API surface) and the JSON arm is the
+     * untouched registered `not_found` frame.
      */
-    private function notFound(): Response
+    private function notFound(Request $request): Response
     {
+        if ($this->wantsHtml404Page($request)) {
+            return (new Response())
+                ->status(404)
+                ->html(
+                    '<!DOCTYPE html>'
+                    . '<html lang="en">'
+                    . '<head>'
+                    . '<meta charset="utf-8">'
+                    . '<title>404 — Page not found</title>'
+                    . '</head>'
+                    . '<body>'
+                    . '<h1>404 — Page not found</h1>'
+                    . '<p>This hub has no page at that address. Check the URL, '
+                    . 'or open the portal from the hub root.</p>'
+                    . '</body>'
+                    . '</html>'
+                );
+        }
+
         return (new Response())
             ->error(404, 'not_found', 'The requested resource was not found', [
                 'message' => 'The requested resource was not found',
             ]);
+    }
+
+    /**
+     * True only for a human-shaped page probe (see notFound()): a GET/HEAD
+     * whose `Accept` names `text/html`, on a path outside the `/api` machine
+     * namespace. Every negative answer falls through to the JSON envelope —
+     * the default shape for callers that never asked for HTML.
+     */
+    private function wantsHtml404Page(Request $request): bool
+    {
+        if ($request->method !== 'GET' && $request->method !== 'HEAD') {
+            return false;
+        }
+
+        $accept = $request->getHeader('Accept');
+        if ($accept === null || stripos($accept, 'text/html') === false) {
+            return false;
+        }
+
+        return !str_starts_with($request->path, '/api');
     }
 
     /**
