@@ -34,6 +34,7 @@ $order = [];
 \Swoole\Coroutine\run(static function () use (&$order): void {
     $conn = TransactionLockConnection::create();
     $done = new \Swoole\Coroutine\Channel(2);
+    $aCleared = new \Swoole\Coroutine\Channel(1); // edge-020: causal go-signal (no fixed sleep)
 
     $pdo = new class ('sqlite::memory:') extends \PDO {
         /**
@@ -49,7 +50,7 @@ $order = [];
     };
     $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
 
-    \Swoole\Coroutine::create(static function () use ($conn, $pdo, &$order, $done): void {
+    \Swoole\Coroutine::create(static function () use ($conn, $pdo, $aCleared, &$order, $done): void {
         $conn->beginTrans();
         $order[] = 'A:begin';
 
@@ -73,11 +74,12 @@ $order = [];
         $fresh->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
         $pdoProp->setValue($conn, $fresh);
         $order[] = 'A:poison-cleared';
+        $aCleared->push(true); // edge-020: release B causally — no fixed sleep
         $done->push('A');
     });
 
-    \Swoole\Coroutine::create(static function () use ($conn, &$order, $done): void {
-        \Swoole\Coroutine::sleep(0.05); // A has finished its poisoned transaction by now
+    \Swoole\Coroutine::create(static function () use ($conn, $aCleared, &$order, $done): void {
+        $aCleared->pop(); // CAUSAL: A's poisoned tx fully cleared (was a fixed sleep)
         $conn->beginTrans();             // blocks forever if the poison branch leaked the mutex
         $order[] = 'B:begin';
         $conn->commitTrans();

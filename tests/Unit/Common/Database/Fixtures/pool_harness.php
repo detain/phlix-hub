@@ -100,20 +100,48 @@ $findCall = static function (array $conns, string $needle): int {
     return -1;
 };
 
+/**
+ * phlix-hub-edge-020: bounded deadline+poll wait. Scenarios never sleep a FIXED
+ * interval hoping the scheduler has settled — they poll a causal condition and
+ * FAIL LOUD (RuntimeException, fatal to the child, red at the parent's exit-
+ * shape assert) if it is not met before the deadline. A pinned hang therefore
+ * becomes a test FAILURE instead of a silent green. The tick is a named
+ * constant so no call site carries a fixed-duration sleep literal.
+ */
+const HARNESS_POLL_TICK_SECONDS = 0.0025;
+
+/**
+ * @param callable():bool $condition polled every tick until it returns true
+ */
+$waitFor = static function (callable $condition, string $what, float $timeoutSeconds = 5.0): void {
+    $deadline = hrtime(true) + (int) ($timeoutSeconds * 1_000_000_000);
+    while ($condition() !== true) {
+        if (hrtime(true) >= $deadline) {
+            throw new \RuntimeException("harness hang: [{$what}] not met within {$timeoutSeconds}s");
+        }
+        Coroutine::sleep(HARNESS_POLL_TICK_SECONDS);
+    }
+};
+
 switch ($scenario) {
     // Two concurrent coroutines, both holding a lease at once, must each get a
     // DIFFERENT physical connection (never multiplex one socket).
     case 'distinct':
         /** @var list<RecordingConnection> $conns */
         $conns = [];
-        run(static function () use ($makePool, $findCall, &$conns): void {
+        run(static function () use ($makePool, $findCall, $waitFor, &$conns): void {
             $pool = $makePool(2, $conns);
             $bMay = new Channel(1);
             $done = new Channel(2);
-            Coroutine::create(static function () use ($pool, $bMay, $done): void {
+            Coroutine::create(static function () use ($pool, $bMay, $done, $findCall, $waitFor, &$conns): void {
                 $pool->query('SELECT A'); // A leases + HOLDS its lease
                 $bMay->push(true);        // let B lease while A still holds
-                Coroutine::sleep(0.05);
+                $waitFor(
+                    static function () use ($findCall, &$conns): bool {
+                        return $findCall($conns, 'query:SELECT B') !== -1;
+                    },
+                    'B leased a second connection while A still holds'
+                ); // edge-020: poll the causal marker, never a fixed settle
                 $done->push(true);
             });
             Coroutine::create(static function () use ($pool, $bMay, $done): void {
@@ -135,7 +163,7 @@ switch ($scenario) {
     case 'reuse':
         /** @var list<RecordingConnection> $conns */
         $conns = [];
-        run(static function () use ($makePool, &$conns): void {
+        run(static function () use ($makePool, $waitFor, &$conns): void {
             $pool = $makePool(4, $conns);
             $d = new Channel(1);
             Coroutine::create(static function () use ($pool, $d): void {
@@ -143,7 +171,10 @@ switch ($scenario) {
                 $d->push(true);
             });
             $d->pop();
-            Coroutine::sleep(0.02); // let A's Coroutine::defer release run
+            $waitFor(
+                static fn(): bool => $pool->poolStats()['leased'] === 0,
+                "A's defer release ran (lease returned to idle)"
+            ); // edge-020: was a fixed 0.02 s settle sleep
             $d2 = new Channel(1);
             Coroutine::create(static function () use ($pool, $d2): void {
                 $pool->query('SELECT B');
@@ -165,7 +196,7 @@ switch ($scenario) {
     case 'reuse_throw':
         /** @var list<RecordingConnection> $conns */
         $conns = [];
-        run(static function () use ($makePool, &$conns): void {
+        run(static function () use ($makePool, $waitFor, &$conns): void {
             $pool = $makePool(4, $conns);
             $d = new Channel(1);
             Coroutine::create(static function () use ($pool, $d): void {
@@ -179,7 +210,10 @@ switch ($scenario) {
                 }
             });
             $d->pop();
-            Coroutine::sleep(0.02);
+            $waitFor(
+                static fn(): bool => $pool->poolStats()['leased'] === 0,
+                "A's defer release ran despite the thrown body"
+            ); // edge-020: was a fixed 0.02 s settle sleep
             $d2 = new Channel(1);
             Coroutine::create(static function () use ($pool, $d2): void {
                 $pool->query('SELECT B');
@@ -201,6 +235,7 @@ switch ($scenario) {
             $leased = new Channel(1);
             $hold = new Channel(1);
             $done = new Channel(2);
+            $bParked = new Channel(1);
             Coroutine::create(static function () use ($pool, $leased, $hold, $done): void {
                 $pool->query('SELECT A');
                 $leased->push(true);
@@ -208,11 +243,12 @@ switch ($scenario) {
                 $done->push(true); // coroutine ends here → defer frees the conn
             });
             $leased->pop();
-            Coroutine::create(static function () use ($pool, $done): void {
-                $pool->query('SELECT B'); // blocks until A frees the conn
+            Coroutine::create(static function () use ($pool, $done, $bParked): void {
+                $bParked->push(true);     // B reached the borrow path
+                $pool->query('SELECT B'); // …blocks until A frees the conn
                 $done->push(true);
             });
-            Coroutine::sleep(0.05); // B is now parked in idle->pop()
+            $bParked->pop(); // CAUSAL: B is parked in idle->pop() (edge-020)
             $hold->push(true);      // release A → B unblocks with the same conn
             $done->pop();
             $done->pop();
@@ -236,17 +272,19 @@ switch ($scenario) {
             $leased = new Channel(1);
             $hold = new Channel(1);
             $done = new Channel(1);
+            $bParked = new Channel(1);
             Coroutine::create(static function () use ($pool, $leased, $hold): void {
                 $pool->query('SELECT A');
                 $leased->push(true);
                 $hold->pop();      // keep the lease until told to release
             });                   // ends here → defer parks the (soon dead) conn
             $leased->pop();
-            Coroutine::create(static function () use ($pool, $done): void {
+            Coroutine::create(static function () use ($pool, $done, $bParked): void {
+                $bParked->push(true);     // B reached the borrow path
                 $pool->query('SELECT B'); // blocks in idle->pop(10.0)
                 $done->push(true);
             });
-            Coroutine::sleep(0.05);   // B is now parked in idle->pop()
+            $bParked->pop(); // CAUSAL: B is parked in idle->pop() (edge-020)
             $conns[0]->alive = false; // the DB end dies while B waits
             $hold->push(true);        // A releases the corpse → B unblocks
             $done->pop();
@@ -296,7 +334,7 @@ switch ($scenario) {
     case 'txn_rollback':
         /** @var list<RecordingConnection> $conns */
         $conns = [];
-        run(static function () use ($makePool, &$conns): void {
+        run(static function () use ($makePool, $waitFor, &$conns): void {
             $pool = $makePool(1, $conns);
             $d = new Channel(1);
             Coroutine::create(static function () use ($pool, $d): void {
@@ -305,7 +343,11 @@ switch ($scenario) {
                 $d->push(true);           // ends WITHOUT commit → dirty release
             });
             $d->pop();
-            Coroutine::sleep(0.02);       // let the defer rollback + re-pool run
+            $waitFor(
+                static fn(): bool => isset($conns[0]) && in_array('rollback', $conns[0]->calls, true)
+                    && $pool->poolStats()['leased'] === 0,
+                'the defer rollback + re-pool ran'
+            ); // edge-020: was a fixed 0.02 s settle sleep
             $d2 = new Channel(1);
             Coroutine::create(static function () use ($pool, $d2): void {
                 $pool->query('SELECT B'); // reuses the (rolled-back, clean) conn
@@ -322,7 +364,7 @@ switch ($scenario) {
     case 'rollback_fail':
         /** @var list<RecordingConnection> $conns */
         $conns = [];
-        run(static function () use ($makePool, $findCall, &$conns): void {
+        run(static function () use ($makePool, $findCall, $waitFor, &$conns): void {
             $pool = $makePool(1, $conns);
             $d = new Channel(1);
             Coroutine::create(static function () use ($pool, $d, &$conns): void {
@@ -331,7 +373,11 @@ switch ($scenario) {
                 $d->push(true); // ends WITHOUT commit; defer rollback throws
             });
             $d->pop();
-            Coroutine::sleep(0.02);
+            $waitFor(
+                static fn(): bool => isset($conns[0]) && $conns[0]->closes === 1
+                    && $pool->poolStats()['leased'] === 0,
+                'the failed-rollback defer retired conn0 and freed the slot'
+            ); // edge-020: was a fixed 0.02 s settle sleep
             $d2 = new Channel(1);
             Coroutine::create(static function () use ($pool, $d2): void {
                 $pool->query('SELECT B'); // must open conn1, not hang/exhaust
@@ -350,7 +396,7 @@ switch ($scenario) {
     case 'dead_evict':
         /** @var list<RecordingConnection> $conns */
         $conns = [];
-        run(static function () use ($makePool, $findCall, &$conns): void {
+        run(static function () use ($makePool, $findCall, $waitFor, &$conns): void {
             // probeIdleAfter=0.0 keeps the historic probe-every-hand-off shape
             // so the dead-eviction law stays observable despite the fresh-skip
             // default; the fresh-skip positive arm is 'reuse' (default 1.0).
@@ -361,7 +407,10 @@ switch ($scenario) {
                 $d->push(true); // ends → conn0 returned to idle
             });
             $d->pop();
-            Coroutine::sleep(0.02);
+            $waitFor(
+                static fn(): bool => $pool->poolStats()['leased'] === 0,
+                "A's defer release ran (lease returned to idle)"
+            ); // edge-020: was a fixed 0.02 s settle sleep
             $conns[0]->alive = false; // DB dropped the idle connection
             $d2 = new Channel(1);
             Coroutine::create(static function () use ($pool, $d2): void {
@@ -424,7 +473,7 @@ switch ($scenario) {
     case 'stats':
         /** @var list<RecordingConnection> $conns */
         $conns = [];
-        run(static function () use ($makePool, &$conns): void {
+        run(static function () use ($makePool, $waitFor, &$conns): void {
             $pool = $makePool(2, $conns);
             $bMay = new Channel(1);
             $bLeased = new Channel(1);
@@ -446,7 +495,12 @@ switch ($scenario) {
             });
             $done->pop();
             $done->pop();
-            Coroutine::sleep(0.05); // let both defer releases park into idle
+            // edge-020: was a fixed 0.05 s settle sleep — bounded poll-until
+            // instead, fail-loud if a defer release never lands.
+            $waitFor(
+                static fn(): bool => $pool->poolStats()['leased'] === 0,
+                'both defer releases parked into idle'
+            );
             $after = $pool->poolStats();
             if ($mid === null) {
                 fwrite(STDERR, "harness: mid sample never taken\n");
@@ -505,14 +559,15 @@ switch ($scenario) {
     // that has been idle LONGER than the threshold is STILL probed before it is
     // handed out (the fresh-skip only covers sub-threshold hand-offs). Built
     // with a tiny 0.01 s threshold so the aged case is reached without a slow
-    // sleep: A releases, we sleep past 0.01 s, B pops → probe fires → the alive
+    // wall-clock wait: A releases, we poll until conn0 is observed idle and has
+    // aged past the 0.01 s gate, B pops → probe fires → the alive
     // conn is reused (conns=1). Distinguishes the age gate from an unconditional
     // skip. Stripping the `>= probeIdleAfter` comparison (making it always fresh)
     // reddens this: the probe vanishes.
     case 'probe_aged_probes':
         /** @var list<RecordingConnection> $conns */
         $conns = [];
-        run(static function () use ($makePool, &$conns): void {
+        run(static function () use ($makePool, $waitFor, &$conns): void {
             $pool = $makePool(4, $conns, null, 0.01); // 10 ms age gate
             $d = new Channel(1);
             Coroutine::create(static function () use ($pool, $d): void {
@@ -520,7 +575,18 @@ switch ($scenario) {
                 $d->push(true); // ends → conn0 returned to idle (stamped now)
             });
             $d->pop();
-            Coroutine::sleep(0.05); // conn0 now ages PAST the 10 ms gate
+            $waitFor(
+                static fn(): bool => $pool->poolStats()['leased'] === 0,
+                "A's defer release stamped conn0 idle"
+            ); // edge-020: was a fixed 0.05 s settle sleep
+            // edge-020: age the lease past the 10 ms gate with a bounded poll; the
+            // idle stamp happened no later than the leased==0 observation, so time
+            // measured from here is a LOWER bound on the lease's true idle age.
+            $ageStart = hrtime(true);
+            $waitFor(
+                static fn(): bool => (hrtime(true) - $ageStart) >= 10_000_000,
+                'conn0 aged past the 10 ms fresh gate'
+            );
             $d2 = new Channel(1);
             Coroutine::create(static function () use ($pool, $d2): void {
                 $pool->query('SELECT B'); // aged → must probe, then reuse
@@ -541,7 +607,7 @@ switch ($scenario) {
     case 'corpse_rides_retry':
         /** @var list<RecordingConnection> $conns */
         $conns = [];
-        run(static function () use ($makePool, $findCall, &$conns): void {
+        run(static function () use ($makePool, $findCall, $waitFor, &$conns): void {
             $pool = $makePool(4, $conns, null, 1.0); // default fresh gate
             $d = new Channel(1);
             Coroutine::create(static function () use ($pool, $d): void {
@@ -549,7 +615,12 @@ switch ($scenario) {
                 $d->push(true); // ends → conn0 idle, FRESH
             });
             $d->pop();
-            Coroutine::sleep(0.02); // still < 1.0 s → B's borrow will skip the probe
+            $waitFor(
+                static fn(): bool => $pool->poolStats()['leased'] === 0,
+                "A's defer release ran (lease returned to idle)",
+                0.5 // edge-020: fail LOUD rather than drift past the 1.0 s fresh gate
+            ); // was a fixed 0.02 s settle sleep; meeting this bound keeps B's
+               // borrow inside the 1.0 s fresh window, so the probe stays skipped
             $conns[0]->firstQueryDies = true; // socket died in the fresh window
             $threw = 'no';
             $d2 = new Channel(1);

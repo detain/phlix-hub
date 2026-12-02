@@ -12,7 +12,8 @@
  * of process, where a crash cannot take the suite down with it.
  *
  * Two coroutines share ONE connection (SQLite-backed PDO, no MySQL server):
- *   - A opens a transaction and yields (sleep) while holding it.
+ *   - A opens a transaction, causally releases B onto the mutex and polls
+ *     until B is parked on it, all while holding the lock.
  *   - B (started after A) tries to open a transaction on the SAME connection.
  *
  * B must block on the per-connection mutex until A commits. On success the
@@ -47,25 +48,55 @@ use Phlix\Hub\Tests\Support\TransactionLockConnection;
 /** @var list<string> $order */
 $order = [];
 
-\Swoole\Coroutine\run(static function () use (&$order): void {
+// phlix-hub-edge-020: the poll tick for the bounded wait below — the wait
+// loops a deadline, it never sleeps a fixed settle duration.
+const LOCK_SMOKE_POLL_TICK_SECONDS = 0.0025;
+
+/**
+ * phlix-hub-edge-020: bounded deadline+poll wait, fail-loud on expiry. A
+ * pinned hang reddens the parent test (RuntimeException -> non-SIGKILL exit)
+ * instead of racing — or silently losing — a fixed settle sleep.
+ *
+ * @param callable():bool $condition
+ */
+$waitLock = static function (callable $condition, string $what, float $timeoutSeconds = 5.0): void {
+    $deadline = hrtime(true) + (int) ($timeoutSeconds * 1_000_000_000);
+    while ($condition() !== true) {
+        if (hrtime(true) >= $deadline) {
+            throw new \RuntimeException("smoke hang: [{$what}] not met within {$timeoutSeconds}s");
+        }
+        \Swoole\Coroutine::sleep(LOCK_SMOKE_POLL_TICK_SECONDS);
+    }
+};
+
+\Swoole\Coroutine\run(static function () use (&$order, $waitLock): void {
     $conn = TransactionLockConnection::create();
     $done = new \Swoole\Coroutine\Channel(2);
+    $bMay = new \Swoole\Coroutine\Channel(1);
 
-    // Coroutine A: hold a transaction, then yield (sleep) so B is scheduled
-    // while A's transaction is still open.
-    \Swoole\Coroutine::create(static function () use ($conn, &$order, $done): void {
+    // Coroutine A: hold the transaction, hand B the go-signal, and poll until
+    // B is parked on the mutex (edge-020: causal + bounded, no fixed sleeps).
+    \Swoole\Coroutine::create(static function () use ($conn, $bMay, $waitLock, &$order, $done): void {
         $conn->beginTrans();
         $order[] = 'A:begin';
-        \Swoole\Coroutine::sleep(0.05); // yield while holding the tx lock
+        $bMay->push(true); // hand B permission to reach the mutex while A holds it
+        // edge-020: was a fixed 0.05 s yield sleep — poll the causal marker with
+        // a bounded, fail-loud deadline instead.
+        $waitLock(
+            static function () use (&$order): bool {
+                return in_array('B:try-begin', $order, true);
+            },
+            'B attempted beginTrans while A held the mutex'
+        );
         $order[] = 'A:commit';
         $conn->commitTrans();
         $done->push(true);
     });
 
-    // Coroutine B: start slightly later so A grabs the lock first, then try to
-    // begin a transaction on the SAME connection — it must wait for A.
-    \Swoole\Coroutine::create(static function () use ($conn, &$order, $done): void {
-        \Swoole\Coroutine::sleep(0.01);
+    // Coroutine B: start only after A's hand-off (A holds the mutex already),
+    // then begin a transaction on the SAME connection — it must wait for A.
+    \Swoole\Coroutine::create(static function () use ($conn, $bMay, &$order, $done): void {
+        $bMay->pop(); // CAUSAL start gate: A already holds the tx mutex (was a fixed sleep)
         $order[] = 'B:try-begin';
         $conn->beginTrans(); // blocks until A commits
         $order[] = 'B:begin';
