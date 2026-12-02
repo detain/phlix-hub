@@ -32,12 +32,15 @@ namespace Phlix\Hub\Stats\Metrics;
  * instead carries `DEFAULT_LATENCY_BUCKETS_MS` (schema-locked SSOT). The
  * server's outage-merge path has since landed here too (S-hub-once-07,
  * finding hub-once-068): `restoreRollups()`/`trimRetainedBuckets()` mirror
- * the server semantics, and drain rows are KEPT UNTIL SEND-ACK —
- * {@see drainRollups()} retains the drained copy, the next successful drain
- * replaces it (implicit ack of the prior window), and a failed flush hands
- * the rows back via {@see restoreUnsentRollups()}. The relay + client-relay
- * worker flush-timer catches call it; the HTTP-worker flush catch wiring is
- * a disclosed follow-up (outside the file hunks that step may touch).
+ * the server semantics, and {@see MetricsFlushService::flush()} performs the
+ * failed-persist hand-back SECTION-GRANULARLY — only the rows a section did
+ * NOT deliver are merged back before the error is rethrown, so the additive
+ * ODKU sections that already persisted are never re-sent (S-hub-once-07
+ * review MAJOR-1). {@see drainRollups()} additionally retains the drained
+ * copy (kept-until-ack): {@see restoreUnsentRollups()} hands the whole window
+ * back in one merge and the next drain replaces the copy (implicit ack).
+ * That whole-window path is the registry-level facility exercised directly by
+ * the registry suite; the worker flush-timer catches are pure log barriers.
  * The default histogram bounds also arrive differently per side (hub inline
  * constructor literal + `latency_buckets_ms` config knob vs server const +
  * deliberately knob-less schema lock) — same values, divergent knob surface,
@@ -142,11 +145,13 @@ final class MetricsRegistry
 
     /**
      * The copy of the most recent {@see drainRollups()} result that has not
-     * yet been acknowledged by a subsequent successful drain. Kept so a failed
-     * flush window can hand its rows back (kept-until-ack law, S-hub-once-07 /
-     * finding hub-once-068); {@see restoreUnsentRollups()} merges and clears
-     * it, the next drain replaces it (implicit ack once the new window is
-     * drained for sending).
+     * yet been acknowledged by a subsequent successful drain (kept-until-ack
+     * law, S-hub-once-07 / finding hub-once-068);
+     * {@see restoreUnsentRollups()} merges and clears it whole-window, and the
+     * next drain replaces it (implicit ack once the new window is drained for
+     * sending). This is the registry-level whole-window facility; the flush
+     * service's own failure path hands rows back section-granularly from its
+     * local drained copy via {@see restoreRollups()}.
      *
      * @var array{
      *     overall: array<int, array{
@@ -445,9 +450,12 @@ final class MetricsRegistry
             }
         }
 
-        // Keep-until-ack (finding hub-once-068): retain the drained copy so a
-        // failed flush can hand these exact rows back; the NEXT successful
-        // drain replaces this copy, which implicitly acks the prior window.
+        // Keep-until-ack (finding hub-once-068): retain the drained copy for
+        // the registry-level whole-window hand-back ({@see
+        // restoreUnsentRollups()}); the NEXT successful drain replaces this
+        // copy, which implicitly acks the prior window. A failed persist
+        // inside MetricsFlushService::flush() restores from the service's own
+        // local copy section-granularly, never double-sending delivered rows.
         $this->unsentRollups = ['overall' => $overall, 'routes' => $routes];
 
         // Reset accumulators.
@@ -475,7 +483,7 @@ final class MetricsRegistry
      *     bytes_out: int,
      *     histogram: array<int, int>
      * }> $overall Rows shaped like drainRollups()['overall'].
-     * @param list<array{
+     * @param array<int, array{
      *     bucket_started_at: int,
      *     method: string,
      *     route: string,
@@ -483,7 +491,10 @@ final class MetricsRegistry
      *     error_count: int,
      *     duration_ms_sum: int,
      *     duration_ms_max: int
-     * }> $routes Rows shaped like drainRollups()['routes'].
+     * }> $routes Rows shaped like drainRollups()['routes']. Accepts the
+     *   partially-consumed remainder the service hands back after a failed
+     *   persist (by-reference write-then-drain leaves key holes); the merge
+     *   keys off the row fields, never the array keys.
      *
      * @return void
      */

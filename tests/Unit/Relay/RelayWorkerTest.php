@@ -882,4 +882,20 @@ final class RelayWorkerTest extends TestCase
             }
         };
     }
+
+    public function testFlushTickCatchIsALogBarrierWithoutCallerLevelRestore(): void
+    {
+        // S-hub-once-07 review MAJOR-1: the failed-persist hand-back lives in
+        // MetricsFlushService::flush() section-granularly. A caller-level
+        // restoreUnsentRollups() in this timer catch would re-send whole
+        // windows whose ODKU sections already persisted (permanent additive
+        // double-count), so the fold is shape-pinned here; the warn arm must
+        // stay present.
+        $src = (string) file_get_contents(dirname(__DIR__, 3) . '/src/Relay/RelayWorker.php');
+
+        self::assertNotSame('', $src, 'source-shape pin must read the real file');
+        self::assertSame(0, substr_count($src, 'restoreUnsentRollups'));
+        self::assertSame(0, substr_count($src, '$flushRegistry'));
+        self::assertSame(1, substr_count($src, "'Metrics: relay flush tick failed'"));
+    }
 }

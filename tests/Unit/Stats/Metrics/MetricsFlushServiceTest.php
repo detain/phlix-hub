@@ -890,4 +890,142 @@ final class MetricsFlushServiceTest extends TestCase
         // test exercises the same handle the flush resolves.
         $connProp->setValue(null, ['mysql' => $conn, 'metrics' => $conn]);
     }
+
+    /**
+     * S-hub-once-07 review MAJOR-1/MINOR-1 (server-parity pins, modelled on
+     * the server's MetricsFlushServiceTest): a failed persist must hand back
+     * EXACTLY the undelivered rows — retried on the next tick, never
+     * re-sending an ODKU section that already accumulated additively.
+     */
+    public function testFailedOverallWriteRestoresDrainedRollupsForRetry(): void
+    {
+        $registry  = new MetricsRegistry(10);
+        $collector = new MetricsCollector($registry, true);
+        $registry->recordRequest('GET', '/a', 200, 5.0, 10, 20, 1000);
+        $registry->recordRequest('GET', '/a', 500, 600.0, 1, 2, 1000);
+
+        $state = new \stdClass();
+        $state->fail = true;
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $bindings = []) use ($state): array {
+                if ($state->fail) {
+                    throw new \RuntimeException('db down');
+                }
+                $this->queries[] = ['sql' => $sql, 'params' => $bindings];
+                return [];
+            }
+        );
+        $this->mockConnectionPool($db);
+        $svc = $this->service($collector);
+
+        try {
+            $svc->flush(3, 1000);
+            $this->fail('flush must rethrow so the worker flush-timer barrier can log');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('db down', $e->getMessage());
+        }
+
+        $state->fail = false;
+        $svc->flush(3, 1005);
+
+        $overall = $this->queriesMatching('INSERT INTO metrics_rollup');
+        $this->assertCount(1, $overall, 'the failed window rides the next flush exactly once');
+        $p = $overall[0]['params'];
+        $this->assertSame(2, $p['request_count'], 'counters survived the failed tick');
+        $this->assertSame(1, $p['error_count']);
+        $this->assertSame(605, $p['duration_ms_sum']);
+        $this->assertSame(600, $p['duration_ms_max']);
+        $this->assertSame(11, $p['bytes_in']);
+        $this->assertSame(22, $p['bytes_out']);
+        $this->assertSame(1, $p['h0']);
+        $this->assertSame(1, $p['h5']);
+        $routes = $this->queriesMatching('INSERT INTO metrics_route_rollup');
+        $this->assertCount(1, $routes, 'the same window\'s route rows are retried too');
+    }
+
+    public function testRouteFailureDoesNotRedeliverWrittenOverallRows(): void
+    {
+        $registry  = new MetricsRegistry(10);
+        $collector = new MetricsCollector($registry, true);
+        $registry->recordRequest('GET', '/a', 200, 5.0, 0, 0, 1000);
+
+        $state = new \stdClass();
+        $state->failRoutes = true;
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $bindings = []) use ($state): array {
+                if ($state->failRoutes && str_contains($sql, 'metrics_route_rollup')) {
+                    throw new \RuntimeException('route write failed');
+                }
+                $this->queries[] = ['sql' => $sql, 'params' => $bindings];
+                return [];
+            }
+        );
+        $this->mockConnectionPool($db);
+        $svc = $this->service($collector);
+
+        try {
+            $svc->flush(3, 1000);
+            $this->fail('flush must rethrow so the worker flush-timer barrier can log');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('route write failed', $e->getMessage());
+        }
+
+        $state->failRoutes = false;
+        $svc->flush(3, 1005);
+
+        // The overall section PERSISTED before the route failure, so it stays
+        // acked. A whole-window hand-back (the caller-level shape this fix
+        // replaced) would re-add its additive ODKU columns on every retry.
+        $this->assertCount(1, $this->queriesMatching('INSERT INTO metrics_rollup'));
+        // The failed section itself IS redelivered.
+        $routes = $this->queriesMatching('INSERT INTO metrics_route_rollup');
+        $this->assertCount(1, $routes);
+        $this->assertSame('/a', $routes[0]['params']['route']);
+    }
+
+    public function testPartialOverallFailureRedeliversOnlyUndeliveredBuckets(): void
+    {
+        $registry  = new MetricsRegistry(10);
+        $collector = new MetricsCollector($registry, true);
+        $registry->recordRequest('GET', '/a', 200, 5.0, 0, 0, 1000);
+        $registry->recordRequest('GET', '/b', 200, 5.0, 0, 0, 1010);
+
+        $state = new \stdClass();
+        $state->overallAttempts = 0;
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $bindings = []) use ($state): array {
+                if (str_contains($sql, 'INSERT INTO metrics_rollup')) {
+                    $state->overallAttempts++;
+                    if ($state->overallAttempts === 2) {
+                        throw new \RuntimeException('second bucket write failed');
+                    }
+                }
+                $this->queries[] = ['sql' => $sql, 'params' => $bindings];
+                return [];
+            }
+        );
+        $this->mockConnectionPool($db);
+        $svc = $this->service($collector);
+
+        try {
+            $svc->flush(3, 1000);
+            $this->fail('flush must rethrow so the worker flush-timer barrier can log');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('second bucket write failed', $e->getMessage());
+        }
+
+        $svc->flush(3, 1015);
+
+        $overall = $this->queriesMatching('INSERT INTO metrics_rollup');
+        $this->assertCount(2, $overall);
+        // Bucket 1000 was WRITTEN by the failed tick and must not come back;
+        // by-reference consumption means only the undelivered bucket 1010 was
+        // handed back for retry.
+        $this->assertSame(date('Y-m-d H:i:s', 1000), $overall[0]['params']['bucket']);
+        $this->assertSame(date('Y-m-d H:i:s', 1010), $overall[1]['params']['bucket']);
+        $this->assertCount(2, $this->queriesMatching('INSERT INTO metrics_route_rollup'));
+    }
 }

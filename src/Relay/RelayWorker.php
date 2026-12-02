@@ -452,8 +452,7 @@ final class RelayWorker
                 $flushService = $this->container->get(MetricsFlushService::class);
                 if ($flushService instanceof MetricsFlushService) {
                     $flushInterval = $flushService->flushIntervalSeconds();
-                    $flushRegistry = $collector->registry();
-                    Timer::add($flushInterval, static function () use ($flushService, $logger, $flushRegistry): void {
+                    Timer::add($flushInterval, static function () use ($flushService, $logger): void {
                         // Best-effort: a transient DB error on a flush tick must
                         // never escape the timer and crash the relay worker.
                         try {
@@ -466,11 +465,15 @@ final class RelayWorker
                             // worker count ([H-W3]).
                             $flushService->flush(0, time(), true);
                         } catch (Throwable $e) {
+                            // Pure log barrier: MetricsFlushService::flush()
+                            // already handed the undelivered rows back to the
+                            // registry section-granularly before rethrowing
+                            // (write-then-drain). A caller-level whole-window
+                            // restore here would re-add the sections that
+                            // persisted, and the additive ODKU columns would
+                            // double-count them every retry (S-hub-once-07
+                            // review MAJOR-1).
                             $logger->warning('Metrics: relay flush tick failed', ['error' => $e->getMessage()]);
-                            // Keep-until-ack (finding hub-once-068): hand the
-                            // drained window back so the failed tick's rows
-                            // ride the next flush instead of being lost.
-                            $flushRegistry->restoreUnsentRollups();
                         }
                     });
                     // Push each live tunnel's current cumulative bytes into the

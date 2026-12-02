@@ -417,8 +417,7 @@ final class ClientRelayWorker
             }
 
             $flushInterval = $flushService->flushIntervalSeconds();
-            $flushRegistry = $collector->registry();
-            Timer::add($flushInterval, static function () use ($flushService, $flushRegistry): void {
+            Timer::add($flushInterval, static function () use ($flushService): void {
                 // Best-effort: a transient DB error on a flush tick must never
                 // escape the timer and crash the client-relay worker.
                 try {
@@ -428,13 +427,17 @@ final class ClientRelayWorker
                     // DELETEs aren't multiplied by worker count ([H-W3]).
                     $flushService->flush(0, time(), false);
                 } catch (Throwable $e) {
+                    // Pure log barrier: MetricsFlushService::flush() already
+                    // handed the undelivered rows back to the registry
+                    // section-granularly before rethrowing (write-then-drain).
+                    // A caller-level whole-window restore here would re-add
+                    // the sections that persisted, and the additive ODKU
+                    // columns would double-count them every retry
+                    // (S-hub-once-07 review MAJOR-1).
                     LoggerFactory::get(LogChannels::RELAY)->warning(
                         'Metrics: client-relay flush tick failed',
                         ['error' => $e->getMessage()],
                     );
-                    // Keep-until-ack (finding hub-once-068): the failed tick's
-                    // drained rows ride the next flush instead of being lost.
-                    $flushRegistry->restoreUnsentRollups();
                 }
             });
 

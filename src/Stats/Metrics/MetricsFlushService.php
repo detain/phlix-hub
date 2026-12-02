@@ -126,6 +126,9 @@ final class MetricsFlushService
      * and the active-connection snapshot (computing per-connection byte rates from
      * the delta since the previous flush). Pruning is invoked but internally
      * throttled so old rows are cleaned up without a DELETE on every 5s tick.
+     * If a rollup section fails to persist, the rows it did NOT deliver are
+     * handed back to the registry before the error is rethrown, so the next
+     * tick retries them exactly once (delivered rows stay acked).
      *
      * @param int  $workerId    Unused; retained for API symmetry with the server
      *                          flush service. The hub always uses 'hub-relay'.
@@ -154,8 +157,31 @@ final class MetricsFlushService
         $registry = $this->collector->registry();
         $drained  = $registry->drainRollups($nowTs);
 
-        $this->flushOverall($drained['overall']);
-        $this->flushRoutes($drained['routes']);
+        // Write-then-drain (server parity): the registry was reset by
+        // drainRollups(), so rows that fail to persist are merged back via
+        // restoreRollups() and retried on the next tick rather than silently
+        // lost. The hand-back is SECTION-GRANULAR — flushOverall()/
+        // flushRoutes() consume their argument by reference, so after a
+        // failure it holds only the undelivered remainder. The ODKU
+        // persistence below is ADDITIVE, so handing an already-persisted
+        // section back (the whole-window shape this replaced) would
+        // double-count it on every retry, forever (S-hub-once-07 review
+        // MAJOR-1). The failure is rethrown so the worker flush-timer
+        // barrier logs it; the catch arms there are pure log barriers.
+        $overall = array_values($drained['overall']);
+        $routes  = $drained['routes'];
+        try {
+            $this->flushOverall($overall);
+        } catch (\Throwable $e) {
+            $registry->restoreRollups($overall, $routes);
+            throw $e;
+        }
+        try {
+            $this->flushRoutes($routes);
+        } catch (\Throwable $e) {
+            $registry->restoreRollups([], $routes);
+            throw $e;
+        }
         $this->flushConnections($registry->snapshotConnections(), $nowTs);
         $this->flushRelay($registry->drainRelayMetrics($nowTs), $registry->bucketStart($nowTs));
 
@@ -260,6 +286,9 @@ final class MetricsFlushService
     /**
      * Upsert the drained overall buckets.
      *
+     * Consumed by reference: written rows are removed so a failure leaves only
+     * the undelivered remainder for the caller's restoreRollups() hand-back.
+     *
      * @param array<int, array{
      *     bucket_started_at: int,
      *     request_count: int,
@@ -273,7 +302,7 @@ final class MetricsFlushService
      *
      * @return void
      */
-    private function flushOverall(array $buckets): void
+    private function flushOverall(array &$buckets): void
     {
         if ($buckets === []) {
             return;
@@ -281,7 +310,9 @@ final class MetricsFlushService
 
         $db = ConnectionPool::getConnection(self::CONNECTION);
 
-        foreach ($buckets as $b) {
+        while ($buckets !== []) {
+            $key = array_key_first($buckets);
+            $b   = $buckets[$key];
             $h = $b['histogram'];
             // The histogram bind placeholders are :h0..:h8, NOT :h_le_10..:h_gt_5000
             // (the columns keep their names). Numeric-suffixed names collide by
@@ -336,11 +367,15 @@ final class MetricsFlushService
                     'h8'              => $h[-1] ?? 0,
                 ]
             );
+            unset($buckets[$key]);
         }
     }
 
     /**
      * Upsert the drained per-route buckets.
+     *
+     * Consumed by reference: written rows are removed so a failure leaves only
+     * the undelivered remainder for the caller's restoreRollups() hand-back.
      *
      * @param array<int, array{
      *     bucket_started_at: int,
@@ -354,7 +389,7 @@ final class MetricsFlushService
      *
      * @return void
      */
-    private function flushRoutes(array $routes): void
+    private function flushRoutes(array &$routes): void
     {
         if ($routes === []) {
             return;
@@ -362,7 +397,9 @@ final class MetricsFlushService
 
         $db = ConnectionPool::getConnection(self::CONNECTION);
 
-        foreach ($routes as $r) {
+        while ($routes !== []) {
+            $key = array_key_first($routes);
+            $r   = $routes[$key];
             $db->query(
                 UpsertSyntax::adapt("INSERT INTO metrics_route_rollup
                  (bucket_started_at, worker_id, method, route,
@@ -386,6 +423,7 @@ final class MetricsFlushService
                     'duration_ms_max' => $r['duration_ms_max'],
                 ]
             );
+            unset($routes[$key]);
         }
     }
 

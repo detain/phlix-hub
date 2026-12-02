@@ -1125,4 +1125,17 @@ final class ClientRelayWorkerTest extends TestCase
 
         return new WorkermanRequest($raw);
     }
+
+    public function testFlushTickCatchIsALogBarrierWithoutCallerLevelRestore(): void
+    {
+        // S-hub-once-07 review MAJOR-1 (twin of the RelayWorkerTest shape
+        // pin): the hand-back is service-level section-granular; this worker's
+        // flush catch must stay a pure log barrier with the warn arm intact.
+        $src = (string) file_get_contents(dirname(__DIR__, 3) . '/src/Relay/ClientRelayWorker.php');
+
+        self::assertNotSame('', $src, 'source-shape pin must read the real file');
+        self::assertSame(0, substr_count($src, 'restoreUnsentRollups'));
+        self::assertSame(0, substr_count($src, '$flushRegistry'));
+        self::assertSame(1, substr_count($src, "'Metrics: client-relay flush tick failed'"));
+    }
 }
