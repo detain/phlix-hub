@@ -192,6 +192,10 @@ class HubSettingsRepository
 
         // config/server.php 'arr' section. api_keys are NOT exposed — see
         // DENIED_KEYS (secret rule 3). url/enabled only.
+        // The two url keys are admission-validated, not free strings: every
+        // write goes through the ARR_URL_SETTING_KEYS policy in set()
+        // (scheme + structure only; loopback/RFC1918 stay admitted — see
+        // {@see arrUrlAdmissionError()} for which arm landed and why).
         // LIVE: RequestManager approve paths rebuild the ArrClientFactory
         // config per call through the arrConfigResolver —
         // src/Requests/RequestManager.php (wired in HubServicesProvider).
@@ -227,6 +231,164 @@ class HubSettingsRepository
         'server.arr.sonarr.api_key',
         'server.arr.radarr.api_key',
     ];
+
+    /**
+     * Allow-listed keys whose value is a base URL and is therefore subject to
+     * the {@see arrUrlAdmissionError()} policy enforced inside {@see set()}.
+     *
+     * Exact key match only — the neighbouring `*.enabled` booleans are NOT
+     * URL-validated. Adding a new URL-typed key means adding it here so it
+     * cannot join {@see ALLOWED_KEYS} as an unvalidated plain string.
+     *
+     * @var list<string>
+     */
+    public const array ARR_URL_SETTING_KEYS = [
+        'server.arr.sonarr.url',
+        'server.arr.radarr.url',
+    ];
+
+    /**
+     * Schemes admitted for every key in {@see ARR_URL_SETTING_KEYS}.
+     *
+     * Deliberately a constant (not an inline list) so the rejection prose,
+     * the tests, and any future tightening cite one source. `https` is the
+     * posture the finding pushes toward; `http` remains admitted because
+     * the boot defaults in `config/server.php` are plaintext loopback arr
+     * endpoints — rejecting it would strand every existing hub.
+     *
+     * @var list<string>
+     */
+    public const array ARR_URL_ALLOWED_SCHEMES = ['http', 'https'];
+
+    /**
+     * Admission policy for the *arr base-URL settings (finding
+     * phlix-hub-edge-044): an admin-writable arr URL previously flowed as a
+     * plain string into ArrClientFactory, so a crafted value (e.g.
+     * `file:///…`, or a bare host redirect bait) steered hub-origin requests.
+     *
+     * ## Which arm landed (recorded per the finding's own request)
+     *
+     * The SCHEME + STRUCTURAL leg landed. A value is admitted iff it is a
+     * string that parses as a URL with a scheme in
+     * {@see ARR_URL_ALLOWED_SCHEMES} (compared case-insensitively), a
+     * non-empty host, no userinfo, no fragment, no surrounding whitespace,
+     * and — when a port is given — a port in 1..65535. The host itself is
+     * then trusted VERBATIM: loopback, link-local, and RFC1918 addresses are
+     * deliberately NOT rejected.
+     *
+     * Why the host-allowlist / RFC1918-blocking arm did NOT land: admin-
+     * intended-local is the PRIMARY deployment shape, not an accident to
+     * police — `config/server.php`'s own boot defaults are
+     * `http://localhost:8989` / `http://localhost:7878`, and the arr stack
+     * normally runs on the hub host or its private LAN. A blocklist there
+     * would reject every intended value while the write path is already
+     * admin-gated (AuthMiddleware + AdminMiddleware on both
+     * `/api/v1/me/hub-settings` and the `/api/v1/admin/settings` mirror —
+     * see `registerAdminSettingsRoutes()` in src/Application.php). The
+     * residual the list would have mitigated (a compromised admin token
+     * steering hub-origin requests) is mitigated at the gate and at
+     * key-granting, not at the URL grammar. A future tightening extends
+     * this function; callers do not change.
+     *
+     * Scope honesty: the law guards every write through {@see set()} — the
+     * PUT admission path and direct writers alike. Rows planted by raw SQL
+     * bypass the store-level law (no store can police a writer that skips
+     * it; the read-path backstop is deliberately NOT added here — the
+     * vendor-side transport posture is out of the finding's group, and a
+     * read clamp would silently rewrite operator data).
+     *
+     * @param string $key   The setting key under admission.
+     * @param mixed  $value The proposed value.
+     *
+     * @return null|string `null` when the value may be admitted; otherwise a
+     *                     human-readable rejection carrying a machine code
+     *                     (`arr_url_scheme_not_allowed` or `arr_url_invalid`)
+     *                     and naming the governing constants.
+     */
+    public static function arrUrlAdmissionError(string $key, mixed $value): ?string
+    {
+        if (!is_string($value)) {
+            return sprintf(
+                '[arr_url_invalid] %s rejected: an arr base URL must be a string, got %s'
+                . ' (keys in ARR_URL_SETTING_KEYS are admission-validated).',
+                $key,
+                gettype($value),
+            );
+        }
+
+        if ($value === '' || $value !== trim($value)) {
+            return sprintf(
+                '[arr_url_invalid] %s rejected: value must be a non-empty URL without'
+                . ' surrounding whitespace (governed by ARR_URL_SETTING_KEYS /'
+                . ' ARR_URL_ALLOWED_SCHEMES).',
+                $key,
+            );
+        }
+
+        $parts = parse_url($value);
+        if ($parts === false) {
+            return sprintf(
+                '[arr_url_invalid] %s rejected: value does not parse as a URL (governed by'
+                . ' ARR_URL_SETTING_KEYS / ARR_URL_ALLOWED_SCHEMES).',
+                $key,
+            );
+        }
+
+        if (!isset($parts['scheme'])) {
+            return sprintf(
+                '[arr_url_scheme_not_allowed] %s rejected: missing scheme — a bare'
+                . ' "host:port" is not a URL; ARR_URL_ALLOWED_SCHEMES admits only'
+                . ' http and https.',
+                $key,
+            );
+        }
+
+        $scheme = strtolower($parts['scheme']);
+        if (!in_array($scheme, self::ARR_URL_ALLOWED_SCHEMES, true)) {
+            return sprintf(
+                '[arr_url_scheme_not_allowed] %s rejected: scheme "%s" is not admitted;'
+                . ' ARR_URL_ALLOWED_SCHEMES = http, https only.',
+                $key,
+                $scheme,
+            );
+        }
+
+        $host = $parts['host'] ?? '';
+        if ($host === '') {
+            return sprintf(
+                '[arr_url_invalid] %s rejected: URL must carry a non-empty host (schemes in'
+                . ' ARR_URL_ALLOWED_SCHEMES address a server).',
+                $key,
+            );
+        }
+
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            return sprintf(
+                '[arr_url_invalid] %s rejected: userinfo in a base URL is not admitted;'
+                . ' arr credentials live in the api_key setting'
+                . ' (ARR_URL_SETTING_KEYS admits scheme/host/port/path only).',
+                $key,
+            );
+        }
+
+        if (isset($parts['fragment'])) {
+            return sprintf(
+                '[arr_url_invalid] %s rejected: a fragment is meaningless on a base URL'
+                . ' (ARR_URL_SETTING_KEYS admission).',
+                $key,
+            );
+        }
+
+        if (isset($parts['port']) && ($parts['port'] < 1 || $parts['port'] > 65535)) {
+            return sprintf(
+                '[arr_url_invalid] %s rejected: port must be in 1..65535'
+                . ' (ARR_URL_SETTING_KEYS admission).',
+                $key,
+            );
+        }
+
+        return null;
+    }
 
     /** @var Connection Async MySQL connection used for all queries. */
     private Connection $db;
@@ -339,12 +501,26 @@ class HubSettingsRepository
      *
      * The caller is responsible for validating that `$key` is allowed and
      * that `$value` matches `$valueType` (the admin controller does this
-     * against its typed allow-list). This method only serialises and upserts.
+     * against its typed allow-list). Beyond that, this method enforces the
+     * key-scoped admission laws it owns — currently the *arr base-URL
+     * policy for keys in {@see ARR_URL_SETTING_KEYS}: an invalid proposal
+     * throws BEFORE any encode or query, so no writer (PUT path, console
+     * command, or future caller) can persist one. Fail-loud at the store
+     * choke is deliberate: the PUT controller does not catch it, so a bad
+     * url surfaces as a loud 500 + error-log line carrying the rejection
+     * code, never as a silently-stored value. (Batch wrinkle documented
+     * honestly: the controller persists its validated map in submission
+     * order, so a mixed multi-key PUT could leave earlier keys written
+     * before the throw — tightening batch atomicity belongs to the
+     * controller file, which this law deliberately does not touch.)
      *
      * @param string $key       Dotted setting key (must be unique).
      * @param mixed  $value     PHP value to persist.
      * @param string $valueType One of string|int|bool|float|json.
      *
+     * @throws \InvalidArgumentException via the *arr URL admission policy when
+     *                                   an ARR_URL_SETTING_KEYS value fails
+     *                                   {@see arrUrlAdmissionError()}.
      * @throws \JsonException via the shared kernel when an unencodable json
      *                        value is handed in — never persists an empty
      *                        string for it (M-32 strict posture law).
@@ -353,6 +529,13 @@ class HubSettingsRepository
      */
     public function set(string $key, mixed $value, string $valueType): void
     {
+        if (in_array($key, self::ARR_URL_SETTING_KEYS, true)) {
+            $admission = self::arrUrlAdmissionError($key, $value);
+            if ($admission !== null) {
+                throw new \InvalidArgumentException($admission);
+            }
+        }
+
         $id      = Ids::uuidV4();
         $encoded = SettingsCodec::encode($value, $valueType);
 
