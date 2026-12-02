@@ -867,11 +867,22 @@ class AuthManager
         $this->logger->info('Password reset completed', ['user_id' => $userId]);
 
         // S-hub-identity-01: this door's success clears the RECOVERED
-        // account's own leg — the member who just recovered must not be met
-        // with a 429 on the immediate next login. The shared IP bucket keeps
-        // its probe history: the old reset here wiped every other account's
-        // pending failures recorded at the same address (the laundering arm).
+        // account's own legs — the member who just recovered must not be met
+        // with a 429 on the immediate next login. A member's real failure
+        // charges ride the SUBMITTED identifier (login failures and the reset
+        // door key the account leg on fp(email); only changePassword ever
+        // touches fp(userId)), so clearing the user-id leg alone left the
+        // email-keyed budget spent straight through a successful recovery.
+        // Both identifier spaces of exactly this member are cleared; the
+        // shared IP bucket keeps its probe history — the old reset here wiped
+        // every other account's pending failures recorded at the same address
+        // (the laundering arm). A row deleted mid-flow clears only the
+        // user-id leg: fail closed, the budget outlives the member.
         $this->clearRateLimit($userId);
+        $recoveredRow = $this->userRepository->findById($userId);
+        if (is_array($recoveredRow)) {
+            $this->clearRateLimit(self::asString($recoveredRow['email'] ?? null));
+        }
     }
 
     /**

@@ -208,34 +208,70 @@ final class AuthManagerPasswordResetTest extends TestCase
 
     public function testSuccessfulResetClearsTheAccountLegNotTheSharedBucket(): void
     {
-        // S-hub-identity-01: a winning recovery clears ONLY the recovered
-        // account's per-account leg. The shared per-IP bucket keeps its
-        // charge — a reset must never launder another member's failures.
+        // S-hub-identity-01 (r1 cure): a winning recovery clears the account
+        // leg the REAL flows charge — fp(SUBMITTED identifier), i.e. the
+        // email key (login failures and the reset door both ride it; only
+        // changePassword ever touches fp(userId)). The old fp(userId)-only
+        // clear left a just-recovered member at the email-budget ceiling on
+        // the immediate next login — the promise broken, pinned here by
+        // driving the real charge path instead of a synthetic pre-hit. The
+        // shared per-IP bucket still keeps its charge: a reset must never
+        // launder another member's failures recorded at the same address.
+        $email = 'member@example.test';
+        $acctKey = 'auth:login:acct:' . AuditLogger::identifierFingerprint($email);
+
         $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('issue')->willReturn('good-token');
         $resets->method('findByToken')->with('good-token')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
         $resets->method('consume')->with('r-1')->willReturn(true);
 
         [$manager, $repo, , , $limiter] = $this->manager($resets);
-        $repo->method('update')->with('u-1', ['password' => 'brand-new-secret']);
-
-        $acctKey = 'auth:login:acct:' . AuditLogger::identifierFingerprint('u-1');
-        $limiter->hit(self::BUCKET);
-        $limiter->hit($acctKey);
-        self::assertSame(
-            1,
-            $limiter->peek(self::BUCKET)->count,
-            'pre-condition: a charged attempt is on the IP bucket',
+        $repo->method('findByEmail')->with($email)->willReturn(['id' => 'u-1']);
+        $repo->method('findById')->with('u-1')->willReturn(['id' => 'u-1', 'username' => 'member', 'email' => $email]);
+        $repo->method('verifyPassword')->willReturnCallback(
+            static fn (string $id, string $password): bool => $id === 'u-1' && $password === 'brand-new-secret',
         );
-        self::assertSame(1, $limiter->peek($acctKey)->count, 'pre-condition: a charged attempt is on the account leg');
+
+        // The real charges: three failed logins (bad-password arm) from the
+        // victim IP, then two reset-door requests from a second address.
+        // The email-keyed leg lands on the 5-attempt ceiling; self::IP's
+        // shared bucket stands at 3, under its own cap — the confirm door
+        // (IP-leg gate only) must still pass from this address.
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            try {
+                $manager->login($email, 'wrong-secret', self::IP);
+                self::fail('expected the bad-password rejection');
+            } catch (InvalidArgumentException) {
+            }
+        }
+
+        $manager->requestPasswordReset($email, '203.0.113.9');
+        $manager->requestPasswordReset($email, '203.0.113.9');
+
+        self::assertSame(5, $limiter->peek($acctKey)->count, 'pre-condition: the email-keyed leg sits at the ceiling');
+        self::assertSame(
+            3,
+            $limiter->peek(self::BUCKET)->count,
+            "pre-condition: this IP's bucket carries three failures",
+        );
 
         $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
 
         self::assertSame(
-            1,
+            0,
+            $limiter->peek($acctKey)->count,
+            'the recovery clears the email-keyed account leg the real flows charge',
+        );
+        self::assertSame(
+            3,
             $limiter->peek(self::BUCKET)->count,
             'the shared IP bucket keeps its charge across a recovery (S-hub-identity-01)',
         );
-        self::assertSame(0, $limiter->peek($acctKey)->count, 'the recovered account clears its own leg');
+
+        // The pinned promise: the just-recovered member's immediate email
+        // login passes — it is not met with a 429.
+        $result = $manager->login($email, 'brand-new-secret', self::IP);
+        self::assertArrayHasKey('access_token', $result);
     }
 
     public function testPolicyIsCheckedBeforeTheTokenIsSpent(): void
