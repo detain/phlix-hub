@@ -348,7 +348,8 @@ paid for, and it should cross to the client mount with it.
 The dead mount plane keeps a known congestion-escalation shape dormant, and
 this row puts the containment law on the books so a revival cannot ship
 without it. Today, in `src/Relay/Tunnel.php`: a congested client on the
-**unthrottled** path pauses the SHARED server socket (`pauseRecvs`), and a
+**unthrottled** path pauses the SHARED server socket (`serverWs->pauseRecv()`
+via `Tunnel::handleClientSendBackpressure()`), and a
 stall episode past `BACKPRESSURE_WAIT_SECONDS` (30 s) closes the whole tunnel
 (`backpressure_timeout`); per-client enqueue overflow (256 frames / 32 MiB
 aggregate) likewise closes the tunnel (`backpressure_overflow`). One stuck
