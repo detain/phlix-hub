@@ -47,9 +47,10 @@ use Phlix\Shared\Database\RowMap;
  *     {@see \Phlix\Admin\SettingsRepository} pattern.
  *
  * Database access is exclusively through the async
- * {@see \Workerman\MySQL\Connection} client with parameterised queries —
- * never PDO/mysqli, never string-interpolated SQL — per the hub runtime
- * rules.
+ * {@see \Workerman\MySQL\Connection} client with parameterised queries in
+ * the named `:param` dialect (positional `?` lists break the vendored
+ * bindMore()/bindParam path) — never PDO/mysqli, never string-interpolated
+ * SQL — per the hub runtime rules.
  *
  * @package Phlix\Hub\Hub
  * @since   H.5a (Hub settings store infrastructure)
@@ -450,9 +451,12 @@ class HubSettingsRepository
      */
     public function getOverride(string $key): ?array
     {
+        // Named :param dialect (finding phlix-hub-tunnel-005, hub-wide per
+        // AGENTS.md): the vendored bindMore()/bindParam path cannot carry a
+        // positional '?' list — it binds int keys that PDO rejects.
         $rows = $this->db->query(
-            'SELECT setting_value, value_type FROM hub_settings WHERE setting_key = ?',
-            [$key],
+            'SELECT setting_value, value_type FROM hub_settings WHERE setting_key = :setting_key',
+            ['setting_key' => $key],
         );
 
         if (!is_array($rows) || $rows === []) {
@@ -554,14 +558,21 @@ class HubSettingsRepository
         $id      = Ids::uuidV4();
         $encoded = SettingsCodec::encode($value, $valueType);
 
-        // Upsert on the unique `setting_key` index.
+        // Upsert on the unique `setting_key` index. Same named :param dialect
+        // as getOverride(); UpsertSyntax::adapt() rewrites only the
+        // AS new_row / new_row.<col> tokens and passes :params through.
         $sql = UpsertSyntax::adapt('INSERT INTO hub_settings (id, setting_key, setting_value, value_type)'
-            . ' VALUES (?, ?, ?, ?)'
+            . ' VALUES (:id, :setting_key, :setting_value, :value_type)'
             . ' AS new_row ON DUPLICATE KEY UPDATE'
             . ' setting_value = new_row.setting_value,'
             . ' value_type = new_row.value_type');
 
-        $this->db->query($sql, [$id, $key, $encoded, $valueType]);
+        $this->db->query($sql, [
+            'id'            => $id,
+            'setting_key'   => $key,
+            'setting_value' => $encoded,
+            'value_type'    => $valueType,
+        ]);
     }
 
     /**

@@ -6,6 +6,8 @@ namespace Phlix\Hub\Tests\Unit\Hub;
 
 use JsonException;
 use Phlix\Hub\Hub\HubSettingsRepository;
+use Phlix\Hub\Tests\Support\InMemoryHubSettingsConnection;
+use Phlix\Shared\Database\UpsertSyntax;
 use Phlix\Shared\Settings\SettingsCodec;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -596,6 +598,118 @@ final class HubSettingsRepositoryTest extends TestCase
             self::fail('unencodable json must not write silently through set()');
         } catch (JsonException $e) {
             self::assertSame([], $issued, 'the kernel throw must fire before the upsert');
+        }
+    }
+
+    // ------------------------------ named :param dialect (finding phlix-hub-tunnel-005)
+    //
+    // The hub-wide DB convention (AGENTS.md "DB" bullet) is named :param
+    // placeholders ONLY: the vendored Connection::execute() feeds params
+    // through bindMore()/PDO::bindParam(), which cannot bind a positional
+    // list, so a '?'-bearing statement from this repository was broken SQL
+    // against a real socket that no mock-based test could ever see. These
+    // pins run the repository against the strict in-memory double, which
+    // REJECTS '?' outright — the fake throwing on a reverted repository is
+    // the regression half, the shape asserts are the grammar half.
+
+    /** The repository's full statement roster against the strict fake. */
+    private function strictFakeDb(): InMemoryHubSettingsConnection
+    {
+        return new InMemoryHubSettingsConnection();
+    }
+
+    public function testGetOverrideIssuesANamedPlaceholderSelect(): void
+    {
+        $db = $this->strictFakeDb();
+        $db->rows['auth.access_ttl'] = [
+            'setting_key'   => 'auth.access_ttl',
+            'setting_value' => '3600',
+            'value_type'    => 'int',
+        ];
+
+        $result = $this->repo($db)->getOverride('auth.access_ttl');
+
+        self::assertNotNull($result, 'the strict fake must answer the repositorys named select');
+        self::assertSame(3600, $result['value']);
+
+        self::assertCount(1, $db->statements);
+        self::assertStringContainsString('WHERE setting_key = :setting_key', $db->statements[0]);
+        self::assertStringNotContainsString('?', $db->statements[0], 'no positional placeholder survived');
+    }
+
+    public function testSetIssuesANamedPlaceholderUpsertThatRoundTrips(): void
+    {
+        $db = $this->strictFakeDb();
+
+        $this->repo($db)->set('auth.access_ttl', 3600, 'int');
+
+        self::assertCount(1, $db->statements);
+        $upsert = $db->statements[0];
+        self::assertStringStartsWith('INSERT INTO hub_settings', $upsert);
+        foreach ([':id', ':setting_key', ':setting_value', ':value_type'] as $marker) {
+            self::assertStringContainsString($marker, $upsert, "upsert lost its named {$marker} slot");
+        }
+
+        self::assertStringNotContainsString('?', $upsert, 'no positional placeholder survived');
+        self::assertStringContainsString(
+            'AS new_row ON DUPLICATE KEY UPDATE',
+            $upsert,
+            'the alias-form upsert must stay on the pre-adapt authoring shape'
+        );
+
+        // Write/read have to agree through the strict fake (the double's own
+        // law): a named insert with no named read could not persist silently.
+        $roundTrip = $this->repo($db)->getEffective('auth.access_ttl');
+        self::assertSame(3600, $roundTrip);
+    }
+
+    /**
+     * adapt() rewrites only the AS new_row / new_row.<col> tokens — under the
+     * MariaDB flavor the named :param slots must survive untouched, which is
+     * what lets set() keep the adapt() call-shape while converting grammar.
+     */
+    public function testTheNamedUpsertSurvivesTheMariaDbFlavorRewrite(): void
+    {
+        $db = $this->strictFakeDb();
+        UpsertSyntax::detect('10.6.18-MariaDB-0ubuntu0.22.04.1');
+        try {
+            $this->repo($db)->set('server.enrollment_ttl', 7200, 'int');
+
+            self::assertCount(1, $db->statements);
+            $upsert = $db->statements[0];
+            self::assertStringContainsString('VALUES (:id, :setting_key, :setting_value, :value_type)', $upsert);
+            self::assertStringContainsString('setting_value = VALUES(setting_value)', $upsert);
+            self::assertStringContainsString('value_type = VALUES(value_type)', $upsert);
+            self::assertStringNotContainsString('new_row', $upsert);
+            self::assertStringNotContainsString('?', $upsert);
+
+            self::assertSame(7200, $this->repo($db)->getEffective('server.enrollment_ttl'));
+        } finally {
+            UpsertSyntax::reset();
+        }
+    }
+
+    public function testTheFakeRejectsPositionalPlaceholderSql(): void
+    {
+        $db = $this->strictFakeDb();
+
+        try {
+            $db->query('SELECT setting_value, value_type FROM hub_settings WHERE setting_key = ?', ['x']);
+            self::fail("the strict fake accepted a '?'-bearing statement");
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('positional', $e->getMessage());
+        }
+    }
+
+    public function testTheFakeRejectsNamedSqlCarriedByAPositionalParamList(): void
+    {
+        $db = $this->strictFakeDb();
+
+        try {
+            $db->query('SELECT setting_value, value_type FROM hub_settings WHERE setting_key = :setting_key', ['x']);
+            self::fail('the strict fake accepted a positional param list under named SQL');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('setting_key', $e->getMessage());
         }
     }
 }

@@ -20,9 +20,18 @@ use Workerman\MySQL\Connection;
  *
  * It understands exactly the three statements the repository issues:
  *   - `INSERT INTO hub_settings ... ON DUPLICATE KEY UPDATE`  (upsert)
- *   - `SELECT setting_value, value_type FROM hub_settings WHERE setting_key = ?`
+ *   - `SELECT setting_value, value_type FROM hub_settings WHERE setting_key = :setting_key`
  *   - `SELECT setting_key, setting_value, value_type FROM hub_settings`
  * Anything else fails loudly rather than silently returning `[]`.
+ *
+ * STRICT DIALECT (finding phlix-hub-tunnel-005): positional `?` placeholders
+ * are REJECTED outright. The hub-wide DB convention is named `:param` only,
+ * because the vendored `Workerman\MySQL\Connection::execute()` feeds params
+ * through `bindMore()`/`PDO::bindParam()`, which cannot bind a positional
+ * list at all — a `?`-bearing statement here is code that would fail against
+ * a real socket, so the double refuses to emulate it away. Parameters are
+ * read by NAME; a statement whose required named parameter is missing also
+ * fails loudly (a positional list re-materialising can never silently match).
  *
  * @package Phlix\Hub\Tests\Support
  */
@@ -62,21 +71,30 @@ final class InMemoryHubSettingsConnection extends Connection
     public function query($query = '', $params = null, $fetchmode = \PDO::FETCH_ASSOC)
     {
         $this->statements[] = $query;
-        $args = is_array($params) ? array_values($params) : [];
+
+        if (str_contains($query, '?')) {
+            throw new \RuntimeException(
+                'InMemoryHubSettingsConnection: positional \'?\' placeholders are rejected — the hub '
+                . 'DB dialect is named :param only (the vendored bindMore()/bindParam path cannot '
+                . 'carry positional lists). Statement: ' . $query
+            );
+        }
+
+        $named = self::normalizeNamedParams($params);
 
         if (str_contains($query, 'INSERT INTO hub_settings')) {
-            $key = isset($args[1]) && is_scalar($args[1]) ? (string) $args[1] : '';
+            $key = self::scalarParam($named, 'setting_key', $query);
             $this->rows[$key] = [
                 'setting_key'   => $key,
-                'setting_value' => isset($args[2]) && is_scalar($args[2]) ? (string) $args[2] : '',
-                'value_type'    => isset($args[3]) && is_scalar($args[3]) ? (string) $args[3] : 'string',
+                'setting_value' => self::scalarParam($named, 'setting_value', $query),
+                'value_type'    => self::scalarParam($named, 'value_type', $query),
             ];
 
             return true;
         }
 
         if (str_contains($query, 'WHERE setting_key')) {
-            $key = isset($args[0]) && is_scalar($args[0]) ? (string) $args[0] : '';
+            $key = self::scalarParam($named, 'setting_key', $query);
 
             return isset($this->rows[$key]) ? [$this->rows[$key]] : [];
         }
@@ -86,5 +104,43 @@ final class InMemoryHubSettingsConnection extends Connection
         }
 
         throw new \RuntimeException('InMemoryHubSettingsConnection: unexpected statement: ' . $query);
+    }
+
+    /**
+     * Accept the repo-side param shape (colon-free keys, per the vendored
+     * bind()'s colon-prefixing) and tolerate colon-prefixed spellings, so
+     * lookups are by bare name either way.
+     *
+     * @param array<int|string, mixed>|null $params
+     *
+     * @return array<string, mixed>
+     */
+    private static function normalizeNamedParams(?array $params): array
+    {
+        $named = [];
+        foreach ($params ?? [] as $name => $value) {
+            $bare = is_string($name) ? ltrim($name, ':') : (string) $name;
+            $named[$bare] = $value;
+        }
+
+        return $named;
+    }
+
+    /**
+     * Required scalar named parameter — missing, non-scalar, or an int key
+     * (i.e. a positional list that slipped past the '?' guard) all fail loud.
+     *
+     * @param array<string, mixed> $named
+     */
+    private static function scalarParam(array $named, string $name, string $query): string
+    {
+        if (!array_key_exists($name, $named) || !is_scalar($named[$name])) {
+            throw new \RuntimeException(
+                'InMemoryHubSettingsConnection: required named parameter :' . $name
+                . ' is missing from the statement params. Statement: ' . $query
+            );
+        }
+
+        return (string) $named[$name];
     }
 }
