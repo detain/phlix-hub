@@ -376,6 +376,10 @@
         "tests/Unit/SyncPlay/SyncPlayRelayWorkerTest.php": 0.093,
         "tests/Unit/SyncPlay/SyncPlayRelayWorkerTlsPostureTest.php": 0.014,
         "tests/Unit/VersionLockstepGuardTest.php": 0.005,
-        "tests/VersionTest.php": 0.003
+        "tests/VersionTest.php": 0.003,
+        "tests/Unit/Common/Logger/LoggerConfigPolicyTest.php": 0.002,
+        "tests/Unit/Common/Logger/SizeRotatingFileHandlerTest.php": 0.038,
+        "tests/Unit/Common/Logger/StructuredLoggerParityTest.php": 0.009,
+        "tests/Unit/Common/Logger/StructuredLoggerRoutingTest.php": 0.01
     }
 }

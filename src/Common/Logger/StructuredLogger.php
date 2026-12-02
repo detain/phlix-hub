@@ -14,8 +14,10 @@ namespace Phlix\Hub\Common\Logger;
 use Monolog\Handler\HandlerInterface;
 use Monolog\Handler\RotatingFileHandler;
 use Monolog\Handler\StreamHandler;
+use Monolog\Handler\WhatFailureGroupHandler;
 use Monolog\Level;
 use Monolog\Logger;
+use Monolog\LogRecord;
 use Monolog\Processor\PsrLogMessageProcessor;
 
 /**
@@ -25,30 +27,68 @@ use Monolog\Processor\PsrLogMessageProcessor;
  * is bound to one log channel and writes to the handlers configured in
  * `config/logger.php`.
  *
- * The `phlix-server` sibling (`Phlix\Common\Logger\StructuredLogger`,
- * roughly twice this file's size) is a fork, NOT a mirror — the old claim
- * that behaviour matches across the two repos was never true of the whole
- * class. What genuinely coincides: the per-Fiber recursion-guard comment
- * driving `useLoggingLoopDetection(false)` (kept in lockstep — the one law
- * that must stay byte-shared apart from hub's relay-reconnect tail
- * sentence), the `mapLevel()` severity table, the `handlers.*` config
- * slice shape (`type`/`path`/`level`/`max_files` and their defaults), and
- * the automatic `$context['channel']` stamp on every record. What exists
- * ONLY on the server: the PSR-3 `LoggerInterface` surface (`Stringable`
- * messages, `mixed` levels normalised via `resolveLevel`), a
- * `WhatFailureGroupHandler` wrapper around every routed handler (the
- * PHP 8.5 + Swoole process-global `set_error_handler` disarm), the
- * `size_rotating`/`error`/`audit` handler types, per-handler
- * `channels`/`env` routing gates, a global `PHLIX_LOG_LEVEL` floor
- * override, `request_id`/`user_id` processors, and numeric-string
- * tolerance for integer options (here an int option must be a real
- * `int`). Cross-repo logging changes must audit BOTH feature lists
- * before assuming parity.
+ * Posture parity with the `phlix-server` sibling
+ * (`Phlix\Common\Logger\StructuredLogger`) is law, not aspiration — the
+ * S-hub-once-06 parity step. What the two classes now share: the per-Fiber
+ * recursion-guard comment driving `useLoggingLoopDetection(false)` (kept in
+ * lockstep — the one law that stays byte-shared apart from hub's
+ * relay-reconnect tail sentence), the `mapLevel()` severity table, the
+ * `handlers.*` config slice shape (`type`/`path`/`level`/`max_files` and
+ * their defaults) extended by the `channels` routing gate, the automatic
+ * `$context['channel']` stamp on every record, the `WhatFailureGroupHandler`
+ * wrapper around every routed handler (the PHP 8.5 + Swoole process-global
+ * `set_error_handler` disarm), the `size_rotating` byte-bounded handler
+ * type, a global `HUB_LOG_LEVEL` floor override reaching every level-driven
+ * handler (server: `PHLIX_LOG_LEVEL`), config-gated `request_id`/`user_id`
+ * processors, numeric-string tolerance for integer options, and one-time
+ * `error_log` warnings on unknown handler-type/level fallbacks. What still
+ * exists ONLY on the server: the PSR-3 `LoggerInterface` surface
+ * (`Stringable` messages, `mixed` levels normalised via `resolveLevel`) —
+ * deliberately NOT adopted here; hub's typed `string`/`Level` methods stay;
+ * the per-handler `env` routing gate (hub ships no env-gated handlers), the
+ * legacy `error`/`audit` handler types, and the boot-time verbose-floor
+ * disclosure wiring. Cross-repo logging changes must audit BOTH feature
+ * lists before assuming parity.
  *
  * @package Phlix\Hub\Common\Logger
  */
 class StructuredLogger
 {
+    /**
+     * Process-global verbosity floor knob. The name is the same literal
+     * `config/logger.php` reads for the primary channel; `LogChannels` stays
+     * const-free so the two files agree on the string, not on a shared class.
+     */
+    private const string LEVEL_ENV = 'HUB_LOG_LEVEL';
+
+    /**
+     * Exactly the vocabulary {@see mapLevel()} understands, one entry per
+     * named arm — kept in lockstep with the server twin's list.
+     *
+     * @var list<string>
+     */
+    /** @var list<string> exactly the vocabulary mapLevel() understands. */
+    private const array LEVEL_NAMES = [
+        'debug',
+        'info',
+        'notice',
+        'warning',
+        'warn',
+        'error',
+        'critical',
+        'alert',
+        'emergency',
+    ];
+
+    /**
+     * Ledger of fallback warnings already emitted, keyed `kind:value`. The
+     * fallback still degrades per handler; only the SHOUTING is one-time, so
+     * a mis-set config cannot flood the error log on every worker boot.
+     *
+     * @var array<string, true>
+     */
+    private static array $warnedFallbacks = [];
+
     private Logger $logger;
 
     private string $channel;
@@ -86,64 +126,252 @@ class StructuredLogger
     }
 
     /**
-     * Pushes one handler per entry in the `handlers` config slice.
+     * Pushes one wrapped, channel-routed handler per entry in the `handlers`
+     * config slice.
      *
      * @return void
      */
     private function setupHandlers(): void
     {
-        /** @var array<string, array<string, mixed>> $handlers */
+        /** @var mixed $handlers */
         $handlers = $this->config['handlers'] ?? [];
-        foreach ($handlers as $handlerConfig) {
-            $handler = $this->createHandler($handlerConfig);
-            $this->logger->pushHandler($handler);
+        if (!is_array($handlers)) {
+            return;
         }
+
+        foreach ($handlers as $handlerConfig) {
+            if (!is_array($handlerConfig)) {
+                continue;
+            }
+
+            if (!$this->handlerAppliesToChannel($handlerConfig)) {
+                continue;
+            }
+
+            $handler = $this->createHandler($handlerConfig);
+
+            // Same disarm as the server twin (S-hub-once-06 parity): under
+            // PHP 8.5 + Swoole, Monolog's StreamHandler installs a temporary
+            // process-global set_error_handler around the fwrite window and
+            // THROWS "Writing to the log file failed" if ANY diagnostic is
+            // captured during it — including an unrelated coroutine's
+            // E_DEPRECATED landing inside that window, because
+            // set_error_handler is process-global, not coroutine-local.
+            // Without the wrap a spurious throw becomes an unhandled worker
+            // exception at the worst possible moment. The fwrite itself has
+            // already landed by then, so swallowing the exception loses no
+            // record; WhatFailureGroupHandler delegates isHandling() to its
+            // inner handler, so routing stays exact.
+            $this->logger->pushHandler(new WhatFailureGroupHandler([$handler]));
+        }
+    }
+
+    /**
+     * Does this handler's optional `channels` gate include the bound channel?
+     *
+     * A missing, empty, or malformed gate means "every channel" — the
+     * historical hub behaviour, preserved: config written before the routing
+     * gate existed keeps writing exactly where it did.
+     *
+     * @param array<array-key, mixed> $config Handler config.
+     */
+    private function handlerAppliesToChannel(array $config): bool
+    {
+        /** @var mixed $channels */
+        $channels = $config['channels'] ?? null;
+        if (!is_array($channels) || $channels === []) {
+            return true;
+        }
+
+        return in_array($this->channel, $channels, true);
     }
 
     /**
      * Create a Monolog handler from a config slice.
      *
-     * @param array<string, mixed> $config Handler config.
+     * @param array<array-key, mixed> $config Handler config.
      *
      * @return HandlerInterface The instantiated handler.
      */
     private function createHandler(array $config): HandlerInterface
     {
-        /** @var mixed $typeRaw */
-        $typeRaw = $config['type'] ?? 'rotating_file';
-        $type = is_string($typeRaw) ? $typeRaw : 'rotating_file';
+        $type = self::stringOption($config, 'type', 'rotating_file');
+        $path = self::stringOption($config, 'path', 'php://stdout');
 
-        /** @var mixed $pathRaw */
-        $pathRaw = $config['path'] ?? 'php://stdout';
-        $path = is_string($pathRaw) ? $pathRaw : 'php://stdout';
-
-        /** @var mixed $maxFilesRaw */
-        $maxFilesRaw = $config['max_files'] ?? 30;
-        $maxFiles = is_int($maxFilesRaw) ? $maxFilesRaw : 30;
-
-        /** @var mixed $levelRaw */
-        $levelRaw = $config['level'] ?? 'debug';
-        $level = $this->mapLevel(is_string($levelRaw) ? $levelRaw : 'debug');
+        // The HUB_LOG_LEVEL floor wins over the per-handler configured level
+        // for every level-driven handler — the one operator verbosity knob
+        // reaches the hub/relay/audit channels, not just the primary file
+        // (server twin: PHLIX_LOG_LEVEL, R3-08). Fail-soft: an unset or
+        // unrecognised env value leaves each handler's config level in place;
+        // config/logger.php already fail-louds the boot on a malformed env
+        // level, so this only guards hand-built config arrays.
+        $level = $this->mapLevel(self::envLevelOverride() ?? self::stringOption($config, 'level', 'debug'));
 
         return match ($type) {
-            'rotating_file' => new RotatingFileHandler($path, $maxFiles, $level),
+            'rotating_file' => new RotatingFileHandler($path, self::intOption($config, 'max_files', 30), $level),
             'stream' => new StreamHandler($path, $level),
-            default => new StreamHandler('php://stdout', Level::Debug),
+            // Day counts cap file NUMBERS, not their size; this type caps
+            // bytes directly (server S130 twin, S-hub-once-06). Defaults
+            // bound a handler to (14 + 1) * 16 MB worst case.
+            'size_rotating' => new SizeRotatingFileHandler(
+                $path,
+                self::intOption($config, 'max_files', 14),
+                self::intOption($config, 'max_file_size_mb', 16) * 1024 * 1024,
+                $level,
+            ),
+            default => self::stdoutFallback($type),
         };
+    }
+
+    /**
+     * Fallback for an unresolvable handler type: stdout stream at debug,
+     * loudly, once per distinct bad type.
+     */
+    private static function stdoutFallback(string $type): StreamHandler
+    {
+        self::warnOnce(
+            'type',
+            $type,
+            sprintf('hub logger: unknown handler type "%s"; falling back to the stdout stream handler', $type),
+        );
+
+        return new StreamHandler('php://stdout', Level::Debug);
     }
 
     /**
      * Register the standard log processors.
      *
-     * Only the PSR message processor is wired here; `request_id` and
-     * `user_id` processors are server-only behaviour (see the class
-     * docblock's divergence list).
+     * The PSR message processor is unconditional. `request_id` and `user_id`
+     * are config-gated exactly like the server twin: each stamps
+     * `$extra[...]` per record only when its key is truthy in the
+     * `processors` config slice.
      *
      * @return void
      */
     private function setupProcessors(): void
     {
         $this->logger->pushProcessor(new PsrLogMessageProcessor());
+
+        /** @var mixed $processors */
+        $processors = $this->config['processors'] ?? [];
+        if (!is_array($processors)) {
+            return;
+        }
+
+        if (!empty($processors['request_id'])) {
+            $this->logger->pushProcessor(static function (LogRecord $record): LogRecord {
+                $extra = $record->extra;
+                $extra['request_id'] = self::resolveRequestId();
+
+                return $record->with(extra: $extra);
+            });
+        }
+
+        if (!empty($processors['user_id'])) {
+            $this->logger->pushProcessor(static function (LogRecord $record): LogRecord {
+                $extra = $record->extra;
+                $extra['user_id'] = self::resolveUserId();
+
+                return $record->with(extra: $extra);
+            });
+        }
+    }
+
+    /**
+     * Correlate records with the request that made them: an inbound
+     * X-Request-Id header when one is present (Workerman's HTTP layer
+     * publishes request headers into $_SERVER per request), else a fresh
+     * per-record id so every line still carries something joinable.
+     */
+    private static function resolveRequestId(): string
+    {
+        /** @var mixed $header */
+        $header = $_SERVER['HTTP_X_REQUEST_ID'] ?? null;
+        if (is_string($header) && $header !== '') {
+            return $header;
+        }
+
+        return uniqid('req-');
+    }
+
+    /**
+     * Stamp the acting user when one is resolvable from $_SESSION, mirroring
+     * the server twin exactly. The hub's Workerman runtime populates no
+     * superglobal sessions, so in the shipped configuration this honestly
+     * stamps null until a session-backed surface exists — the gate is
+     * config-side, the semantics server-shaped.
+     */
+    private static function resolveUserId(): ?string
+    {
+        /** @var mixed $userId */
+        $userId = isset($_SESSION['user_id']) ? $_SESSION['user_id'] : null;
+
+        if (is_string($userId)) {
+            return $userId;
+        }
+        if (is_int($userId) || is_float($userId)) {
+            return (string) $userId;
+        }
+
+        return null;
+    }
+
+    /**
+     * Read the process-global floor knob, fail-soft.
+     */
+    private static function envLevelOverride(): ?string
+    {
+        $raw = getenv(self::LEVEL_ENV);
+        if (!is_string($raw) || trim($raw) === '') {
+            return null;
+        }
+
+        $name = strtolower(trim($raw));
+
+        return in_array($name, self::LEVEL_NAMES, true) ? $name : null;
+    }
+
+    /**
+     * @param array<array-key, mixed> $config
+     */
+    private static function stringOption(array $config, string $key, string $default): string
+    {
+        /** @var mixed $value */
+        $value = $config[$key] ?? $default;
+
+        return is_string($value) ? $value : $default;
+    }
+
+    /**
+     * @param array<array-key, mixed> $config
+     */
+    private static function intOption(array $config, string $key, int $default): int
+    {
+        /** @var mixed $value */
+        $value = $config[$key] ?? $default;
+
+        if (is_int($value)) {
+            return $value;
+        }
+        if (is_string($value) && is_numeric($value)) {
+            return (int) $value;
+        }
+
+        return $default;
+    }
+
+    /**
+     * Emit `$message` at most once per distinct (kind, value) pair.
+     */
+    private static function warnOnce(string $kind, string $value, string $message): void
+    {
+        $key = $kind . ':' . strtolower($value);
+        if (isset(self::$warnedFallbacks[$key])) {
+            return;
+        }
+        self::$warnedFallbacks[$key] = true;
+
+        error_log($message);
     }
 
     /**
@@ -164,8 +392,23 @@ class StructuredLogger
             'critical' => Level::Critical,
             'alert' => Level::Alert,
             'emergency' => Level::Emergency,
-            default => Level::Info,
+            default => self::infoFallback($level),
         };
+    }
+
+    /**
+     * Fallback for an unresolvable level name: INFO, loudly, once per
+     * distinct bad name.
+     */
+    private static function infoFallback(string $level): Level
+    {
+        self::warnOnce(
+            'level',
+            $level,
+            sprintf('hub logger: unrecognised log level "%s"; falling back to info', $level),
+        );
+
+        return Level::Info;
     }
 
     /**
