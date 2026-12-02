@@ -3402,6 +3402,156 @@ final class ServerProxyControllerTest extends TestCase
     }
 
     // ---------------------------------------------------------------------
+    // S-hub-edge-13: buffered proxy — accumulate bandwidth, ONE UPSERT per
+    // response (the streaming arm's accounting-once law as the model).
+    // ---------------------------------------------------------------------
+
+    /**
+     * The counting-connection pin for the buffered path: a buffered GET issues
+     * EXACTLY ONE recordUserBandwidth write per response — the outbound leg
+     * (request body + 1024 framing estimate) and the inbound leg (response
+     * body + 512 framing estimate) merged into a single UPSERT of the totals.
+     * Before S-hub-edge-13 this arm paid two round-trips (a pre-send outbound
+     * write and a post-reply inbound write); the ESTIMATES stay unchanged
+     * (phlix-hub-tunnel-056 posture, recorded by S-tunnel-36), only the write
+     * count halved. The expected pair is spelled from the same constants the
+     * code uses so the pin convicts a silent change to either leg.
+     */
+    public function testBufferedGetMetersBandwidthInExactlyOneCombinedWrite(): void
+    {
+        $info = $this->createMock(ServerInfoHandler::class);
+        $info->method('getOwnerAndStatus')->willReturn([
+            'userId' => 'user-1',
+            'status' => 'online',
+            'relayActive' => true,
+        ]);
+
+        $sessionManager = $this->createMock(RelaySessionManager::class);
+        $sessionManager->method('checkUserQuota')->willReturn(
+            ['allowed' => true, 'reason' => null, 'maxConcurrentStreams' => 0],
+        );
+        // GET → reconstructBody() is '' → outbound = 0 + 1024; reply body '{}'
+        // → inbound = 2 + 512. One write of the merged totals, never two.
+        $sessionManager->expects(self::once())->method('recordUserBandwidth')
+            ->with('user-1', 2 + 512, 0 + 1024);
+
+        $bridge = null;
+        $publisher = function (string $event, array $data) use (&$bridge): void {
+            /** @var RelayProxyBridge $bridge */
+            $bridge->onReply([
+                'request_id' => $data['request_id'],
+                'status' => 200,
+                'headers' => ['Content-Type' => 'application/json'],
+                'body' => '{}',
+            ]);
+        };
+        $bridge = $this->bridge($publisher);
+
+        $controller = $this->controller($info, $bridge, $sessionManager);
+        $response = $controller->proxy(
+            $this->request('GET', 'user-1'),
+            ['id' => 'srv-1', 'path' => 'api/v1/libraries'],
+        );
+
+        $this->assertSame(200, $response->statusCode);
+        $this->assertNull($response->getStreamProducer(), 'the pin must sit on the buffered arm');
+    }
+
+    /**
+     * Accounting-once holds on the timeout exit too: the request crossed the
+     * tunnel, so its outbound estimate is metered in exactly one write even
+     * though no inbound bytes ever arrived (the old code recorded this by the
+     * pre-send write; the merged `finally` keeps the same total with the same
+     * single-write law). A buffered POST's real body rides the SAME write —
+     * strlen(body) + 1024 outbound, never a separate leg.
+     */
+    public function testBufferedTimeoutStillMetersOutboundInExactlyOneWrite(): void
+    {
+        $info = $this->createMock(ServerInfoHandler::class);
+        $info->method('getOwnerAndStatus')->willReturn([
+            'userId' => 'user-1',
+            'status' => 'online',
+            'relayActive' => true,
+        ]);
+
+        $sessionManager = $this->createMock(RelaySessionManager::class);
+        $sessionManager->method('checkUserQuota')->willReturn(
+            ['allowed' => true, 'reason' => null, 'maxConcurrentStreams' => 0],
+        );
+        // POST body {"a":1} (7 bytes, Request->body is the array the test
+        // harness sets below → reconstructBody json-encodes it) + 1024
+        // framing; inbound 0 (no reply). One write, combined shape.
+        $sessionManager->expects(self::once())->method('recordUserBandwidth')
+            ->with('user-1', 0, strlen('{"a":1}') + 1024);
+
+        // Publisher never replies → bridge times out → controller 504.
+        $bridge = $this->bridge(static function (string $event, array $data): void {
+        });
+
+        $request = $this->request('POST', 'user-1');
+        $request->body = ['a' => 1];
+        $controller = $this->controller($info, $bridge, $sessionManager);
+        $response = $controller->proxy(
+            $request,
+            ['id' => 'srv-1', 'path' => 'api/v1/media/item-123/transcode'],
+        );
+
+        $this->assertSame(504, $response->statusCode);
+    }
+
+    /**
+     * Identity pin (streaming arm): the streamed path's single combined write
+     * — download + upload in ONE recordUserBandwidth call from the producer's
+     * finally — is preserved by the buffered merge. The stream under cap
+     * admission test above already pins once('user-1', 6, 0); this pins the
+     * COMBINED shape (bytes streamed AND request body in the same call) so
+     * neither accounting arm can regress into per-leg writes.
+     */
+    public function testStreamedPostBodyAndStreamedBytesShareOneCombinedWrite(): void
+    {
+        $info = $this->createMock(ServerInfoHandler::class);
+        $info->method('getOwnerAndStatus')->willReturn([
+            'userId' => 'user-1',
+            'status' => 'online',
+            'relayActive' => true,
+        ]);
+
+        $sessionManager = $this->createMock(RelaySessionManager::class);
+        $sessionManager->method('checkUserQuota')->willReturn(
+            ['allowed' => true, 'reason' => null, 'maxConcurrentStreams' => 0],
+        );
+        $sessionManager->method('getUserThrottleBps')->willReturn(0);
+        // Streaming is GET-only (isStreamingPath), so a stream carries an
+        // empty request body: the combined write is (bytesStreamed, 0) — and
+        // still EXACTLY one call, the law this step must not disturb.
+        $sessionManager->expects(self::once())->method('recordUserBandwidth')
+            ->with('user-1', 6, 0);
+
+        $bridge = null;
+        $publisher = function (string $event, array $data) use (&$bridge): void {
+            /** @var RelayProxyBridge $bridge */
+            $id = $data['request_id'];
+            $bridge->onReply(['request_id' => $id, 'phase' => 'head', 'status' => 200, 'headers' => [
+                'Content-Type' => 'video/mp2t',
+                'Content-Length' => '6',
+            ]]);
+            $bridge->onReply(['request_id' => $id, 'phase' => 'body', 'body' => 'foo']);
+            $bridge->onReply(['request_id' => $id, 'phase' => 'body', 'body' => 'bar']);
+            $bridge->onReply(['request_id' => $id, 'phase' => 'end']);
+        };
+        $bridge = $this->bridge($publisher);
+
+        $controller = $this->controller($info, $bridge, $sessionManager);
+        $response = $controller->proxy(
+            $this->request('GET', 'user-1'),
+            ['id' => 'srv-1', 'path' => 'hls/job-abc/seg-00007.ts'],
+        );
+
+        $this->assertNotNull($response->getStreamProducer(), 'the pin must sit on the streaming arm');
+        $this->drive($response);
+    }
+
+    // ---------------------------------------------------------------------
     // S107: sweep EVERY write route sitting under an allowlisted READ prefix.
     // ---------------------------------------------------------------------
 

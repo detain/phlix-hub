@@ -1289,46 +1289,67 @@ final class ServerProxyController
             );
         }
 
-        // HB-3.4: record outbound bytes before sending the request.
-        // Headers are ~500-2000 bytes; using a conservative estimate.
+        // HB-3.4 + S-hub-edge-13: ONE bandwidth UPSERT per buffered response.
+        // Both legs are ACCUMULATED across the round-trip — the outbound
+        // estimate computed before the bridge call, the inbound estimate
+        // when the reply lands — and metered in a SINGLE recordUserBandwidth
+        // write, mirroring the streaming arm's accounting-once law (its
+        // producer `finally` meters one combined total; see
+        // {@see self::buildStreamingResponse()}). The old shape paid two
+        // relay-DB UPSERTs per buffered request; per playback burst this arm
+        // serves dozens of small reads (JSON browse, status polling), so the
+        // write count — not the values — was the cost. Totals stay
+        // byte-identical to the two-write era; only the round-trips halve.
+        //
+        // The record sits in a `finally` so accounting-once holds on EVERY
+        // exit path:
+        //  - success: one write of (bytesIn, bytesOut) — the merged pair the
+        //    old code split across a pre-send and a post-reply write;
+        //  - timeout ($reply null): one write of (0, bytesOut) — the request
+        //    crossed the tunnel whether or not the answer came back, exactly
+        //    what the old pre-send write recorded before its early return;
+        //  - a bridge throw (defensive — request() only ever returns
+        //    null/false on failure): the outbound leg is still metered once,
+        //    never lost, never doubled.
         //
         // On-record estimation posture (phlix-hub-tunnel-056, recorded by
-        // S-tunnel-36): both buffered legs count framing ESTIMATES — +1024
-        // here (request) and +512 on the response below — so buffered quota
-        // accounting is ~1.5 KB/request approximate by design. The streamed
+        // S-tunnel-36) is UNCHANGED: both buffered legs still count framing
+        // ESTIMATES — +1024 (request) and +512 (response) — so buffered quota
+        // accounting stays ~1.5 KB/request approximate by design. The streamed
         // path is exact (it records actual sink bytesStreamed). Quota math is
         // an abuse governor, not billing, and this approximation is
         // deliberate. DECISION (S-tunnel-36 / phlix-hub-tunnel-056): whether
         // tightening ever matters is an owner call batched into plan review;
         // the direction of record, if it does, is to count actual head/body
-        // bytes on the buffered legs. Annotation only — no behavior change.
-        $this->sessionManager->recordUserBandwidth($userId, 0, strlen($body) + 1024);
+        // bytes on the buffered legs. That posture governs the VALUES; this
+        // step changed only the WRITE COUNT.
+        $bytesOut = strlen($body) + 1024;
+        $bytesIn = 0;
 
-        $reply = $this->bridge->request(
-            $serverId,
-            $request->method,
-            $path,
-            $request->queryString,
-            $headers,
-            $body,
-            $timeout,
-        );
+        try {
+            $reply = $this->bridge->request(
+                $serverId,
+                $request->method,
+                $path,
+                $request->queryString,
+                $headers,
+                $body,
+                $timeout,
+            );
+
+            if ($reply !== null && array_key_exists('body', $reply) && is_string($reply['body'])) {
+                // The +512 framing estimate is the response-side twin of the
+                // phlix-hub-tunnel-056 / S-tunnel-36 on-record note above.
+                $bytesIn = strlen($reply['body']) + 512;
+            }
+        } finally {
+            $this->sessionManager->recordUserBandwidth($userId, $bytesIn, $bytesOut);
+        }
 
         if ($reply === null) {
             return (new Response())->error(504, 'gateway.timeout', 'Gateway Timeout', [
                 'message' => 'The server did not respond over the relay in time',
             ]);
-        }
-
-        // HB-3.4: record inbound bytes after receiving the response.
-        // At this point $reply is array (null case returned early at line 519).
-        // Use array_key_exists to satisfy PHPStan without triggering
-        // "already narrowed" while also verifying the structure.
-        // The +512 framing estimate is the response-side twin of the
-        // phlix-hub-tunnel-056 / S-tunnel-36 on-record note at the outbound
-        // recordUserBandwidth call above.
-        if (array_key_exists('body', $reply) && is_string($reply['body'])) {
-            $this->sessionManager->recordUserBandwidth($userId, strlen($reply['body']) + 512, 0);
         }
 
         return $this->buildResponse($reply, strtoupper($request->method) === 'HEAD');
