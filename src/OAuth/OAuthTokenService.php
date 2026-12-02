@@ -15,7 +15,9 @@ use Phlix\Hub\Common\Database\KeySweeper;
 use Phlix\Hub\Common\Support\Ids;
 use Workerman\MySQL\Connection;
 
+use function count;
 use function hash;
+use function implode;
 use function is_array;
 use function is_numeric;
 use function is_string;
@@ -411,16 +413,111 @@ final class OAuthTokenService
      * Revoke every live token issued to one client — used when a client is
      * decommissioned or compromised.
      *
+     * identity-011: the old statement was one wide
+     * `UPDATE … WHERE client_id = ? AND revoked_at IS NULL` with no
+     * client_id-leading index to range over (045's composite on this store is
+     * `(user_id, client_id)`, whose leading column the predicate does not
+     * constrain), so it full-scanned `oauth_tokens` and InnoDB next-key-locked
+     * every row it examined — lock pressure spread across every OTHER
+     * client's tokens, the opposite of a surgical cut-off. The siblings never
+     * needed this: `revokeForCode()` rides 045's `idx_oauth_tokens_code` and
+     * `revokeForUserClient()` the `(user_id, client_id)` composite.
+     *
+     * The cure is the two-phase keyed shape Minor 42 / SH-053 established for
+     * this store's pruners ({@see KeySweeper}) adapted to an UPDATE: a
+     * non-locking `SELECT id … ORDER BY id LIMIT n` per batch, then a PK-IN
+     * stamp of exactly those rows — the keyed-revoke-UPDATE precedent is
+     * `ClientRelayTokenService::capActiveTokens()`. Revoking rather than
+     * deleting is untouched by this shape change: the 1-day `revoked_at`
+     * grace that {@see pruneExpired()} guards for rotation-reuse detection
+     * (OAuth 2.0 Security BCP §4.14.2) still stands.
+     *
+     * Unlike the timer-driven pruners — where ONE batch per arm per tick is
+     * the point — this sweep drains to exhaustion: the decommission contract
+     * is that the client is cut off COMPLETELY by the time
+     * `oauth:client:disable --revoke-tokens` reports its count, so a partial
+     * batch cannot strand live tokens. The new `idx_oauth_tokens_client_id`
+     * (migration 062) is what makes each key read an index range scan.
+     *
      * @param string $clientId Client to cut off.
      *
      * @return int Rows revoked.
      */
     public function revokeForClient(string $clientId): int
     {
+        if ($clientId === '') {
+            return 0;
+        }
+
+        $revoked = 0;
+
+        while (true) {
+            $ids = $this->selectLiveIdsForClient($clientId);
+
+            if ($ids === []) {
+                return $revoked;
+            }
+
+            $revoked += $this->revokeByIds($ids);
+
+            if (count($ids) < self::PRUNE_BATCH_SIZE) {
+                // A short batch is the last one: no live row matched beyond it.
+                return $revoked;
+            }
+        }
+    }
+
+    /**
+     * Phase 1 of the keyed revocation — non-locking PK read of one live-token
+     * batch for one client, PK-ordered so phase 2 stamps in lock order.
+     *
+     * @return list<string>
+     */
+    private function selectLiveIdsForClient(string $clientId): array
+    {
+        /** @var mixed $rows */
+        $rows = $this->db->query(
+            'SELECT id FROM oauth_tokens WHERE client_id = :client_id AND revoked_at IS NULL'
+                . ' ORDER BY id LIMIT ' . self::PRUNE_BATCH_SIZE,
+            ['client_id' => $clientId],
+        );
+
+        $ids = [];
+        if (is_array($rows)) {
+            /** @var list<array<string, mixed>> $rows */
+            foreach ($rows as $row) {
+                /** @var mixed $rawId */
+                $rawId = $row['id'] ?? null;
+                if (is_string($rawId) && $rawId !== '') {
+                    $ids[] = $rawId;
+                }
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Phase 2 of the keyed revocation — stamp exactly the named PRIMARY KEY
+     * rows, locks bounded to the batch. Colon-free placeholder labels mirror
+     * {@see KeySweeper::deleteByIds()} (workerman/mysql prepends `:`).
+     *
+     * @param list<string> $ids
+     */
+    private function revokeByIds(array $ids): int
+    {
+        $placeholders = [];
+        $params = [];
+        foreach ($ids as $i => $id) {
+            $key = 'id_' . $i;
+            $placeholders[] = ':' . $key;
+            $params[$key] = $id;
+        }
+
         /** @var mixed $result */
         $result = $this->db->query(
-            'UPDATE oauth_tokens SET revoked_at = NOW() WHERE client_id = :client_id AND revoked_at IS NULL',
-            ['client_id' => $clientId],
+            'UPDATE oauth_tokens SET revoked_at = NOW() WHERE id IN (' . implode(', ', $placeholders) . ')',
+            $params,
         );
 
         return is_numeric($result) ? (int) $result : 0;

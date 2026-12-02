@@ -84,6 +84,7 @@ final class MigrationFileTest extends TestCase
             '059_servers_subdomain_unique.sql',
             '060_auth_password_resets.sql',
             '061_auth_token_sessions_retention.sql',
+            '062_oauth_tokens_client_id_index.sql',
         ];
         $files = array_map('basename', glob(self::MIGRATIONS_DIR . '/*.sql') ?: []);
         sort($files);

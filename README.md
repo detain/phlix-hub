@@ -795,7 +795,7 @@ Notes:
   run): a user holding exactly the grants above — `SHOW GRANTS` captured, no `DROP` anywhere —
   completed both a standalone `ALTER TABLE … DROP INDEX` (rc 0) and the full fresh-install
   chain (executed on 2026-11-11 when the chain was 37 migrations, 001–051 with gaps; later
-  migrations 052–061 postdate that proof) including 049's composite `MODIFY` + `ADD UNIQUE` + drop of
+  migrations 052–062 postdate that proof) including 049's composite `MODIFY` + `ADD UNIQUE` + drop of
   010's `idx_token_hash`; `SHOW INDEX` confirmed the plain index gone and
   `uk_invite_links_token_hash` in its place. Index drops ride the `ALTER` privilege.
 - If the Hub runs on a **different host** than MySQL, create the user for that host (or `'%'`)
@@ -1519,7 +1519,7 @@ A deployment running a non-default sql_mode must re-verify both paths.
 | `oauth_clients` | Long-lived registry of OAuth 2.0 clients using the hub as authorization server (operator-managed) |
 | `oauth_consent_requests` | ~10-minute, single-use consent requests, consumed by the consent POST |
 | `oauth_authorization_codes` | ~60-second, single-use authorization codes, consumed by the token endpoint |
-| `oauth_tokens` | Access/refresh grants (1 hour / 30 days) — revocable, rotated on refresh |
+| `oauth_tokens` | Access/refresh grants (1 hour / 30 days) — revocable, rotated on refresh; migration 062 added `idx_oauth_tokens_client_id` so the compromised-client revocation sweep (`revokeForClient`) ranges its client key instead of scanning |
 | `auth_token_sessions` | Session-family revocation store for the hub's JWT auth path (migration 055) — one row per device session, enabling per-device sign-out; migration 061 retired the unbounded revoked history (90-day retention sweep) and indexed the listing (`idx_ats_user_status_last`) |
 | `auth_refresh_grants` | Refresh-token reuse-detection ledger (migrations 055/056) — one row per minted refresh grant with its own `expires_at`, cascade-deleted with its session |
 | **Servers and libraries** | |
