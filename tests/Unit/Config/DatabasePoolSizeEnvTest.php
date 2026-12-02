@@ -38,6 +38,7 @@ final class DatabasePoolSizeEnvTest extends TestCase
         'HUB_DB_NAME',
         'DB_POOL_ENABLED',
         'DB_POOL_SIZE',
+        'DB_CEILING_RESERVE',
     ];
 
     /** @var array<string, string|false> */
@@ -207,6 +208,35 @@ final class DatabasePoolSizeEnvTest extends TestCase
 
         // (int) '12x' === 12 — pre-existing cast posture, preserved.
         $this->assertSame(12, $this->mysql()['pool_size']);
+    }
+
+    /**
+     * S-hub-edge-05: the boot ceiling check BINDS its clamp through the
+     * env channel (putenv DB_POOL_SIZE) precisely because this config is
+     * re-included lazily per process — so a clamp written before a worker
+     * first reads config must land here verbatim.
+     */
+    public function testClampChannelIsTheChannelTheConfigReads(): void
+    {
+        putenv('DB_POOL_SIZE=7');
+
+        $this->assertSame(7, $this->mysql()['pool_size']);
+    }
+
+    /**
+     * S-hub-edge-05: DB_CEILING_RESERVE is the boot check's knob, not the
+     * config's — it must not leak into any pool limb. The clamp still binds
+     * through DB_POOL_SIZE afterwards (the check's only channel).
+     */
+    public function testCeilingReserveBelongsToTheBootCheckNotTheConfig(): void
+    {
+        putenv('DB_CEILING_RESERVE=3');
+
+        $this->assertSame(8, $this->mysql()['pool_size']);
+
+        putenv('DB_POOL_SIZE=5');
+
+        $this->assertSame(5, $this->mysql()['pool_size']);
     }
 
     /**

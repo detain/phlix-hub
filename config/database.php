@@ -83,9 +83,15 @@ $mysql = [
     // (`/api/v1/me`, `me/servers`, `auth/me`) under concurrency even though the
     // per-connection query mutex was intact. Set DB_POOL_ENABLED=0 to fall back
     // to the single mutex-serialised socket ({@see PhlixMySQLConnection}).
-    // `pool_size` is per-connection-name PER WORKER — keep
-    // (worker count × distinct connection names × pool_size) under MySQL
-    // `max_connections`. Tune via DB_POOL_SIZE.
+    // `pool_size` is per-connection-name PER WORKER — the boot check keeps
+    // (worker count x distinct connection names x pool_size) under MySQL
+    // `max_connections` MINUS a reserve (DB_CEILING_RESERVE, default 10): it
+    // CLAMPS this knob down to the measured headroom, and refuses to boot
+    // when not even a one-connection pool fits ({@see
+    // Application::dbCeilingPlan}). S-hub-edge-05: that check now reads the
+    // ceiling THROUGH this file — the credential gate at the head runs
+    // first, so a prod posture with no opt-in makes the probe silently
+    // abstain instead of dialing with the published pair it used to.
     // HUB-2.1 posture notes: DB_POOL_ENABLED set-but-EMPTY now means "not
     // configured" (honors the ON default) instead of feeding '' into
     // filter_var (which read as DISABLE); DB_POOL_SIZE=0 now FORWARDS the

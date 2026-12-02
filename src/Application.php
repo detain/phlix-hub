@@ -83,6 +83,7 @@ use Phlix\Hub\Stats\Metrics\MetricsFlushService;
 use Psr\Container\ContainerInterface;
 use Throwable;
 use Workerman\Connection\TcpConnection;
+use Workerman\MySQL\Connection as MySQLConnection;
 use Workerman\Protocols\Http\Request as WorkermanRequest;
 use Workerman\Timer;
 use Workerman\Worker;
@@ -2445,7 +2446,9 @@ final class Application
             fwrite(STDERR, $limiterNotice . PHP_EOL);
         }
 
-        self::warnIfDbCeilingExceeded($workers);
+        /** @var mixed $dbConfigPath */
+        $dbConfigPath = $this->config['db_config_path'] ?? null;
+        self::checkDbCeiling($workers, $dbConfigPath);
 
         // M-HUB-30: the hub's global HTTP body cap, pinned ONTO every inbound
         // connection rather than inherited from the vendor default (which this
@@ -3117,6 +3120,13 @@ final class Application
     public const DB_POOL_SIZE_DEFAULT = 8;
 
     /**
+     * Connections the boot ceiling check leaves UNCLAIMED by the pool inside
+     * MySQL's `max_connections` (admin sessions, replication, whatever else
+     * shares the server). Tune with DB_CEILING_RESERVE.
+     */
+    public const DB_CEILING_RESERVE_DEFAULT = 10;
+
+    /**
      * Worst-case DB connection demand for the boot ceiling check, or null when
      * the pool is disabled (no ceiling applies). Pure: env values are passed in
      * so the arithmetic and the skip arms are unit-testable (HUB-S17).
@@ -3153,63 +3163,267 @@ final class Application
     }
 
     /**
-     * Log the boot ERROR when the worst-case demand meets/exceeds the server's
-     * `max_connections`. A non-positive `$max` (probe failed) stays silent.
+     * Boot verdict for the worst-case DB pool demand against MySQL's
+     * `max_connections` MINUS a reserve (findings edge-005/edge-032: the
+     * arithmetic that used to only LOG now gets an admission answer).
+     * Pure, HUB-S17 discipline:
      *
-     * @return bool True when the ERROR was logged.
+     *  - `max <= 0` (probe failed or the config refused to be read) or
+     *    `workers < 1`: no action. An unmeasurable ceiling never blocks
+     *    boot — /health reachability while MySQL is down is start.php's
+     *    deferred-ConnectionPool::init law and this seam keeps it.
+     *  - demand within (max - reserve): passthrough.
+     *  - demand over budget with a still-positive fit
+     *    (`intdiv(budget, workers x 3 names) >= 1`): CLAMP — the pool
+     *    shrinks to the measured headroom.
+     *  - budget exhausted even by a one-connection pool: REFUSED — the
+     *    boot glue exits instead of arming a pool guaranteed to exhaust
+     *    the server under concurrency.
+     *
+     * The equality law moved with the budget: demand == budget fits,
+     * demand == max no longer "warns", it clamps.
+     *
+     * @return array{pool_size: int, demand: int, clamped: bool, refused: bool}
      */
-    public static function reportDbCeiling(int $workers, int $demand, int $poolSize, int $max): bool
+    public static function dbCeilingPlan(int $workers, int $poolSize, int $max, int $reserve): array
     {
-        if ($max <= 0 || $demand < $max) {
-            return false;
+        $demand = $workers * self::DB_POOL_CONNECTION_NAMES * $poolSize;
+        /** @var array{pool_size: int, demand: int, clamped: bool, refused: bool} $passthrough */
+        $passthrough = ['pool_size' => $poolSize, 'demand' => $demand, 'clamped' => false, 'refused' => false];
+        if ($max <= 0 || $workers < 1) {
+            return $passthrough;
         }
-        LoggerFactory::get(LogChannels::RELAY)->error(
-            'DB connection ceiling: worst-case pool demand meets/exceeds MySQL max_connections',
-            ['demand' => $demand, 'max_connections' => $max, 'workers' => $workers, 'pool_size' => $poolSize],
-        );
 
-        return true;
+        $budget = $max - max(0, $reserve);
+        if ($demand <= $budget) {
+            return $passthrough;
+        }
+
+        $fit = $budget <= 0 ? 0 : intdiv($budget, $workers * self::DB_POOL_CONNECTION_NAMES);
+        if ($fit < 1) {
+            /** @var array{pool_size: int, demand: int, clamped: bool, refused: bool} $refused */
+            $refused = ['pool_size' => $poolSize, 'demand' => $demand, 'clamped' => false, 'refused' => true];
+
+            return $refused;
+        }
+
+        /** @var array{pool_size: int, demand: int, clamped: bool, refused: bool} $clamped */
+        $clamped = [
+            'pool_size' => $fit,
+            'demand' => $workers * self::DB_POOL_CONNECTION_NAMES * $fit,
+            'clamped' => true,
+            'refused' => false,
+        ];
+
+        return $clamped;
     }
 
     /**
-     * Boot fail-loud: compute the worst-case DB connection demand
-     * (workers x 3 connection names x pool_size) and log ERROR when it is not
-     * below MySQL's max_connections. Best-effort; never blocks boot.
+     * Apply {@see dbCeilingPlan}. A clamp binds through the very channel the
+     * pool itself reads — `DB_POOL_SIZE`, picked up by each worker's lazy
+     * `include` of config/database.php (the master runs the check pre-fork,
+     * so the workers inherit the putenv) — and logs a WARNING. A refusal
+     * logs an ERROR and returns the verdict; the boot-admission exit stays
+     * with {@see checkDbCeiling} so this seam remains testable.
+     *
+     * @return array{pool_size: int, demand: int, clamped: bool, refused: bool}
      */
-    private static function warnIfDbCeilingExceeded(int $workers): void
+    public static function enforceDbCeiling(int $workers, int $poolSize, int $max, int $reserve): array
     {
-        try {
-            $plan = self::dbCeilingDemand($workers, getenv('DB_POOL_SIZE'), getenv('DB_POOL_ENABLED'));
-            if ($plan === null) {
-                return;
-            }
-            $demand = $plan['demand'];
-            $pool = $plan['pool_size'];
-            $userEnv = getenv('HUB_DB_USER');
-            $passEnv = getenv('HUB_DB_PASSWORD');
-            $mysqli = @mysqli_init();
-            if ($mysqli === false) {
-                return;
-            }
-            $mysqli->options(MYSQLI_OPT_CONNECT_TIMEOUT, 2);
-            $hostEnv = getenv('HUB_DB_HOST');
-            $nameEnv = getenv('HUB_DB_NAME');
-            $portEnv = getenv('HUB_DB_PORT');
-            $dbHost = $hostEnv !== false && $hostEnv !== '' && $hostEnv !== '0' ? $hostEnv : '127.0.0.1';
-            $dbUser = $userEnv !== false ? $userEnv : 'phlix_hub';
-            $dbPass = $passEnv !== false ? $passEnv : 'phlix_hub';
-            $dbName = $nameEnv !== false && $nameEnv !== '' && $nameEnv !== '0' ? $nameEnv : 'phlix_hub';
-            $dbPort = $portEnv !== false && (int) $portEnv !== 0 ? (int) $portEnv : 3306;
-            if (!@$mysqli->real_connect($dbHost, $dbUser, $dbPass, $dbName, $dbPort)) {
-                return;
-            }
-            $res = $mysqli->query("SHOW VARIABLES LIKE 'max_connections'");
-            $row = $res instanceof \mysqli_result ? $res->fetch_row() : null;
-            $mysqli->close();
-            $max = is_array($row) ? (int) $row[1] : 0;
-            self::reportDbCeiling($workers, $demand, $pool, $max);
-        } catch (Throwable) {
-            // best-effort
+        $verdict = self::dbCeilingPlan($workers, $poolSize, $max, $reserve);
+
+        if ($verdict['clamped']) {
+            putenv('DB_POOL_SIZE=' . (string) $verdict['pool_size']);
+            LoggerFactory::get(LogChannels::RELAY)->warning(
+                'DB connection ceiling: pool size clamped to fit MySQL max_connections minus reserve',
+                [
+                    'workers' => $workers,
+                    'from_pool_size' => $poolSize,
+                    'pool_size' => $verdict['pool_size'],
+                    'demand' => $verdict['demand'],
+                    'max_connections' => $max,
+                    'reserve' => $reserve,
+                ],
+            );
+        } elseif ($verdict['refused']) {
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'DB connection ceiling: not even a one-connection pool fits'
+                . ' MySQL max_connections minus reserve; refusing to boot',
+                [
+                    'workers' => $workers,
+                    'pool_size' => $poolSize,
+                    'demand' => $verdict['demand'],
+                    'max_connections' => $max,
+                    'reserve' => $reserve,
+                ],
+            );
         }
+
+        return $verdict;
+    }
+
+    /**
+     * Unclaimed-connections headroom subtracted from `max_connections`
+     * before the clamp compares demand. Negative spellings floor to 0: an
+     * oversized reserve is a legitimate tightening, a negative one would
+     * silently enlarge the pool past the ceiling.
+     */
+    private static function dbCeilingReserve(): int
+    {
+        return max(0, EnvConfig::integer('DB_CEILING_RESERVE', self::DB_CEILING_RESERVE_DEFAULT));
+    }
+
+    /**
+     * Read the server's `max_connections` THROUGH the admission-gated config
+     * (finding edge-005): including config/database.php runs its credential
+     * policy first, so in a prod posture without the opt-in flag the include
+     * THROWS here — the probe then reads nothing, dials nothing and answers
+     * 0. The boot check can no longer authenticate with the published
+     * `phlix_hub` credentials pair, and it opens no handle of its own driver
+     * (AGENTS.md: all DB access through the Workerman MySQL connection).
+     *
+     * `$dial` is the pure-test seam (same shape as {@see dbCeilingDemand}'s
+     * raw arguments): it receives exactly the config-derived credentials and
+     * answers with the measured ceiling. Any dial failure answers 0 so an
+     * unreachable server never blocks boot.
+     *
+     * @param (callable(array{
+     *     host: string, port: int, user: string, password: string, database: string
+     * }): int)|null $dial
+     */
+    public static function probeDbMaxConnections(mixed $dbConfigPath, ?callable $dial = null): int
+    {
+        if (!is_string($dbConfigPath) || $dbConfigPath === '' || !is_file($dbConfigPath)) {
+            return 0;
+        }
+
+        try {
+            /** @var mixed $config */
+            $config = include $dbConfigPath;
+        } catch (Throwable) {
+            // The credential admission gate refused to be read (or the file
+            // is unreadable): zero credentials, zero dials. This is the
+            // prod-posture arm the review demanded be pinned.
+            return 0;
+        }
+
+        if (!is_array($config)) {
+            return 0;
+        }
+        /** @var mixed $mysql */
+        $mysql = $config['mysql'] ?? null;
+        if (!is_array($mysql)) {
+            return 0;
+        }
+
+        /** @var mixed $hostRaw */
+        $hostRaw = $mysql['host'] ?? null;
+        /** @var mixed $portRaw */
+        $portRaw = $mysql['port'] ?? null;
+        /** @var mixed $userRaw */
+        $userRaw = $mysql['user'] ?? null;
+        /** @var mixed $passwordRaw */
+        $passwordRaw = $mysql['password'] ?? null;
+        /** @var mixed $databaseRaw */
+        $databaseRaw = $mysql['database'] ?? null;
+
+        $credentials = [
+            'host' => is_string($hostRaw) && $hostRaw !== '' ? $hostRaw : '127.0.0.1',
+            'port' => is_int($portRaw) && $portRaw > 0 ? $portRaw : 3306,
+            'user' => is_string($userRaw) ? $userRaw : '',
+            'password' => is_string($passwordRaw) ? $passwordRaw : '',
+            'database' => is_string($databaseRaw) ? $databaseRaw : '',
+        ];
+
+        try {
+            return $dial === null ? self::dialDbMaxConnections($credentials) : $dial($credentials);
+        } catch (Throwable) {
+            return 0;
+        }
+    }
+
+    /**
+     * The production dialer: the estate's sanctioned MySQL connection, whose
+     * socket honors `default_socket_timeout` — bound to 2 s for the probe
+     * (the old arm's MYSQLI_OPT_CONNECT_TIMEOUT, removed together with the
+     * extension handle) and restored either way.
+     *
+     * @param array{host: string, port: int, user: string, password: string, database: string} $credentials
+     */
+    private static function dialDbMaxConnections(array $credentials): int
+    {
+        $previousTimeout = ini_get('default_socket_timeout');
+        ini_set('default_socket_timeout', '2');
+
+        $connection = null;
+        try {
+            $connection = new MySQLConnection(
+                $credentials['host'],
+                $credentials['port'],
+                $credentials['user'],
+                $credentials['password'],
+                $credentials['database'],
+            );
+            /** @var mixed $rows */
+            $rows = $connection->query("SHOW VARIABLES LIKE 'max_connections'");
+            if (!is_array($rows)) {
+                return 0;
+            }
+            /** @var mixed $row */
+            $row = reset($rows);
+            if (!is_array($row)) {
+                return 0;
+            }
+            /** @var mixed $value */
+            $value = $row['Value'] ?? null;
+
+            return is_numeric($value) ? (int) $value : 0;
+        } finally {
+            if ($connection !== null) {
+                $connection->closeConnection();
+            }
+            ini_set('default_socket_timeout', is_string($previousTimeout) ? $previousTimeout : '60');
+        }
+    }
+
+    /**
+     * Boot admission for the DB pool ceiling — replaces the warn-only mysqli
+     * probe (findings edge-005/edge-032). Demand planning keeps
+     * {@see dbCeilingDemand}'s skip arms verbatim; the ceiling is read
+     * through the admission-gated config by {@see probeDbMaxConnections};
+     * {@see enforceDbCeiling} clamps what it can and refuses what it must.
+     * A refusal EXITS: an armed pool that cannot fit under concurrency is a
+     * guaranteed connection-exhaustion storm, not a log line worth booting
+     * through (same boot-time doctrine as start.php's writable-dir gate).
+     */
+    private static function checkDbCeiling(int $workers, mixed $dbConfigPath): void
+    {
+        $plan = self::dbCeilingDemand($workers, getenv('DB_POOL_SIZE'), getenv('DB_POOL_ENABLED'));
+        if ($plan === null) {
+            return;
+        }
+
+        $reserve = self::dbCeilingReserve();
+        $max = self::probeDbMaxConnections($dbConfigPath);
+        $verdict = self::enforceDbCeiling($workers, $plan['pool_size'], $max, $reserve);
+        if (!$verdict['refused']) {
+            return;
+        }
+
+        fwrite(
+            STDERR,
+            sprintf(
+                'phlix-hub: refusing to boot - worst-case DB pool demand is %d connections '
+                . '(%d workers x %d names x pool %d) against MySQL max_connections=%d minus '
+                . "reserve=%d; raise max_connections or lower DB_POOL_SIZE / workers.\n",
+                $verdict['demand'],
+                $workers,
+                self::DB_POOL_CONNECTION_NAMES,
+                $plan['pool_size'],
+                $max,
+                $reserve,
+            ),
+        );
+        exit(1);
     }
 }
