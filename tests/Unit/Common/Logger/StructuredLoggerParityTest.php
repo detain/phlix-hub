@@ -361,7 +361,7 @@ final class StructuredLoggerParityTest extends TestCase
         self::assertStringNotContainsString('user_id', $contents);
     }
 
-    public function testUserIdProcessorMirrorsTheServerSessionShape(): void
+    public function testUserIdProcessorIsConfigGatedAndHonoursTheSession(): void
     {
         $_SESSION = ['user_id' => 7];
 

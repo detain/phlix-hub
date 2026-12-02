@@ -39,16 +39,25 @@ use Monolog\Processor\PsrLogMessageProcessor;
  * wrapper around every routed handler (the PHP 8.5 + Swoole process-global
  * `set_error_handler` disarm), the `size_rotating` byte-bounded handler
  * type, a global `HUB_LOG_LEVEL` floor override reaching every level-driven
- * handler (server: `PHLIX_LOG_LEVEL`), config-gated `request_id`/`user_id`
- * processors, numeric-string tolerance for integer options, and one-time
- * `error_log` warnings on unknown handler-type/level fallbacks. What still
+ * handler (server: `PHLIX_LOG_LEVEL`), the config-gated `request_id`
+ * processor, and numeric-string tolerance for integer options. What exists
+ * ONLY on the hub, with no server counterpart: the config-gated `user_id`
+ * processor — this step's acceptance item — which honestly stamps null
+ * under the hub's session-less Workerman runtime, whereas the server
+ * deliberately retired its former session-superglobal user_id arm
+ * (phlix-server-platform-053: no code path starts a PHP session there, so
+ * a user_id is NEVER harvested from ambient globals; callers that know the
+ * subject pass it as explicit context, cf. AuditLogger); and the one-time
+ * `error_log` warnings on unknown handler-type/level fallbacks — the
+ * server twin falls back silently, the hub's acceptance mandates the
+ * warning. What still
  * exists ONLY on the server: the PSR-3 `LoggerInterface` surface
  * (`Stringable` messages, `mixed` levels normalised via `resolveLevel`) —
  * deliberately NOT adopted here; hub's typed `string`/`Level` methods stay;
  * the per-handler `env` routing gate (hub ships no env-gated handlers), the
  * legacy `error`/`audit` handler types, and the boot-time verbose-floor
- * disclosure wiring. Cross-repo logging changes must audit BOTH feature
- * lists before assuming parity.
+ * disclosure wiring. Cross-repo logging changes must audit ALL THREE
+ * feature lists — shared, hub-only, server-only — before assuming parity.
  *
  * @package Phlix\Hub\Common\Logger
  */
@@ -67,7 +76,6 @@ class StructuredLogger
      *
      * @var list<string>
      */
-    /** @var list<string> exactly the vocabulary mapLevel() understands. */
     private const array LEVEL_NAMES = [
         'debug',
         'info',
@@ -241,10 +249,14 @@ class StructuredLogger
     /**
      * Register the standard log processors.
      *
-     * The PSR message processor is unconditional. `request_id` and `user_id`
-     * are config-gated exactly like the server twin: each stamps
-     * `$extra[...]` per record only when its key is truthy in the
-     * `processors` config slice.
+     * The PSR message processor is unconditional. `request_id` is
+     * config-gated exactly like the server twin: it stamps `$extra[...]`
+     * per record only when its key is truthy in the `processors` config
+     * slice. `user_id` shares that config-gate shape but the processor is
+     * HUB-ONLY acceptance surface — the server retired its former
+     * session-superglobal user_id arm (phlix-server-platform-053), so the
+     * two repos' processor sets intentionally differ; see the class
+     * docblock's hub-only list.
      *
      * @return void
      */
@@ -295,11 +307,15 @@ class StructuredLogger
     }
 
     /**
-     * Stamp the acting user when one is resolvable from $_SESSION, mirroring
-     * the server twin exactly. The hub's Workerman runtime populates no
-     * superglobal sessions, so in the shipped configuration this honestly
-     * stamps null until a session-backed surface exists — the gate is
-     * config-side, the semantics server-shaped.
+     * Stamp the acting user when one is resolvable from $_SESSION. The
+     * lookup shape (string kept, int/float cast, anything else null) is
+     * identical to the server twin's RETIRED pre-platform-053 arm — named
+     * here as the source of the SHAPE only: this processor itself is
+     * hub-only acceptance surface (S-hub-once-06), and the server today
+     * NEVER harvests ambient globals, passing user context explicitly.
+     * The hub's Workerman runtime populates no superglobal sessions, so
+     * in the shipped configuration this honestly stamps null until a
+     * session-backed surface exists; the gate is config-side.
      */
     private static function resolveUserId(): ?string
     {
