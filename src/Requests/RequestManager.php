@@ -20,6 +20,7 @@ use Phlix\Shared\Arr\RadarrClient;
 use Phlix\Shared\Arr\SonarrClient;
 use Phlix\Shared\Arr\Transport\ArrTransportInterface;
 use Phlix\Shared\Database\WriteResult;
+use Throwable;
 use Workerman\MySQL\Connection;
 
 /**
@@ -69,6 +70,10 @@ class RequestManager
      *        container-memoized CoroutineArrTransport the boot factory was
      *        built with. Null (tests, unwired callers) keeps the shared
      *        default-transport posture on rebuilds.
+     * @param RequestNotification|null  $notification  Member-facing lifecycle
+     *        sink (S-hub-once-18): markAvailable funnels the availability
+     *        event through it so the member's audit trail records it. Null
+     *        (tests, unwired hosts) keeps the bare transition.
      */
     public function __construct(
         private readonly Connection $db,
@@ -77,6 +82,7 @@ class RequestManager
         private readonly mixed $autoApproveResolver = null,
         private readonly mixed $arrConfigResolver = null,
         private readonly ?ArrTransportInterface $arrTransport = null,
+        private readonly ?RequestNotification $notification = null,
     ) {
         $this->logger = $logger ?? LoggerFactory::get(LogChannels::HUB);
     }
@@ -575,8 +581,11 @@ class RequestManager
     }
 
     /**
-     * Promote an approved request to 'available' (called when the arr client
-     * reports the title is fully imported).
+     * Promote an approved request to 'available' — the availability funnel
+     * (S-hub-once-18). The CAS transition is the source of truth; on a win
+     * the member-facing notification is funneled through RequestNotification
+     * (hub log + member-queryable audit_logs stamp). A notice failure never
+     * undoes the committed transition — it degrades to a warning.
      *
      * @param string $requestId Request UUID.
      *
@@ -584,7 +593,171 @@ class RequestManager
      */
     public function markAvailable(string $requestId): bool
     {
-        return $this->transitionStatus($requestId, from: 'approved', to: 'available');
+        if (!$this->transitionStatus($requestId, from: 'approved', to: 'available')) {
+            return false;
+        }
+
+        $notification = $this->notification;
+        if ($notification === null) {
+            return true;
+        }
+
+        $row = $this->getRequestById($requestId);
+        if ($row === null) {
+            $this->logger->warning('Request marked available but the row vanished before the member notice', [
+                'request_id' => $requestId,
+            ]);
+            return true;
+        }
+
+        try {
+            $notification->notifyAvailable($row['user_id'], $row['title'], $requestId);
+        } catch (Throwable $e) {
+            $this->logger->warning('Request availability notice failed after the transition', [
+                'request_id' => $requestId,
+                'exception'  => $e->getMessage(),
+            ]);
+        }
+
+        return true;
+    }
+
+    /**
+     * Sweep approved requests against the arr import state and promote the
+     * ones whose titles are fully imported (S-hub-once-18 — the observation
+     * site that ends the "available is write-only" era: the hub previously
+     * had NO transition source for approved -> available at all).
+     *
+     * Degrades honestly: an unconfigured or unreachable arr backend skips
+     * that media type with a warning rather than failing the sweep; rows
+     * without a tmdb id cannot be matched and stay approved.
+     *
+     * @return list<string> Request ids promoted to 'available' by this run.
+     */
+    public function checkAvailableRequests(): array
+    {
+        $approved = $this->listRequestsByStatus('approved');
+        if ($approved === []) {
+            return [];
+        }
+
+        $importedMovies = $this->importedMovieTmdbIds();
+        $importedSeries = $this->importedSeriesTmdbIds();
+
+        $transitioned = [];
+        foreach ($approved as $request) {
+            $tmdbId = $request['tmdb_id'];
+            if ($tmdbId <= 0) {
+                continue;
+            }
+
+            $pool = match ($request['type']) {
+                'movie' => $importedMovies,
+                'series' => $importedSeries,
+                default => null,
+            };
+            if ($pool === null || !isset($pool[$tmdbId])) {
+                continue;
+            }
+
+            if ($this->markAvailable($request['id'])) {
+                $transitioned[] = $request['id'];
+            }
+        }
+
+        if ($transitioned !== []) {
+            $this->logger->info('Request availability sweep promoted imported titles', [
+                'count' => count($transitioned),
+            ]);
+        }
+
+        return $transitioned;
+    }
+
+    /**
+     * tmdb ids Radarr reports as imported (movieFile present), as a
+     * set-membership map; null when Radarr is unconfigured or unreachable.
+     *
+     * @return array<int, true>|null
+     */
+    private function importedMovieTmdbIds(): ?array
+    {
+        $client = $this->effectiveArrFactory()->createRadarrClient(null);
+        if ($client === null) {
+            $this->logger->warning('Availability sweep skipped movies: Radarr not configured');
+            return null;
+        }
+
+        try {
+            $movies = $client->getMovies();
+        } catch (Throwable $e) {
+            $this->logger->warning('Availability sweep could not read Radarr', [
+                'exception' => $e->getMessage(),
+            ]);
+            return null;
+        }
+
+        /** @var array<int, true> $imported */
+        $imported = [];
+        foreach ($movies as $movie) {
+            if (!is_array($movie)) {
+                continue;
+            }
+
+            /** @var mixed $movieFile */
+            $movieFile = $movie['movieFile'] ?? null;
+            /** @var mixed $tmdbId */
+            $tmdbId = $movie['tmdbId'] ?? null;
+            if (is_array($movieFile) && $movieFile !== [] && is_numeric($tmdbId)) {
+                $imported[(int) $tmdbId] = true;
+            }
+        }
+
+        return $imported;
+    }
+
+    /**
+     * tmdb ids Sonarr reports as imported (episodes on disk), as a
+     * set-membership map; null when Sonarr is unconfigured or unreachable.
+     *
+     * @return array<int, true>|null
+     */
+    private function importedSeriesTmdbIds(): ?array
+    {
+        $client = $this->effectiveArrFactory()->createSonarrClient(null);
+        if ($client === null) {
+            $this->logger->warning('Availability sweep skipped series: Sonarr not configured');
+            return null;
+        }
+
+        try {
+            $series = $client->getSeries();
+        } catch (Throwable $e) {
+            $this->logger->warning('Availability sweep could not read Sonarr', [
+                'exception' => $e->getMessage(),
+            ]);
+            return null;
+        }
+
+        /** @var array<int, true> $imported */
+        $imported = [];
+        foreach ($series as $show) {
+            if (!is_array($show)) {
+                continue;
+            }
+
+            /** @var mixed $statistics */
+            $statistics = $show['statistics'] ?? null;
+            /** @var mixed $tmdbId */
+            $tmdbId = $show['tmdbId'] ?? null;
+            /** @var mixed $episodesFileCount */
+            $episodesFileCount = is_array($statistics) ? ($statistics['episodesFileCount'] ?? null) : null;
+            if (is_numeric($episodesFileCount) && (int) $episodesFileCount > 0 && is_numeric($tmdbId)) {
+                $imported[(int) $tmdbId] = true;
+            }
+        }
+
+        return $imported;
     }
 
     /**

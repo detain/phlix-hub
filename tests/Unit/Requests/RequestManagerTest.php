@@ -6,6 +6,7 @@ namespace Phlix\Hub\Tests\Unit\Requests;
 
 use PHPUnit\Framework\TestCase;
 use Phlix\Hub\Requests\RequestManager;
+use Phlix\Hub\Requests\RequestNotification;
 use Phlix\Hub\Requests\RequestTransitionResult;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Shared\Arr\ArrClientFactory;
@@ -65,7 +66,7 @@ final class RequestManagerTest extends TestCase
         $seen = [];
         $this->db->expects(self::once())
             ->method('query')
-            ->willReturnCallback(static function (string $sql, mixed $params) use (&$seen): array {
+            ->willReturnCallback(static function (string $sql, mixed $params = []) use (&$seen): array {
                 $seen[] = ['sql' => $sql, 'params' => is_array($params) ? $params : []];
                 return [self::row(['id' => 'dup-1', 'user_id' => 'u1', 'season' => null, 'episode' => 3])];
             });
@@ -493,6 +494,285 @@ final class RequestManagerTest extends TestCase
     {
         $this->db->method('query')->willReturn([self::row(['id' => 'test-id', 'status' => 'pending'])]);
         self::assertFalse($this->manager->markAvailable('test-id'));
+    }
+
+    /**
+     * S-hub-once-18: the availability funnel delivers to the member sink on a
+     * won transition, re-reading the row so the notice carries user + title.
+     */
+    public function testMarkAvailableDeliversToTheMemberSink(): void
+    {
+        $notification = $this->createMock(RequestNotification::class);
+        $notification->expects(self::once())
+            ->method('notifyAvailable')
+            ->with('member-1', 'Dune', 'req-9');
+
+        $manager = new RequestManager(
+            $this->db,
+            new ArrClientFactory([]),
+            $this->logger,
+            null,
+            null,
+            null,
+            $notification,
+        );
+
+        $this->db->method('query')->willReturnCallback(static function (string $sql) {
+            if (
+                str_contains($sql, 'UPDATE requests SET status = :to')
+                && str_contains($sql, 'AND status = :from')
+            ) {
+                return 1;
+            }
+            if (str_contains($sql, 'FROM requests WHERE id')) {
+                return [self::row([
+                    'id' => 'req-9',
+                    'user_id' => 'member-1',
+                    'title' => 'Dune',
+                    'status' => 'available',
+                ])];
+            }
+            return [];
+        });
+
+        self::assertTrue($manager->markAvailable('req-9'));
+    }
+
+    /**
+     * A won CAS followed by a vanished row still returns true — the commit
+     * happened; only the notice is skipped, with a warning.
+     */
+    public function testMarkAvailableStillSucceedsWhenRowVanishesBeforeNotice(): void
+    {
+        $notification = $this->createMock(RequestNotification::class);
+        $notification->expects(self::never())->method('notifyAvailable');
+
+        $this->logger->expects(self::once())
+            ->method('warning')
+            ->with(self::callback(static fn (string $message): bool => str_contains($message, 'vanished')));
+
+        $manager = new RequestManager(
+            $this->db,
+            new ArrClientFactory([]),
+            $this->logger,
+            null,
+            null,
+            null,
+            $notification,
+        );
+
+        $this->db->method('query')->willReturnCallback(static function (string $sql) {
+            if (
+                str_contains($sql, 'UPDATE requests SET status = :to')
+                && str_contains($sql, 'AND status = :from')
+            ) {
+                return 1;
+            }
+            return [];
+        });
+
+        self::assertTrue($manager->markAvailable('req-9'));
+    }
+
+    /**
+     * The whole reason this funnel wraps the notice in try/catch: a sink
+     * failure must never undo the committed approved -> available write.
+     */
+    public function testMarkAvailableNoticeFailureDoesNotUndoTransition(): void
+    {
+        $notification = $this->createMock(RequestNotification::class);
+        $notification->method('notifyAvailable')
+            ->willThrowException(new \RuntimeException('sink down'));
+
+        $this->logger->expects(self::once())
+            ->method('warning')
+            ->with(self::callback(static fn (string $message): bool => str_contains($message, 'notice failed')));
+
+        $manager = new RequestManager(
+            $this->db,
+            new ArrClientFactory([]),
+            $this->logger,
+            null,
+            null,
+            null,
+            $notification,
+        );
+
+        $this->db->method('query')->willReturnCallback(static function (string $sql) {
+            if (
+                str_contains($sql, 'UPDATE requests SET status = :to')
+                && str_contains($sql, 'AND status = :from')
+            ) {
+                return 1;
+            }
+            if (str_contains($sql, 'FROM requests WHERE id')) {
+                return [self::row(['id' => 'req-9', 'user_id' => 'member-1', 'title' => 'Dune'])];
+            }
+            return [];
+        });
+
+        self::assertTrue($manager->markAvailable('req-9'));
+    }
+
+    /**
+     * The observation site: an approved title the arr backend reports as
+     * imported is promoted (and notified); an unimported one is skipped.
+     */
+    public function testCheckAvailableRequestsPromotesImportedTitles(): void
+    {
+        /** @var list<string> $notified */
+        $notified = [];
+        $notification = $this->createMock(RequestNotification::class);
+        $notification->method('notifyAvailable')
+            ->willReturnCallback(
+                static function (string $userId, string $title, string $requestId) use (&$notified): void {
+                    $notified[] = $requestId;
+                },
+            );
+
+        // ArrClientFactory is final (cannot be doubled) and the arr clients
+        // are effectively final — so the seam below it is the seam under
+        // test: a canned ArrTransportInterface feeding the REAL clients.
+        $transport = $this->createMock(\Phlix\Shared\Arr\Transport\ArrTransportInterface::class);
+        $transport->method('request')->willReturnCallback(
+            static function (string $method, string $url): array {
+                if (str_contains($url, '/api/v3/movie')) {
+                    return [
+                        'status' => 200,
+                        'body' => json_encode([
+                            ['tmdbId' => 601, 'movieFile' => ['path' => '/movies/Dune.mkv']],
+                            ['tmdbId' => 602, 'movieFile' => null],
+                        ], JSON_THROW_ON_ERROR),
+                    ];
+                }
+                if (str_contains($url, '/api/v3/series')) {
+                    return [
+                        'status' => 200,
+                        'body' => json_encode([
+                            ['tmdbId' => 700, 'statistics' => ['episodesFileCount' => 5]],
+                        ], JSON_THROW_ON_ERROR),
+                    ];
+                }
+                return ['status' => 404, 'body' => 'unexpected url ' . $url];
+            },
+        );
+
+        $factory = new ArrClientFactory(
+            [
+                'radarr' => ['enabled' => true, 'url' => 'http://127.0.0.1:7878', 'api_key' => 'k'],
+                'sonarr' => ['enabled' => true, 'url' => 'http://127.0.0.1:8989', 'api_key' => 'k'],
+            ],
+            $transport,
+        );
+
+        $manager = new RequestManager(
+            $this->db,
+            $factory,
+            $this->logger,
+            null,
+            null,
+            null,
+            $notification,
+        );
+
+        /** @var list<array<string, mixed>> $approvedRows */
+        $approvedRows = [
+            self::row(['id' => 'm601', 'type' => 'movie', 'tmdb_id' => 601, 'title' => 'Dune', 'status' => 'approved']),
+            self::row(['id' => 'm602', 'type' => 'movie', 'tmdb_id' => 602, 'title' => 'Old', 'status' => 'approved']),
+            self::row([
+                'id' => 's700',
+                'type' => 'series',
+                'tmdb_id' => 700,
+                'title' => 'Show',
+                'status' => 'approved',
+            ]),
+        ];
+        /** @var array<string, array<string, mixed>> $byId */
+        $byId = [
+            'm601' => $approvedRows[0],
+            's700' => $approvedRows[2],
+        ];
+
+        $this->db->method('query')->willReturnCallback(
+            static function (string $sql, mixed $params = []) use ($approvedRows, $byId) {
+                if (str_contains($sql, "WHERE status = 'approved'")) {
+                    return $approvedRows;
+                }
+                if (
+                    str_contains($sql, 'UPDATE requests SET status = :to')
+                    && str_contains($sql, 'AND status = :from')
+                ) {
+                    return 1;
+                }
+                if (str_contains($sql, 'FROM requests WHERE id')) {
+                    $id = is_array($params) ? (string) ($params['id'] ?? '') : '';
+                    return isset($byId[$id]) ? [$byId[$id]] : [];
+                }
+                return [];
+            },
+        );
+
+        $transitioned = $manager->checkAvailableRequests();
+
+        self::assertSame(['m601', 's700'], $transitioned);
+        self::assertContains('m601', $notified);
+        self::assertContains('s700', $notified);
+        self::assertNotContains('m602', $notified);
+    }
+
+    /**
+     * When neither arr backend is configured the sweep promotes nothing and
+     * leaves the approved rows untouched (it degrades rather than erroring).
+     */
+    public function testCheckAvailableRequestsSkipsWhenArrUnconfigured(): void
+    {
+        $notification = $this->createMock(RequestNotification::class);
+        $notification->expects(self::never())->method('notifyAvailable');
+
+        $manager = new RequestManager(
+            $this->db,
+            new ArrClientFactory([]),
+            $this->logger,
+            null,
+            null,
+            null,
+            $notification,
+        );
+
+        $this->db->method('query')->willReturnCallback(static function (string $sql) {
+            if (str_contains($sql, "WHERE status = 'approved'")) {
+                return [self::row(['id' => 'm1', 'type' => 'movie', 'tmdb_id' => 601, 'status' => 'approved'])];
+            }
+            return [];
+        });
+
+        self::assertSame([], $manager->checkAvailableRequests());
+    }
+
+    /**
+     * No approved rows means the sweep never touches the arr backends.
+     */
+    public function testCheckAvailableRequestsShortCircuitsWithNothingApproved(): void
+    {
+        // A factory with no configured backends proves the sweep never even
+        // reaches for a client when nothing is approved (an attempted
+        // construction would yield null clients, not a call — the short
+        // circuit is the DB read, verified by the empty approved list).
+        $factory = new ArrClientFactory([]);
+
+        $manager = new RequestManager(
+            $this->db,
+            $factory,
+            $this->logger,
+            null,
+            null,
+            null,
+            $this->createMock(RequestNotification::class),
+        );
+
+        $this->db->method('query')->willReturn([]);
+
+        self::assertSame([], $manager->checkAvailableRequests());
     }
 
     /**

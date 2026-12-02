@@ -1125,6 +1125,7 @@ final class HubServicesProvider implements ServiceProviderInterface
                 Connection $db,
                 ArrClientFactory $arrClientFactory,
                 CoroutineArrTransport $arrTransport,
+                RequestNotification $notification,
             ) use (
                 $autoApproveBoot,
                 $arrBootConfig,
@@ -1180,14 +1181,23 @@ final class HubServicesProvider implements ServiceProviderInterface
                     // Same memoized transport the boot factory carries — the
                     // effective-config rebuild must forward it (S-hub-edge-02).
                     $arrTransport,
+                    // Member-facing lifecycle sink (S-hub-once-18): markAvailable
+                    // funnels availability events through it.
+                    $notification,
                 );
             })->parameter('db', get(Connection::class))
                 ->parameter('arrClientFactory', get(ArrClientFactory::class))
-                ->parameter('arrTransport', get(CoroutineArrTransport::class)),
+                ->parameter('arrTransport', get(CoroutineArrTransport::class))
+                ->parameter('notification', get(RequestNotification::class)),
 
-            RequestNotification::class => factory(static function (): RequestNotification {
-                return new RequestNotification(LoggerFactory::get(LogChannels::HUB));
-            }),
+            RequestNotification::class => factory(static function (
+                AuditLogRepository $auditLogs,
+            ): RequestNotification {
+                return new RequestNotification(
+                    LoggerFactory::get(LogChannels::HUB),
+                    $auditLogs,
+                );
+            })->parameter('auditLogs', get(AuditLogRepository::class)),
 
             RequestController::class => factory(static function (
                 RequestManager $manager,

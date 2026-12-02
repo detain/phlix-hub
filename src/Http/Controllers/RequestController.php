@@ -150,7 +150,7 @@ final class RequestController
             $episode,
         );
 
-        $this->notification->notifySubmitted($userId, $titleRaw);
+        $this->notification->notifySubmitted($userId, $titleRaw, (string) ($result['id'] ?? ''));
 
         return (new Response())->status(201)->json([
             'request' => $result,
@@ -335,7 +335,7 @@ final class RequestController
             $requestId,
             ['target_user_id' => $existing['user_id']],
         );
-        $this->notification->notifyApproved($existing['user_id'], $existing['title']);
+        $this->notification->notifyApproved($existing['user_id'], $existing['title'], $requestId);
 
         return (new Response())->json([
             'message'    => 'Request approved successfully.',
@@ -403,7 +403,7 @@ final class RequestController
             $requestId,
             ['target_user_id' => $existing['user_id'], 'reason' => $reason],
         );
-        $this->notification->notifyRejected($existing['user_id'], $existing['title'], $reason);
+        $this->notification->notifyRejected($existing['user_id'], $existing['title'], $reason, $requestId);
 
         return (new Response())->json([
             'message'    => 'Request denied successfully.',

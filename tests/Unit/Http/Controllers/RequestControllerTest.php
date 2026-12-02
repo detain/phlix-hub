@@ -147,7 +147,7 @@ final class RequestControllerTest extends TestCase
             'title' => 'X'
         ]));
         $this->manager->method('approveRequest')->willReturn(RequestTransitionResult::Applied);
-        $this->notification->expects(self::once())->method('notifyApproved')->with('u2', 'X');
+        $this->notification->expects(self::once())->method('notifyApproved')->with('u2', 'X', 'r1');
         $req = $this->request('POST', '/api/v1/admin/requests/r1/approve', userId: 'u1');
         self::assertSame(200, $this->controller->approveRequest($req, ['id' => 'r1'])->statusCode);
     }
@@ -217,7 +217,7 @@ final class RequestControllerTest extends TestCase
             'title' => 'X'
         ]));
         $this->manager->method('rejectRequest')->willReturn(RequestTransitionResult::Applied);
-        $this->notification->expects(self::once())->method('notifyRejected')->with('u2', 'X', 'nope');
+        $this->notification->expects(self::once())->method('notifyRejected')->with('u2', 'X', 'nope', 'r1');
         $req = $this->request('POST', '/api/v1/admin/requests/r1/deny', userId: 'u1', body: ['reason' => 'nope']);
         self::assertSame(200, $this->controller->denyRequest($req, ['id' => 'r1'])->statusCode);
     }

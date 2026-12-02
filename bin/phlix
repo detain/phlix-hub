@@ -22,17 +22,25 @@ declare(strict_types=1);
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Database\ConnectionPool;
 use Phlix\Hub\Common\Database\MigrationRunner;
+use Phlix\Hub\Common\Http\CoroutineArrTransport;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Console\Commands\MigrateCommand;
 use Phlix\Hub\Console\Commands\OAuthClientDisableCommand;
 use Phlix\Hub\Console\Commands\OAuthClientListCommand;
 use Phlix\Hub\Console\Commands\OAuthClientRegisterCommand;
+use Phlix\Hub\Console\Commands\RequestsCheckAvailabilityCommand;
 use Phlix\Hub\Console\Commands\SmokeJwtCommand;
 use Phlix\Hub\Console\Commands\UserCreateCommand;
 use Phlix\Hub\Console\Commands\UserDeleteCommand;
 use Phlix\Hub\Console\Commands\UserListCommand;
 use Phlix\Hub\Console\Commands\UserPromoteCommand;
+use Phlix\Hub\Hub\AuditLogRepository;
 use Phlix\Hub\OAuth\OAuthClientRegistry;
 use Phlix\Hub\OAuth\OAuthTokenService;
+use Phlix\Hub\Requests\RequestManager;
+use Phlix\Hub\Requests\RequestNotification;
+use Phlix\Shared\Arr\ArrClientFactory;
 use Webman\Console\Command;
 
 define('BASE_PATH', dirname(__DIR__));
@@ -93,5 +101,35 @@ $cli->add(new UserListCommand($userRepositoryFactory));
 $cli->add(new UserCreateCommand($userRepositoryFactory));
 $cli->add(new UserPromoteCommand($userRepositoryFactory));
 $cli->add(new UserDeleteCommand($userRepositoryFactory));
+
+// S-hub-once-18 — the request availability sweep, for operator cron. Same
+// lazy-factory shape as everything above: `php bin/phlix list` opens no
+// socket. Deliberately boot-config-only (config/server.php 'arr' section):
+// a one-shot CLI process has no live hub-settings store reason to read, and
+// RequestManager degrades honestly per media type when a backend is
+// unreachable. Promotions funnel through RequestNotification, so each
+// member whose title lands gets an audit_logs row (GET /me/audit-logs)
+// alongside the hub log.
+$cli->add(new RequestsCheckAvailabilityCommand(static function (): RequestManager {
+    $db = ConnectionPool::getConnection('mysql');
+    /** @var array<array-key, mixed> $serverConfig */
+    $serverConfig = require BASE_PATH . '/config/server.php';
+    /** @var array<array-key, mixed> $arrBoot */
+    $arrBoot = is_array($serverConfig['arr'] ?? null) ? $serverConfig['arr'] : [];
+    $transport = new CoroutineArrTransport(allowInsecure: ($arrBoot['allow_insecure'] ?? null) === true);
+
+    return new RequestManager(
+        $db,
+        new ArrClientFactory($arrBoot, $transport),
+        LoggerFactory::get(LogChannels::HUB),
+        null,
+        null,
+        $transport,
+        new RequestNotification(
+            LoggerFactory::get(LogChannels::HUB),
+            new AuditLogRepository($db),
+        ),
+    );
+}));
 
 exit($cli->run());
