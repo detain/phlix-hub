@@ -658,13 +658,15 @@ class AuthManager
      * throws for an unknown address (throwing on one arm would be the
      * enumeration oracle this whole surface exists to avoid).
      *
-     * Enumeration collapse, including the limiter: an unknown (or empty)
-     * address consumes ONE login-budget unit — exactly what a failed login
-     * costs — so probing "does this email exist" through this door drains
-     * the same per-IP budget as guessing passwords, and a known address
-     * consumes none (a legitimate recovery must not be tax'd for existing).
-     * The audit row for the unknown arm carries only the hashed identifier
-     * fingerprint (login's unknown-user idiom).
+     * Enumeration collapse, including the limiter: BOTH arms consume exactly
+     * one unit of the shared login budget — what a failed login costs — so
+     * neither timing nor 429 pressure distinguishes a known address from an
+     * unknown one (an asymmetric charge would itself be the oracle: only
+     * misses would ever exhaust the bucket). On the known arm the account's
+     * unspent tokens are retired BEFORE the mint, so at most one reset token
+     * is ever live and repeats cannot pile up hand-off lines. The audit row
+     * for the unknown arm carries only the hashed identifier fingerprint
+     * (login's unknown-user idiom).
      *
      * @param string $email    Account address as submitted (already trimmed
      *                         by the controller; '' collapses to unknown).
@@ -682,14 +684,23 @@ class AuthManager
             $userId = $user['id'];
         }
 
+        // Symmetric budget charge: BOTH arms pay exactly one unit (see the
+        // docblock law). The helper name describes the login-failure arm —
+        // here it is the attempt-budget tax for every request through this
+        // door, known address or not.
+        $this->recordFailedAttempt($clientIp);
+
         if ($userId === '') {
-            $this->recordFailedAttempt($clientIp);
             $this->auditLogger->logFailedAuth('password_reset_unknown_email', [
                 'identifier_fp' => AuditLogger::identifierFingerprint($email),
             ], $clientIp);
 
             return;
         }
+
+        // At most one live token per account: retire unspent tokens BEFORE
+        // the mint so repeated requests cannot stack hand-off lines.
+        $this->resets()->revokeOutstandingFor($userId);
 
         $rawToken = $this->resets()->issue($userId);
 
@@ -782,6 +793,10 @@ class AuthManager
             'via' => 'reset_token',
         ]);
         $this->logger->info('Password reset completed', ['user_id' => $userId]);
+
+        // Parity with login success: the member who just recovered must not
+        // be met with a 429 on the immediate next login (shared bucket).
+        $this->clearRateLimit($clientIp);
     }
 
     /**

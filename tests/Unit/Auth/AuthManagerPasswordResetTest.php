@@ -85,10 +85,22 @@ final class AuthManagerPasswordResetTest extends TestCase
         return $limiter;
     }
 
-    public function testRequestLegMintsForKnownAddressAndSpendsNoBudget(): void
+    public function testRequestLegMintsForKnownAddressChargesSymmetricBudgetAndRetiresFirst(): void
     {
         $resets = $this->createMock(PasswordResetService::class);
-        $resets->expects(self::once())->method('issue')->with('u-1')->willReturn('raw-token-x');
+        $sequence = [];
+        $resets->expects(self::once())->method('revokeOutstandingFor')
+            ->with('u-1')
+            ->willReturnCallback(function () use (&$sequence): void {
+                $sequence[] = 'revoke:u-1';
+            });
+        $resets->expects(self::once())->method('issue')
+            ->with('u-1')
+            ->willReturnCallback(function () use (&$sequence): string {
+                $sequence[] = 'issue:u-1';
+
+                return 'raw-token-x';
+            });
 
         [$manager, $repo, , $logger, $limiter] = $this->manager($resets);
         $repo->method('findByEmail')->with('member@example.test')->willReturn(['id' => 'u-1']);
@@ -99,7 +111,8 @@ final class AuthManagerPasswordResetTest extends TestCase
 
         $manager->requestPasswordReset('member@example.test', self::IP);
 
-        self::assertSame(0, $limiter->peek(self::BUCKET)->count, 'a legitimate recovery is not taxed for existing');
+        self::assertSame(['revoke:u-1', 'issue:u-1'], $sequence, 'at most one live token: the retire runs BEFORE the mint');
+        self::assertSame(1, $limiter->peek(self::BUCKET)->count, 'symmetric law: BOTH forgot arms charge one unit');
     }
 
     public function testUnknownAddressCollapsesToSilentVoidAndCostsOneBudgetUnit(): void
@@ -191,6 +204,26 @@ final class AuthManagerPasswordResetTest extends TestCase
         $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
 
         self::assertSame(0, $limiter->peek(self::BUCKET)->count, 'a successful recovery spends no budget');
+    }
+
+    public function testSuccessfulResetClearsTheSharedBudget(): void
+    {
+        // Login parity (issue 4): a member with earlier mis-typed attempts
+        // must NOT be met with a 429 on the immediate login after a winning
+        // reset — success clears the shared bucket exactly as login does.
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('findByToken')->with('good-token')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
+        $resets->method('consume')->with('r-1')->willReturn(true);
+
+        [$manager, $repo, , , $limiter] = $this->manager($resets);
+        $repo->method('update')->with('u-1', ['password' => 'brand-new-secret']);
+
+        $limiter->hit(self::BUCKET);
+        self::assertSame(1, $limiter->peek(self::BUCKET)->count, 'pre-condition: a charged attempt is on the bucket');
+
+        $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
+
+        self::assertSame(0, $limiter->peek(self::BUCKET)->count, 'the winning reset clears the shared bucket');
     }
 
     public function testPolicyIsCheckedBeforeTheTokenIsSpent(): void

@@ -227,9 +227,25 @@ final class PasswordResetServiceTest extends TestCase
         );
         $service = new PasswordResetService($db);
 
-        $raw = $service->issue('user-1');
+        // Capture the janitor line via ini_set(error_log) — the sibling
+        // TokenSessionFamilyTest idiom — so the run stays output-clean under
+        // failOnRisky + beStrictAboutOutputDuringTests, AND the line itself
+        // is asserted (the catch arm must actually speak, not just stay silent).
+        $previousLog = ini_get('error_log');
+        $logFile = (string) tempnam(sys_get_temp_dir(), 'phlix-hub-reset-');
+        ini_set('error_log', $logFile);
+
+        try {
+            $raw = $service->issue('user-1');
+            $written = (string) file_get_contents($logFile);
+        } finally {
+            ini_set('error_log', (string) $previousLog);
+            unlink($logFile);
+        }
 
         self::assertSame(64, strlen($raw), 'the mint still landed despite the failed sweep');
         $this->firstCallContaining('INSERT INTO auth_password_resets');
+        self::assertStringContainsString('expiry prune failed during token mint', $written);
+        self::assertStringContainsString('prune exploded', $written);
     }
 }

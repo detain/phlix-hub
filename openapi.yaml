@@ -1460,9 +1460,10 @@ paths:
         for operator hand-off during rollout; the admin path
         `POST /api/v1/admin/users/{id}/reset-password` remains the everyday fallback (README FAQ).
         The RESPONSE is the same byte-identical `{message}` ack whether or not the address matches a
-        user — no enumeration oracle. Unknown addresses consume one unit of the shared per-IP login
-        budget (what a failed login costs); known addresses consume none. Rate-limited by the same
-        DB-backed limiter as login.
+        user — no enumeration oracle. BOTH arms consume exactly one unit of the shared per-IP login
+        budget (what a failed login costs; an asymmetric charge would itself be a 429-timing oracle),
+        and a known address first retires its unspent tokens so at most one reset token is ever live.
+        Rate-limited by the same DB-backed limiter as login.
       x-phlix-middleware: []
       security: []
       requestBody:
