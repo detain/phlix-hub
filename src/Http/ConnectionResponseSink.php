@@ -13,6 +13,7 @@ namespace Phlix\Hub\Http;
 
 use Phlix\Hub\Relay\RelayResponseSink;
 use Phlix\Hub\Relay\TokenBucket;
+use RuntimeException;
 use Throwable;
 use Workerman\Connection\TcpConnection;
 use Workerman\Coroutine\Channel;
@@ -20,6 +21,7 @@ use Workerman\Protocols\Http\Chunk;
 use Workerman\Protocols\Http\Response as WorkermanResponse;
 use Workerman\Timer;
 
+use function hrtime;
 use function in_array;
 use function is_numeric;
 use function microtime;
@@ -195,9 +197,13 @@ final class ConnectionResponseSink implements RelayResponseSink
     private \Closure $sleeper;
 
     /**
-     * @var \Closure(): float Monotonic clock (seconds). Defaults to
-     *          {@see microtime()}; tests inject a virtual clock so the token-bucket
-     *          refill/pace behaviour is deterministic without a running event loop.
+     * @var \Closure(): float Monotonic clock (seconds), anchored in the epoch
+     *          domain so it stays comparable with a TokenBucket's updatedAt.
+     *          Defaults to {@see self::monotonicEpochClock()} (S-hub-edge-07:
+     *          the old raw microtime() default let an NTP step freeze or gift
+     *          the throttle refill); tests inject a virtual clock so the
+     *          token-bucket refill/pace behaviour is deterministic without a
+     *          running event loop.
      */
     private \Closure $clock;
 
@@ -219,7 +225,8 @@ final class ConnectionResponseSink implements RelayResponseSink
      *                                             bypasses pacing entirely.
      * @param (callable(float): void)|null $sleeper Coroutine-yielding sleeper; null uses
      *                                             {@see Timer::sleep()}. Overridable for tests.
-     * @param (callable(): float)|null     $clock   Monotonic clock; null uses {@see microtime()}.
+     * @param (callable(): float)|null     $clock   Monotonic clock (epoch-domain seconds);
+     *                                             null uses {@see self::monotonicEpochClock()}.
      *                                             Overridable for deterministic pacing tests.
      */
     public function __construct(
@@ -235,7 +242,45 @@ final class ConnectionResponseSink implements RelayResponseSink
         $this->sleeper = \Closure::fromCallable($sleeper ?? static function (float $seconds): void {
             Timer::sleep($seconds);
         });
-        $this->clock = \Closure::fromCallable($clock ?? static fn (): float => microtime(true));
+        $this->clock = \Closure::fromCallable($clock ?? self::monotonicEpochClock());
+    }
+
+    /**
+     * S-hub-edge-07 (findings hub-edge-009/026): the default clock — a
+     * MONOTONIC reading expressed in the epoch domain. The bucket's world
+     * time is captured once (microtime anchored against hrtime at the same
+     * instant); every later read extrapolates from that anchor using the
+     * nanosecond monotonic delta, so it can never step backward.
+     *
+     * Why not raw wall time (the old default): a TokenBucket refills ONLY
+     * when the clock advances past its last update — its refill() no-ops on
+     * $now <= $updatedAt. An NTP step BACKWARD froze a throttled stream's
+     * bucket forever (the pacing loop spun without ever refilling); a step
+     * FORWARD gifted tokens the user never earned, overrunning the cap.
+     *
+     * Why not raw hrtime()/1e9: production buckets
+     * (ServerProxyController::fromThrottleBps) carry an epoch-domain
+     * updatedAt (~1.7e9). A since-boot reading is permanently BELOW that
+     * anchor — the step-backward stall, forever, on every throttled
+     * response. The anchored form keeps reads epoch-comparable while
+     * advancing only with the monotonic clock.
+     */
+    private static function monotonicEpochClock(): \Closure
+    {
+        $baseNanos = hrtime(true);
+        if (! is_int($baseNanos)) {
+            throw new RuntimeException('hrtime() is unavailable; cannot anchor the hub throttle clock.');
+        }
+        $baseSeconds = microtime(true);
+
+        return static function () use ($baseNanos, $baseSeconds): float {
+            $nanos = hrtime(true);
+            if (! is_int($nanos)) {
+                throw new RuntimeException('hrtime() is unavailable; cannot read the hub throttle clock.');
+            }
+
+            return $baseSeconds + (($nanos - $baseNanos) / 1_000_000_000);
+        };
     }
 
     /**

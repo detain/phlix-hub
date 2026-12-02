@@ -4,17 +4,22 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Http;
 
+use Phlix\Hub\Application;
 use Phlix\Hub\Http\ConnectionResponseSink;
 use Phlix\Hub\Relay\TokenBucket;
 use Phlix\Hub\Tests\Support\Http\RecordingSinkConnection;
 use PHPUnit\Framework\Assert;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
+use RuntimeException;
 use Workerman\Connection\TcpConnection;
 
 use function count;
+use function file_get_contents;
 use function implode;
 use function str_contains;
 use function str_repeat;
+use function substr_count;
 
 final class ConnectionResponseSinkTest extends TestCase
 {
@@ -680,5 +685,165 @@ final class ConnectionResponseSinkTest extends TestCase
 
         $this->assertSame(20_000, $sink->bytesStreamed());
         $this->assertGreaterThan(0.0, $slept, 'the second oversized fragment must wait off the debt');
+    }
+
+    /**
+     * S-hub-edge-07 (findings hub-edge-009/026): the request-latency clock.
+     * Elapsed time recorded into the metrics buckets must derive from the
+     * monotonic seam pair, and a clock that steps BACKWARD mid-request can
+     * never record a negative or absurd duration — the clamp is the belt
+     * (MetricsRegistry adds duration_ms unclamped, so the guard must live
+     * on the producing side).
+     */
+    public function testLatencyElapsedClampsUnderBackSteppedClock(): void
+    {
+        $now = 1000.0;
+        Application::setLatencyClockForTests(static function () use (&$now): float {
+            return $now;
+        });
+        try {
+            $started = Application::latencyNowSeconds();
+            $this->assertSame(1000.0, $started);
+
+            $now -= 10.0; // NTP-style step backward mid-request.
+            $this->assertSame(
+                0.0,
+                Application::latencyElapsedMs($started),
+                'a back-stepped clock must clamp elapsed to zero, never negative',
+            );
+
+            $now += 12.0; // 1002.0 — past the start sample again.
+            $this->assertSame(
+                2000.0,
+                Application::latencyElapsedMs($started),
+                'elapsed must resume in true magnitude once the clock passes the start sample',
+            );
+        } finally {
+            Application::setLatencyClockForTests(null);
+        }
+    }
+
+    public function testLatencyClockDefaultsToMonotonicReadings(): void
+    {
+        // The default reading derives from hrtime(): successive samples never
+        // step back, and a real wait is measured rather than lost.
+        $first = Application::latencyNowSeconds();
+        $this->assertGreaterThan(0.0, $first);
+        $second = Application::latencyNowSeconds();
+        $this->assertGreaterThanOrEqual($first, $second, 'monotonic reads must never go backward');
+
+        $spinUntil = $first + 0.001;
+        $guard = 0;
+        while (Application::latencyNowSeconds() < $spinUntil && $guard++ < 1_000_000) {
+            // Bounded spin: the monotonic clock always advances.
+        }
+        $this->assertLessThan(1_000_000, $guard, 'the monotonic clock must advance past the spin bound');
+
+        $elapsed = Application::latencyElapsedMs($first);
+        $this->assertGreaterThanOrEqual(1.0, $elapsed, 'a 1 ms real wait must measure at least 1 ms');
+        $this->assertLessThan(5_000.0, $elapsed, 'elapsed-ms must stay sane around a 1 ms wait');
+
+        // The seam installs and restores cleanly (no cross-test bleed).
+        Application::setLatencyClockForTests(static fn (): float => 7.0);
+        try {
+            $this->assertSame(7.0, Application::latencyNowSeconds());
+        } finally {
+            Application::setLatencyClockForTests(null);
+        }
+        $restored = Application::latencyNowSeconds();
+        $this->assertNotSame(7.0, $restored, 'the monotonic default must be restored after the pin');
+        $this->assertGreaterThan(0.0, $restored);
+    }
+
+    public function testApplicationLatencyPairIsWiredThroughTheMonotonicSeams(): void
+    {
+        // Source pin (finding hub-edge-009): the onMessage latency pair must
+        // derive elapsed-ms from the monotonic seam pair, not the wall clock.
+        $src = (string) file_get_contents(__DIR__ . '/../../../src/Application.php');
+
+        $this->assertSame(
+            1,
+            substr_count($src, '$startTime = $collector !== null ? self::latencyNowSeconds() : 0.0;'),
+            'the latency start sample must derive from the monotonic seam',
+        );
+        $this->assertSame(
+            1,
+            substr_count($src, '$elapsedMs = self::latencyElapsedMs($startTime);'),
+            'the recorded elapsed-ms must flow through the clamped seam',
+        );
+        $this->assertStringNotContainsString(
+            '(microtime(true) - $startTime)',
+            $src,
+            'the wall-clock latency pair (finding hub-edge-009) must be gone',
+        );
+    }
+
+    public function testSinkDefaultClockIsMonotonicAndEpochAnchored(): void
+    {
+        // Source pin (finding hub-edge-026): the raw wall-clock default is
+        // gone, replaced by the anchored monotonic factory.
+        $src = (string) file_get_contents(__DIR__ . '/../../../src/Http/ConnectionResponseSink.php');
+        $this->assertStringContainsString('$clock ?? self::monotonicEpochClock()', $src);
+        $this->assertStringNotContainsString('static fn (): float => microtime(true)', $src);
+        $this->assertStringContainsString('use function hrtime;', $src);
+
+        // Behavioural arm: the factory clock lives in the epoch domain (so a
+        // production bucket's updatedAt can trust it) and advances without
+        // ever stepping back.
+        $clock = (new ReflectionMethod(ConnectionResponseSink::class, 'monotonicEpochClock'))->invoke(null);
+        $this->assertInstanceOf(\Closure::class, $clock, 'the factory yields a clock closure');
+        $value = $clock();
+        $this->assertGreaterThan(1_000_000_000.0, $value, 'default clock must stay epoch-comparable');
+        $this->assertLessThan(4_000_000_000.0, $value, 'default clock must stay a sane epoch second');
+
+        $first = $clock();
+        $this->assertGreaterThanOrEqual($value, $first, 'monotonic: reads never step back');
+        $spinUntil = $first + 0.001;
+        $guard = 0;
+        while ($clock() < $spinUntil && $guard++ < 1_000_000) {
+            // hrtime always advances; bounded spin terminates.
+        }
+        $this->assertLessThan(1_000_000, $guard, 'the anchored clock must advance with monotonic time');
+    }
+
+    public function testSinkDefaultClockRefillsProductionBucketsInRealTime(): void
+    {
+        // Finding hub-edge-026 end-to-end: a sink built with the DEFAULT
+        // clock must keep refilling a production-style bucket — the exact
+        // ServerProxyController shape (fromThrottleBps seeded at wall time,
+        // sink constructed beside it, no clock injected). If the default
+        // clock ever left the epoch domain (e.g. a raw-hrtime refactor),
+        // the bucket would never refill and the next fragment would pace
+        // forever; the guarded sleeper throws long before that can hang.
+        $connection = $this->connection();
+        $bucket = TokenBucket::fromThrottleBps(8000);
+        $sleepCalls = 0;
+        $sink = new ConnectionResponseSink(
+            $connection,
+            'GET',
+            $bucket,
+            static function (float $seconds) use (&$sleepCalls): void {
+                $sleepCalls++;
+                if ($sleepCalls > 100) {
+                    throw new RuntimeException(
+                        'default sink clock never refilled the bucket: clock/bucket epoch-domain mismatch',
+                    );
+                }
+            },
+        );
+
+        $sink->head(200, ['Content-Type' => 'application/vnd.apple.mpegurl']);
+        // 1000 B burst capacity (8000 bps = 1000 B/s, 1 s burst), drained
+        // EXACTLY: the bucket balance hits 0.0. (No tokens() peek here — it
+        // would refill off the bucket's own wall clock and erase the state.)
+        $this->assertTrue($sink->body(str_repeat('a', 500)));
+        $this->assertTrue($sink->body(str_repeat('a', 500)));
+        // The next fragment can only go if the default clock advanced the
+        // refill off real elapsed monotonic time.
+        $this->assertTrue($sink->body('a'));
+        $sink->end();
+
+        $this->assertSame(1001, $sink->bytesStreamed());
+        $this->assertLessThan(10, $sleepCalls, 'an advancing epoch-domain clock must refill, not pace');
     }
 }

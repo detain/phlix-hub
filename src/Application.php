@@ -581,6 +581,66 @@ final class Application
     }
 
     /**
+     * S-hub-edge-07 (findings hub-edge-009/026): test seam replacing the
+     * monotonic latency clock in {@see self::latencyNowSeconds()} with a
+     * fake. Null (the default) uses hrtime(). Pins inject a BACK-STEPPING
+     * clock to prove the recorded duration can never go negative or absurd.
+     */
+    private static ?\Closure $latencyClockForTests = null;
+
+    /**
+     * S-hub-edge-07: inject a fake latency clock (callable(): float) or pass
+     * null to restore the monotonic hrtime() default. Mirrors the pinnable-
+     * seam precedent of {@see self::hstsEligibleFromForwardedProto()} — the
+     * onMessage closure is otherwise unreachable from unit tests.
+     */
+    public static function setLatencyClockForTests(?callable $clock): void
+    {
+        self::$latencyClockForTests = $clock === null ? null : \Closure::fromCallable($clock);
+    }
+
+    /**
+     * S-hub-edge-07 (findings hub-edge-009/026): "now" for the request
+     * latency pair, in seconds, from the MONOTONIC clock — hrtime()
+     * nanoseconds divided out, the estate idiom of ViteAssets and
+     * HookDelivery. The onMessage closure samples this at entry and hands
+     * the sample to {@see self::latencyElapsedMs()} in its finally block.
+     * The two readings are only ever differenced against EACH OTHER — never
+     * against a TokenBucket — so the raw since-boot domain is safe here
+     * (unlike the sink clock, which must stay epoch-anchored). The old
+     * wall-clock pair let an NTP step mid-request record a negative or
+     * absurd duration_ms into MetricsRegistry, whose duration_ms_sum adds
+     * the value unclamped. The source pin in ConnectionResponseSinkTest
+     * locks the closure wiring.
+     */
+    public static function latencyNowSeconds(): float
+    {
+        if (self::$latencyClockForTests !== null) {
+            return (self::$latencyClockForTests)();
+        }
+
+        $nanos = hrtime(true);
+        if (! is_int($nanos)) {
+            throw new \RuntimeException('hrtime() is unavailable; cannot measure hub request latency.');
+        }
+
+        return $nanos / 1_000_000_000;
+    }
+
+    /**
+     * S-hub-edge-07 (findings hub-edge-009/026): elapsed milliseconds since
+     * a {@see self::latencyNowSeconds()} sample, clamped at zero. The clamp
+     * is the belt: the monotonic default already prevents negative
+     * durations, and max() pins that contract for EVERY clock — an injected
+     * or future back-stepping source can never drive a negative value into
+     * the metrics buckets.
+     */
+    public static function latencyElapsedMs(float $startedAtSeconds): float
+    {
+        return max(0.0, (self::latencyNowSeconds() - $startedAtSeconds) * 1000.0);
+    }
+
+    /**
      * HUB-39: gzip bytes for a file, memoized per worker on real path +
      * mtime + size (the ext+encoding tier). Null when the file is below the
      * 1 KiB floor, unreadable, zlib is absent, or gzip would not shrink it.
@@ -2623,7 +2683,7 @@ final class Application
         ): void {
             /** @var MetricsCollector|null $collector */
             $collector = $sharedCollector;
-            $startTime = $collector !== null ? microtime(true) : 0.0;
+            $startTime = $collector !== null ? self::latencyNowSeconds() : 0.0;
             $startBytesRead = $collector !== null ? $connection->bytesRead : 0;
             $startBytesWritten = $collector !== null ? $connection->bytesWritten : 0;
             $status = 200;
@@ -2831,7 +2891,7 @@ final class Application
                 if ($collector !== null) {
                     $bytesIn = max(0, $connection->bytesRead - $startBytesRead);
                     $bytesOut = max(0, $connection->bytesWritten - $startBytesWritten);
-                    $elapsedMs = (microtime(true) - $startTime) * 1000;
+                    $elapsedMs = self::latencyElapsedMs($startTime);
                     $collector->recordRequest(
                         $request->method(),
                         self::routeTemplate($request->path()),
