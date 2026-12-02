@@ -13,6 +13,8 @@ namespace Phlix\Hub\Stats\Metrics;
 
 use Phlix\Shared\Database\UpsertSyntax;
 use Phlix\Hub\Common\Database\ConnectionPool;
+use Phlix\Hub\Common\Database\KeySweeper;
+use Workerman\MySQL\Connection;
 
 /**
  * Persists the hub's {@see MetricsRegistry} state to MySQL.
@@ -41,6 +43,16 @@ final class MetricsFlushService
      * 2014 ("unbuffered queries active"). See config/database.php.
      */
     private const CONNECTION = 'metrics';
+
+    /**
+     * Upper bound on rows ONE prune statement may delete ([H-E35]) — the same
+     * batch ceiling the token pruners carry (ClientRelayTokenService /
+     * McpTokenService PRUNE_BATCH_SIZE family law), so no prune wave ever owns
+     * an unbounded index-range lock regardless of accumulated backlog.
+     *
+     * @var int
+     */
+    private const int PRUNE_BATCH_SIZE = 1000;
 
     /** @var MetricsCollector Owns the registry this service drains. */
     private MetricsCollector $collector;
@@ -174,6 +186,11 @@ final class MetricsFlushService
     /**
      * Delete stale connection rows and rollups older than the retention window.
      *
+     * Every arm is batched ([H-E35]): the old shape was three wide
+     * `DELETE … WHERE <cutoff>` statements, each locking the entire swept span
+     * of the secondary index in one statement (InnoDB next-key locks) and
+     * fighting the concurrent ODKU touches/upserts on the same tables.
+     *
      * @param int $nowTs Unix timestamp used as the "now" reference.
      *
      * @return void
@@ -190,18 +207,54 @@ final class MetricsFlushService
             : $this->retentionDays;
         $rollupCutoff  = $this->datetime($nowTs - ($retentionDays * 86400));
 
-        $db->query(
-            "DELETE FROM metrics_connections WHERE last_seen_at < :cutoff",
-            ['cutoff' => $connCutoff]
-        );
-        $db->query(
-            "DELETE FROM metrics_rollup WHERE bucket_started_at < :cutoff",
-            ['cutoff' => $rollupCutoff]
-        );
-        $db->query(
-            "DELETE FROM metrics_route_rollup WHERE bucket_started_at < :cutoff",
-            ['cutoff' => $rollupCutoff]
-        );
+        // metrics_connections is PK-keyed by connection_id (VARCHAR(64)), so
+        // the stale-arm rides the estate's two-phase KeySweeper: a non-locking
+        // `SELECT connection_id … ORDER BY connection_id LIMIT n` over
+        // idx_metrics_connections_last_seen, then `DELETE … WHERE
+        // connection_id IN (:id_0, …)` locking exactly the named PK rows. The
+        // predicate stays on last_seen_at — touches are ODKU upserts and a late
+        // frame can rewrite last_seen_at backwards, so the reap law is
+        // value-based, never monotonic-position based.
+        $sweeper = new KeySweeper($db, 'metrics_connections', self::PRUNE_BATCH_SIZE, 'connection_id');
+        do {
+            $swept = $sweeper->sweep('last_seen_at < :cutoff', ['cutoff' => $connCutoff]);
+        } while ($swept === self::PRUNE_BATCH_SIZE);
+
+        // The rollup tables lead their composite PRIMARY KEYs with
+        // bucket_started_at; a single-column KeySweeper phase-2 IN-list cannot
+        // express those keys, so these arms use the MySQL-side bounded form:
+        // `DELETE … LIMIT n` waves (see pruneRollupsBounded()).
+        $this->pruneRollupsBounded($db, 'metrics_rollup', $rollupCutoff);
+        $this->pruneRollupsBounded($db, 'metrics_route_rollup', $rollupCutoff);
+    }
+
+    /**
+     * Drain one rollup arm in LIMIT-bounded DELETE waves ([H-E35]).
+     *
+     * Each wave deletes at most {@see PRUNE_BATCH_SIZE} rows — the statement
+     * locks no more than the rows it scans for that batch — and advances
+     * because the previous wave removed its rows. The loop ends on a short or
+     * empty wave, so the whole retention sweep still lands within one prune
+     * tick while no single statement owns an unbounded lock range.
+     *
+     * $table is a code literal from the two call sites in {@see prune()} — the
+     * concatenation never receives input, KeySweeper's identifier law noted.
+     *
+     * @param Connection $db     The borrowed metrics connection.
+     * @param string     $table  Rollup table (code literal).
+     * @param string     $cutoff Pre-formatted datetime boundary.
+     *
+     * @return void
+     */
+    private function pruneRollupsBounded(Connection $db, string $table, string $cutoff): void
+    {
+        do {
+            /** @var mixed $deleted */
+            $deleted = $db->query(
+                'DELETE FROM ' . $table . ' WHERE bucket_started_at < :cutoff LIMIT ' . self::PRUNE_BATCH_SIZE,
+                ['cutoff' => $cutoff]
+            );
+        } while (is_numeric($deleted) && (int) $deleted === self::PRUNE_BATCH_SIZE);
     }
 
     /**

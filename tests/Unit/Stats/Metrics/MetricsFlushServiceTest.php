@@ -40,6 +40,28 @@ final class MetricsFlushServiceTest extends TestCase
     }
 
     /**
+     * Recording connection with a programmable responder — the batched prune
+     * arms ([H-E35]) need the phase-1 SELECT to hand back PK rows and the
+     * DELETE waves to report numeric rowCount results, which the plain
+     * empty-result mock above cannot speak.
+     *
+     * @param callable(string, array<array-key, mixed>): mixed $responder
+     */
+    private function mockConnectionResponding(callable $responder): Connection
+    {
+        $mock = $this->createMock(Connection::class);
+        $mock->method('query')->willReturnCallback(
+            /** @param array<array-key, mixed>|string|null $bindings */
+            function (string $sql, $bindings = []) use ($responder): mixed {
+                $params = (array) $bindings;
+                $this->queries[] = ['sql' => $sql, 'params' => $params];
+                return $responder($sql, $params);
+            }
+        );
+        return $mock;
+    }
+
+    /**
      * @param array<string, mixed> $configOverrides
      */
     private function service(MetricsCollector $collector, array $configOverrides = []): MetricsFlushService
@@ -196,11 +218,25 @@ final class MetricsFlushServiceTest extends TestCase
         $this->assertGreaterThanOrEqual(0, $conn[0]['params']['bytes_out_rate']);
     }
 
-    public function testPruneEmitsThreeDeletesWithCutoffs(): void
+    public function testPruneEmitsBatchedArmsWithCutoffs(): void
     {
+        // [H-E35] Every prune arm is batched: metrics_connections rides the
+        // KeySweeper two-phase shape (bounded PK SELECT, then DELETE by PK IN
+        // list) and both rollup arms are LIMIT-bounded waves. Cutoff laws are
+        // unchanged: the connection arm keys on the boot TTL window (stale
+        // last_seen_at rows reaped even though ODKU touches can move it
+        // backwards), rollups on retention_days.
         $registry  = new MetricsRegistry(10);
         $collector = new MetricsCollector($registry, true);
-        $conn = $this->mockConnection();
+        $conn = $this->mockConnectionResponding(
+            function (string $sql): mixed {
+                if (str_starts_with($sql, 'SELECT connection_id FROM metrics_connections')) {
+                    return [['connection_id' => 'c-1'], ['connection_id' => 'c-2']];
+                }
+
+                return 2;
+            }
+        );
         $this->mockConnectionPool($conn);
         $service = $this->service($collector, [
             'retention_days'         => 7,
@@ -210,16 +246,138 @@ final class MetricsFlushServiceTest extends TestCase
         $now = 1_000_000;
         $service->prune($now);
 
-        $connDeletes = $this->queriesMatching('DELETE FROM metrics_connections');
-        $rollupDeletes = $this->queriesMatching('DELETE FROM metrics_rollup');
-        $routeDeletes = $this->queriesMatching('DELETE FROM metrics_route_rollup');
+        $selects = $this->queriesMatching('SELECT connection_id FROM metrics_connections');
+        $this->assertCount(1, $selects);
+        $this->assertSame(
+            'SELECT connection_id FROM metrics_connections WHERE last_seen_at < :cutoff'
+                . ' ORDER BY connection_id LIMIT 1000',
+            $selects[0]['sql'],
+        );
+        $this->assertSame(date('Y-m-d H:i:s', $now - 15), $selects[0]['params']['cutoff']);
 
+        $connDeletes = $this->queriesMatching('DELETE FROM metrics_connections');
         $this->assertCount(1, $connDeletes);
+        $this->assertSame(
+            'DELETE FROM metrics_connections WHERE connection_id IN (:id_0, :id_1)',
+            $connDeletes[0]['sql'],
+        );
+        $this->assertSame('c-1', $connDeletes[0]['params']['id_0']);
+        $this->assertSame('c-2', $connDeletes[0]['params']['id_1']);
+
+        $rollupDeletes = $this->queriesMatching('DELETE FROM metrics_rollup');
+        $routeDeletes  = $this->queriesMatching('DELETE FROM metrics_route_rollup');
         $this->assertCount(1, $rollupDeletes);
         $this->assertCount(1, $routeDeletes);
-
-        $this->assertSame(date('Y-m-d H:i:s', $now - 15), $connDeletes[0]['params']['cutoff']);
+        $this->assertSame(
+            'DELETE FROM metrics_rollup WHERE bucket_started_at < :cutoff LIMIT 1000',
+            $rollupDeletes[0]['sql'],
+        );
+        $this->assertSame(
+            'DELETE FROM metrics_route_rollup WHERE bucket_started_at < :cutoff LIMIT 1000',
+            $routeDeletes[0]['sql'],
+        );
         $this->assertSame(date('Y-m-d H:i:s', $now - 7 * 86400), $rollupDeletes[0]['params']['cutoff']);
+        $this->assertSame(date('Y-m-d H:i:s', $now - 7 * 86400), $routeDeletes[0]['params']['cutoff']);
+    }
+
+    public function testNoPruneArmIsAnUnbatchedWideDelete(): void
+    {
+        // [H-E35] Statement-shape law on the recording connection: every DELETE
+        // prune emits is bounded — a PK IN-list (KeySweeper phase 2) or an
+        // explicit LIMIT wave. Re-widening any arm to the old bare range DELETE
+        // reddens this pin from both directions.
+        $registry  = new MetricsRegistry(10);
+        $collector = new MetricsCollector($registry, true);
+        $conn = $this->mockConnectionResponding(
+            function (string $sql): mixed {
+                if (str_starts_with($sql, 'SELECT connection_id FROM metrics_connections')) {
+                    return [['connection_id' => 'c-1']];
+                }
+
+                return 1;
+            }
+        );
+        $this->mockConnectionPool($conn);
+        $service = $this->service($collector);
+
+        $service->prune(1_000_000);
+
+        $deletes = array_values(array_filter(
+            $this->queries,
+            static fn (array $q): bool => str_starts_with($q['sql'], 'DELETE'),
+        ));
+        $this->assertNotEmpty($deletes, 'prune must still delete — a never-deleting arm is not "batched"');
+        foreach ($deletes as $q) {
+            $this->assertTrue(
+                str_contains($q['sql'], 'IN (') || str_contains($q['sql'], ' LIMIT '),
+                "unbatched wide DELETE shape re-emerged: {$q['sql']}",
+            );
+        }
+
+        // The connections arm's cutoff predicate lives ONLY in its phase-1
+        // SELECT; a DELETE still carrying `last_seen_at < :cutoff` would mean
+        // the sweep regressed to the wide form.
+        $wideConn = array_filter(
+            $deletes,
+            static fn (array $q): bool => str_contains($q['sql'], 'last_seen_at < :cutoff'),
+        );
+        $this->assertSame([], $wideConn);
+    }
+
+    public function testPruneDrainsFullBatchesUntilAShortWave(): void
+    {
+        // Both loop shapes keep sweeping while a wave returns exactly the batch
+        // size (1000) and stop on a short/empty wave — the tick drains the whole
+        // backlog while every single statement stays lock-bounded.
+        $registry  = new MetricsRegistry(10);
+        $collector = new MetricsCollector($registry, true);
+        $connSelects  = 0;
+        $rollupWaves  = 0;
+        $routeWaves   = 0;
+        $conn = $this->mockConnectionResponding(
+            function (string $sql) use (&$connSelects, &$rollupWaves, &$routeWaves): mixed {
+                if (str_starts_with($sql, 'SELECT connection_id FROM metrics_connections')) {
+                    $connSelects++;
+
+                    return $connSelects === 1
+                        ? array_map(
+                            static fn (int $i): array => ['connection_id' => sprintf('c-%04d', $i)],
+                            range(1, 1000),
+                        )
+                        : [['connection_id' => 'c-tail']];
+                }
+
+                if (str_starts_with($sql, 'DELETE FROM metrics_connections')) {
+                    return $connSelects === 1 ? 1000 : 1;
+                }
+
+                if (str_starts_with($sql, 'DELETE FROM metrics_rollup')) {
+                    $rollupWaves++;
+
+                    return $rollupWaves === 1 ? 1000 : 7;
+                }
+
+                if (str_starts_with($sql, 'DELETE FROM metrics_route_rollup')) {
+                    $routeWaves++;
+
+                    return 0;
+                }
+
+                return [];
+            }
+        );
+        $this->mockConnectionPool($conn);
+        $service = $this->service($collector);
+
+        $service->prune(1_000_000);
+
+        // Connections: full 1000-row batch → another sweep → short wave → stop.
+        $this->assertCount(2, $this->queriesMatching('SELECT connection_id FROM metrics_connections'));
+        $this->assertCount(2, $this->queriesMatching('DELETE FROM metrics_connections'));
+        // Rollup: one full wave then a short one → two DELETEs, no third.
+        $this->assertCount(2, $this->queriesMatching('DELETE FROM metrics_rollup'));
+        // Route: first wave already short → exactly one DELETE.
+        $this->assertCount(1, $this->queriesMatching('DELETE FROM metrics_route_rollup'));
     }
 
     public function testPruneIsThrottledAcrossFlushes(): void
@@ -274,7 +432,7 @@ final class MetricsFlushServiceTest extends TestCase
     {
         // The single designated pruner (the count=1 relay worker) passes
         // $shouldPrune=true, so on the throttled prune tick it — and only it —
-        // runs the three retention DELETEs, exactly once each.
+        // runs the batched retention wave, exactly once per arm.
         $registry  = new MetricsRegistry(10);
         $collector = new MetricsCollector($registry, true);
         $this->mockConnectionPool($this->mockConnection());
@@ -284,7 +442,12 @@ final class MetricsFlushServiceTest extends TestCase
             $service->flush(0, 1000 + $i, true);
         }
 
-        $this->assertCount(1, $this->queriesMatching('DELETE FROM metrics_connections'));
+        // [H-E35] The connections arm now sweeps via KeySweeper — with the
+        // plain mock its phase-1 SELECT finds no rows and no DELETE follows;
+        // the one-SELECT / one-DELETE-per-rollup counts prove the whole
+        // batched wave ran EXACTLY once on this worker.
+        $this->assertCount(1, $this->queriesMatching('SELECT connection_id FROM metrics_connections'));
+        $this->assertCount(0, $this->queriesMatching('DELETE FROM metrics_connections'));
         $this->assertCount(1, $this->queriesMatching('DELETE FROM metrics_rollup'));
         $this->assertCount(1, $this->queriesMatching('DELETE FROM metrics_route_rollup'));
     }
@@ -392,11 +555,15 @@ final class MetricsFlushServiceTest extends TestCase
         // rule — every :placeholder must have a colon-FREE key, and a ':'-prefixed
         // key throws SQLSTATE[HY093] (the double-colon bug that crash-looped the
         // relay + HTTP workers in production). Drive a full flush (rollup + route +
-        // connection UPSERTs) AND a prune tick (the three DELETEs) through it: any
-        // mis-keyed query would throw here.
+        // connection UPSERTs) AND a prune tick (the batched [H-E35] arms: the
+        // KeySweeper SELECT + PK IN-list DELETE, the LIMIT rollup waves) through
+        // it: any mis-keyed query would throw here. The canned SELECT row makes
+        // phase 2 actually emit, so the :id_0 bind name is contract-checked too.
         $registry  = new MetricsRegistry(10);
         $collector = new MetricsCollector($registry, true);
-        $conn      = new BindingContractConnection();
+        $conn      = new BindingContractConnection([
+            'SELECT connection_id FROM metrics_connections' => [['connection_id' => 'c-1']],
+        ]);
         $this->mockConnectionPool($conn);
 
         $registry->recordRequest('GET', '/api/v1/x', 200, 5.0, 10, 20, 1000);
@@ -404,8 +571,9 @@ final class MetricsFlushServiceTest extends TestCase
         $registry->touchConnection('c-1', 100, 200, 1004);
 
         // 12 flushes at the 5s cadence trip the once-a-minute prune tick. Pass
-        // $shouldPrune=true so the three DELETEs are driven through the binding
-        // contract too (only the single pruning worker runs them in production).
+        // $shouldPrune=true so the batched prune arms are driven through the
+        // binding contract too (only the single pruning worker runs them in
+        // production).
         $service = $this->service($collector, ['flush_interval_seconds' => 5]);
         for ($i = 1; $i <= 12; $i++) {
             $service->flush(1, 1000 + $i, true);

@@ -105,8 +105,11 @@ final class MetricsFlushRetentionTest extends TestCase
         self::assertSame(date('Y-m-d H:i:s', $now - 3 * 86400), $rollups[0]['params']['cutoff']);
         self::assertSame(date('Y-m-d H:i:s', $now - 3 * 86400), $routes[0]['params']['cutoff']);
         // Connection TTL stays boot-governed (not a shipped setting).
-        $connDeletes = $this->queriesMatching('DELETE FROM metrics_connections');
-        self::assertSame(date('Y-m-d H:i:s', $now - 15), $connDeletes[0]['params']['cutoff']);
+        // [H-E35] The connections arm is KeySweeper-batched now — the cutoff
+        // law moved to its phase-1 SELECT (phase 2 binds only PK ids).
+        $connSelects = $this->queriesMatching('SELECT connection_id FROM metrics_connections');
+        self::assertCount(1, $connSelects);
+        self::assertSame(date('Y-m-d H:i:s', $now - 15), $connSelects[0]['params']['cutoff']);
     }
 
     public function testResolverIsReReadEveryTick(): void
