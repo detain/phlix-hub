@@ -442,4 +442,197 @@ final class Ed25519KeyManagerTest extends TestCase
         self::assertSame($kid, $reloaded->getKid(), 'writer-emitted file reloads via the modern arm');
         self::assertStringNotContainsString("\n\n", (string) file_get_contents($this->keyPath));
     }
+
+    /**
+     * phlix-hub-tunnel-022 — a group/world-readable private PEM that this uid
+     * owns must be REPAIRED to 0600 on adoption, not merely warned about: the
+     * warning told the operator to run chmod, but the fix is one syscall when
+     * we hold the ownership.
+     */
+    public function testLooseModeKeyFileIsRepairedWhenUidMatches(): void
+    {
+        (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+        chmod($this->keyPath, 0644);
+
+        $logFile = $this->tmpDir . '/error_log.capture';
+        $previous = ini_set('error_log', $logFile);
+        try {
+            (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+        } finally {
+            ini_set('error_log', (string) $previous);
+        }
+
+        $logged = (string) file_get_contents($logFile);
+        self::assertStringContainsString('SECURITY: Ed25519 signing key', $logged);
+        self::assertStringContainsString('mode 644', $logged);
+        self::assertSame(
+            0600,
+            fileperms($this->keyPath) & 0777,
+            'owner-uid match must repair the adopted key file to 0600 in place'
+        );
+    }
+
+    /**
+     * HUB_STRICT_KEY_FILE_MODE is the zero-tolerance ADD-ON, not a downgrade:
+     * a loose key we can secure must still be secured and adopted (refusing a
+     * repairable key would brick the documented recovery path for no gain).
+     */
+    public function testStrictKeyFileModeStillRepairsOwnedLooseKey(): void
+    {
+        (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+        chmod($this->keyPath, 0644);
+
+        $logFile = $this->tmpDir . '/error_log.capture';
+        $previous = ini_set('error_log', $logFile);
+        putenv('HUB_STRICT_KEY_FILE_MODE=1');
+        try {
+            (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+            self::assertSame(
+                0600,
+                fileperms($this->keyPath) & 0777,
+                'strict mode must not prevent repairing a key this uid owns'
+            );
+        } finally {
+            putenv('HUB_STRICT_KEY_FILE_MODE');
+            ini_set('error_log', (string) $previous);
+        }
+    }
+
+    /**
+     * With HUB_STRICT_KEY_FILE_MODE set, a loose key this process cannot
+     * secure (foreign owner) must REFUSE adoption — fail loud at boot instead
+     * of signing with a key any local reader can copy. Without strict mode the
+     * historical warn-and-continue recovery path stays open.
+     */
+    public function testStrictKeyFileModeRefusesAdoptionWhenRepairImpossible(): void
+    {
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0) {
+            self::markTestSkipped('staging a non-owned key file needs root');
+        }
+
+        (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+        chmod($this->keyPath, 0644);
+        self::assertTrue(@chown($this->keyPath, 1), 'test needs to hand the file to uid 1');
+
+        putenv('HUB_STRICT_KEY_FILE_MODE=1');
+        try {
+            $thrown = null;
+            try {
+                (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+            } catch (RuntimeException $error) {
+                $thrown = $error;
+            }
+
+            self::assertNotNull($thrown, 'strict mode must refuse a loose key it cannot secure');
+            self::assertStringContainsString('HUB_STRICT_KEY_FILE_MODE', $thrown->getMessage());
+            self::assertSame(
+                0644,
+                fileperms($this->keyPath) & 0777,
+                'refusal must not mutate a foreign-owned file'
+            );
+        } finally {
+            putenv('HUB_STRICT_KEY_FILE_MODE');
+            @chmod($this->keyPath, 0600);
+            @chown($this->keyPath, posix_geteuid());
+        }
+    }
+
+    /**
+     * phlix-hub-tunnel-026 — the previous-key memo must be bound to the
+     * sidecar's mtime, not pinned for the worker's lifetime: a sibling
+     * process's rotation writes the sidecar this worker must then serve from
+     * its JWKS/verification view.
+     */
+    public function testPreviousKeyMemoRefreshesOnSidecarMtimeChange(): void
+    {
+        $now = 4_000_000;
+        $manager = new Ed25519KeyManager($this->keyPath, static fn (): int => $now);
+        $manager->getOrCreateKeyPair();
+        $currentKid = $manager->getKid();
+
+        self::assertCount(
+            1,
+            $manager->getActivePublicKeys(),
+            'never-rotated hub publishes only the current key'
+        );
+
+        // A sibling process rotates and persists the sidecar behind our back.
+        $public = random_bytes(32);
+        $sidecar = $this->keyPath . '.previous.json';
+        file_put_contents(
+            $sidecar,
+            json_encode(
+                ['kid' => 'sibling-key', 'public' => base64_encode($public), 'expiresAt' => $now + 60],
+                JSON_THROW_ON_ERROR
+            )
+        );
+
+        $active = $manager->getActivePublicKeys();
+        self::assertCount(
+            2,
+            $active,
+            'a sidecar appearing on disk must refresh the memoized previous key'
+        );
+        self::assertSame($currentKid, $active[0]['kid'], 'current key stays first');
+        self::assertSame($public, $manager->getPublicKeyForKid('sibling-key'));
+
+        // The sibling's purge removes it again — this worker must notice.
+        unlink($sidecar);
+        self::assertCount(
+            1,
+            $manager->getActivePublicKeys(),
+            'a sidecar removed on disk must drop from the memo'
+        );
+    }
+
+    /**
+     * phlix-hub-tunnel-047 — rotate() must persist the previous-key sidecar
+     * BEFORE regenerating the keypair: a crash between the two used to leave
+     * the old key neither current nor retained, voiding the promised 24h
+     * overlap for every enrollment JWT minted under it.
+     */
+    public function testRotatePersistsPreviousKeySidecarBeforeGeneratingNewKey(): void
+    {
+        $now = 5_000_000;
+        $manager = new Ed25519KeyManager($this->keyPath, static fn (): int => $now);
+        $pair = $manager->getOrCreateKeyPair();
+        $oldKid = $manager->getKid();
+
+        // Hide the on-disk key behind the in-memory cache, then make the final
+        // rename impossible (non-empty directory) — rotate() must fail while
+        // the outgoing key is still untouched on disk.
+        unlink($this->keyPath);
+        mkdir($this->keyPath, 0700, true);
+        file_put_contents($this->keyPath . '/blocker', 'x');
+
+        $sidecar = $this->keyPath . '.previous.json';
+        try {
+            $thrown = null;
+            try {
+                $manager->rotate();
+            } catch (RuntimeException $error) {
+                $thrown = $error;
+            }
+
+            self::assertNotNull($thrown, 'rotate must fail while the key path is blocked');
+            self::assertFileExists(
+                $sidecar,
+                'the previous-key sidecar must be persisted before key regeneration'
+            );
+
+            /** @var array{kid: mixed, public: mixed, expiresAt: mixed} $record */
+            $record = json_decode((string) file_get_contents($sidecar), true, 512, JSON_THROW_ON_ERROR);
+            self::assertSame($oldKid, $record['kid']);
+            self::assertSame(base64_encode($pair['public']), $record['public']);
+            self::assertSame(
+                $now + Ed25519KeyManager::OVERLAP_TTL_SECONDS,
+                $record['expiresAt'],
+                'the crash-surviving sidecar already carries the overlap expiry'
+            );
+        } finally {
+            @unlink($this->keyPath . '/blocker');
+            @rmdir($this->keyPath);
+            @unlink($sidecar);
+        }
+    }
 }

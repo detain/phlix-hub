@@ -77,6 +77,14 @@ final class Ed25519KeyManager
      */
     private array|null|false $previousKey = false;
 
+    /**
+     * Sidecar mtime observed at the last previous-key read — the memo's lease.
+     * A drift here (sibling rotation fan-out: sidecar created, replaced, or
+     * removed out from under this worker) forces a re-read instead of pinning
+     * a stale answer for the worker's lifetime (phlix-hub-tunnel-026).
+     */
+    private ?int $previousSidecarMtime = null;
+
     /** @var Closure(): int Unix-time source; injectable for deterministic tests. */
     private readonly Closure $clock;
 
@@ -161,24 +169,15 @@ final class Ed25519KeyManager
 
         // Adoption of a restored/rotated-in PEM is deliberately permissive —
         // refusing a world-readable key would brick the documented recovery
-        // path — but never SILENT: the write path creates 0600-from-birth
-        // (see generateKeyPairLocked), so any looser mode on disk arrived via
-        // a restore/copy outside this class, and the private half sitting
-        // group/world-readable means any local reader can forge enrollment
-        // JWTs and federation proofs. Loud warning (error_log, the
-        // MigrationRunner boot-warning idiom), boot continues.
+        // path — but never SILENT and never PASSIVE: the write path creates
+        // 0600-from-birth (see generateKeyPairLocked), so any looser mode on
+        // disk arrived via a restore/copy outside this class, and the private
+        // half sitting group/world-readable means any local reader can forge
+        // enrollment JWTs and federation proofs. We REPAIR the mode when this
+        // uid owns the file, and an operator who wants zero tolerance can set
+        // HUB_STRICT_KEY_FILE_MODE to refuse adoption we cannot make safe.
         if ($existed) {
-            $mode = @fileperms($this->keyPath);
-            if (is_int($mode) && ($mode & 0o077) !== 0) {
-                error_log(sprintf(
-                    '[phlix-hub] SECURITY: Ed25519 signing key %s is mode %03o — group/world-'
-                    . 'accessible. Continuing, but restore 0600 (chmod 600 %s) immediately: '
-                    . 'any local reader of this file can forge every credential this key signs.',
-                    $this->keyPath,
-                    $mode & 0o777,
-                    $this->keyPath
-                ));
-            }
+            $this->enforceKeyFileMode($this->keyPath);
         }
 
         $keyPair = $this->extractKeyPair($pem);
@@ -187,6 +186,77 @@ final class Ed25519KeyManager
         $this->kid = null;
 
         return true;
+    }
+
+    /**
+     * Enforce 0600 on an adopted key file, repairing it in place when this
+     * process owns it (phlix-hub-tunnel-022).
+     *
+     * Mode reading is best-effort: an unreadable mode (stat race) is never a
+     * reason to fail the boot. When the file is group/world-accessible:
+     *  1. owner-uid match -> @chmod 0600 and log the repair (loud, but the
+     *     recovery path continues with the key secured);
+     *  2. not repairable here + HUB_STRICT_KEY_FILE_MODE -> refuse adoption
+     *     (fail-loud RuntimeException; the operator must restore 0600 or
+     *     clear the env to resume the historical warn-and-continue path);
+     *  3. not repairable here + lenient -> the original warning, unchanged.
+     */
+    private function enforceKeyFileMode(string $path): void
+    {
+        $mode = @fileperms($path);
+        if (!is_int($mode) || ($mode & 0o077) === 0) {
+            return;
+        }
+
+        $observed = $mode & 0o777;
+        $owner = @fileowner($path);
+        $euid = function_exists('posix_geteuid') ? posix_geteuid() : null;
+
+        if ($owner !== false && $euid !== null && $owner === $euid && @chmod($path, 0600)) {
+            error_log(sprintf(
+                '[phlix-hub] SECURITY: Ed25519 signing key %s was mode %03o — repaired '
+                . 'to 0600 in place (adoption continues).',
+                $path,
+                $observed
+            ));
+            return;
+        }
+
+        if (self::strictKeyFileModeRefusesAdoption()) {
+            throw new RuntimeException(sprintf(
+                'Refusing to adopt Ed25519 signing key %s at mode %03o: group/world-'
+                . 'accessible and not repairable by this uid (owner %s); restore 0600 or '
+                . 'clear HUB_STRICT_KEY_FILE_MODE to resume the warn-and-continue recovery path.',
+                $path,
+                $observed,
+                $owner === false ? 'unknown' : (string) $owner
+            ));
+        }
+
+        error_log(sprintf(
+            '[phlix-hub] SECURITY: Ed25519 signing key %s is mode %03o — group/world-'
+            . 'accessible and not owned by this process, so it cannot be repaired here. '
+            . 'Continuing, but restore 0600 (chmod 600 %s) immediately: '
+            . 'any local reader of this file can forge every credential this key signs.',
+            $path,
+            $observed,
+            $path
+        ));
+    }
+
+    /**
+     * Opt-in zero-tolerance switch for {@see enforceKeyFileMode()}: set
+     * HUB_STRICT_KEY_FILE_MODE to 1/true/yes/on to refuse adopting a private
+     * key this process cannot secure, instead of warning and continuing.
+     */
+    private static function strictKeyFileModeRefusesAdoption(): bool
+    {
+        $raw = getenv('HUB_STRICT_KEY_FILE_MODE');
+        if ($raw === false) {
+            return false;
+        }
+
+        return in_array(strtolower(trim($raw)), ['1', 'true', 'yes', 'on'], true);
     }
 
     /**
@@ -331,8 +401,8 @@ final class Ed25519KeyManager
     }
 
     /**
-     * Rotate: retain the outgoing public key for overlap, generate a new
-     * keypair, store it, and persist the previous-key sidecar.
+     * Rotate: persist the previous-key sidecar FIRST (the outgoing key's public
+     * half and its overlap expiry), then generate and store a new keypair.
      *
      * The outgoing key's PUBLIC half (kid + raw public key) is retained for
      * {@see OVERLAP_TTL_SECONDS} (24h) so enrollment JWTs minted under it keep
@@ -353,16 +423,23 @@ final class Ed25519KeyManager
             'expiresAt' => $this->now() + self::OVERLAP_TTL_SECONDS,
         ];
 
+        // Persist the outgoing key's public half BEFORE minting the replacement
+        // (phlix-hub-tunnel-047): the sidecar carries only the RETIRED key's
+        // public material, so it is new-key-independent and a crash between
+        // this write and the regeneration can never void the promised 24h
+        // overlap — an interrupted rotate leaves the old key still current on
+        // disk (the rename below is atomic) with its overlap already recorded.
+        $this->storePreviousKey($previous);
+        $this->previousKey = $previous;
+        // Keep the memo lease aligned with the file we just wrote, so the next
+        // load trusts the in-memory record instead of re-reading it.
+        $this->previousSidecarMtime = $this->sidecarMtime();
+
         $this->privateKey = null;
         $this->publicKey = null;
         // Cleared so getKid() re-derives the fingerprint from the new public key.
         $this->kid = null;
         $this->generateAndStore();
-
-        // Persist + cache the retained previous key (after the new key exists so
-        // the sidecar never points at the just-superseded current key).
-        $this->previousKey = $previous;
-        $this->storePreviousKey($previous);
     }
 
     /**
@@ -436,12 +513,20 @@ final class Ed25519KeyManager
      * once the overlap window has lapsed. Returns null when none is retained
      * (the never-rotated case) or it has expired.
      *
+     * The memo is re-validated against the sidecar's mtime on every call: in a
+     * persistent worker this instance outlives rotations performed by sibling
+     * processes, and a permanently pinned `null`/record would go deaf to them
+     * (phlix-hub-tunnel-026). clearstatcache() is mandatory for the same
+     * reason — PHP caches stat results across requests within one process.
+     *
      * @return ActiveKey|null
      */
     private function loadPreviousKey(): ?array
     {
-        if ($this->previousKey === false) {
+        $mtime = $this->sidecarMtime();
+        if ($this->previousKey === false || $mtime !== $this->previousSidecarMtime) {
             $this->previousKey = $this->readPreviousKeyFile();
+            $this->previousSidecarMtime = $mtime;
         }
 
         if ($this->previousKey === null) {
@@ -552,6 +637,7 @@ final class Ed25519KeyManager
         $expiresAt = $record['expiresAt'];
         if ($expiresAt !== null && $expiresAt <= $this->now()) {
             $this->previousKey = false;
+            $this->previousSidecarMtime = null;
             $this->deletePreviousKeyFile();
         }
     }
@@ -562,6 +648,20 @@ final class Ed25519KeyManager
     private function previousKeyPath(): string
     {
         return $this->keyPath . '.previous.json';
+    }
+
+    /**
+     * Current mtime of the sidecar, or null when it is absent. Stat results are
+     * force-refreshed: the value is a change-detection lease, not a read the
+     * caller acts on beyond comparing it to the previously observed value.
+     */
+    private function sidecarMtime(): ?int
+    {
+        $path = $this->previousKeyPath();
+        clearstatcache(true, $path);
+        $mtime = @filemtime($path);
+
+        return $mtime === false ? null : $mtime;
     }
 
     /**
