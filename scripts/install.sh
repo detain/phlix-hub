@@ -246,7 +246,7 @@ Options:
   --db-host HOST          Database host                   (default: 127.0.0.1)
   --db-port PORT          Database port                   (default: 3306)
   --jwt-secret SECRET     JWT signing secret              (default: random 32-byte)
-  --service-user USER     System user to run as           (default: www-data)
+  --service-user USER     System user to run as           (default: phlix-hub)
   --workers N             HTTP worker processes           (default: 4)
   --branch NAME           Git branch or tag to install    (default: master)
   --repo URL              Git repository URL              (default: detain/phlix-hub)

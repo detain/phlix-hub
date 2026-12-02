@@ -44,6 +44,7 @@ Sign in once, reach any of your servers from anywhere — no port forwarding, no
   - [8. Reverse proxy & TLS](#8-reverse-proxy--tls)
 - [Docker](#docker)
 - [Configuration reference](#configuration-reference)
+  - [Portal asset compression](#portal-asset-compression)
   - [Server (`config/server.php`)](#server-configserverphp)
   - [Metrics (`config/metrics.php`)](#metrics-configmetricsphp)
   - [Database (`config/database.php`)](#database-configdatabasephp)
@@ -52,6 +53,7 @@ Sign in once, reach any of your servers from anywhere — no port forwarding, no
 - [Database schema](#database-schema)
 - [HTTP API](#http-api)
   - [Copy conventions](#copy-conventions)
+  - [Standing laws and owner plate](#standing-laws-and-owner-plate)
   - [Health & discovery](#health--discovery)
   - [Auth](#auth)
   - [Servers](#servers)
@@ -137,9 +139,10 @@ This README is the operator/API reference; those pages are the illustrated path.
   for clean, per-server URLs.
 - **Library sharing** — share a specific library on one of your servers with another Hub user,
   with read-only or read/write permission levels. The **Shares** page carries the direct door
-  (share instantly with a registered collaborator) above the list-and-revoke view; an
-  invite recipient also needs a hub account to redeem — sign-up when it is open, else an
-  admin-created account — the invite itself only grants the library share.
+  (share instantly with a registered collaborator) above the list-and-revoke view. An invite
+  recipient also needs a hub account before redeeming the link: they sign up themselves when
+  sign-up is open, or an admin creates the account for them. The invite itself only grants
+  the library share.
 - **Invite links** — links carry an opaque token (stored only as a SHA-256 hash) and grant
   a library share to the signed-in hub account that redeems them; one use by default, more
   if the creator raises `max_uses`.
@@ -291,9 +294,10 @@ Supporting pieces:
   PHP job (a build with a missing extension never ships), and the managed installer
   provisions them via the apt package list (`php-cli php-mysql php-mbstring
   php-curl …`) and the container base image carries them. **The hub process does not
-  re-check them at boot**: a hand-assembled host missing e.g. `curl` starts and then
-  fails at first symbol use (`Call to undefined function openssl_verify()` inside the
-  Alexa signature gate presents as rejected signatures, not as a clear config error).
+  re-check them at boot**: a hand-assembled host missing e.g. `openssl` starts and then
+  fails at first symbol use — inside the Alexa signature gate the missing symbol becomes
+  `Call to undefined function openssl_verify()`, which presents as rejected signatures,
+  not as a clear config error.
   On any install path other than the managed installer, install them yourself.
   `openssl` is additionally what makes any TLS dial (federation `wss://`/`https://` masters,
   relay TLS) possible at runtime — without it those paths fail loud, not silent.
@@ -365,12 +369,13 @@ terminal (with sensible defaults), and runs **fully unattended** when piped or g
 |---|---|
 | `--domain HOST` | Public hostname for the hub (enables TLS when paired with `--admin-email`) |
 | `--admin-email EMAIL` | Email registered with Let's Encrypt |
-| `--db-name`, `--db-user`, `--db-pass`, `--db-host`, `--db-port` | MySQL identity (random password if `--db-pass` omitted) |
-| `--jwt-secret SECRET` | HMAC secret used to sign JWTs (random 32-byte hex if omitted) |
+| `--db-name`, `--db-user`, `--db-host`, `--db-port` | MySQL identity |
+| Secrets: `--db-pass`, `--jwt-secret` | Values on argv are visible in every local `ps` and linger in shell history — **omit them**: the installer prompts for the DB password under a TTY (blank = random) and generates any missing JWT secret (random 32-byte hex), writing both into the mode-600 `/etc/phlix-hub.env`. The flags exist for non-interactive use only when that `ps` exposure is acceptable |
 | `--service-user USER` | System user to run as (default `phlix-hub` — dedicated system account, created if missing) |
 | `--workers N` | HTTP worker processes (default 4) |
-| `--branch NAME` | Git branch or **tag name** to install (default `master`) — named refs only; a raw commit SHA is not resolved (the update resets to `origin/<name>`). See [One-line install](#one-line-install) on the stale `v1.0.0` tag |
+| `--branch NAME` | Git branch or **tag name** to install (default `master`) — named refs only; see [Updating an existing install](#updating-an-existing-install) |
 | `--repo URL` | Git repository URL (default `detain/phlix-hub`) |
+| `--install-path PATH` | Where the code is checked out (default `/opt/phlix-hub`) |
 | `--tls` / `--no-tls` | Force or skip Let's Encrypt + HAProxy TLS |
 | `--no-proxy` | Skip the managed HAProxy entirely (use your own reverse proxy) |
 | `--update` | Pull new code + run migrations on an existing install (preserves env + secrets) |
@@ -378,6 +383,7 @@ terminal (with sensible defaults), and runs **fully unattended** when piped or g
 | `--purge` | With `--uninstall`, also drop the DB, delete the Let's Encrypt cert, and remove the dedicated system user |
 | `-y`, `--non-interactive` | Never prompt; use defaults/flags |
 | `--interactive` | Force prompts even when piped |
+| `--self-test` | Run the installer's pure TLS-bind decision helpers and exit — no root, no network, no side effects |
 
 > Default service user changed from `www-data` to `phlix-hub` so the hub runs under
 > its own dedicated system account, isolated from the apache/nginx-owned `www-data`.
@@ -391,10 +397,6 @@ reads the existing `/etc/phlix-hub.env` (so the JWT secret and DB password are p
 pulls the latest code, refreshes Composer dependencies, runs pending migrations, and restarts
 the service:
 
-Updating the hub's **web-UI assets** (`@phlix/ui` re-pin + Vite bundle rebuild under
-`public/assets/app/`) is a separate procedure — the runbook for it lives in
-[docs/ui-asset-rebuild.md](docs/ui-asset-rebuild.md).
-
 ```bash
 sudo bash /opt/phlix-hub/scripts/install.sh --update -y
 ```
@@ -406,10 +408,14 @@ curl -fsSL https://raw.githubusercontent.com/detain/phlix-hub/master/scripts/ins
   | sudo bash -s -- --update -y
 ```
 
-Pin to a specific branch or tag with `--branch` (named ref only — not a commit
-SHA, and until a valid release tag is cut, `master` is the only sound value;
-never `v1.0.0`, the stale pre-versioning-scheme tag — see
-[One-line install](#one-line-install)):
+Updating the hub's **web-UI assets** (`@phlix/ui` re-pin + Vite bundle rebuild under
+`public/assets/app/`) is a separate procedure — the runbook for it lives in
+[docs/ui-asset-rebuild.md](docs/ui-asset-rebuild.md).
+
+Pin to a specific branch or tag with `--branch` (named ref only — a raw commit SHA is
+not resolved, because the update resets to `origin/<name>`; and until a valid release tag
+is cut, `master` is the only sound value; never `v1.0.0`, the stale pre-versioning-scheme
+tag — see [One-line install](#one-line-install)):
 
 ```bash
 sudo bash /opt/phlix-hub/scripts/install.sh --update --branch master -y
@@ -485,9 +491,29 @@ find /var/backups/phlix-hub -maxdepth 1 -type d -mtime +14 -exec rm -rf {} +
 Restore, in the order that keeps every boot gate happy:
 
 1. Stop the service (`systemctl stop phlix-hub`).
-2. Create the schema and reload — the dump is gzipped, so decompress into the
-   client; feeding the `.gz` bytes directly into `mysql` fails with a syntax
-   error and leaves an empty schema:
+2. Create the schema and reload — on a **fresh** host the database and user do
+   not exist yet and the dump carries no `CREATE DATABASE` / `GRANT` (a bare
+   reload dies with access-denied errors). Create them first with the same
+   least-privilege grants the manual install documents above — match the user
+   host to `HUB_DB_HOST` (default `127.0.0.1`), and the password to the
+   backup's `phlix-hub.env`, the file step 3 puts at `/etc/phlix-hub.env` for
+   the service:
+
+   ```bash
+   # shellcheck disable=SC1091
+   set -a; . /path/to/backup/phlix-hub.env; set +a
+   sudo mysql <<SQL
+   CREATE DATABASE IF NOT EXISTS \`${HUB_DB_NAME:-phlix_hub}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+   CREATE USER IF NOT EXISTS '${HUB_DB_USER:-phlix_hub}'@'127.0.0.1' IDENTIFIED BY '$HUB_DB_PASSWORD';
+   GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON \`${HUB_DB_NAME:-phlix_hub}\`.* TO '${HUB_DB_USER:-phlix_hub}'@'127.0.0.1';
+   FLUSH PRIVILEGES;
+   SQL
+   ```
+
+   Then reload the dump — it is gzipped, so decompress into the client; feeding
+   the `.gz` bytes directly into `mysql` fails with a syntax error and leaves an
+   empty schema (rebuild `$CREDS` from the same sourced `$HUB_DB_*` values with
+   the dump recipe's 0600 option-file shape):
 
    ```bash
    gunzip -c hub-db.sql.gz | mysql --defaults-extra-file="$CREDS" "${HUB_DB_NAME:-phlix_hub}"
@@ -606,10 +632,10 @@ directly. Open it on the firewall but don't put it behind the HAProxy 80/443 fro
 | Port | Surface | Managed HAProxy path | `--no-proxy` path |
 | --- | --- | --- | --- |
 | `8800` | HTTP API + SPA + `/health` | routed at `/` via 80/443 | ufw-opened (plaintext REST + portal — bearer credentials ride it in the clear; front it with your own TLS or keep it loopback) |
-| `8802` | server tunnels | direct — ufw-opened (pairing law: never proxied; **plaintext** unless `HUB_RELAY_TLS` is on — the installer seeds `HUB_RELAY_TLS=true` (wss) only on TLS-domain installs, where the Let's Encrypt deploy hook also keeps the rotated key readable by the hub; on a plaintext-install `HELLO` carries each server's durable enrollment JWT — per surface, the most secret to lose) | ufw-opened (same credential note) |
+| `8802` | server tunnels | direct — ufw-opened (pairing law: never proxied; **plaintext** unless `HUB_RELAY_TLS` is on — the installer seeds `HUB_RELAY_TLS=true` (wss) only on TLS-domain installs, where the Let's Encrypt deploy hook also keeps the rotated key readable by the hub; on a plaintext-install `HELLO` carries each server's durable enrollment JWT — per surface, the most secret to lose) | ufw-opened — plaintext unless `HUB_RELAY_TLS` is on, and each server's durable enrollment JWT rides it (same caveat as the managed column); pin `HUB_RELAY_BIND` to restrict the bind |
 | `8803` | client mount (declared unavailable) | routed at `/client/` (the listener itself still binds every interface — the installer does not seed `HUB_WS_BIND=127.0.0.1` and does not ufw-open `8803`, so keep it behind an active ufw/cloud firewall or pin `HUB_WS_BIND` yourself) | not ufw-opened (binds all interfaces unless `HUB_WS_BIND` pinned) — point your proxy at it |
 | `8804` | SyncPlay watch-party clients | routed at `/syncplay/` | ufw-opened (plaintext WS — close it once your proxy routes it) |
-| `8805` | federation MASTER ingress (peer dials) | routed at `/relay/federation/` | ufw-opened (same plaintext caveat) |
+| `8805` | federation MASTER ingress (peer dials) | routed at `/relay/federation/` | ufw-opened — plaintext unless `HUB_FEDERATION_TLS` is on (same posture as `:8802`); pin `HUB_FEDERATION_BIND` to restrict the bind |
 | `2206` | cross-process channel broker | loopback only | loopback only |
 
 Under the managed HAProxy the two relay WebSocket surfaces are **not** opened on
@@ -687,7 +713,9 @@ There is deliberately **no `.env.example`** in this repo: nothing here loads a
 `XDEBUG_TRIGGER` as plain text, so it was removed as a footgun — the
 Configuration reference's XDEBUG row records that history. The `export` lines
 above are the whole dev bootstrap; the complete env vocabulary with defaults
-lives in the [Configuration reference](#configuration-reference) below.
+lives in the [Configuration reference](#configuration-reference) below — and
+parity between what `config/` actually reads and what that reference spells
+out is enforced by `tests/Unit/Config/EnvVocabularyParityTest.php`.
 
 Then open <http://localhost:8800/app/signup> to create the first account — it is auto-promoted to
 **admin**. On a public deployment make sure that first signup is *yours* before opening `:8800`
@@ -882,16 +910,19 @@ straight before step 7 starts the daemon:
 - `:8800` serves the admin console and the REST API. Behind nginx + TLS you may
   keep it loopback-only; exposed directly it is the whole control plane.
 - `:8802`, `:8803`, `:8804`, `:8805` (relay, client-relay, SyncPlay, federation)
-  **default to binding all interfaces**. `:8802` and `:8805` hard-code it
-  (`websocket://0.0.0.0:<port>` in `RelayWorker.php:352`,
-  `FederationWorker.php:336`); `:8803` and `:8804` honor `HUB_WS_BIND`
-  (`WsTlsContext::listenString()` at `ClientRelayWorker.php:328`,
-  `SyncPlayRelayWorker.php:622`) — a proxy-fronted install can pin those two
-  to loopback, which is their intended shape since both ride the shared
-  frontend's `/client/` and `/syncplay/` routes. `HUB_HOST` restricts
-  **only** `:8800`. Setting `HUB_HOST=127.0.0.1` behind nginx still leaves
-  every relay listener on the public interface unless you firewall it or
-  pin the two that take the knob.
+  **default to binding all interfaces**. Each takes a bind knob — `:8802`
+  reads `HUB_RELAY_BIND` (`RelayWorker.php:331`), `:8805` reads
+  `HUB_FEDERATION_BIND` (`FederationWorker.php:329`), and `:8803`/`:8804`
+  honor `HUB_WS_BIND` (`WsTlsContext::listenString()` at
+  `ClientRelayWorker.php:319`, `SyncPlayRelayWorker.php:640`) — but the first
+  two default to `0.0.0.0` on purpose: the direct-dial pairing law has
+  phlix-servers and leaf hubs dial these ports across the network, so pinning
+  them to loopback breaks enrolled servers. A proxy-fronted install can pin
+  `:8803`/`:8804` to loopback, which is their intended shape since both ride
+  the shared frontend's `/client/` and `/syncplay/` routes. `HUB_HOST`
+  restricts **only** `:8800`. Setting `HUB_HOST=127.0.0.1` behind nginx still
+  leaves every relay listener on the public interface unless you firewall it
+  or pin the knobs that take one.
 - The installer-managed path opens `ufw` rules per-port only **when ufw is
   active** (see the ports table under *Running alongside phlix-server*); the manual path runs no
   firewall at all. If `sudo ufw status` says `inactive`, you have no host
@@ -912,17 +943,20 @@ sudo ufw default deny incoming && sudo ufw allow 22/tcp \
 
 ### 6. Run migrations
 
-Run the migrator as **root** — the env file is mode 600 root-owned, so an
-unprivileged re-execution of the `grep | xargs` form would silently expand to an
-empty environment and the runner would fall back to `config/database.php`
-defaults instead of your step-2 password (the installer itself runs as root end
-to end, so its own migrator calls in `scripts/install.sh` (the update path's
-"Running pending migrations" step and the first-install "Database migrations" step)
-inherit the real environment):
+Run the migrator as **root** so it reads the mode-600 env file:
 
 ```bash
 sudo bash -c 'set -a; . /etc/phlix-hub.env; set +a; php /opt/phlix-hub/scripts/run-migrations.php'
 ```
+
+> **Why root, and why that sourcing form.** The env file is mode 600 and
+> root-owned; an unprivileged re-execution of a `grep | xargs` variant would
+> silently expand to an empty environment, and the runner would fall back to
+> `config/database.php` defaults instead of your step-2 password. The
+> installer itself runs as root end to end, so its own migrator calls in
+> `scripts/install.sh` — the update path's "Running pending migrations" step
+> and the first-install "Database migrations" step — inherit the real
+> environment.
 
 The runner records applied migrations in a `migrations` table and is **idempotent** — re-running
 it after a successful apply is a no-op.
@@ -1012,10 +1046,12 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=phlix-hub
 # Sandbox hardening. The install root stays READ-ONLY; every runtime write is
-# pinned under ReadWritePaths: .logs/ (app/error/hub/relay/audit + workerman
-# logs), var/ (Swoole HOME lock, the DI container compile dir,
-# config/ needs write for the Ed25519 hub signing key — HubServicesProvider
-# writes config/hub-signing-key.pem, mode 0600 — Workerman pid/status files).
+# pinned under ReadWritePaths:
+#   .logs/  — app/error/hub/relay/audit logs plus the workerman logs.
+#   var/    — the Swoole HOME lock, the DI container compile dir, and the
+#             Workerman pid/status files (var/hub.pid, var/hub.status).
+#   config/ — the hub signing key: HubServicesProvider writes the Ed25519
+#             signing key to config/hub-signing-key.pem (mode 0600) on first boot.
 # NOTE: MemoryDenyWriteExecute (breaks PHP JIT/opcache), PrivateDevices and
 # SystemCallFilter (io_uring is syscall-sensitive) are deliberately NOT set.
 # The optional DNS-alias feature (StaticZoneManager) defaults its zone dir
@@ -1256,13 +1292,14 @@ retain logs across upgrades.
 All settings are environment variables, read in [`config/`](config). Defaults shown are the
 development fallbacks.
 
+### Portal asset compression
 
-**Portal asset compression.** The hub gzips its hashed (immutable) text assets —
-`.css`, `.js`, `.mjs`, `.json`, `.svg` under `/assets/…` — in-process whenever the client
-sends `Accept-Encoding: gzip` (replies carry `Content-Encoding: gzip` and
-`Vary: Accept-Encoding`; the compressed bytes are cached per worker, keyed on path + mtime
-+ size). This saves roughly 3 MB on a cold portal load. If your proxy already compresses,
-it is safe to leave both on (the proxy passes an already-encoded body through), but to
+The hub gzips its hashed (immutable) text assets — `.css`, `.js`, `.mjs`, `.json`, `.svg`
+under `/assets/…` — in-process whenever the client sends `Accept-Encoding: gzip` (replies
+carry `Content-Encoding: gzip` and `Vary: Accept-Encoding`; the compressed bytes are cached
+per worker, keyed on path + mtime + size). This saves roughly 3 MB on a cold portal load.
+If your reverse proxy also compresses, it is safe to leave both the hub's in-process gzip
+and the proxy's compression on (the proxy passes an already-encoded body through); to
 compress at the edge instead, e.g. in HAProxy:
 
 ```haproxy
@@ -1330,7 +1367,10 @@ the `PHLIX_HUB_RATELIMIT_*` envs below, so when it is set the env defaults are N
 | `HUB_SYNCPLAY_TLS` | `false` | Terminates TLS natively on the `:8804` SyncPlay watch-party listener (`wss://`), the sibling posture of `HUB_CLIENT_RELAY_TLS` above. Needs `HUB_SYNCPLAY_TLS_CERT` / `HUB_SYNCPLAY_TLS_KEY` (both default `null`); plaintext bind logs one loud `SECURITY` advisory at boot. The managed `/syncplay/` route stays the supported browser path; this knob is for direct-dial topologies |
 | `HUB_SYNCPLAY_TLS_CERT` / `HUB_SYNCPLAY_TLS_KEY` | `null` | PEM paths for the `:8804` TLS context above. Missing path aborts boot (fail-fast); unreadable warns loudly, guarded per connection (`TlsMaterialWatch`) |
 | `HUB_SYNCPLAY_REQUIRE_TLS` | `false` | Fail-closed `:8804` bind mandate: `true` refuses the plaintext bind before the socket is constructed — the hub process refuses to boot (same supervisorless fail-closed shape as `:8803` above), so group tokens are never carried in the clear. `false` = warn-only |
-| `HUB_WS_BIND` | `0.0.0.0` | Bind address for the `:8803` and `:8804` listeners ONLY — pin them to `127.0.0.1` on proxy-fronted installs, where HAProxy's `/client/` and `/syncplay/` routes are the real entrypoints. `:8802` and `:8805` keep their hard-coded all-interface binds (their dialing is the direct-dial law); `:8800` is governed by `HUB_HOST`. Bare IPv6 literals are bracketed for the transport automatically |
+| `HUB_WS_BIND` | `0.0.0.0` | Bind address for the `:8803` and `:8804` listeners ONLY — pin them to `127.0.0.1` on proxy-fronted installs, where HAProxy's `/client/` and `/syncplay/` routes are the real entrypoints. `:8802` and `:8805` take their own knobs below (the direct-dial pairing law keeps those defaults on all interfaces); `:8800` is governed by `HUB_HOST`. Bare IPv6 literals are bracketed for the transport automatically |
+| `HUB_RELAY_BIND` | `0.0.0.0` | Bind address for the `:8802` relay listener (`WsTlsContext::listenString()` at `RelayWorker.php:331`). The direct-dial law — enrolled phlix-servers dial this port across the network — is why the default stays all-interfaces; pin to loopback only when every server reaches the hub through a local proxy. `:8802` also carries each server's durable enrollment JWT, so restrict via firewall before pinning |
+| `HUB_FEDERATION_BIND` | `0.0.0.0` | Bind address for the `:8805` federation listener (`WsTlsContext::listenString()` at `FederationWorker.php:329`), the master-side sibling of `HUB_RELAY_BIND` above: leaf hubs dial it across the network, so the default stays all-interfaces; pin only for a proxied topology |
+| `HUB_RELAY_WS_HANDSHAKE_TIMEOUT_SECONDS` | `30.0` | Pre-upgrade HTTP-`Upgrade` deadline in seconds for the `:8802`/`:8803`/`:8804`/`:8805` listeners (the TLS handshake leg counts): a connection that completes transport but never sends `Upgrade` is closed with `reason=handshake_timeout` instead of holding a worker slot forever (HUB-S32; consumer `src/Relay/InboundHandshakeGuard.php`). `0` disables the guard, a negative value falls back to the default |
 | `HUB_COOKIE_INSECURE` | unset | Drops `Secure` from cookies set through `Response::cookie()`, and is the env twin of the stored `auth.cookie.insecure` override: since the CP-011 cookie-session contract the hub DOES set session cookies on browser-class issuance paths (gated by `auth.cookie.enabled`, §2.4 scheme law of that contract), and this opt-in is how a plain-HTTP deployment makes them usable — never a silent Secure downgrade (CD-3a). The CP-012 CSRF Origin guard applies to cookie-authenticated state-changing requests regardless of this flag |
 | `XDEBUG_MODE` | `off` | Xdebug mode inside the container (`docker/php.ini` §[xdebug] block; formerly also cited as an installer-generated bare-metal ini — that path was REMOVED 2026-11-05: after the swoole coroutine-teardown GPF evidence the installer no longer installs php-xdebug or writes any xdebug ini, and `--update` DISARMS an enablement an older recipe left (`phlix_disarm_xdebug`; HOST-5 Q6/Q8, owner ruling)). **Never set `debug` or `trace` in production**: `start_with_request = trigger` means any request carrying the trigger value arms step-debugging/tracing, and traces land in `/tmp/xdebug` — pre-created inside the container's shared world-writable `/tmp` (`docker-entrypoint.sh` boot mkdir; `xdebug.trace_output_dir` in the same `docker/php.ini` block). On today's bare metal the installer ships no xdebug at all, so the trace directory is a container-surface concern |
 | `XDEBUG_TRIGGER` | `devdebug` | Trigger value for the mode above (`docker/php.ini` §[xdebug] block). Treat it as a secret if you ever enable a debug/trace mode on a reachable host; the former `.env.example` carried it as plain text and was deleted because nothing in this repo loads `.env` files (no dotenv in the lock) |
@@ -1365,8 +1405,8 @@ only behind a reverse proxy or port map that breaks same-origin:
 Each abuse-prone surface has its own rate limiter (a single login-grade limiter is wrong for
 everything but login). Sixteen profiles exist in three custody postures: **`login`, `mcp`, and
 `signup` are shared and DB-backed**; eight HTTP surfaces (`proxy`, `heartbeat`, `jwks`, `alexa`,
-`server_claims`, `invite_redeem`, `client_relay_token`, `client_request_create`) use per-worker in-memory limiters (soft-global — see the caveat
-below); the five `count=1`-worker surfaces (`relay_connect`, `client_mount`,
+`server_claims`, `invite_redeem`, `client_relay_token`, `client_request_create`) use per-worker in-memory limiters (soft-global — see the per-worker caveat
+after the table); the five `count=1`-worker surfaces (`relay_connect`, `client_mount`,
 `syncplay_mount`, `federation_connect`, `federation_frame`) are per-worker too,
 but per-worker *is* global there. Every threshold is
 env-overridable — except the two profile rows below that say so explicitly
@@ -1378,22 +1418,22 @@ WebSocket handshakes (:8802/:8803/:8804/:8805) reject with WS close code **1013*
 | Variable | Default | Surface / key |
 |----------|---------|---------------|
 | `PHLIX_HUB_RATELIMIT_CAP` | `10000` | Max distinct keys tracked per limiter (memory ceiling) |
-| `PHLIX_HUB_RATELIMIT_LOGIN_MAX` / `_LOGIN_WINDOW` | `5` / `900` | Login attempts, keyed by identity — **DB-backed, global** |
-| `PHLIX_HUB_RATELIMIT_MCP_MAX` / `_MCP_WINDOW` | `10` / `900` | MCP personal-access-token auth failures, keyed `mcp:auth:*` — **DB-backed, global** |
-| `PHLIX_HUB_RATELIMIT_SIGNUP_MAX` / `_SIGNUP_WINDOW` | `3` / `3600` | Account signup attempts, keyed `auth:signup:<ip>` — **DB-backed, global**, counts successes too |
-| `PHLIX_HUB_RATELIMIT_PROXY_MAX` / `_PROXY_WINDOW` | `600` / `60` | Relay proxy, keyed `proxy:{userId}` (hit after the auth gate; generous for HLS bursts) |
-| `PHLIX_HUB_RATELIMIT_HEARTBEAT_MAX` / `_HEARTBEAT_WINDOW` | `30` / `60` | Server heartbeat, keyed `heartbeat:{serverId}` (after JWT validation) |
-| `PHLIX_HUB_RATELIMIT_JWKS_MAX` / `_JWKS_WINDOW` | `120` / `60` | `/.well-known/jwks.json`, keyed `jwks:{ip}` |
-| `PHLIX_HUB_RATELIMIT_ALEXA_MAX` / `_ALEXA_WINDOW` | `60` / `60` | Alexa skill endpoint, keyed `alexa:<trusted ip>` (flood-cost cap only — Amazon's RSA signature is the credential) |
-| `PHLIX_HUB_RATELIMIT_SERVER_CLAIMS_MAX` / `_SERVER_CLAIMS_WINDOW` | `60` / `60` | Server-claim pairing trio, keyed `server_claims:{new,status,claim}:<trusted ip>` |
-| `PHLIX_HUB_RATELIMIT_INVITE_REDEEM_MAX` / `_INVITE_REDEEM_WINDOW` | `20` / `60` | Invite-link redemption, keyed `invite_redeem:{userId}` (attributable member; bounds the burn+share write chain) |
+| `PHLIX_HUB_RATELIMIT_LOGIN_MAX` / `PHLIX_HUB_RATELIMIT_LOGIN_WINDOW` | `5` / `900` | Login attempts, keyed by identity — **DB-backed, global** |
+| `PHLIX_HUB_RATELIMIT_MCP_MAX` / `PHLIX_HUB_RATELIMIT_MCP_WINDOW` | `10` / `900` | MCP personal-access-token auth failures, keyed `mcp:auth:*` — **DB-backed, global** |
+| `PHLIX_HUB_RATELIMIT_SIGNUP_MAX` / `PHLIX_HUB_RATELIMIT_SIGNUP_WINDOW` | `3` / `3600` | Account signup attempts, keyed `auth:signup:<ip>` — **DB-backed, global**, counts successes too |
+| `PHLIX_HUB_RATELIMIT_PROXY_MAX` / `PHLIX_HUB_RATELIMIT_PROXY_WINDOW` | `600` / `60` | Relay proxy, keyed `proxy:{userId}` (hit after the auth gate; generous for HLS bursts) |
+| `PHLIX_HUB_RATELIMIT_HEARTBEAT_MAX` / `PHLIX_HUB_RATELIMIT_HEARTBEAT_WINDOW` | `30` / `60` | Server heartbeat, keyed `heartbeat:{serverId}` (after JWT validation) |
+| `PHLIX_HUB_RATELIMIT_JWKS_MAX` / `PHLIX_HUB_RATELIMIT_JWKS_WINDOW` | `120` / `60` | `/.well-known/jwks.json`, keyed `jwks:{ip}` |
+| `PHLIX_HUB_RATELIMIT_ALEXA_MAX` / `PHLIX_HUB_RATELIMIT_ALEXA_WINDOW` | `60` / `60` | Alexa skill endpoint, keyed `alexa:<trusted ip>` (flood-cost cap only — Amazon's RSA signature is the credential) |
+| `PHLIX_HUB_RATELIMIT_SERVER_CLAIMS_MAX` / `PHLIX_HUB_RATELIMIT_SERVER_CLAIMS_WINDOW` | `60` / `60` | Server-claim pairing trio, keyed `server_claims:{new,status,claim}:<trusted ip>` |
+| `PHLIX_HUB_RATELIMIT_INVITE_REDEEM_MAX` / `PHLIX_HUB_RATELIMIT_INVITE_REDEEM_WINDOW` | `20` / `60` | Invite-link redemption, keyed `invite_redeem:{userId}` (attributable member; bounds the burn+share write chain) |
 | `client_relay_token` (no env seam) | `10` / `60` | Client relay-token mint (`POST /me/servers/{id}/relay-token`), keyed `client_relay_token:{userId}` — attributable member; with the service-side cap of 20 active tokens per (user, server) scope this bounds both mint rate and standing credentials (M-HUB-22, relay-token limiter). Default is a `RateLimitProfiles::defaults()` literal; override ONLY by adding a `rate_limit.client_relay_token` `{max, window}` subsection to `config/server.php` (read generically by `CommonServicesProvider`) |
 | `client_request_create` (no env seam) | `20` / `60` | Media-request creation (`POST /me/requests`), keyed `client_request_create:{userId}` — attributable member; paired with the pending dedup echo and the 50-pending standing cap on the member's queue (M-HUB-23). Same override route as above: a `rate_limit.client_request_create` subsection in `config/server.php` — there is no `PHLIX_HUB_RATELIMIT_*` env for these two profiles |
-| `PHLIX_HUB_RATELIMIT_RELAY_CONNECT_MAX` / `_RELAY_CONNECT_WINDOW` | `10` / `60` | :8802 server relay-connect (WS), keyed `relay_connect:<resolved ip>` — trusted-proxy-aware via `TRUSTED_PROXIES` (`src/Common/Http/TrustedProxyResolver.php`, same resolver as :8803/:8804/:8805); the safe direct-listener default keys the raw peer verbatim, and fronting the port without naming the front there collapses every server behind one bucket (the self-DoS phlix-hub-tunnel-040 closes) — `count=1` worker, truly global |
-| `PHLIX_HUB_RATELIMIT_CLIENT_MOUNT_MAX` / `_CLIENT_MOUNT_WINDOW` | `30` / `60` | :8803 client-mount (WS), keyed by IP — `count=1` worker, truly global |
-| `PHLIX_HUB_RATELIMIT_SYNCPLAY_MOUNT_MAX` / `_SYNCPLAY_MOUNT_WINDOW` | `30` / `60` | :8804 SyncPlay pre-auth connect (WS), keyed `syncplay_mount:<real ip>` — `count=1` worker, truly global; runs before the token lookup so a flood can't convert into DB work |
-| `PHLIX_HUB_RATELIMIT_FEDERATION_CONNECT_MAX` / `_FEDERATION_CONNECT_WINDOW` | `10` / `60` | :8805 inbound federation connects (master role), keyed `federation_connect:<trusted ip>` — `count=1` worker, truly global |
-| `PHLIX_HUB_RATELIMIT_FEDERATION_FRAME_MAX` / `_FEDERATION_FRAME_WINDOW` | `120` / `60` | :8805 federation frames, both roles, keyed `federation_frame:<remote peer hub id>` — `count=1` worker, truly global |
+| `PHLIX_HUB_RATELIMIT_RELAY_CONNECT_MAX` / `PHLIX_HUB_RATELIMIT_RELAY_CONNECT_WINDOW` | `10` / `60` | :8802 server relay-connect (WS), keyed `relay_connect:<resolved ip>` — trusted-proxy-aware via `TRUSTED_PROXIES` (`src/Common/Http/TrustedProxyResolver.php`, same resolver as :8803/:8804/:8805); the safe direct-listener default keys the raw peer verbatim, and fronting the port without naming the front there collapses every server behind one bucket (the self-DoS phlix-hub-tunnel-040 closes) — `count=1` worker, truly global |
+| `PHLIX_HUB_RATELIMIT_CLIENT_MOUNT_MAX` / `PHLIX_HUB_RATELIMIT_CLIENT_MOUNT_WINDOW` | `30` / `60` | :8803 client-mount (WS), keyed by IP — `count=1` worker, truly global |
+| `PHLIX_HUB_RATELIMIT_SYNCPLAY_MOUNT_MAX` / `PHLIX_HUB_RATELIMIT_SYNCPLAY_MOUNT_WINDOW` | `30` / `60` | :8804 SyncPlay pre-auth connect (WS), keyed `syncplay_mount:<real ip>` — `count=1` worker, truly global; runs before the token lookup so a flood can't convert into DB work |
+| `PHLIX_HUB_RATELIMIT_FEDERATION_CONNECT_MAX` / `PHLIX_HUB_RATELIMIT_FEDERATION_CONNECT_WINDOW` | `10` / `60` | :8805 inbound federation connects (master role), keyed `federation_connect:<trusted ip>` — `count=1` worker, truly global |
+| `PHLIX_HUB_RATELIMIT_FEDERATION_FRAME_MAX` / `PHLIX_HUB_RATELIMIT_FEDERATION_FRAME_WINDOW` | `120` / `60` | :8805 federation frames, both roles, keyed `federation_frame:<remote peer hub id>` — `count=1` worker, truly global |
 | `TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | Trusted proxy IPs/CIDRs used to resolve the real client address for the IP-keyed limiters (`src/Common/Http/TrustedProxyResolver.php`) — a forgeable leftmost `X-Forwarded-For` is never trusted |
 | `PHLIX_FEDERATION_CA_BUNDLE` | unset | TLS trust-anchor selection for federation **dials** (this hub as leaf connecting to an `https://`/`wss://` master): absolute path to a PEM bundle that replaces the system store as verification anchor. Set it when the master serves a private-CA certificate; an unreadable path fails LOUD at dial (never a silent system-store fallback). Put CA/root certificates in this file; never your master's leaf/fullchain — leaves change every ~60 days, and a leaf-anchored bundle then breaks every dial silently at rotation. `src/Federation/FederationPeerManager.php` (`buildMasterDialPlan`) — see also `docs/websockets.md` |
 | `PHLIX_FEDERATION_ALLOWED_HOSTS` | unset | Optional egress containment for federation **dials**: comma-separated EXACT hostnames/IPs (case-insensitive; IPv6 brackets optional) the leaf may connect to. Unset or blank = no host restriction (default — private-IP LAN masters are legitimate federation topology). Once set, any other host is refused LOUD at dial-plan build (`PHLIX...FederationPeerManager::admitEgress`); this is an operator containment hatch, not a security boundary — the dial's security is the H-4/H-5 proof-of-key ceremony |
@@ -1826,12 +1866,14 @@ to open); a native `wss://` on `:8805` itself exists only when the
 `HUB_FEDERATION_TLS*` set is configured (see `docs/websockets.md`,
 *`:8805` — hub federation*).
 
-**Before you start — get a session token.** Every `$…_JWT` below is the `access_token` from a login. Mint one (it lasts `HUB_JWT_ACCESS_TTL`, 3600 s = 1 hour by default — re-run the login or call `/api/v1/auth/refresh` when calls start answering 401):
+**Before you start — get a session token.** Every `$…_JWT` below is the `access_token` from a login. Mint one (it lasts `HUB_JWT_ACCESS_TTL`, 3600 s = 1 hour by default — re-run the login or call `/api/v1/auth/refresh` when calls start answering 401). Never put the password in a `-d` argument: curl's argv is visible to every local process via `ps`, and the whole command line stays in your shell history. Read it with `read -rs` (no echo, nothing recorded) and pipe the JSON body in on stdin with `--data-binary @-`:
 
 ```bash
-HUB_JWT=$(curl -s -X POST -H "Content-Type: application/json" \
-  -d '{"email": "you@example.com", "password": "..."}' \
-  https://YOUR-HUB/api/v1/auth/login | jq -r .access_token)
+read -rs 'PASS?Hub password (not echoed): ' && printf '\n'
+HUB_JWT=$(printf '{"email": "you@example.com", "password": "%s"}' "$PASS" |
+  curl -s -X POST -H "Content-Type: application/json" \
+    --data-binary @- https://YOUR-HUB/api/v1/auth/login | jq -r .access_token)
+unset PASS
 ```
 
 Use that value as `$HUB_JWT`, `$MASTER_JWT` or `$LEAF_JWT` below, from the matching hub.
