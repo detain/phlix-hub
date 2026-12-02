@@ -88,6 +88,20 @@ class TokenSessionRepository
     private const int UNSTAMPED_RETENTION_SECONDS = 31536000;
 
     /**
+     * Retention for REVOKED session rows: 90 days past `revoked_at` on the
+     * database clock (finding phlix-hub-identity-004). Revoked rows stay
+     * queryable for a full quarter so support can answer "when did this
+     * device sign out, and why" long after the access token it governed
+     * expired; beyond that the row is dead history. Deliberately NOT a
+     * mint-path prune — session rows are not written per-request, so the
+     * collection duty lives on the maintenance worker's cycle
+     * ({@see \Phlix\Hub\Relay\IdleReaper::dbMaintenanceJobs()}), mirroring
+     * every other steady-state pruner here. The same predicate ships in
+     * migrations/061 for the deploy-time backlog.
+     */
+    private const int REVOKED_SESSION_RETENTION_SECONDS = 7776000;
+
+    /**
      * Rows one listActiveSessions() call may return — the published ceiling
      * of the device-family picker (openapi: "at most 200"). Newest-used
      * first, so truncation drops the OLDEST tail; a truncated family is
@@ -325,6 +339,46 @@ class TokenSessionRepository
 
         return $pruned + $sweeper->sweep(
             'expires_at IS NULL AND created_at < NOW() - INTERVAL ' . self::UNSTAMPED_RETENTION_SECONDS . ' SECOND',
+        );
+    }
+
+    /**
+     * Retire revoked session rows older than {@see self::REVOKED_SESSION_RETENTION_SECONDS}.
+     *
+     * The steady-state counterpart of migration 061's deploy-time DELETE and
+     * the identity-004 answer to unbounded revoked history: the family store
+     * stamps `status = 'revoked'` + `revoked_at` and nothing collected the
+     * rows afterwards. The predicate is the SAME shape every pruner here
+     * uses — `status = 'revoked' AND revoked_at < NOW() - INTERVAL … SECOND`
+     * computed on the DATABASE clock (a PHP-side horizon would drift with
+     * the TZ-window flake class the estate documents), and NULL `revoked_at`
+     * can never match, so an unstamped row is never collected by claim.
+     *
+     * The two-phase keyed sweep behind {@see KeySweeper} (non-locking
+     * `SELECT id … LIMIT n`, then `DELETE … WHERE id IN (…)` — SH-053) keeps
+     * deletes PK-keyed and batch-bounded; the sessions PK is `id`, and each
+     * delete cascades any grant rows still hanging under the retired family,
+     * which the adjudicator already treats as dead (revoked session status).
+     *
+     * Called from the maintenance worker's job list
+     * ({@see \Phlix\Hub\Relay\IdleReaper::dbMaintenanceJobs()}), never from
+     * the mint path: session rows are not per-request writes, and identity
+     * reads must stay clean of side-effect deletes exactly as the live-read
+     * law above keeps them clean of caches.
+     *
+     * @return int Rows deleted.
+     */
+    public function pruneRevokedSessions(): int
+    {
+        $sweeper = new KeySweeper(
+            $this->db,
+            'auth_token_sessions',
+            self::PRUNE_BATCH_SIZE,
+        );
+
+        return $sweeper->sweep(
+            "status = 'revoked' AND revoked_at < NOW() - INTERVAL "
+                . self::REVOKED_SESSION_RETENTION_SECONDS . ' SECOND',
         );
     }
 

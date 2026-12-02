@@ -675,6 +675,7 @@ class IdleReaperTest extends TestCase
                 'prune_oauth_tokens',
                 'prune_oauth_codes',
                 'prune_oauth_tickets',
+                'prune_revoked_token_sessions',
             ],
             array_keys($reaper->dbMaintenanceJobs()),
             'The named job list is the scheduled contract; a section added to reapDbMaintenance() '

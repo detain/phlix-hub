@@ -795,7 +795,7 @@ Notes:
   run): a user holding exactly the grants above — `SHOW GRANTS` captured, no `DROP` anywhere —
   completed both a standalone `ALTER TABLE … DROP INDEX` (rc 0) and the full fresh-install
   chain (executed on 2026-11-11 when the chain was 37 migrations, 001–051 with gaps; later
-  migrations 052–059 postdate that proof) including 049's composite `MODIFY` + `ADD UNIQUE` + drop of
+  migrations 052–061 postdate that proof) including 049's composite `MODIFY` + `ADD UNIQUE` + drop of
   010's `idx_token_hash`; `SHOW INDEX` confirmed the plain index gone and
   `uk_invite_links_token_hash` in its place. Index drops ride the `ALTER` privilege.
 - If the Hub runs on a **different host** than MySQL, create the user for that host (or `'%'`)
@@ -1493,7 +1493,7 @@ at boot per worker).
 Migrations live in [`migrations/`](migrations) and are applied in filename order.
 The numbering is historical, not contiguous — 013–026 were never used — and the
 ledger is keyed by filename, so the gap is harmless.
-The schema below is the complete inventory: the 37 tables the migrations create,
+The schema below is the complete inventory: the 38 tables the migrations create,
 grouped by subsystem, plus the `migrations` tracking table the runner creates
 for itself.
 
@@ -1514,12 +1514,13 @@ A deployment running a non-default sql_mode must re-verify both paths.
 | `login_rate_limit` | Shared, cross-worker login rate-limit buckets (one row per key; the only DB-backed limiter) |
 | `auth_signup_guard` | First-admin election mutex — a single-row INSERT serializes concurrent registrations, so exactly one first user can ever self-elect |
 | `auth_revoked_refresh_tokens` | Revocation registry: logouts record the `jti` of a presented refresh JWT, and token refresh refuses anything recorded here |
+| `auth_password_resets` | Self-service password-recovery token store (migration 060) — single-use, expiry-bounded tokens that never touch the credential row until redeemed |
 | `mcp_tokens` | Personal Access Tokens for the MCP endpoint (`POST /mcp`) — user-scoped, space-delimited scopes, SHA-256 hash only at rest |
 | `oauth_clients` | Long-lived registry of OAuth 2.0 clients using the hub as authorization server (operator-managed) |
 | `oauth_consent_requests` | ~10-minute, single-use consent requests, consumed by the consent POST |
 | `oauth_authorization_codes` | ~60-second, single-use authorization codes, consumed by the token endpoint |
 | `oauth_tokens` | Access/refresh grants (1 hour / 30 days) — revocable, rotated on refresh |
-| `auth_token_sessions` | Session-family revocation store for the hub's JWT auth path (migration 055) — one row per device session, enabling per-device sign-out |
+| `auth_token_sessions` | Session-family revocation store for the hub's JWT auth path (migration 055) — one row per device session, enabling per-device sign-out; migration 061 retired the unbounded revoked history (90-day retention sweep) and indexed the listing (`idx_ats_user_status_last`) |
 | `auth_refresh_grants` | Refresh-token reuse-detection ledger (migrations 055/056) — one row per minted refresh grant with its own `expires_at`, cascade-deleted with its session |
 | **Servers and libraries** | |
 | `servers` | Claimed media servers and their operational state (status, JWKS, hostname candidates) |

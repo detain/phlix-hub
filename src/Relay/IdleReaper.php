@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Relay;
 
+use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Hub\ClientRelayTokenService;
 use Phlix\Hub\Hub\Ed25519KeyManager;
@@ -93,6 +94,11 @@ final class IdleReaper
      *                                                            pending-authorization store, pruned
      *                                                            on each {@see reapDbMaintenance()}
      *                                                            (S286).
+     * @param TokenSessionRepository|null  $tokenSessions        Optional session-family store whose
+     *                                                            revoked rows past the 90-day
+     *                                                            retention are swept on each
+     *                                                            {@see reapDbMaintenance()}
+     *                                                            (phlix-hub-identity-004).
      */
     public function __construct(
         private readonly TunnelManagerInterface $tunnelManager,
@@ -107,6 +113,7 @@ final class IdleReaper
         private readonly ?OAuthTokenService $oauthTokenService = null,
         private readonly ?AuthorizationCodeService $oauthCodeService = null,
         private readonly ?ConsentTicketService $oauthTicketService = null,
+        private readonly ?TokenSessionRepository $tokenSessions = null,
     ) {
     }
 
@@ -380,6 +387,15 @@ final class IdleReaper
             },
             'prune_oauth_tickets' => function (): void {
                 $this->oauthTicketService?->pruneExpired();
+            },
+
+            // phlix-hub-identity-004: sweep revoked auth_token_sessions rows
+            // past the 90-day retention. Same NOT-the-mint-path law as every
+            // entry above — session rows are not per-request writes, and the
+            // predicate (DB clock, batched keyed deletes) lives in the
+            // repository; this job only schedules it.
+            'prune_revoked_token_sessions' => function (): void {
+                $this->tokenSessions?->pruneRevokedSessions();
             },
         ];
     }

@@ -891,6 +891,7 @@ final class HubServicesProvider implements ServiceProviderInterface
                 OAuthTokenService $oauthTokenService,
                 AuthorizationCodeService $oauthCodeService,
                 ConsentTicketService $oauthTicketService,
+                TokenSessionRepository $tokenSessions,
             ) use ($appConfig): IdleReaper {
                 /** @var int $interval */
                 $interval = is_int($appConfig['relay_idle_reaper_interval'] ?? null)
@@ -914,6 +915,7 @@ final class HubServicesProvider implements ServiceProviderInterface
                     $oauthTokenService,
                     $oauthCodeService,
                     $oauthTicketService,
+                    $tokenSessions,
                 );
             })->parameter('tunnelManager', get(TunnelManager::class))
                 ->parameter('sessionManager', get(RelaySessionManager::class))
@@ -932,7 +934,11 @@ final class HubServicesProvider implements ServiceProviderInterface
                 // that only a CONTAINER-RESOLUTION test can see (S269).
                 ->parameter('oauthTokenService', get(OAuthTokenService::class))
                 ->parameter('oauthCodeService', get(AuthorizationCodeService::class))
-                ->parameter('oauthTicketService', get(ConsentTicketService::class)),
+                ->parameter('oauthTicketService', get(ConsentTicketService::class))
+                // phlix-hub-identity-004: same silent-null law again — the
+                // revoked-session retention sweep resolves to null without
+                // this line and simply never runs.
+                ->parameter('tokenSessions', get(TokenSessionRepository::class)),
 
             ServerReaper::class => factory(static function (
                 Connection $db,

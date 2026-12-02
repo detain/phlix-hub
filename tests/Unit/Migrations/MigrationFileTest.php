@@ -83,6 +83,7 @@ final class MigrationFileTest extends TestCase
             '058_drop_redundant_server_libraries_index.sql',
             '059_servers_subdomain_unique.sql',
             '060_auth_password_resets.sql',
+            '061_auth_token_sessions_retention.sql',
         ];
         $files = array_map('basename', glob(self::MIGRATIONS_DIR . '/*.sql') ?: []);
         sort($files);

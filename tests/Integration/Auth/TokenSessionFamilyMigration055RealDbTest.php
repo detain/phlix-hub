@@ -11,7 +11,9 @@
  *
  *  - the DDL applies fresh through the full chain and matches the server
  *    twin's INFORMATION_SCHEMA fingerprint byte-for-shape (widths, ENUM
- *    domains, index inventory, both CASCADE edges);
+ *    domains, both CASCADE edges — post-061 the hub carries one extra
+ *    session-listing composite; the shared legs still hold and the
+ *    inventory pin names the addition);
  *  - replay idempotence BOTH ways: the runner skips a recorded chain, and
  *    the raw statements re-execute as no-ops (CREATE IF NOT EXISTS truth) —
  *    the two together make the migration safe against any re-deploy posture;
@@ -133,7 +135,11 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
             ['auth_refresh_grants:idx_arg_consumed', 'auth_refresh_grants:idx_arg_expires_at',
                 'auth_refresh_grants:idx_arg_session',
                 'auth_refresh_grants:PRIMARY', 'auth_token_sessions:idx_ats_user',
-                'auth_token_sessions:idx_ats_user_status', 'auth_token_sessions:PRIMARY'],
+                'auth_token_sessions:idx_ats_user_status',
+                // 061 (phlix-hub-identity-018): the hub's session listing
+                // carries one composite the server twin's era predates —
+                // every SHARED fingerprint leg above still holds.
+                'auth_token_sessions:idx_ats_user_status_last', 'auth_token_sessions:PRIMARY'],
             array_map(
                 static fn (array $r): string => Narrow::castString($r['TABLE_NAME']) . ':'
                     . Narrow::castString($r['INDEX_NAME']),
