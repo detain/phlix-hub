@@ -271,10 +271,10 @@ class HubSettingsRepository
      * The SCHEME + STRUCTURAL leg landed. A value is admitted iff it is a
      * string that parses as a URL with a scheme in
      * {@see ARR_URL_ALLOWED_SCHEMES} (compared case-insensitively), a
-     * non-empty host, no userinfo, no fragment, no surrounding whitespace,
-     * and — when a port is given — a port in 1..65535. The host itself is
-     * then trusted VERBATIM: loopback, link-local, and RFC1918 addresses are
-     * deliberately NOT rejected.
+     * non-empty host, no userinfo, no fragment, no surrounding whitespace, no
+     * whitespace/control bytes anywhere in the value, and — when a port is
+     * given — a port in 1..65535. The host itself is then trusted VERBATIM:
+     * loopback, link-local, and RFC1918 addresses are deliberately NOT rejected.
      *
      * Why the host-allowlist / RFC1918-blocking arm did NOT land: admin-
      * intended-local is the PRIMARY deployment shape, not an accident to
@@ -321,6 +321,21 @@ class HubSettingsRepository
                 '[arr_url_invalid] %s rejected: value must be a non-empty URL without'
                 . ' surrounding whitespace (governed by ARR_URL_SETTING_KEYS /'
                 . ' ARR_URL_ALLOWED_SCHEMES).',
+                $key,
+            );
+        }
+
+        // RFC 3986 admits no raw whitespace or control byte in any component,
+        // yet parse_url() folds such bytes into the host instead of refusing
+        // (verified: "http://ho\r\nst:8989" parses "cleanly"), so an embedded
+        // byte would persist verbatim and fail opaquely at the vendored
+        // transport — reject it loudly at admission. Byte-class scan without
+        // the /u modifier: control bytes must convict even in non-UTF-8 input.
+        if (preg_match('/[\s\x00-\x1F\x7F]/', $value) === 1) {
+            return sprintf(
+                '[arr_url_invalid] %s rejected: a URL may contain no whitespace or'
+                . ' control bytes anywhere in the value (governed by'
+                . ' ARR_URL_SETTING_KEYS / ARR_URL_ALLOWED_SCHEMES).',
                 $key,
             );
         }

@@ -128,6 +128,15 @@ final class HubSettingsArrUrlAdmissionTest extends TestCase
             'zero port'           => ['http://host:0', 'arr_url_invalid'],
             'userinfo embedded'   => ['https://user:pass@host', 'arr_url_invalid'],
             'fragment'            => ['http://host#frag', 'arr_url_invalid'],
+            // Embedded whitespace/control bytes: parse_url() folds them into
+            // the host instead of refusing (verdict S-hub-edge-35-r1 evidence
+            // — all four ACCEPTED before the no-whitespace/control arm), so
+            // they must convict at admission. Bytes built with chr() so the
+            // fixture is explicit, not rendered prose.
+            'embedded CRLF'       => ['http://ho' . chr(13) . chr(10) . 'st:8989', 'arr_url_invalid'],
+            'embedded LF'         => ['http://local' . chr(10) . 'host:8989', 'arr_url_invalid'],
+            'embedded TAB'        => ['http://ho' . chr(9) . 'st', 'arr_url_invalid'],
+            'internal space'      => ['http://host' . chr(32) . '123', 'arr_url_invalid'],
         ];
     }
 
