@@ -6818,4 +6818,200 @@ final class ServerProxyControllerTest extends TestCase
             Worker::$eventLoopClass = $previousLoop;
         }
     }
+
+    // ------------------------------------------------------------------
+    // S-hub-edge-01: proxied response & forwarded-header hardening.
+    //
+    // The relayed body renders in the HUB's own origin, so an upstream type
+    // is untrusted input (edge-001); credential-bearing reply fields bind
+    // the upstream realm and never ride the relay (edge-006); and the
+    // forwarded `X-Forwarded-For` must be the RESOLVED client, not the raw
+    // socket peer (edge-007).
+    // ------------------------------------------------------------------
+
+    /**
+     * A canned online server + a reply with the given headers/body, relayed
+     * through the buffered path, returns the hub Response the browser gets.
+     *
+     * @param array<string, string> $replyHeaders
+     */
+    private function edgeReply(array $replyHeaders, string $body): Response
+    {
+        $info = $this->createMock(ServerInfoHandler::class);
+        $info->method('getOwnerAndStatus')->willReturn([
+            'userId' => 'user-1',
+            'status' => 'online',
+            'relayActive' => true,
+        ]);
+
+        $bridge = null;
+        $publisher = function (string $event, array $data) use (&$bridge, $replyHeaders, $body): void {
+            /** @var RelayProxyBridge $bridge */
+            $bridge->onReply([
+                'request_id' => $data['request_id'],
+                'status' => 200,
+                'headers' => $replyHeaders,
+                'body' => $body,
+            ]);
+        };
+        $bridge = $this->bridge($publisher);
+
+        $controller = $this->controller($info, $bridge);
+
+        return $controller->proxy(
+            $this->request('GET', 'user-1'),
+            ['id' => 'srv-1', 'path' => 'api/v1/libraries'],
+        );
+    }
+
+    public function testProxiedHtmlContentTypeIsNeutralizedToPlainText(): void
+    {
+        $body = '<html><body><script>alert(1)</script></body></html>';
+        $response = $this->edgeReply(['Content-Type' => 'text/html; charset=UTF-8'], $body);
+
+        self::assertSame('text/plain; charset=utf-8', $response->headers['Content-Type'] ?? null);
+        // The bytes are never rewritten — only the declared type is relabeled.
+        self::assertSame($body, $response->body);
+    }
+
+    public function testProxiedSvgIsNeutralizedDespiteTheImageFamily(): void
+    {
+        // SVG is scriptable: the `image/` family blanket must not admit it.
+        $response = $this->edgeReply(['Content-Type' => 'image/svg+xml'], '<svg onload="alert(1)"/>');
+
+        self::assertSame('text/plain; charset=utf-8', $response->headers['Content-Type'] ?? null);
+    }
+
+    public function testDisallowedDuplicateContentTypeNeutralizesTheWholeField(): void
+    {
+        // Two spellings of the same field — an allowed one plus a smuggled
+        // HTML one — must not produce two header lines with the dangerous
+        // type surviving its own case trick.
+        $response = $this->edgeReply(
+            ['Content-Type' => 'image/png', 'content-type' => 'text/html'],
+            'bytes',
+        );
+
+        self::assertSame('text/plain; charset=utf-8', $response->headers['Content-Type'] ?? null);
+        self::assertArrayNotHasKey('content-type', $response->headers);
+    }
+
+    public function testProxiedEmptyContentTypeIsNeutralized(): void
+    {
+        $response = $this->edgeReply(['Content-Type' => '  ; charset=x'], 'bytes');
+
+        self::assertSame('text/plain; charset=utf-8', $response->headers['Content-Type'] ?? null);
+    }
+
+    /**
+     * @return iterable<string, array{0: string}>
+     */
+    public static function edgeAllowedContentTypeProvider(): iterable
+    {
+        yield 'json with charset parameter' => ['application/json;charset=utf-8'];
+        yield 'octet-stream download' => ['application/octet-stream'];
+        yield 'plain text' => ['text/plain'];
+        yield 'hls playlist' => ['application/vnd.apple.mpegurl'];
+        yield 'vtt subtitles' => ['text/vtt'];
+        yield 'png artwork' => ['image/png'];
+        yield 'ts segment' => ['video/mp2t'];
+        yield 'fmp4 audio' => ['audio/mp4'];
+    }
+
+    #[DataProvider('edgeAllowedContentTypeProvider')]
+    public function testAllowedProxiedContentTypesPassThroughVerbatim(string $contentType): void
+    {
+        $response = $this->edgeReply(['Content-Type' => $contentType], 'bytes');
+
+        // The whole declared value (parameters included) survives untouched.
+        self::assertSame($contentType, $response->headers['Content-Type'] ?? null);
+    }
+
+    public function testProxiedReplyNeverCarriesCookieOrAuthChallengeHeaders(): void
+    {
+        $response = $this->edgeReply([
+            'Content-Type' => 'application/json',
+            'Set-Cookie' => 'phlix_session=abc; Domain=.phlix.is.cc; Path=/',
+            'WWW-Authenticate' => 'Basic realm="phlix-server"',
+            'Proxy-Authenticate' => 'Basic realm="pivot"',
+            'X-Tolerated' => 'still-here',
+        ], '{}');
+
+        foreach (
+            [
+                'Set-Cookie',
+                'set-cookie',
+                'Set-cookie',
+                'WWW-Authenticate',
+                'www-authenticate',
+                'Proxy-Authenticate',
+                'proxy-authenticate',
+            ] as $spelling
+        ) {
+            self::assertArrayNotHasKey(
+                $spelling,
+                $response->headers,
+                "{$spelling} must never ride the relay",
+            );
+        }
+        // Unrelated fields keep passing — the strip list is still specific.
+        self::assertSame('still-here', $response->headers['X-Tolerated'] ?? null);
+        self::assertSame('application/json', $response->headers['Content-Type'] ?? null);
+    }
+
+    public function testForwardedXffUsesTheTrustedClientIpBehindAProxy(): void
+    {
+        $saved = getenv('TRUSTED_PROXIES');
+        putenv('TRUSTED_PROXIES=127.0.0.1');
+
+        try {
+            $info = $this->createMock(ServerInfoHandler::class);
+            $info->method('getOwnerAndStatus')->willReturn([
+                'userId' => 'user-1',
+                'status' => 'online',
+                'relayActive' => true,
+            ]);
+
+            /** @var array<string, mixed>|null $forwarded */
+            $forwarded = null;
+            $bridge = null;
+            $publisher = function (string $event, array $data) use (&$bridge, &$forwarded): void {
+                $forwarded = $data;
+                /** @var RelayProxyBridge $bridge */
+                $bridge->onReply([
+                    'request_id' => $data['request_id'],
+                    'status' => 200,
+                    'headers' => ['Content-Type' => 'application/json'],
+                    'body' => '{}',
+                ]);
+            };
+            $bridge = $this->bridge($publisher);
+            $controller = $this->controller($info, $bridge);
+
+            // Peer is the TRUSTED front-end; the real client is the
+            // right-most chain entry (the left-most is the forged one the
+            // raw-peer code used to distrust only in passing — the resolver
+            // walks right-to-left and stops at the first untrusted address).
+            $req = $this->requestWith('GET', 'user-1', [
+                'Accept' => 'application/json',
+                'X-Forwarded-For' => '198.51.100.7, 203.0.113.9',
+            ]);
+            $req->remoteIp = '127.0.0.1';
+
+            $controller->proxy($req, ['id' => 'srv-1', 'path' => 'api/v1/libraries']);
+
+            self::assertIsArray($forwarded);
+            /** @var array<string, string> $fwdHeaders */
+            $fwdHeaders = $forwarded['headers'];
+            // NOT '127.0.0.1' (the raw peer the old arm forwarded) and NOT
+            // the forged left-most — the resolved client address.
+            self::assertSame('203.0.113.9', $fwdHeaders['X-Forwarded-For'] ?? null);
+        } finally {
+            if ($saved === false) {
+                putenv('TRUSTED_PROXIES');
+            } else {
+                putenv('TRUSTED_PROXIES=' . $saved);
+            }
+        }
+    }
 }

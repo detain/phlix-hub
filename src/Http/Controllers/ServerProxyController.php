@@ -894,6 +894,14 @@ final class ServerProxyController
      *    {@see ConnectionResponseSink}, which keeps `content-length` AND
      *    `content-range` so a `Range` seek's 206 survives the pass-through.
      *
+     * The credential-bearing fields `set-cookie`, `www-authenticate` and
+     * `proxy-authenticate` are stripped unconditionally (S-hub-edge-06): they
+     * bind the UPSTREAM's origin and auth realm, and relaying them would let a
+     * misconfigured or malicious server plant cookies on the HUB's domain or
+     * fire browser credential prompts against it. Browsers authenticate to the
+     * hub with the hub's own session only — upstream auth challenges stay
+     * relay-internal.
+     *
      * @var list<string>
      */
     private const STRIPPED_RESPONSE_HEADERS = [
@@ -901,7 +909,64 @@ final class ServerProxyController
         'keep-alive',
         'transfer-encoding',
         'content-length',
+        'set-cookie',
+        'www-authenticate',
+        'proxy-authenticate',
     ];
+
+    /**
+     * Response `Content-Type` values a buffered proxy reply may carry back to
+     * the browser VERBATIM (S-hub-edge-01).
+     *
+     * A relayed body renders in the HUB's own origin — same-origin for the
+     * browser — so an upstream that returns `text/html` (a malicious,
+     * compromised or merely misconfigured provider) would run script in the
+     * hub's context. The hub therefore treats the upstream type as untrusted
+     * input: allow-listed types pass, everything else is relabeled
+     * {@see self::PROXY_NEUTRAL_CONTENT_TYPE}. The body bytes are never
+     * rewritten, only the declared type.
+     *
+     * The list mirrors what a real phlix-server emits on buffered replies:
+     * JSON APIs, `text/vtt` subtitles, `application/octet-stream` downloads
+     * and HLS `application/vnd.apple.mpegurl` playlists; the
+     * {@see self::PROXY_ALLOWED_CONTENT_TYPE_PREFIXES} families cover artwork
+     * (`image/png|jpeg` posters, chapter thumbs, the /hls trickplay tables)
+     * and media playback probes. Types outside the estate's own traffic
+     * (`text/html`, `application/xml`, `text/css`, …) have no caller — they
+     * are neutralized by default, and a new type joins the list only with a
+     * real same-origin-safe consumer.
+     *
+     * @var list<string> exact MIME types, parameter-stripped, lowercase
+     */
+    private const PROXY_ALLOWED_CONTENT_TYPES = [
+        'application/json',
+        'application/octet-stream',
+        'text/plain',
+        'text/vtt',
+        'application/vnd.apple.mpegurl',
+    ];
+
+    /**
+     * Media families that pass the content-type allow-list by prefix.
+     *
+     * `image/svg` / `image/svg+xml` are DENIED before the family rule
+     * ({@see self::isAllowedProxyContentType()}): SVG is scriptable, so it
+     * must not slip through the `image/` blanket if some future provider
+     * starts serving it as artwork.
+     *
+     * @var list<string> lowercase type prefixes
+     */
+    private const PROXY_ALLOWED_CONTENT_TYPE_PREFIXES = [
+        'video/',
+        'audio/',
+        'image/',
+    ];
+
+    /**
+     * The relabel applied to a disallowed upstream content type: browsers do
+     * not render `text/plain`, and the bytes stay inspectable/downloadable.
+     */
+    private const PROXY_NEUTRAL_CONTENT_TYPE = 'text/plain; charset=utf-8';
 
     /**
      * Forward-path prefixes whose GET/HEAD responses can block on the paired
@@ -1924,8 +1989,17 @@ final class ServerProxyController
         // 206 + `Content-Range` come back verbatim through
         // ConnectionResponseSink. Both directions are pinned by tests.
         $headers['X-Phlix-Relay-User'] = $userId;
-        if ($request->remoteIp !== '') {
-            $headers['X-Forwarded-For'] = $request->remoteIp;
+        // The forwarded `X-Forwarded-For` carries the RESOLVED client address,
+        // never the raw socket peer (S-hub-edge-07): behind a trusted
+        // front-end (the hub's own haproxy) the peer IS that proxy, and
+        // advertising it as the client poisons the server-side audit and
+        // rate-limit identity. getTrustedClientIp() walks the chain
+        // right-to-left when the peer is trusted and ignores it entirely when
+        // it is not — so a forged inbound header can never reach the server
+        // wearing client identity.
+        $trustedIp = $request->getTrustedClientIp();
+        if ($trustedIp !== '') {
+            $headers['X-Forwarded-For'] = $trustedIp;
         }
 
         return $headers;
@@ -2018,11 +2092,25 @@ final class ServerProxyController
         $response = (new Response())->status($status);
 
         if (isset($reply['headers']) && is_array($reply['headers'])) {
+            /** @var array<string, string> $contentTypes reply spelling => value */
+            $contentTypes = [];
+            $neutralizeContentType = false;
             foreach ($reply['headers'] as $name => $value) {
                 if (!is_string($name) || !is_string($value)) {
                     continue;
                 }
                 $lower = strtolower($name);
+                if ($lower === 'content-type') {
+                    // Collected now, replayed under the allow-list law after
+                    // the loop (S-hub-edge-01): a disallowed spelling must
+                    // neutralize the WHOLE field, including any same-field
+                    // duplicate the upstream hid under a different case.
+                    $contentTypes[$name] = $value;
+                    if (!self::isAllowedProxyContentType($value)) {
+                        $neutralizeContentType = true;
+                    }
+                    continue;
+                }
                 // Content-Length is authoritative on a HEAD (there is no body to
                 // recompute it from) and stripped on every other reply (there
                 // is, and Workerman recomputes it).
@@ -2034,6 +2122,15 @@ final class ServerProxyController
                     continue;
                 }
                 $response->header($name, $value);
+            }
+            if ($contentTypes !== []) {
+                if ($neutralizeContentType) {
+                    $response->header('Content-Type', self::PROXY_NEUTRAL_CONTENT_TYPE);
+                } else {
+                    foreach ($contentTypes as $name => $value) {
+                        $response->header($name, $value);
+                    }
+                }
             }
         }
 
@@ -2049,5 +2146,31 @@ final class ServerProxyController
         $response->body = is_string($rawBody) ? $rawBody : '';
 
         return $response;
+    }
+
+    /**
+     * Is an upstream `Content-Type` value allow-listed for verbatim relay?
+     *
+     * Compares the parameter-stripped, lowercased media type (everything
+     * before the first `;`) against the exact list and the family prefixes;
+     * the SVG spellings are carved out of the `image/` family. An empty or
+     * malformed type is disallowed — the law fails closed.
+     */
+    private static function isAllowedProxyContentType(string $value): bool
+    {
+        $type = strtolower(trim(explode(';', $value, 2)[0]));
+        if ($type === '' || $type === 'image/svg' || $type === 'image/svg+xml') {
+            return false;
+        }
+        if (in_array($type, self::PROXY_ALLOWED_CONTENT_TYPES, true)) {
+            return true;
+        }
+        foreach (self::PROXY_ALLOWED_CONTENT_TYPE_PREFIXES as $prefix) {
+            if (str_starts_with($type, $prefix)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
