@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Mcp;
 
+use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Common\Logger\LogChannels;
 use Throwable;
 use Workerman\Connection\TcpConnection;
 use Workerman\Protocols\Http\Chunk;
@@ -78,7 +80,11 @@ use const JSON_UNESCAPED_SLASHES;
  *  - **The stream has a hard lifetime ceiling.** A client that opens streams
  *    and never reads them cannot accumulate them without bound; each one closes
  *    itself at {@see $maxSeconds} and any real client reconnects (that is what
- *    the `retry:` hint is for).
+ *    the `retry:` hint is for). The ceiling is a containment promise, not a
+ *    nicety: if its timer cannot be installed the stream closes fail-closed at
+ *    open — a live uncapped 200 is exactly the unbounded accumulation the
+ *    ceiling exists to prevent, so a refused deadline must never degrade to
+ *    "keep serving without it".
  *
  * @package Phlix\Hub\Mcp
  * @since   S63 (MCP SSE/protocol correctness + flagged playback tool)
@@ -241,7 +247,21 @@ final class McpSseStream
             if ($closed) {
                 return;
             }
-            if ($connection->send((string) new Chunk(self::comment('keep-alive')), true) === false) {
+            try {
+                $failed = $connection->send((string) new Chunk(self::comment('keep-alive')), true) === false;
+            } catch (Throwable) {
+                // A throwing write is the same event as a `false` return: the
+                // socket is gone. The barrier keeps the exception INSIDE the
+                // stream — the chained-onClose wrapper below is the in-house
+                // precedent for exactly this containment — because this
+                // callback runs from the event loop every
+                // {@see $keepaliveSeconds}: an escape here is not one bad
+                // frame, it is a repeated throw into the worker that serves
+                // every other connection, with this stream's timers and
+                // socket left half-alive behind it.
+                $failed = true;
+            }
+            if ($failed) {
                 // The socket is gone. Stop rather than keep firing at it.
                 $finish();
             }
@@ -254,6 +274,21 @@ final class McpSseStream
         $deadlineId = $this->timers->add($this->maxSeconds, $finish, false);
         if ($deadlineId !== false) {
             $timerIds[] = $deadlineId;
+        } else {
+            // Fail CLOSED, unlike the keep-alive arm above. The keep-alive is a
+            // nicety whose absence merely degrades the stream; the deadline is
+            // the containment promise documented on the class — the only thing
+            // standing between an idle client and a connection that lives for
+            // the whole life of the worker. Running "without it" after the head
+            // is already on the wire would be a silent 200-zombie: boundless
+            // lifetime, and the keep-alive arm now the only guard, precisely
+            // for clients that never read. Close the stream immediately and
+            // record the breach loudly — a reconnecting client (the whole point
+            // of the `retry:` hint) gets a properly capped stream next dial.
+            LoggerFactory::get(LogChannels::HTTP)->error(
+                'MCP SSE stream lifetime deadline could not be scheduled; closing the stream fail-closed.',
+            );
+            $finish();
         }
 
         // Cancel on hang-up. The previous handler is CHAINED, not replaced:

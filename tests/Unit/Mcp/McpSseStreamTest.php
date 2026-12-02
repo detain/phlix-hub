@@ -4,17 +4,32 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Mcp;
 
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Mcp\McpSseStream;
+use Phlix\Hub\Mcp\McpStreamTimers;
+use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
 use Phlix\Hub\Tests\Support\RecordingStreamTimers;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Workerman\Connection\TcpConnection;
 
+use function bin2hex;
+use function file_get_contents;
+use function file_put_contents;
+use function is_string;
 use function json_decode;
+use function mkdir;
+use function random_bytes;
+use function rmdir;
 use function str_contains;
 use function str_starts_with;
+use function strlen;
 use function strtolower;
+use function substr;
 use function substr_count;
+use function sys_get_temp_dir;
+use function tempnam;
+use function unlink;
 
 /**
  * Unit tests for {@see McpSseStream} — the `GET /mcp` transport (S63).
@@ -40,6 +55,11 @@ use function substr_count;
  */
 final class McpSseStreamTest extends TestCase
 {
+    // The deadline-fail arm logs through LoggerFactory; its statics are
+    // process-global, so this class isolates them like every other suite that
+    // touches the factory (see LoggerFactoryIsolation).
+    use LoggerFactoryIsolation;
+
     // ------------------------------------------------------------------
     // Wire format
     // ------------------------------------------------------------------
@@ -349,26 +369,177 @@ final class McpSseStreamTest extends TestCase
     /**
      * If timers cannot be scheduled at all — the "no event loop" degradation
      * {@see \Phlix\Hub\Mcp\WorkermanStreamTimers} reports as `false` — the
-     * stream still OPENS and still writes its head, and no bogus id is
-     * recorded for cancellation.
+     * stream still OPENS and still writes its head, no bogus id is recorded
+     * for cancellation, and the refused DEADLINE arm closes it fail-closed
+     * (see testSseTimerFailClosedWhenDeadlineCannotBeScheduled — the breach
+     * logging lives there; here the factory is pinned to the no-handler
+     * state so that error call cannot resolve against another suite's
+     * memoised sink under `executionOrder="random"`).
      *
      * The alternative (throwing) would take down the request that was being
      * served over a keep-alive that is a nicety.
      */
     public function testAStreamStillOpensWhenNoTimerCanBeScheduled(): void
     {
+        LoggerFactory::reset();
         $timers = new RecordingStreamTimers(refuse: true);
         $written = '';
         $connection = $this->connection($written);
+        $connection->expects(self::once())->method('close');
 
         (new McpSseStream($timers))->open($connection);
 
         self::assertStringStartsWith('HTTP/1.1 200 OK', $written);
         self::assertSame([], $timers->live);
+        self::assertStringContainsString(
+            "0\r\n\r\n",
+            $written,
+            'the refused deadline must still terminate the stream cleanly.',
+        );
 
         self::assertIsCallable($connection->onClose);
         ($connection->onClose)($connection);
         self::assertSame([], $timers->cancelled, 'a timer that was never scheduled must not be cancelled.');
+    }
+
+    /**
+     * S-hub-identity-12 / finding phlix-hub-identity-010: a REFUSED DEADLINE
+     * is not a degradation, it is a containment breach. The head is already
+     * on the wire, the client is waiting, and the lifetime ceiling — the only
+     * thing bounding an idle, never-reading client — just failed to install.
+     * The stream must therefore close itself IMMEDIATELY (terminating chunk +
+     * close, the same clean shape the deadline itself uses), must cancel the
+     * keep-alive it did schedule, and must record the breach loudly through
+     * LoggerFactory rather than vanish it. Pre-cure this ERRORS: no close,
+     * keep-alive left running, silent 200-zombie for the life of the worker.
+     */
+    public function testSseTimerFailClosedWhenDeadlineCannotBeScheduled(): void
+    {
+        $dir = sys_get_temp_dir() . '/phlix-hub-ssetimers-' . bin2hex(random_bytes(6));
+        mkdir($dir, 0700, true);
+        $logFile = (string) tempnam($dir, 'log-');
+        file_put_contents(
+            $dir . '/logger.php',
+            "<?php return ['default' => 'mem', 'handlers' => ['mem' => "
+            . "['type' => 'stream', 'path' => '" . $logFile . "', 'level' => 'debug']]];",
+        );
+        LoggerFactory::reset();
+        LoggerFactory::init($dir . '/logger.php');
+
+        try {
+            // The keep-alive arm schedules normally; ONLY the one-shot deadline
+            // is refused — exactly the asymmetric failure the two arms must
+            // treat asymmetrically.
+            $timers = new class implements McpStreamTimers {
+                /** @var array<int, callable> */
+                public array $live = [];
+
+                /** @var list<int> */
+                public array $cancelled = [];
+
+                private int $nextId = 1;
+
+                public function add(int $intervalSeconds, callable $callback, bool $persistent): int|false
+                {
+                    if (!$persistent) {
+                        return false;
+                    }
+                    $id = $this->nextId++;
+                    $this->live[$id] = $callback;
+
+                    return $id;
+                }
+
+                public function del(int $timerId): void
+                {
+                    $this->cancelled[] = $timerId;
+                    unset($this->live[$timerId]);
+                }
+            };
+
+            $written = '';
+            $connection = $this->connection($written);
+            $connection->expects(self::once())->method('close');
+
+            (new McpSseStream($timers, 15, 900))->open($connection);
+
+            self::assertStringStartsWith('HTTP/1.1 200 OK', $written, 'the stream opened as documented...');
+            self::assertStringContainsString(
+                "0\r\n\r\n",
+                $written,
+                '...but a refused deadline left no terminating chunk — the close was not the clean one.',
+            );
+            self::assertSame(
+                [1],
+                $timers->cancelled,
+                'the keep-alive survived the fail-closed teardown — that is a timer writing to a dead socket.',
+            );
+            self::assertSame([], $timers->live);
+
+            $log = (string) file_get_contents($logFile);
+            self::assertStringContainsString('lifetime deadline could not be scheduled', $log);
+            self::assertStringContainsString('fail-closed', $log);
+        } finally {
+            LoggerFactory::reset();
+            @unlink($logFile);
+            @unlink($dir . '/logger.php');
+            @rmdir($dir);
+        }
+    }
+
+    /**
+     * S-hub-identity-12 / finding phlix-hub-identity-021: a keep-alive write
+     * that THROWS (not just returns false) must be CONTAINED — caught, then
+     * the stream finishes. The chained-onClose wrapper is the in-house
+     * precedent for exactly this Throwable barrier. Without it, the exception
+     * escapes into the event loop every {@see McpSseStream::DEFAULT_KEEPALIVE_SECONDS}
+     * with this stream's timers and socket left half-alive — a repeated throw
+     * in the worker that serves every other connection. Pre-cure this ERRORS
+     * with the raw RuntimeException.
+     */
+    public function testSseTimerFailClosedWhenKeepaliveSendThrows(): void
+    {
+        $timers = new RecordingStreamTimers();
+        $written = '';
+        $connection = $this->createMock(TcpConnection::class);
+        $connection->method('send')->willReturnCallback(
+            /** @param mixed $payload */
+            static function (mixed $payload) use (&$written): bool {
+                // Discriminate on the comment FRAME (`: keep-alive\n`), not the
+                // bare word: the 200 head itself carries a `Connection:
+                // keep-alive` header line, which must sail through untouched.
+                if (is_string($payload) && str_contains($payload, ": keep-alive\n")) {
+                    // The client is gone and this platform's send() reports it
+                    // by throwing rather than returning false.
+                    throw new \RuntimeException('send exploded on a dying socket');
+                }
+                if (is_string($payload)) {
+                    $written .= $payload;
+                }
+
+                return true;
+            },
+        );
+        $connection->expects(self::once())->method('close');
+
+        (new McpSseStream($timers))->open($connection);
+
+        $keepaliveId = $timers->firstLiveIdWithPersistence(true);
+        self::assertNotNull($keepaliveId);
+
+        $before = $written;
+        self::assertTrue($timers->fire($keepaliveId));
+
+        self::assertSame(
+            [],
+            $timers->live,
+            'the throwing write escaped the barrier — its timers survived to fire at a dead socket.',
+        );
+        self::assertStringContainsString(
+            "0\r\n\r\n",
+            substr($written, strlen($before)),
+            'the containment did not run finish() — the client got a socket reset, not a terminating chunk.',
+        );
     }
 
     // ------------------------------------------------------------------
