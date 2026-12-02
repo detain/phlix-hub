@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Auth;
 
 use InvalidArgumentException;
+use PDOException;
 use Phlix\Hub\Auth\AuthManager;
 use Phlix\Hub\Auth\JwtHandler;
 use Phlix\Hub\Auth\RateLimitException;
@@ -21,6 +22,8 @@ use Phlix\Shared\Events\Auth\UserLoggedOut;
 use PHPUnit\Framework\TestCase;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use RuntimeException;
+use Throwable;
+use Workerman\MySQL\Connection;
 
 /**
  * Unit tests for {@see AuthManager}.
@@ -204,7 +207,10 @@ final class AuthManagerTest extends TestCase
         [$repo, $jwt, $audit, $logger, $rl] = $this->deps();
         $repo->method('usernameExists')->willReturn(false);
         $repo->method('emailExists')->willReturn(false);
-        $repo->method('countUsers')->willReturn(1);
+        // S-hub-identity-17: the db-less fallback arm now reads POST-insert
+        // semantics (the count includes the row just created), mirroring
+        // electFirstAdminAtomically(). A second registration counts 2.
+        $repo->method('countUsers')->willReturn(2);
         $repo->method('create')->willReturn('u-second');
         $repo->method('findById')->willReturn(['id' => 'u-second', 'username' => 'bob']);
 
@@ -212,6 +218,179 @@ final class AuthManagerTest extends TestCase
 
         $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
         $mgr->register('bob', 'b@example.com', 'longenough');
+    }
+
+    /**
+     * Builds the exception shape workerman/mysql Connection::execute()
+     * re-wraps into on a duplicate-key failure: int SQLSTATE code plus the
+     * full INSERT (password digest included) embedded in the message.
+     */
+    private function duplicateIndexViolation(string $value, string $key): PDOException
+    {
+        return new PDOException(
+            "SQL:INSERT INTO users (`username`, `email`, `password_hash`)"
+            . " VALUES ('{$value}', '{$value}@example.com',"
+            . " '\$argon2id\$m=65536\$t=4\$p=1\$fake-sodium-digest', '{$value}', 'u-race')"
+            . " #23000: SQLSTATE[23000]: Integrity constraint violation: 1062"
+            . " Duplicate entry '{$value}' for key 'users.{$key}'",
+            23000
+        );
+    }
+
+    /**
+     * Mock Connection pinned to the race path: transaction opens, the insert
+     * dies, rollback runs, nothing commits.
+     */
+    private function transactionRolledBackOnRace(): Connection&\PHPUnit\Framework\MockObject\MockObject
+    {
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::once())->method('beginTrans');
+        $db->expects(self::never())->method('commitTrans');
+        $db->expects(self::once())->method('rollBackTrans');
+
+        return $db;
+    }
+
+    /**
+     * @return array{
+     *     0: UserRepository&\PHPUnit\Framework\MockObject\MockObject,
+     *     1: JwtHandler,
+     *     2: AuditLogger&\PHPUnit\Framework\MockObject\MockObject,
+     *     3: StructuredLogger&\PHPUnit\Framework\MockObject\MockObject,
+     *     4: RateLimiter
+     * }
+     */
+    private function raceDeps(string $value, string $key): array
+    {
+        [$repo, $jwt, $audit, $logger, $rl] = $this->deps();
+        $repo->method('usernameExists')->willReturn(false);
+        $repo->method('emailExists')->willReturn(false);
+        $repo->method('create')->willThrowException($this->duplicateIndexViolation($value, $key));
+
+        return [$repo, $jwt, $audit, $logger, $rl];
+    }
+
+    public function testRegisterDuplicateEnvelopeUsernameRaceUsesProbeVocabulary(): void
+    {
+        [$repo, $jwt, $audit, $logger, $rl] = $this->raceDeps('alice', 'uk_users_username');
+        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl, null, $this->transactionRolledBackOnRace());
+
+        try {
+            $mgr->register('alice', 'alice@example.com', 'longenough');
+            self::fail('Expected the unique-index race to surface an InvalidArgumentException.');
+        } catch (InvalidArgumentException $e) {
+            self::assertSame('Username already taken', $e->getMessage());
+            // The acceptance clause: no raw SQL state, no digest leak.
+            self::assertStringNotContainsString('SQL:', $e->getMessage());
+            self::assertStringNotContainsString('argon2id', $e->getMessage());
+        }
+    }
+
+    public function testRegisterDuplicateEnvelopeEmailRaceUsesProbeVocabulary(): void
+    {
+        [$repo, $jwt, $audit, $logger, $rl] = $this->raceDeps('bob', 'uk_users_email');
+        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl, null, $this->transactionRolledBackOnRace());
+
+        try {
+            $mgr->register('bob', 'bob@example.com', 'longenough');
+            self::fail('Expected the unique-index race to surface an InvalidArgumentException.');
+        } catch (InvalidArgumentException $e) {
+            self::assertSame('Email already registered', $e->getMessage());
+            self::assertStringNotContainsString('SQL:', $e->getMessage());
+            self::assertStringNotContainsString('argon2id', $e->getMessage());
+        }
+    }
+
+    public function testRegisterDuplicateEnvelopeProbeAndRaceShareOneByteIdenticalMessage(): void
+    {
+        // Probe path (read-before-insert caught it): the 400 vocabulary word.
+        [$repo, $jwt, $audit, $logger, $rl] = $this->deps();
+        $repo->method('usernameExists')->willReturn(true);
+        $probe = new AuthManager($repo, $jwt, $audit, $logger, $rl);
+
+        $probeMessage = null;
+        try {
+            $probe->register('alice', 'alice@example.com', 'longenough');
+        } catch (InvalidArgumentException $e) {
+            $probeMessage = $e->getMessage();
+        }
+        self::assertSame('Username already taken', $probeMessage);
+
+        // Race path (probe passed, unique index arbitrated): byte-identical.
+        [$raceRepo, $raceJwt, $raceAudit, $raceLogger, $raceRl] = $this->raceDeps('alice', 'uk_users_username');
+        $raceDb = $this->transactionRolledBackOnRace();
+        $race = new AuthManager($raceRepo, $raceJwt, $raceAudit, $raceLogger, $raceRl, null, $raceDb);
+
+        $raceMessage = null;
+        try {
+            $race->register('alice', 'alice@example.com', 'longenough');
+        } catch (InvalidArgumentException $e) {
+            $raceMessage = $e->getMessage();
+        }
+        self::assertSame($probeMessage, $raceMessage);
+    }
+
+    public function testRegisterDuplicateEnvelopeKeepsForeignFailuresLoud(): void
+    {
+        // An unrecognised duplicate key (forward-schema shadow) must NOT be
+        // laundered into the 400 vocabulary: the raw fault escapes untouched.
+        $unrecognised = $this->duplicateIndexViolation('dave', 'uk_users_future_shadow');
+        [$repo, $jwt, $audit, $logger, $rl] = $this->deps();
+        $repo->method('usernameExists')->willReturn(false);
+        $repo->method('emailExists')->willReturn(false);
+        $repo->method('create')->willThrowException($unrecognised);
+        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl, null, $this->transactionRolledBackOnRace());
+
+        try {
+            $mgr->register('dave', 'dave@example.com', 'longenough');
+            self::fail('Expected the unrecognised duplicate to rethrow raw.');
+        } catch (Throwable $caught) {
+            self::assertSame($unrecognised, $caught);
+        }
+
+        // A 23000 that is not a duplicate-key fault (FK refusal) likewise
+        // escapes: the mapping recognizes exactly the two unique indexes.
+        $foreignState = new PDOException(
+            "SQL:INSERT INTO users (`role_id`) VALUES (7)"
+            . ' #23000: SQLSTATE[23000]: Integrity constraint violation: 1452'
+            . " Cannot add or update a child row: a foreign key constraint fails",
+            23000
+        );
+        [$repo2, $jwt2, $audit2, $logger2, $rl2] = $this->deps();
+        $repo2->method('usernameExists')->willReturn(false);
+        $repo2->method('emailExists')->willReturn(false);
+        $repo2->method('create')->willThrowException($foreignState);
+        $mgr2 = new AuthManager($repo2, $jwt2, $audit2, $logger2, $rl2, null, $this->transactionRolledBackOnRace());
+
+        try {
+            $mgr2->register('erin', 'erin@example.com', 'longenough');
+            self::fail('Expected the foreign constraint failure to rethrow raw.');
+        } catch (Throwable $caught) {
+            self::assertSame($foreignState, $caught);
+        }
+    }
+
+    public function testRegisterDuplicateEnvelopeFallbackArmCrownsFirstUserCountingOwnRow(): void
+    {
+        // S-hub-identity-17 fallback-arm threshold: the db-less path runs
+        // AFTER create(), so a lone first user sees count 1 (its own row).
+        // The old '=== 0' read crowned nobody on this path; it must now be
+        // '<= 1', mirroring electFirstAdminAtomically()'s denominator.
+        [$repo, $jwt, $audit, $logger, $rl] = $this->deps();
+        $repo->method('usernameExists')->willReturn(false);
+        $repo->method('emailExists')->willReturn(false);
+        $repo->method('countUsers')->willReturn(1);
+        $repo->method('create')->willReturn('u-first-fallback');
+        $repo->method('findById')->willReturn([
+            'id' => 'u-first-fallback',
+            'username' => 'admin',
+            'password_hash' => 'h',
+        ]);
+
+        $repo->expects(self::once())->method('setAdmin')->with('u-first-fallback', true);
+
+        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
+        $mgr->register('admin', 'a@example.com', 'longenough');
     }
 
     public function testLoginValidatesPasswordAndReturnsTokens(): void

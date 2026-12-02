@@ -446,9 +446,15 @@ class AuthManager
                 'display_name'  => $username,
             ]);
 
+            // identity-017: the fallback arm must share the atomic arm's
+            // post-insert denominator. `create()` has already written this
+            // row, so a lone first user counts ITSELF: `=== 0` was read
+            // pre-insert and could never crown anybody. `<= 1` is the same
+            // test the election applies inside the transaction (below, and
+            // at the electFirstAdminAtomically tail).
             $isFirstUser = $db !== null
                 ? $this->electFirstAdminAtomically($userId)
-                : $this->userRepository->countUsers() === 0;
+                : $this->userRepository->countUsers() <= 1;
 
             if ($isFirstUser) {
                 $this->userRepository->setAdmin($userId, true);
@@ -472,6 +478,28 @@ class AuthManager
                     ]);
                 }
             }
+
+            // identity-016: the exists-probes above are TOCTOU by nature — a
+            // concurrent signup can slip between probe and INSERT. The unique
+            // index (`uk_users_username` / `uk_users_email`) is the real
+            // arbiter; when it fires, the DB handle surfaces the vendor's
+            // re-wrap (SQLSTATE 23000, message embedding the raw statement —
+            // and with it the password digest). Losing that race is NOT a
+            // server fault: map it onto the exact InvalidArgument the probe
+            // path emits, so the signup endpoint answers the byte-identical
+            // 400 validation frame and the wire stays enumeration-proof.
+            // Nothing derived from the vendor message escapes this method.
+            $dupeKey = self::duplicateRegistrationKey($e);
+            if ($dupeKey !== null) {
+                $this->logger->info('Signup lost the unique-index race', [
+                    'field' => $dupeKey,
+                ]);
+                if ($dupeKey === 'username') {
+                    throw new InvalidArgumentException('Username already taken');
+                }
+                throw new InvalidArgumentException('Email already registered');
+            }
+
             $this->logger->error('User registration failed', [
                 'username' => $username,
                 'error'    => $e->getMessage(),
@@ -484,6 +512,38 @@ class AuthManager
         $this->dispatchUserCreated($userId, $username, $email);
 
         return $this->createAuthResponse($userId);
+    }
+
+    /**
+     * Recognise a unique-index violation on the `users` registration keys.
+     *
+     * The workerman/mysql handle re-wraps driver errors as a PDOException
+     * carrying SQLSTATE (23000) as its code and the full statement — digest
+     * included — in its message. We match on code + 'Duplicate entry' +
+     * the index name (message inspection, never an exception-class import
+     * of the PDO family, per hub doctrine) and return only which key
+     * collided. An unrecognised duplicate (some future third index) is
+     * deliberately NOT mapped — it fails loud as a server fault rather
+     * than laundering an unmodelled state into a 400.
+     *
+     * @return 'username'|'email'|null
+     */
+    private static function duplicateRegistrationKey(Throwable $e): ?string
+    {
+        if ((string) $e->getCode() !== '23000') {
+            return null;
+        }
+        $message = $e->getMessage();
+        if (!str_contains($message, 'Duplicate entry')) {
+            return null;
+        }
+        if (str_contains($message, 'uk_users_username')) {
+            return 'username';
+        }
+        if (str_contains($message, 'uk_users_email')) {
+            return 'email';
+        }
+        return null;
     }
 
     /**
