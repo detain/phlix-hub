@@ -16,7 +16,9 @@ use PHPUnit\Framework\TestCase;
  * cap-bounded active eviction (the map never grows past the configured
  * ceiling, fixing the unbounded-static-map leak), and {@see RateLimiter::reset()}.
  * Time is driven by an injected clock so windows advance deterministically
- * with no real sleeps.
+ * with no real sleeps. The at-cap eviction policy itself — reclaim the
+ * expired head run first, then drop the LEAST-RECENTLY-HIT live bucket,
+ * never the soonest-resetting one — is pinned by phlix-hub-edge-010/028.
  */
 final class RateLimiterTest extends TestCase
 {
@@ -187,5 +189,141 @@ final class RateLimiterTest extends TestCase
         // max clamps to >=1, so the very first hit is already limited.
         self::assertTrue($state->limited);
         self::assertSame(1, $limiter->size());
+    }
+
+    public function testAtCapEvictionIsLruByLastHitNotSoonestReset(): void
+    {
+        $now = 1_000;
+        $clock = static function () use (&$now): int {
+            /** @var int $now */
+            return $now;
+        };
+        $limiter = new RateLimiter(windowSeconds: 100, maxAttempts: 10, cap: 3, clock: $clock);
+
+        $limiter->hit('victim');
+        $now = 1_001;
+        $limiter->hit('stale');
+        $now = 1_002;
+        $limiter->hit('mid');
+        // Re-hit the victim: it now carries the freshest last-hit but still
+        // the SOONEST reset — the two policies disagree on who must die.
+        $now = 1_050;
+        $limiter->hit('victim');
+        $now = 1_060;
+        $limiter->hit('new');
+
+        self::assertSame(3, $limiter->size());
+        self::assertSame(
+            2,
+            $limiter->peek('victim')->count,
+            'LRU eviction must spare the freshest last-hit bucket even when its reset is soonest.'
+        );
+        self::assertSame(1_100, $limiter->peek('victim')->resetAt);
+        self::assertSame(
+            0,
+            $limiter->peek('stale')->count,
+            'The least-recently-hit live bucket is the eviction victim, not the soonest-resetting one.'
+        );
+        self::assertSame(1, $limiter->peek('mid')->count);
+        self::assertSame(1, $limiter->peek('new')->count);
+    }
+
+    public function testFreshKeyFloodPreservesNearlyElapsedVictimBucket(): void
+    {
+        $now = 1_000;
+        $clock = static function () use (&$now): int {
+            /** @var int $now */
+            return $now;
+        };
+        $cap = 8;
+        $limiter = new RateLimiter(windowSeconds: 100, maxAttempts: 100, cap: $cap, clock: $clock);
+
+        // A bucket throttled early: its window (reset 1_100) is the SOONEST
+        // in the map — the soonest-reset policy evicted exactly this kind of
+        // nearly-elapsed victim whenever an attacker pushed fresh keys.
+        $limiter->hit('victim');
+        for ($f = 1; $f <= 6; $f++) {
+            $now = 1_000 + $f;
+            $limiter->hit('filler-' . $f);
+        }
+        $now = 1_090;
+        $limiter->hit('victim');
+
+        // Flood round: the throttled client keeps retrying while 16 fresh
+        // keys arrive under it. A retried victim must never be the victim.
+        for ($i = 1; $i <= 16; $i++) {
+            $now = 1_095;
+            $limiter->hit('victim');
+            $limiter->hit('flood-' . $i);
+        }
+
+        $survivor = $limiter->peek('victim');
+        self::assertSame(18, $survivor->count, 'A retried victim bucket must not be flood-evicted.');
+        self::assertSame(1_100, $survivor->resetAt, 'Its window must not restart under flood pressure.');
+        self::assertSame($cap, $limiter->size());
+    }
+
+    public function testAtCapEvictionDoesNotScanTheWholeMap(): void
+    {
+        $now = 100;
+        $clock = static function () use (&$now): int {
+            /** @var int $now */
+            return $now;
+        };
+        $cap = 50;
+        $limiter = new RateLimiter(windowSeconds: 1_000, maxAttempts: 100, cap: $cap, clock: $clock);
+
+        for ($i = 0; $i < $cap; $i++) {
+            $limiter->hit('k' . $i);
+        }
+
+        // Nothing expires in this window; each at-cap insert may inspect
+        // exactly one head bucket (the failing sweep check), then evict
+        // the LRU head in O(1). The retired arm scanned all 50 twice per
+        // insert (5,000 inspections for these 50 inserts).
+        $now = 200;
+        for ($i = 0; $i < $cap; $i++) {
+            $limiter->hit('flood-' . $i);
+        }
+
+        self::assertSame(
+            $cap,
+            $limiter->evictionBucketsInspected(),
+            'One failing head-check per at-cap insert, never a full scan.'
+        );
+        self::assertSame($cap, $limiter->size());
+    }
+
+    public function testRolledWindowReinsertsAtTailSoSweepStaysExhaustive(): void
+    {
+        $now = 1_000;
+        $clock = static function () use (&$now): int {
+            /** @var int $now */
+            return $now;
+        };
+        $limiter = new RateLimiter(windowSeconds: 10, maxAttempts: 5, cap: 3, clock: $clock);
+
+        $limiter->hit('a');
+        $now = 1_001;
+        $limiter->hit('b');
+        $now = 1_002;
+        $limiter->hit('c');
+
+        // 'a' expires and rolls to a NEW window — it must land at the tail
+        // of the reset_at-ordered map, never in the head run.
+        $now = 1_050;
+        $limiter->hit('a');
+        $now = 1_055;
+        $limiter->hit('d');
+
+        // The sweep popped the expired b and c (contiguous at the head),
+        // stopped at the live rolled 'a', and needed no LRU eviction.
+        self::assertSame(2, $limiter->size());
+        self::assertSame(1, $limiter->peek('a')->count, 'The rolled bucket must survive at the tail.');
+        self::assertSame(1_060, $limiter->peek('a')->resetAt);
+        self::assertSame(0, $limiter->peek('b')->count);
+        self::assertSame(0, $limiter->peek('c')->count);
+        self::assertSame(1, $limiter->peek('d')->count);
+        self::assertSame(3, $limiter->evictionBucketsInspected());
     }
 }

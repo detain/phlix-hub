@@ -20,9 +20,12 @@ use Closure;
  * Each key tracks an attempt count and a window-reset timestamp. When the
  * window expires the bucket restarts; over the configured maximum the
  * bucket reports {@see RateLimitState::$limited}. The backing array is
- * capped (`$cap`, default 10k keys): on insert, expired buckets are swept
- * first and, if the map is still at the cap, the OLDEST-resetting bucket
- * is evicted. This is the fix for finding B1 — the previous
+ * capped (`$cap`, default 10k keys): inserting a brand-new key at the cap
+ * first reclaims fully-expired buckets via an amortized head-sweep of the
+ * reset_at-ordered map — never a full scan — and only if every bucket is
+ * still live does it drop one, the LEAST-RECENTLY-HIT, never the soonest-
+ * resetting (phlix-hub-edge-010/028). This is the fix for finding B1 —
+ * the previous
  * `private static array $rateLimitStore` in {@see \Phlix\Hub\Auth\AuthManager}
  * grew without bound (one entry per distinct IP, never reclaimed in a
  * resident-memory worker), a slow memory leak. There is no `static`
@@ -69,11 +72,31 @@ final class RateLimiter implements RateLimiterInterface
     }
 
     /**
-     * Bucket map keyed by the caller's opaque key.
+     * Bucket map keyed by the caller's opaque key, maintained in non-
+     * decreasing reset_at order: fresh and rolled windows are written at
+     * the tail, so fully-expired buckets always occupy the head run the
+     * eviction sweep reclaims.
      *
-     * @var array<string, array{count: int, reset_at: int}>
+     * @var array<array-key, array{count: int, reset_at: int}>
      */
     private array $buckets = [];
+
+    /**
+     * Recency index: the same key set as {@see $buckets}, ordered by last
+     * hit (every hit unsets and re-appends the key), so the least-
+     * recently-hit bucket is always the head — LRU eviction without
+     * scanning.
+     *
+     * @var array<array-key, true>
+     */
+    private array $lruIndex = [];
+
+    /**
+     * Head-inspections performed by the eviction sweep across its
+     * lifetime. Exposed for tests/observability; the phlix-hub-edge-010
+     * pins use it to keep the retired O(cap) scans from coming back.
+     */
+    private int $evictionInspections = 0;
 
     /** Validated window length in seconds (>= 1). */
     private readonly int $windowSeconds;
@@ -125,6 +148,12 @@ final class RateLimiter implements RateLimiterInterface
             // Fresh window. Make room before inserting a brand-new key.
             if ($bucket === null) {
                 $this->evictIfNeeded($now);
+            } else {
+                // Rolling an expired bucket: drop the stale slot first so
+                // the re-write lands at the tail and the map keeps its
+                // reset_at ordering. The key already holds its slot, so no
+                // eviction is needed.
+                unset($this->buckets[$key]);
             }
             $bucket = ['count' => 1, 'reset_at' => $now + $this->windowSeconds];
         } else {
@@ -132,6 +161,10 @@ final class RateLimiter implements RateLimiterInterface
         }
 
         $this->buckets[$key] = $bucket;
+
+        // Recency bump: re-append keeps the LRU index in last-hit order.
+        unset($this->lruIndex[$key]);
+        $this->lruIndex[$key] = true;
 
         return $this->stateFor($bucket);
     }
@@ -141,7 +174,7 @@ final class RateLimiter implements RateLimiterInterface
      */
     public function reset(string $key): void
     {
-        unset($this->buckets[$key]);
+        unset($this->buckets[$key], $this->lruIndex[$key]);
     }
 
     /**
@@ -175,6 +208,17 @@ final class RateLimiter implements RateLimiterInterface
     }
 
     /**
+     * Head-inspections the amortized expired sweep has performed across its
+     * lifetime. The retired eviction arm scanned every bucket twice per
+     * at-cap insert (phlix-hub-edge-010); tests pin this seam to keep the
+     * scan cost amortized rather than per-insert.
+     */
+    public function evictionBucketsInspected(): int
+    {
+        return $this->evictionInspections;
+    }
+
+    /**
      * Build a state snapshot from a live bucket.
      *
      * @param array{count: int, reset_at: int} $bucket
@@ -194,9 +238,19 @@ final class RateLimiter implements RateLimiterInterface
     }
 
     /**
-     * Active eviction: drop expired buckets first, then — if still at the
-     * cap — drop the bucket whose window resets soonest (the oldest /
-     * closest-to-expiry entry). Keeps the map bounded by `$cap`.
+     * Active eviction, amortized O(1): reclaim the expired head run first
+     * (the map is reset_at-ordered, so fully-expired buckets sit
+     * contiguous at the front and each is inspected exactly once as it
+     * dies), and only if the map is STILL at the cap drop a live bucket —
+     * the least-recently-hit one, read off the recency index head. The
+     * choice is never by soonest reset: under a fresh-key flood an
+     * actively-used victim bucket survives until its own recency actually
+     * lags behind the flood (phlix-hub-edge-028). Keeps the map bounded by
+     * `$cap` without the retired full-map scans (phlix-hub-edge-010).
+     *
+     * Assumes a non-decreasing clock, as the window semantics themselves
+     * already do; a clock that jumps backwards costs reclamation rounds,
+     * never correctness.
      */
     private function evictIfNeeded(int $now): void
     {
@@ -204,29 +258,24 @@ final class RateLimiter implements RateLimiterInterface
             return;
         }
 
-        // Sweep expired entries first — cheap reclamation.
-        foreach ($this->buckets as $k => $bucket) {
-            if ($bucket['reset_at'] <= $now) {
-                unset($this->buckets[$k]);
+        // Expired-first: peel the head run of dead windows. One failing
+        // head check per at-cap insert; every pop reclaims a slot.
+        while (($expired = array_key_first($this->buckets)) !== null) {
+            $this->evictionInspections++;
+            if ($this->buckets[$expired]['reset_at'] > $now) {
+                break;
             }
+            unset($this->buckets[$expired], $this->lruIndex[$expired]);
         }
 
-        if (count($this->buckets) < $this->cap) {
-            return;
-        }
-
-        // Still full of live buckets: evict the soonest-expiring one.
-        $oldestKey = null;
-        $oldestReset = PHP_INT_MAX;
-        foreach ($this->buckets as $k => $bucket) {
-            if ($bucket['reset_at'] < $oldestReset) {
-                $oldestReset = $bucket['reset_at'];
-                $oldestKey = $k;
+        // Still at the cap of live buckets: drop the LRU head. Both
+        // indexes share one key set, so the recency head names a bucket.
+        while (count($this->buckets) >= $this->cap) {
+            $lruKey = array_key_first($this->lruIndex);
+            if ($lruKey === null) {
+                break;
             }
-        }
-
-        if ($oldestKey !== null) {
-            unset($this->buckets[$oldestKey]);
+            unset($this->buckets[$lruKey], $this->lruIndex[$lruKey]);
         }
     }
 }
