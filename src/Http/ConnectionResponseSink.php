@@ -15,6 +15,7 @@ use Phlix\Hub\Relay\RelayResponseSink;
 use Phlix\Hub\Relay\TokenBucket;
 use RuntimeException;
 use Throwable;
+use WeakMap;
 use Workerman\Connection\TcpConnection;
 use Workerman\Coroutine\Channel;
 use Workerman\Protocols\Http\Chunk;
@@ -71,6 +72,13 @@ use function strtoupper;
  * proxy admission gate ({@see \Phlix\Hub\Runtime\CoroutineRuntime}, enforced in
  * {@see \Phlix\Hub\Http\Controllers\ServerProxyController::proxy()}) keeps this
  * class off that path, so the park is only ever reached when it can wait.
+ * S-hub-edge-40 (finding hub-edge-051) hardens that hand-off twice over: each
+ * hook first asserts it still belongs to THE sink attached to this connection
+ * (the repo's cand-identity law, same shape as the carrier checks in
+ * {@see \Phlix\Hub\Relay\TunnelManager}), so a wake queued for a closed or
+ * superseded stream can never re-arm interest on a newer occupant; and every
+ * path that marks the stream dead cancels the hooks AT THAT MOMENT — drain
+ * interest is cancelled on close, never deferred to later housekeeping.
  *
  * ### Per-user bandwidth throttle (S43, phlix-docs docs/old/updates.md #50)
  * When constructed with a {@see TokenBucket} (built from the owning user's durable
@@ -178,6 +186,17 @@ final class ConnectionResponseSink implements RelayResponseSink
 
     /** @var Channel Capacity-1 wake channel pushed by onBufferDrain. */
     private readonly Channel $resume;
+
+    /**
+     * S-hub-edge-40 (finding hub-edge-051): the sink that currently OWNS each
+     * live connection's back-pressure hooks, keyed by the connection object.
+     * A WeakMap so abandoned connections reap their entries with no explicit
+     * bookkeeping; an entry exists exactly while this class has hooks
+     * installed on that connection.
+     *
+     * @var \WeakMap<TcpConnection, ConnectionResponseSink>|null
+     */
+    private static ?WeakMap $attachedSinkByConnection = null;
 
     /**
      * @var TokenBucket|null Per-user byte-rate throttle bucket (S43, phlix-docs docs/old/updates.md
@@ -317,11 +336,24 @@ final class ConnectionResponseSink implements RelayResponseSink
             $filtered[$name] = $value;
         }
 
-        // Install back-pressure hooks for the lifetime of the stream.
+        // Install back-pressure hooks for the lifetime of the stream, and
+        // record THIS sink as the hooks' owner (S-hub-edge-40, finding
+        // hub-edge-051). Both hooks assert that ownership before touching
+        // anything — the cand-identity law: a wake queued while a previous
+        // stream owned this connection must no-op once a newer sink's hooks
+        // occupy the slots.
+        $registry = self::attachedSinkRegistry();
+        $registry[$this->connection] = $this;
         $this->connection->onBufferFull = function (): void {
+            if (!$this->isAttachedSink()) {
+                return;
+            }
             $this->paused = true;
         };
         $this->connection->onBufferDrain = function (): void {
+            if (!$this->isAttachedSink()) {
+                return;
+            }
             if ($this->paused) {
                 $this->paused = false;
                 $this->resume->push(true);
@@ -369,6 +401,11 @@ final class ConnectionResponseSink implements RelayResponseSink
         $payload = $this->chunked ? (string) new Chunk($bytes) : $bytes;
         if ($this->connection->send($payload, true) === false) {
             $this->closed = true;
+            // S-hub-edge-40 (finding hub-edge-051): cancel drain interest at
+            // the instant of death — the hooks must not linger on the (still
+            // live, possibly keep-alive) connection waiting for a drain this
+            // dead stream will never consume.
+            $this->detach();
             // The write itself failed — the socket is going/gone. Force-close
             // rather than leave a half-written fixed-length body on a
             // keep-alive connection (see the class docblock).
@@ -395,6 +432,11 @@ final class ConnectionResponseSink implements RelayResponseSink
                 // Drain never came — treat the client as gone. Same short-body
                 // risk as an outright send failure: force-close if fixed-length.
                 $this->closed = true;
+                // S-hub-edge-40: this is the exact stale-wake scenario — the
+                // drain may still fire long after we gave up. Detach now so a
+                // late wake finds no hooks here (and the socket, once reused,
+                // carries no interest owned by this dead stream).
+                $this->detach();
                 $this->forceCloseIfShort();
                 return false;
             }
@@ -529,12 +571,51 @@ final class ConnectionResponseSink implements RelayResponseSink
      * Remove the back-pressure hooks so a keep-alive connection reused for a
      * later request is not left carrying this stream's callbacks.
      *
+     * S-hub-edge-40 (finding hub-edge-051): identity-gated. A sink already
+     * superseded on this connection (a newer stream replaced its hooks) must
+     * never clear the NEW occupant's hooks or registry entry — which makes
+     * every close path (end/abort, the two body() deaths, and any late
+     * repeat detach after replacement) idempotent and replacement-safe.
+     *
      * @return void
      */
     private function detach(): void
     {
+        if (!$this->isAttachedSink()) {
+            return;
+        }
+        $registry = self::attachedSinkRegistry();
+        unset($registry[$this->connection]);
         $this->connection->onBufferFull = null;
         $this->connection->onBufferDrain = null;
+    }
+
+    /**
+     * True when this sink is the one currently owning the connection's
+     * back-pressure hooks — the cand-identity assertion every hook runs.
+     */
+    private function isAttachedSink(): bool
+    {
+        return (self::attachedSinkRegistry()[$this->connection] ?? null) === $this;
+    }
+
+    /**
+     * Lazily-minted sink-ownership registry (see {@see self::$attachedSinkByConnection}).
+     *
+     * @return \WeakMap<TcpConnection, ConnectionResponseSink>
+     */
+    private static function attachedSinkRegistry(): WeakMap
+    {
+        $registry = self::$attachedSinkByConnection;
+        if ($registry !== null) {
+            return $registry;
+        }
+
+        /** @var \WeakMap<TcpConnection, ConnectionResponseSink> $registry */
+        $registry = new WeakMap();
+        self::$attachedSinkByConnection = $registry;
+
+        return $registry;
     }
 
     /**

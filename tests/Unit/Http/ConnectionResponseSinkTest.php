@@ -11,8 +11,10 @@ use Phlix\Hub\Tests\Support\Http\RecordingSinkConnection;
 use PHPUnit\Framework\Assert;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
+use ReflectionProperty;
 use RuntimeException;
 use Workerman\Connection\TcpConnection;
+use Workerman\Coroutine\Channel;
 
 use function count;
 use function file_get_contents;
@@ -845,5 +847,200 @@ final class ConnectionResponseSinkTest extends TestCase
 
         $this->assertSame(1001, $sink->bytesStreamed());
         $this->assertLessThan(10, $sleepCalls, 'an advancing epoch-domain clock must refill, not pace');
+    }
+
+    public function testStreamDeathOnSendFailureCancelsBackPressureHooks(): void
+    {
+        // S-hub-edge-40 (finding hub-edge-051): when body() dies on a failed
+        // write the stream is over — the back-pressure hooks must be torn
+        // down WITH that death, not left installed on the (still live)
+        // connection until some later end()/abort() housekeeping happens to
+        // run. Old code: the hooks survived the death on this exact path.
+        $connection = $this->connection(false);
+        $sink = new ConnectionResponseSink($connection);
+
+        // Chunked framing (no Content-Length): no force-close, so the socket
+        // legitimately stays keep-alive — the reuse the finding warns about.
+        $sink->head(200, ['Content-Type' => 'video/mp2t']);
+        $this->assertFalse($sink->body('nope'));
+
+        $this->assertNull($connection->onBufferFull, 'a stream that died must not leave a buffer-full hook behind');
+        $this->assertNull($connection->onBufferDrain, 'a dead stream must not leave its drain hook armed');
+    }
+
+    public function testDrainTimeoutDeathCancelsBackPressureHooks(): void
+    {
+        // S-hub-edge-40 (finding hub-edge-051): the abandon-while-parked path
+        // is the stale-wake scenario in its purest form — the drain may still
+        // fire long after we gave up (or never). Giving up must cancel the
+        // hooks AT ONCE.
+        $connection = new class extends TcpConnection {
+            /** @var list<string> */
+            public array $written = [];
+            public bool $closeCalled = false;
+
+            public function __construct()
+            {
+            }
+
+            public function send(mixed $sendBuffer, bool $raw = false): bool
+            {
+                if (!is_string($sendBuffer)) {
+                    Assert::fail('the sink must only be sent string frames');
+                }
+                $this->written[] = $sendBuffer;
+                if (count($this->written) === 2) {
+                    /** @var callable $onBufferFull */
+                    $onBufferFull = $this->onBufferFull;
+                    $onBufferFull();
+                }
+                return true;
+            }
+
+            public function close(mixed $data = null, bool $raw = false): void
+            {
+                $this->closeCalled = true;
+            }
+        };
+
+        $sink = new ConnectionResponseSink($connection);
+        $sink->head(200, ['Content-Length' => '6']);
+        // The Memory channel answers pop() false instantly with no loop —
+        // the same give-up a timed-out park takes in production.
+        $this->assertFalse($sink->body('foo'));
+
+        $this->assertNull($connection->onBufferFull, 'giving up on a parked stream must cancel its buffer-full hook');
+        $this->assertNull($connection->onBufferDrain, 'giving up on a park must cancel the drain hook');
+        $this->assertTrue($connection->closeCalled, 'the short fixed-length body must still be force-closed');
+    }
+
+    public function testLateWakeAfterReplacementStreamDoesNotReArmInterest(): void
+    {
+        // S-hub-edge-40 (finding hub-edge-051) ACCEPTANCE PIN — the
+        // cand-identity law: a wake queued for the first stream, replayed
+        // after the connection was handed to a NEW sink, must not re-arm
+        // interest anywhere. Old code: the dead stream's drain closure still
+        // pushed its cap-1 resume channel whenever it fired (a wake with no
+        // waiter), and its buffer-full closure kept flipping paused on a
+        // stream nothing was parked in anymore.
+        $connection = new class extends TcpConnection {
+            /** @var list<string> */
+            public array $written = [];
+            public bool $failSends = false;
+            public bool $closeCalled = false;
+
+            public function __construct()
+            {
+            }
+
+            public function send(mixed $sendBuffer, bool $raw = false): bool
+            {
+                if (!is_string($sendBuffer)) {
+                    Assert::fail('the sink must only be sent string frames');
+                }
+                if ($this->failSends) {
+                    return false;
+                }
+                $this->written[] = $sendBuffer;
+                return true;
+            }
+
+            public function close(mixed $data = null, bool $raw = false): void
+            {
+                $this->closeCalled = true;
+            }
+        };
+
+        $first = new ConnectionResponseSink($connection);
+        $first->head(200, ['Content-Type' => 'video/mp2t']);
+
+        // Capture the first stream's hooks exactly as an event loop would: by
+        // reference, BEFORE any of the churn below. Arm its paused flag the
+        // way a real buffer-full does.
+        /** @var \Closure $fullHook */
+        $fullHook = $connection->onBufferFull;
+        /** @var \Closure $drainHook */
+        $drainHook = $connection->onBufferDrain;
+        $fullHook();
+
+        // The first stream dies on a failed write (chunked: keep-alive lives).
+        $connection->failSends = true;
+        $this->assertFalse($first->body('gone'));
+
+        // A brand-new response stream takes over the same connection — the
+        // replacement-stream fixture the step names.
+        $connection->failSends = false;
+        $second = new ConnectionResponseSink($connection);
+        $second->head(200, ['Content-Type' => 'video/mp2t']);
+        /** @var \Closure $newFullHook */
+        $newFullHook = $connection->onBufferFull;
+        /** @var \Closure $newDrainHook */
+        $newDrainHook = $connection->onBufferDrain;
+
+        // Replay the dead stream's stale wakes: a queued "full" landing after
+        // the replacement, and a drain that arrives far too late.
+        $fullHook();
+        $drainHook();
+
+        // The stale drain found its sink un-attached and no-opped: the dead
+        // stream's wake channel holds nothing. (Old code: paused was armed,
+        // so this exact fire pushed a wake into the channel -> length 1.)
+        $resume = (new ReflectionProperty(ConnectionResponseSink::class, 'resume'))->getValue($first);
+        $this->assertInstanceOf(Channel::class, $resume);
+        $this->assertSame(0, $resume->length(), 'a stale drain wake must not queue interest on a dead sink');
+
+        // The new occupant is untouched: its hooks still own the slots, and
+        // the stale buffer-full never paused the NEW stream.
+        $this->assertSame($newFullHook, $connection->onBufferFull, 'stale wakes must not disturb new hooks');
+        $this->assertSame($newDrainHook, $connection->onBufferDrain);
+        $paused = (new ReflectionProperty(ConnectionResponseSink::class, 'paused'))->getValue($second);
+        $this->assertIsBool($paused);
+        $this->assertFalse($paused, 'a superseded sink stale wake must not re-arm interest on the new occupant');
+
+        // The dead stream stays dead to further writes.
+        $this->assertFalse($first->body('later'));
+    }
+
+    public function testSupersededSinkCannotClobberTheNewOccupantsHooks(): void
+    {
+        // S-hub-edge-40 (finding hub-edge-051), the symmetric half: the old
+        // detach() nulled the connection hooks UNCONDITIONALLY, so a dead
+        // stream's late end()/abort() stripped the NEW occupant's freshly
+        // installed back-pressure hooks — the replacement would then stream
+        // with no pause and no drain-wake at all. Identity gating makes a
+        // superseded sink's detach a no-op.
+        $connection = $this->connection();
+
+        $first = new ConnectionResponseSink($connection);
+        $first->head(200, ['Content-Type' => 'video/mp2t']);
+
+        $second = new ConnectionResponseSink($connection);
+        $second->head(200, ['Content-Type' => 'video/mp2t']);
+        /** @var \Closure $newFullHook */
+        $newFullHook = $connection->onBufferFull;
+        /** @var \Closure $newDrainHook */
+        $newDrainHook = $connection->onBufferDrain;
+
+        // The superseded stream finally gets its late housekeeping.
+        $first->end();
+        $first->abort();
+
+        $this->assertSame(
+            $newFullHook,
+            $connection->onBufferFull,
+            'a superseded sink must not strip the new occupant buffer-full hook'
+        );
+        $this->assertSame(
+            $newDrainHook,
+            $connection->onBufferDrain,
+            'a superseded sink must not strip the new occupant drain hook'
+        );
+
+        // The new occupant keeps REAL back-pressure interest: firing its own
+        // still-installed hook parks it.
+        $newFullHook();
+        $paused = (new ReflectionProperty(ConnectionResponseSink::class, 'paused'))->getValue($second);
+        $this->assertIsBool($paused);
+        $this->assertTrue($paused, 'the new occupant must still be armable after the stale stream is cleaned up');
     }
 }
