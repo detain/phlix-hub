@@ -107,14 +107,17 @@ fi
 
 export HUB_JWT_SECRET
 
-# `1`/`true`/`yes`/`on`, case-insensitive, whitespace-insensitive. The trim
-# matters: a docker `env_file` preserves a trailing space, and
-# `HUB_MIGRATIONS_STRICT="1 "` silently falling through to boot-anyway is
-# exactly the kind of opt-in that looks applied and is not.
+# Fail-CLOSED by default (S-hub-once-26): STRICT unless the operator opts
+# out with exactly `0`/`false`/`no`/`off` — unset and garbage values both
+# mean strict, so a half-migrated boot must be a deliberate choice. The
+# trim still matters, now on the opt-out side: a docker `env_file`
+# preserves a trailing space, and `HUB_MIGRATIONS_STRICT="0 "` silently
+# falling through to strict-refusal is exactly the kind of opt-out that
+# looks applied and is not.
 migrations_strict() {
 	case "$(printf '%s' "${HUB_MIGRATIONS_STRICT:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
-	1 | true | yes | on) return 0 ;;
-	*) return 1 ;;
+	0 | false | no | off) return 1 ;;
+	*) return 0 ;;
 	esac
 }
 
@@ -125,10 +128,12 @@ migrations_strict() {
 # phlix-server's gate measured exactly that — 114 connection refusals, a
 # failure banner, and every assertion green.
 #
-# Default is to START ANYWAY on a failed migration (same decision as
-# phlix-server's S159): a hub that crash-loops takes every enrolled server
-# offline, while one on a partially-migrated schema is degraded but reachable
-# and can say so. HUB_MIGRATIONS_STRICT=1 inverts that.
+# Default is FAIL-CLOSED (S-hub-once-26): a failed or skipped migration
+# REFUSES the boot. /health is DB-free, so a hub that looks healthy while
+# serving against a half-migrated schema is precisely the silent-corruption
+# failure mode this gate exists to catch. HUB_MIGRATIONS_STRICT=0 is the
+# deliberate opt-in to the old boot-anyway posture (phlix-server's S159
+# trade-off: a crash-looping hub takes every enrolled server offline).
 # ---------------------------------------------------------------------------
 migrations_skipped_reason=''
 if [ -z "${HUB_DB_HOST:-}" ]; then
@@ -142,11 +147,12 @@ if [ -n "$migrations_skipped_reason" ]; then
 	if migrations_strict; then
 		echo "==========================================================" >&2
 		echo "PHLIX-HUB-MIGRATIONS-NOT-RUN: ${migrations_skipped_reason}." >&2
-		echo "HUB_MIGRATIONS_STRICT is set and the schema could not be" >&2
-		echo "verified: refusing to start." >&2
+		echo "Refusing to start (fail-closed default: the schema could" >&2
+		echo "not be verified). Set HUB_MIGRATIONS_STRICT=0 to boot anyway." >&2
 		echo "==========================================================" >&2
 		exit 1
 	fi
+	echo "HUB_MIGRATIONS_STRICT=0: booting without verified migrations." >&2
 else
 	# -----------------------------------------------------------------------
 	# Wait-for-db (review hub Major 41): the migration attempt used to race
@@ -217,13 +223,14 @@ exit(0);
 		echo "for the full error list." >&2
 
 		if migrations_strict; then
-			echo "HUB_MIGRATIONS_STRICT is set: refusing to start." >&2
+			echo "Refusing to start (HUB_MIGRATIONS_STRICT fail-closed" >&2
+			echo "default). Set HUB_MIGRATIONS_STRICT=0 to boot anyway." >&2
 			echo "==========================================================" >&2
 			exit "$migration_status"
 		fi
 
-		echo "Starting anyway (default). Set HUB_MIGRATIONS_STRICT=1 to refuse" >&2
-		echo "to start on a migration failure instead." >&2
+		echo "HUB_MIGRATIONS_STRICT=0: starting anyway on a failed migration." >&2
+		echo "This hub is serving against a HALF-MIGRATED schema." >&2
 		echo "==========================================================" >&2
 	else
 		# A POSITIVE marker, printed by this script and nothing else. The boot

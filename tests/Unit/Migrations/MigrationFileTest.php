@@ -135,7 +135,16 @@ final class MigrationFileTest extends TestCase
         $contents = file_get_contents($file);
         self::assertNotFalse($contents);
         if (!self::definesNewTable($contents)) {
-            // ALTER-only migration: idempotency comes from `ALTER ... IF NOT EXISTS`.
+            // ALTER-only migration: idempotency comes from the MigrationRunner
+            // ledger — each file is applied at most once, so the DDL never needs
+            // to be self-idempotent. When a re-run-safe ALTER is genuinely
+            // wanted, the blessed pattern is a guarded information_schema probe
+            // (`SET @phlix_guard ...`, enforced by
+            // testGuardedDdlProbesEveryObjectKindItCreates; see the 034
+            // COLUMNS/STATISTICS probes and the 048/050 nested-CASE arms) or
+            // expand -> backfill -> contract spread across separate migrations.
+            // `ALTER ... IF NOT EXISTS` is MariaDB-only: MySQL 8 rejects it with
+            // error 1064, and AGENTS.md forbids the idiom outright.
             $this->addToAssertionCount(1);
             return;
         }
