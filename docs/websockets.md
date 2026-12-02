@@ -343,6 +343,42 @@ rebuilt (the owner-level architecture decision named in the banner above),
 the `:8802` heartbeat/reap window is the pattern this repository has already
 paid for, and it should cross to the client mount with it.
 
+### Mount-revival containment law (phlix-hub-tunnel-054, recorded by S-tunnel-36)
+
+The dead mount plane keeps a known congestion-escalation shape dormant, and
+this row puts the containment law on the books so a revival cannot ship
+without it. Today, in `src/Relay/Tunnel.php`: a congested client on the
+**unthrottled** path pauses the SHARED server socket (`pauseRecvs`), and a
+stall episode past `BACKPRESSURE_WAIT_SECONDS` (30 s) closes the whole tunnel
+(`backpressure_timeout`); per-client enqueue overflow (256 frames / 32 MiB
+aggregate) likewise closes the tunnel (`backpressure_overflow`). One stuck
+co-tenant therefore takes every other client's mount down with it. The
+throttled path already behaves correctly: `sendToClientThrottled` overflow
+fails ONE channel (`closeThrottledChannel`), never the tunnel.
+
+The law that must ship WITH any mount revival (the revival is its own future
+step; nothing moves under this row):
+
+1. **Default throttled path.** Revived mounts bind through the throttled
+   channel by default — every mount carries a byte-rate ceiling from the
+   first frame (the per-user `throttle_bps` ladder, default 3 Mbps). The
+   unthrottled escalation path stays reserved for an explicit
+   `0` = Unlimited owner setting, never as a fallback posture (see the
+   fail-open note on `TunnelManager::resolveThrottleBps()` — the law
+   legislates exactly that fallback out of the revived plane).
+2. **Fail-channel-not-tunnel.** Per-client budget exhaustion fails the
+   individual client channel — the `closeThrottledChannel` shape — and must
+   never escalate to a tunnel close. Co-tenant collateral is the defect
+   being legislated away.
+
+> **DECISION (S-tunnel-36 / phlix-hub-tunnel-054):** mount revival itself is
+> an owner-level architecture decision (the options in the M2 banner above),
+> batched into plan review; this containment law is recorded here so the
+> revival step cannot land without it. Documentation only — no code change
+> accompanies this row. (Related: the half-wired status of the
+> wildcard-subdomain allocation plane is recorded under phlix-hub-tunnel-055
+> in the `RelayRouter` / `SubdomainController` class headers.)
+
 ---
 
 ## `:8804` — SyncPlay relay

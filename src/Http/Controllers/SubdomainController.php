@@ -41,6 +41,25 @@ use Phlix\Hub\Jwt\JwtHeader;
  * (contracts reuse-target sanction, hub-side promotion of the named residual);
  * registry coverage for this controller is complete.
  *
+ * ## Half-wired plane: finish-or-remove — decision owed
+ *
+ * phlix-hub-tunnel-055 (recorded by S-tunnel-36). The routes above are LIVE:
+ * allocation and revocation work, enrollment-JWT auth, server-bound tokens,
+ * and the DNS alias lands. What does NOT exist is the consuming half: no
+ * request path routes `https://{subdomain}.phlix.media` hosts to a relay
+ * session (zero production callers of
+ * {@see \Phlix\Hub\Hub\RelayRouter::routeBySubdomain()}), automated ACME
+ * provisioning is unimplemented (allocate returns empty cert paths
+ * honestly), and the mount plane a routed session would feed is
+ * declared-unavailable (M2 banner in `docs/websockets.md`). Benign today;
+ * the hazard is a future wiring that activates the isolation plane without
+ * the missing pieces landing together.
+ *
+ * DECISION (S-tunnel-36 / phlix-hub-tunnel-055): finish (certs + Host
+ * routing + origin-split headers) or remove the dead allocate path — an
+ * owner-level choice batched into plan review. Do not leave the plane
+ * half-live. Annotation only; behavior here is unchanged by that row.
+ *
  * @package Phlix\Hub\Http\Controllers
  */
 final class SubdomainController

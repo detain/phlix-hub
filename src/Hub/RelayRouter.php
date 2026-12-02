@@ -18,6 +18,26 @@ namespace Phlix\Hub\Hub;
  * uses the Host header to look up the server and dispatch to its relay
  * session.
  *
+ * ⚠ HALF-WIRED PLANE: FINISH-OR-REMOVE — DECISION OWED
+ * (phlix-hub-tunnel-055, recorded by S-tunnel-36). The sentence above is
+ * the intended shape, NOT the shipped one: this class is the dead half of
+ * the wildcard-subdomain plane. The allocation half
+ * ({@see \Phlix\Hub\Http\Controllers\SubdomainController},
+ * POST/DELETE `/api/v1/servers/{id}/subdomain`) is LIVE and wired, but NO
+ * request path calls {@see self::routeBySubdomain()} — nothing binds
+ * `https://{subdomain}.phlix.media` hosts to relay sessions, TLS
+ * provisioning is unimplemented (ACME), and the mount plane a routed
+ * session would feed is itself declared-unavailable (M2 banner in
+ * `docs/websockets.md`). Benign today. The risk is a future wiring that
+ * activates this isolation plane WITHOUT the missing pieces (certs + Host
+ * routing + origin-split headers) — the plane is the natural home for
+ * proxy-origin isolation and must not be turned on half-finished.
+ *
+ * DECISION (S-tunnel-36 / phlix-hub-tunnel-055): finish (certs + Host
+ * routing + origin-split headers) or remove the dead allocate path — an
+ * owner-level choice batched into plan review. Do not leave the plane
+ * half-live. Annotation only; behavior here is unchanged by that row.
+ *
  * @package Phlix\Hub\Hub
  */
 final class RelayRouter

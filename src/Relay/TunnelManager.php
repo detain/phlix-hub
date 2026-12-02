@@ -347,6 +347,19 @@ final class TunnelManager implements TunnelManagerInterface
      * relay mount. An unconfigured user resolves to the migration-042 column
      * default (3 Mbps) inside the session manager, the intended product default.
      *
+     * On-record posture (phlix-hub-tunnel-056, recorded by S-tunnel-36): under
+     * a DB blip this fail-open silently removes the bandwidth ceiling until
+     * the next mount re-reads it. Intentional as shipped — the throttle is an
+     * abuse governor, not a billing meter, and a mount must not die because a
+     * settings read did. The revived-`:8803` containment law in
+     * `docs/websockets.md` (mount-revival section) legislates the Unlimited
+     * fallback out of that plane's default path.
+     *
+     * DECISION (S-tunnel-36 / phlix-hub-tunnel-056): whether tightening ever
+     * matters is an owner call batched into plan review; the direction of
+     * record, if it does, is to fail toward the LAST-KNOWN bps rather than
+     * Unlimited. Annotation only — behavior is unchanged by this row.
+     *
      * @param string|null $userId   The authenticated owning-user UUID, or null.
      * @param string      $serverId Server UUID (for the failure log only).
      * @param string      $clientId Client UUID (for the failure log only).

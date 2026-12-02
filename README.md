@@ -1712,6 +1712,31 @@ Full protocol reference in [`docs/websockets.md`](docs/websockets.md).
 | `GET /syncplay/{server_id}` | `8804` | SyncPlay client joins a synchronized-playback session |
 | Federation link | `8805` | The leaf hub dials the master for hub-to-hub shares |
 
+**Plane status & containment law (operators' record — S-tunnel-36).** Three
+documented postures are on the books by finding id, so operators and future
+lanes see the intent behind the shapes, not just the shapes:
+
+- **`:8803` mount containment** (phlix-hub-tunnel-054): the mount plane is
+  declared-unavailable in the table above. Any future revival must ship
+  WITH the containment law recorded in
+  [`docs/websockets.md`](docs/websockets.md) — default the throttled path,
+  and fail an individual client channel on per-client budget exhaustion,
+  never the shared tunnel (no co-tenant collateral).
+- **Wildcard-subdomain plane is half-wired** (phlix-hub-tunnel-055):
+  subdomain allocation and deletion
+  (`POST`/`DELETE /api/v1/servers/{id}/subdomain`) are LIVE, but nothing
+  consumes the allocation — no Host routing, no automated TLS.
+  Finish-or-remove is an owner decision recorded under S-tunnel-36; the
+  consuming half must not be wired without certs + Host routing +
+  origin-split headers landing together.
+- **Fail-open relay accounting** (phlix-hub-tunnel-056): a
+  throttle-resolution DB blip mounts a client unthrottled until the next
+  mount re-reads, and the buffered proxy legs count framing estimates
+  (+1024 request / +512 response) rather than exact head bytes. Both are
+  deliberate — throttle + quota are an abuse governor, not a billing
+  meter. Any tightening (last-known-bps fallback, actual buffered bytes)
+  is a decision row under S-tunnel-36.
+
 ## Watching with family and friends
 
 A **watch party** is what Phlix calls a synchronized-playback group (the protocol

@@ -1226,6 +1226,17 @@ final class ServerProxyController
 
         // HB-3.4: record outbound bytes before sending the request.
         // Headers are ~500-2000 bytes; using a conservative estimate.
+        //
+        // On-record estimation posture (phlix-hub-tunnel-056, recorded by
+        // S-tunnel-36): both buffered legs count framing ESTIMATES — +1024
+        // here (request) and +512 on the response below — so buffered quota
+        // accounting is ~1.5 KB/request approximate by design. The streamed
+        // path is exact (it records actual sink bytesStreamed). Quota math is
+        // an abuse governor, not billing, and this approximation is
+        // deliberate. DECISION (S-tunnel-36 / phlix-hub-tunnel-056): whether
+        // tightening ever matters is an owner call batched into plan review;
+        // the direction of record, if it does, is to count actual head/body
+        // bytes on the buffered legs. Annotation only — no behavior change.
         $this->sessionManager->recordUserBandwidth($userId, 0, strlen($body) + 1024);
 
         $reply = $this->bridge->request(
@@ -1248,6 +1259,9 @@ final class ServerProxyController
         // At this point $reply is array (null case returned early at line 519).
         // Use array_key_exists to satisfy PHPStan without triggering
         // "already narrowed" while also verifying the structure.
+        // The +512 framing estimate is the response-side twin of the
+        // phlix-hub-tunnel-056 / S-tunnel-36 on-record note at the outbound
+        // recordUserBandwidth call above.
         if (array_key_exists('body', $reply) && is_string($reply['body'])) {
             $this->sessionManager->recordUserBandwidth($userId, strlen($reply['body']) + 512, 0);
         }
