@@ -124,7 +124,16 @@ class FederationSessionManager
     }
 
     /**
-     * Touch the heartbeat timestamp and increment byte counters.
+     * Refresh the heartbeat timestamp of a session.
+     *
+     * S-tunnel-27 (finding phlix-hub-tunnel-032): this used to carry
+     * `bytes_sent = bytes_sent + 1, bytes_received = bytes_received + 1` —
+     * one FABRICATED byte per counter per heartbeat, so the columns labeled
+     * as wire volumes actually tracked liveness ticks (~4/day/link, and a
+     * value of "5" never meant five bytes). The fabrication is gone; the
+     * real accumulators are {@see recordBytesOut()} / {@see recordBytesIn()},
+     * now fed by the federation byte sinks (leaf: FederationPeerManager;
+     * master inbound: FederationWorker).
      *
      * @param string $sessionId Session UUID.
      *
@@ -134,9 +143,7 @@ class FederationSessionManager
     {
         $this->db->query(
             'UPDATE federation_sessions
-             SET last_heartbeat_at = NOW(),
-                 bytes_sent = bytes_sent + 1,
-                 bytes_received = bytes_received + 1
+             SET last_heartbeat_at = NOW()
              WHERE id = :id',
             ['id' => $sessionId],
         );
@@ -157,6 +164,26 @@ class FederationSessionManager
      */
     public function touchHeartbeatByPeerId(string $peerId): bool
     {
+        $sessionId = $this->resolveLiveSessionId($peerId);
+        if ($sessionId === null) {
+            return false;
+        }
+
+        $this->touchHeartbeat($sessionId);
+
+        return true;
+    }
+
+    /**
+     * Resolve the peer's LIVE session row id, or null when it has none.
+     *
+     * Shared H-2 addressing law: frame-path callers know the PEER identity
+     * only; the session UUID is minted per registration and (on the leaf) is
+     * even a foreign-database id. Single source so heartbeat and byte sinks
+     * cannot drift their liveness predicate.
+     */
+    private function resolveLiveSessionId(string $peerId): ?string
+    {
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
             'SELECT id FROM federation_sessions
@@ -167,20 +194,21 @@ class FederationSessionManager
         );
 
         $rawSessionId = $rows[0]['id'] ?? null;
-        if (!is_string($rawSessionId) || $rawSessionId === '') {
-            return false;
-        }
 
-        $this->touchHeartbeat($rawSessionId);
-
-        return true;
+        return is_string($rawSessionId) && $rawSessionId !== '' ? $rawSessionId : null;
     }
 
     /**
-     * Record bytes sent to a peer.
+     * Accumulate wire bytes SENT on a session.
      *
-     * @param string $sessionId Session UUID.
-     * @param int    $bytes     Number of bytes sent.
+     * S-tunnel-27: this was a dead sink (zero callers) while touchHeartbeat()
+     * fabricated the counters — the wiring landed where the bytes actually
+     * cross: the leaf's FederationPeerManager outbound seam and (inbound)
+     * both funnels. $bytes is the frame payload length at the call site
+     * (strlen of the encoded frame), mirroring the Tunnel relay idiom.
+     *
+     * @param string $sessionId Session UUID (a LOCAL row id — see by-peer forms).
+     * @param int    $bytes     Number of wire payload bytes sent.
      *
      * @return void
      */
@@ -196,10 +224,16 @@ class FederationSessionManager
     }
 
     /**
-     * Record bytes received from a peer.
+     * Accumulate wire bytes RECEIVED on a session.
      *
-     * @param string $sessionId Session UUID.
-     * @param int    $bytes     Number of bytes received.
+     * S-tunnel-27: fed by the leaf's handleInboundLeafFrame seam and the
+     * master's FederationWorker inbound funnel (via the by-peer form below).
+     * Counting happens at arrival, before policy gates — every byte that
+     * crossed an alive link is real received volume, whatever a limiter or
+     * shape gate later decides about the frame that carried it.
+     *
+     * @param string $sessionId Session UUID (a LOCAL row id — see by-peer forms).
+     * @param int    $bytes     Number of wire payload bytes received.
      *
      * @return void
      */
@@ -212,6 +246,63 @@ class FederationSessionManager
                 'id' => $sessionId,
             ],
         );
+    }
+
+    /**
+     * Accumulate bytes received on the peer's LIVE session, addressed by peer.
+     *
+     * S-tunnel-27: the master-side funnel (FederationWorker::onMessage) knows
+     * only the remote hub id — same H-2 addressing law as
+     * {@see touchHeartbeatByPeerId()}. Returns false (fail-quiet) when the
+     * link has no live row yet: pre-session frames (e.g. the very
+     * `hub_hello` a ceremony starts with) are honestly UNATTRIBUTED — no row
+     * exists to own them, and inventing counts onto a later row would be the
+     * fabrication this step removed.
+     *
+     * Cost law: one extra SELECT + UPDATE per inbound frame, bounded by the
+     * :8805 frame limiter (120/60 s per peer) — the same round-trip shape the
+     * heartbeat touch already pays on this table.
+     *
+     * @param string $peerId Peer UUID.
+     * @param int    $bytes  Wire payload bytes of one arrived frame.
+     *
+     * @return bool True when a live session row accumulated the bytes.
+     */
+    public function recordBytesInByPeerId(string $peerId, int $bytes): bool
+    {
+        $sessionId = $this->resolveLiveSessionId($peerId);
+        if ($sessionId === null) {
+            return false;
+        }
+
+        $this->recordBytesIn($sessionId, $bytes);
+
+        return true;
+    }
+
+    /**
+     * Accumulate bytes sent on the peer's LIVE session, addressed by peer.
+     *
+     * S-tunnel-27: the leaf's FederationPeerManager cannot key by session id
+     * — the $sessionId it keeps is the MASTER's row id and matches nothing in
+     * this database (the H-2 comment at handleHeartbeat documents exactly
+     * that). By-peer addressing is the only honest local sink.
+     *
+     * @param string $peerId Peer UUID.
+     * @param int    $bytes  Wire payload bytes of one taken frame.
+     *
+     * @return bool True when a live session row accumulated the bytes.
+     */
+    public function recordBytesOutByPeerId(string $peerId, int $bytes): bool
+    {
+        $sessionId = $this->resolveLiveSessionId($peerId);
+        if ($sessionId === null) {
+            return false;
+        }
+
+        $this->recordBytesOut($sessionId, $bytes);
+
+        return true;
     }
 
     /**
@@ -361,6 +452,16 @@ class FederationSessionManager
     /**
      * Get the active session for a peer, if any.
      *
+     * S-tunnel-27 label truth: `bytes_sent` / `bytes_received` are real wire
+     * payload accumulators from registration onward (fed by the byte sinks —
+     * recordBytesOut/In and the by-peer forms). Zero now honestly means
+     * "nothing attributed to this session yet": frames that crossed the wire
+     * before the row existed are unattributed, and MASTER-role rows still
+     * show bytes_sent = 0 because the master's outbound send sites live in
+     * FederationFrameHandler, outside the sink wiring this step funded.
+     * They were ALWAYS wrong before (one fabricated byte per heartbeat);
+     * they are now partial and truthful.
+     *
      * @param string $peerId Peer UUID.
      *
      * @return array<string, mixed>|null Session record or null.
@@ -382,6 +483,13 @@ class FederationSessionManager
 
     /**
      * Reap sessions that have not received a heartbeat within the threshold.
+     *
+     * Marks dead (alive = 0); it does NOT delete. Retention of aged dead rows
+     * is owned by {@see \Phlix\Hub\ServerReaper::sweepDeadFederationSessions()}
+     * (M-HUB-26: two-phase keyed delete beyond the retention window, wired as
+     * the `federation_session_sweep` cron leg with real-DB pins). Adding a
+     * second DELETE here would race that owner for the same rows — one
+     * sweep per table is the law.
      *
      * @param int $thresholdSeconds Sessions alive longer than this without heartbeat are reaped.
      *

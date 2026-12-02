@@ -22,6 +22,7 @@ use Phlix\Hub\Federation\FederationHubRepository;
 use Phlix\Hub\Federation\FederationPeerManager;
 use Phlix\Hub\Federation\FederationPushDispatcher;
 use Phlix\Hub\Federation\FederationPushProtocol;
+use Phlix\Hub\Federation\FederationSessionManager;
 use Phlix\Hub\Http\Controllers\FederationRelayController;
 use Psr\Container\ContainerInterface;
 use Throwable;
@@ -134,6 +135,13 @@ final class FederationWorker
      * as :8802/:8803 — see {@see ClientRelayWorker}'s resolve law).
      */
     private ?TrustedProxyResolver $trustedProxyResolver = null;
+
+    /**
+     * S-tunnel-27: federation session byte sink (master inbound), lazily
+     * resolved fail-QUIET (a missing manager loses tallies, never a frame —
+     * resolveController() is the precedent for the silent shape).
+     */
+    private ?FederationSessionManager $sessionManager = null;
 
     /**
      * @param ContainerInterface $container   PSR-11 container for resolving services.
@@ -660,6 +668,11 @@ final class FederationWorker
         // frame still dispatches, the resident worker stays alive.
         $hubId = self::$connHubIds[spl_object_id($connection)] ?? null;
         if ($hubId !== null) {
+            // S-tunnel-27: byte accounting at the master-side funnel, before
+            // the budget gate — arrived bytes are received volume whatever
+            // policy does with the frame. Fail-quiet by design.
+            $this->recordInboundBytes($hubId, strlen($data));
+
             $limiter = $this->frameLimiter();
             if ($limiter !== null) {
                 try {
@@ -915,6 +928,49 @@ final class FederationWorker
         }
 
         return $controller instanceof FederationRelayController ? $controller : null;
+    }
+
+    /**
+     * Resolve the federation session manager once, defensively (S-tunnel-27).
+     * Null when the container does not wire it or errors; inbound byte
+     * accounting then degrades silently — never at the cost of the link.
+     */
+    private function sessionManager(): ?FederationSessionManager
+    {
+        return $this->sessionManager ??= $this->resolveSessionManager();
+    }
+
+    private function resolveSessionManager(): ?FederationSessionManager
+    {
+        try {
+            /** @var mixed $manager */
+            $manager = $this->container->get(FederationSessionManager::class);
+        } catch (Throwable) {
+            return null;
+        }
+
+        return $manager instanceof FederationSessionManager ? $manager : null;
+    }
+
+    /**
+     * Attribute one inbound :8805 frame's real wire bytes to its hub's live
+     * session row (S-tunnel-27, phlix-hub-tunnel-032/045). Frames before the
+     * handshake registers a session (and anything without a live row) simply
+     * count nowhere — the alternative was the reaper's +1 tick fiction.
+     */
+    private function recordInboundBytes(string $hubId, int $bytes): void
+    {
+        $manager = $this->sessionManager();
+        if ($manager === null) {
+            return;
+        }
+
+        try {
+            $manager->recordBytesInByPeerId($hubId, $bytes);
+        } catch (Throwable) {
+            // Byte accounting is best-effort; the link and the frame's policy
+            // handling must never hinge on it.
+        }
     }
 
     /**

@@ -222,6 +222,60 @@ class FederationPeerManager
     }
 
     /**
+     * S-tunnel-27: trackOutboundSend() plus honest byte accounting.
+     *
+     * Bytes are attributed only when Workerman TOOK the frame (verdict
+     * !== false — true=flushed, null=buffered-for-delivery); a refused frame
+     * never crossed the wire and must not inflate the counter. Attribution is
+     * by PEER (the local mirror row's only addressable identity — the H-2
+     * law), and fail-quiet: accounting may never take a push or the link
+     * down (the S312 barrier class — a DB throw here would stopAll(250) the
+     * count=1 :8805 worker from inside the heartbeat tick).
+     *
+     * @param bool|null $verdict raw send() verdict.
+     * @param string    $frame   the exact payload handed to send().
+     * @param string    $context what was being sent (log attribution).
+     *
+     * @return bool true when Workerman took the frame at all.
+     */
+    private function trackAndRecordOutbound(?bool $verdict, string $frame, string $context): bool
+    {
+        $accepted = $this->trackOutboundSend($verdict, $context);
+        if ($accepted && $this->masterPeerId !== '') {
+            try {
+                $this->sessions->recordBytesOutByPeerId($this->masterPeerId, strlen($frame));
+            } catch (Throwable) {
+                // Fail-quiet by the barrier law above: a lost tally is
+                // cheaper than a dead resident process.
+            }
+        }
+
+        return $accepted;
+    }
+
+    /**
+     * S-tunnel-27: inbound byte accounting at the leaf's frame seam.
+     *
+     * Runs BEFORE the shape gate and the budget limiter on purpose: these
+     * bytes crossed the wire on a live link and are received volume whatever
+     * policy decides about the frame that carried them. Frames before the
+     * first session exists (the `hub_hello_ack` that mints the row) are
+     * honestly unattributed — by-peer resolution finds no live row.
+     */
+    private function recordInboundFrameBytes(string $data): void
+    {
+        if ($this->masterPeerId === '') {
+            return;
+        }
+
+        try {
+            $this->sessions->recordBytesInByPeerId($this->masterPeerId, strlen($data));
+        } catch (Throwable) {
+            // Fail-quiet, same law as the outbound seam.
+        }
+    }
+
+    /**
      * The live, VERIFIED link a leaf push may ride — or null after a loud,
      * counted refusal (review hub__asphp: pushes without a link must fail
      * LOUD and measurably, never as a silent return that looks like success).
@@ -1155,7 +1209,7 @@ class FederationPeerManager
 
         $frame = $this->encoder->encode(RelayFrameType::DATA, 0, $payload);
 
-        return $this->trackOutboundSend($connection->send($frame), 'library_share_offer');
+        return $this->trackAndRecordOutbound($connection->send($frame), $frame, 'library_share_offer');
     }
 
     /**
@@ -1181,7 +1235,7 @@ class FederationPeerManager
 
         $frame = $this->encoder->encode(RelayFrameType::DATA, 0, $payload);
 
-        return $this->trackOutboundSend($connection->send($frame), 'library_share_revoked');
+        return $this->trackAndRecordOutbound($connection->send($frame), $frame, 'library_share_revoked');
     }
 
     /**
@@ -1261,7 +1315,7 @@ class FederationPeerManager
 
             $payload = json_encode(['shares' => $shares], JSON_THROW_ON_ERROR);
             $frame = $this->encoder->encode(RelayFrameType::DATA, 0, $payload);
-            $this->trackOutboundSend($connection->send($frame), 'library_share_replay');
+            $this->trackAndRecordOutbound($connection->send($frame), $frame, 'library_share_replay');
         } catch (Throwable $e) {
             // Fail-soft law above: the link stays up; the loss is loud.
             $this->refuseOutboundPush('library_share_replay', '', 'replay threw: ' . $e->getMessage());
@@ -1691,7 +1745,7 @@ class FederationPeerManager
             'capabilities' => ['library_shares', 'relay', 'admin_delegation'],
         ], JSON_THROW_ON_ERROR);
 
-        $this->trackOutboundSend($this->masterConnection->send($payload), 'hub_hello');
+        $this->trackAndRecordOutbound($this->masterConnection->send($payload), $payload, 'hub_hello');
     }
 
     /**
@@ -1748,6 +1802,10 @@ class FederationPeerManager
      */
     public function handleInboundLeafFrame(string $data): void
     {
+        // S-tunnel-27: accounting first — the bytes arrived whatever the
+        // gates below decide (see recordInboundFrameBytes for the law).
+        $this->recordInboundFrameBytes($data);
+
         $decoded = null;
         if (!$this->isProtocolShapedFrame($data, $decoded)) {
             return;
@@ -2183,7 +2241,7 @@ class FederationPeerManager
             'signature' => $signature,
         ], JSON_THROW_ON_ERROR);
 
-        $this->trackOutboundSend($this->masterConnection->send($payload), 'hub_hello_auth');
+        $this->trackAndRecordOutbound($this->masterConnection->send($payload), $payload, 'hub_hello_auth');
     }
 
     /**
@@ -2269,7 +2327,7 @@ class FederationPeerManager
         }
 
         $frame = $this->encoder->encode(RelayFrameType::HEARTBEAT, 0, '');
-        $this->trackOutboundSend($this->masterConnection->send($frame), 'heartbeat');
+        $this->trackAndRecordOutbound($this->masterConnection->send($frame), $frame, 'heartbeat');
 
         // H-2: the LOCAL mirror session row is addressed by peer id — the
         // master's session UUID (kept in $this->sessionId for diagnostics)
@@ -2674,7 +2732,7 @@ class FederationPeerManager
         }
 
         $frame = $this->encoder->encode(RelayFrameType::HEARTBEAT, 0, '');
-        $this->trackOutboundSend($this->masterConnection->send($frame), 'heartbeat');
+        $this->trackAndRecordOutbound($this->masterConnection->send($frame), $frame, 'heartbeat');
 
         // H-2: refresh the LOCAL mirror session row by peer id (see
         // handleHeartbeat for why the master's session UUID matches nothing

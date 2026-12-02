@@ -112,10 +112,20 @@ final class FederationSessionManagerTest extends TestCase
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
 
+        // S-tunnel-27 (phlix-hub-tunnel-032): the touch updates the heartbeat
+        // column ONLY. Historically the same SQL also incremented bytes_sent and
+        // bytes_received by 1 per touch, turning session volumes into a fabricated
+        // tick counter; real byte volumes now arrive exclusively through the
+        // recordBytes* sinks wired at the actual send/receive sites.
         $db->expects(self::once())
             ->method('query')
             ->with(
-                self::callback(fn (string $sql) => str_contains($sql, 'UPDATE federation_sessions')),
+                self::callback(
+                    fn (string $sql): bool => str_contains($sql, 'UPDATE federation_sessions')
+                        && str_contains($sql, 'SET last_heartbeat_at = NOW()')
+                        && !str_contains($sql, 'bytes_sent')
+                        && !str_contains($sql, 'bytes_received')
+                ),
                 ['id' => 'session-456']
             )
             ->willReturn([]);
@@ -564,5 +574,140 @@ final class FederationSessionManagerTest extends TestCase
 
         $manager->abandonHandshakesForPeer('peer-a');
         self::assertFalse($manager->isPendingHandshakeStale('peer-a', $future), 'abandon clears staleness');
+    }
+
+    /**
+     * S-tunnel-27 (phlix-hub-tunnel-045): the peer-id byte sink resolves the live
+     * session row first, then accumulates the REAL frame size — the two statements
+     * the leaf/master wiring depends on.
+     */
+    public function testRecordBytesOutByPeerIdResolvesLiveRowThenAccumulates(): void
+    {
+        $sqls = [];
+        $binds = [];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $params) use (&$sqls, &$binds): array {
+                $sqls[] = $sql;
+                $binds[] = $params;
+                if (str_contains($sql, 'SELECT')) {
+                    return [['id' => 'sess-live-1']];
+                }
+                return [];
+            }
+        );
+        $db->expects(self::exactly(2))->method('query');
+
+        $manager = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
+
+        self::assertTrue($manager->recordBytesOutByPeerId('peer-1', 4820));
+
+        self::assertStringContainsString('SELECT id FROM federation_sessions', $sqls[0]);
+        self::assertSame(['peer_id' => 'peer-1'], $binds[0]);
+        self::assertStringContainsString('bytes_sent = bytes_sent + :bytes', $sqls[1]);
+        self::assertSame(4820, $binds[1]['bytes'], 'the wire strlen is the bound volume — never a tick');
+        self::assertSame('sess-live-1', $binds[1]['id']);
+    }
+
+    /**
+     * Frames arriving before the handshake registers a session (and rows already
+     * marked dead) count nowhere: one SELECT, no UPDATE, honest false
+     * (S-tunnel-27 — the alternative was silent fabrication).
+     */
+    public function testRecordBytesInByPeerIdFalseWithoutLiveSession(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::once())
+            ->method('query')
+            ->with(self::callback(fn (string $sql): bool => str_contains($sql, 'SELECT id FROM federation_sessions')))
+            ->willReturn([]);
+
+        $manager = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
+
+        self::assertFalse($manager->recordBytesInByPeerId('peer-1', 512));
+    }
+
+    /**
+     * Regression pin (S-tunnel-27, phlix-hub-tunnel-032): heartbeat touches move
+     * last_heartbeat_at and leave BOTH byte accumulators at zero. Before this
+     * step, three ticks would have inflated bytes_sent/bytes_received by +3 each.
+     */
+    public function testHeartbeatTouchesDoNotFabricateByteVolumes(): void
+    {
+        $row = ['last_heartbeat_at' => 'old', 'bytes_sent' => 0, 'bytes_received' => 0];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $params) use (&$row): array {
+                if (str_contains($sql, 'SELECT id FROM federation_sessions')) {
+                    return [['id' => 'sess-1']];
+                }
+                if (str_contains($sql, 'bytes_sent = bytes_sent + :bytes')) {
+                    $row['bytes_sent'] += (int) $params['bytes'];
+                }
+                if (str_contains($sql, 'bytes_received = bytes_received + :bytes')) {
+                    $row['bytes_received'] += (int) $params['bytes'];
+                }
+                if (str_contains($sql, 'UPDATE federation_sessions')) {
+                    $row['last_heartbeat_at'] = 'NOW()';
+                }
+                return [];
+            }
+        );
+
+        $manager = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
+
+        self::assertTrue($manager->touchHeartbeatByPeerId('peer-1'));
+        $manager->touchHeartbeat('sess-1');
+        self::assertTrue($manager->touchHeartbeatByPeerId('peer-1'));
+
+        self::assertSame('NOW()', $row['last_heartbeat_at'], 'the heartbeat column still moves');
+        self::assertSame(0, $row['bytes_sent'], 'touches must never fabricate outbound volume');
+        self::assertSame(0, $row['bytes_received'], 'touches must never fabricate inbound volume');
+    }
+
+    /**
+     * Acceptance ceremony (S-tunnel-27): a bounded pair of real handshake/share
+     * frames flows through the peer-id sinks and the recorded volumes equal the
+     * exact sum of strlen() on the wire — byte-for-byte, no approximations.
+     */
+    public function testCeremonyVolumesMatchRealWireBytesExactly(): void
+    {
+        $outbound = [
+            '{"type":"hub_hello","hub_id":"hub-1","name":"M","public_key":"k","version":"1.0.0"}',
+            '{"type":"hub_hello_auth","hub_id":"hub-1","signature":"sig","signed_proof":"proof"}',
+            '{"type":"library_share_offer","offer_id":"offer-1","source_library_id":"lib-1",'
+            . '"target_peer_id":"hub-1","media_type":"movie","scope":"full"}',
+        ];
+        $inbound = '{"type":"library_share_offer_ack","offer_id":"offer-1","accepted":true}';
+
+        $accumulated = ['bytes_sent' => 0, 'bytes_received' => 0];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $params) use (&$accumulated): array {
+                if (str_contains($sql, 'SELECT id FROM federation_sessions')) {
+                    return [['id' => 'sess-1']];
+                }
+                if (str_contains($sql, 'bytes_sent = bytes_sent + :bytes')) {
+                    $accumulated['bytes_sent'] += (int) $params['bytes'];
+                }
+                if (str_contains($sql, 'bytes_received = bytes_received + :bytes')) {
+                    $accumulated['bytes_received'] += (int) $params['bytes'];
+                }
+                return [];
+            }
+        );
+
+        $manager = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
+
+        $sessionId = $manager->registerSession('peer-1');
+        self::assertNotSame('', $sessionId, 'the ceremony row must carry a real id');
+
+        foreach ($outbound as $frame) {
+            self::assertTrue($manager->recordBytesOutByPeerId('peer-1', strlen($frame)));
+        }
+        self::assertTrue($manager->recordBytesInByPeerId('peer-1', strlen($inbound)));
+
+        self::assertSame(array_sum(array_map('strlen', $outbound)), $accumulated['bytes_sent']);
+        self::assertSame(strlen($inbound), $accumulated['bytes_received']);
     }
 }
