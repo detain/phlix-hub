@@ -69,8 +69,10 @@ final class ConnectionPoolGuardTest extends TestCase
         // read $config[$name] blind — a raw undefined-key warning, a null
         // coerced on, and a silent fall-through to pool_enabled=false. The
         // named ConfigException replaces that with one descriptive throw that
-        // names the bad pool and lists the pools that DO exist.
-        $configFile = tempnam(sys_get_temp_dir(), 'hubpool') . '.php';
+        // names the bad pool and lists the pools that DO exist. The config
+        // path is uniqid-derived rather than tempnam-based: tempnam creates a
+        // real 0-byte base file that appending '.php' would orphan in /tmp.
+        $configFile = sys_get_temp_dir() . '/hubpool_' . uniqid('cfg', true) . '.php';
         file_put_contents(
             $configFile,
             "<?php\nreturn ['mysql' => ['pool_enabled' => false, 'pool_size' => 8]];\n"
@@ -99,7 +101,8 @@ final class ConnectionPoolGuardTest extends TestCase
         // A config file that returns something other than an array (an
         // accidental `return;`, a parse artifact) must fail loud the same way
         // rather than letting `!array_key_exists` run against a non-array.
-        $configFile = tempnam(sys_get_temp_dir(), 'hubpool') . '.php';
+        // uniqid-derived (see note above) so no 0-byte tempnam base leaks.
+        $configFile = sys_get_temp_dir() . '/hubpool_' . uniqid('cfg', true) . '.php';
         file_put_contents($configFile, "<?php\nreturn null;\n");
 
         try {
