@@ -26,6 +26,15 @@ require_once __DIR__ . '/../src/Common/Env/EnvConfig.php';
  *                          When false, POST /api/v1/auth/{register,signup}
  *                          answers 403 auth.signups_disabled BEFORE any
  *                          hashing work.
+ *                          The true default is a deliberate open-by-default
+ *                          posture: a fresh hub must let the first operator
+ *                          account through /signup (it is auto-promoted to
+ *                          admin). install.sh emits the key explicitly in the
+ *                          generated env file and its post-install banner
+ *                          tells the operator to set it to false once that
+ *                          account exists; the admin settings row
+ *                          (auth.signups_disabled) is the live override that
+ *                          needs no restart.
  *
  * @package Phlix\Hub
  */

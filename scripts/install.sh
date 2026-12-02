@@ -60,7 +60,7 @@ INTERACTIVE="auto"      # auto|yes|no
 ASSUME_YES="no"
 ACTION="install"        # install|update|uninstall
 PURGE="no"              # uninstall: also drop the DB and delete the Let's Encrypt cert
-SELF_TEST="no"          # --self-test: exercise the pure TLS-bind helpers and exit
+SELF_TEST="no"          # --self-test: run the self-checks (TLS helpers + env posture) and exit
 
 # ---------------------------------------------------------------------------
 # Output helpers
@@ -180,7 +180,7 @@ phlix_selftest_ge29() {
 phlix_run_self_tests() {
   local rc=0 out want
   PHLIX_LE_LIVE_DIR="${PHLIX_LE_LIVE_DIR:-/etc/letsencrypt/live}"
-  log "Installer self-test (pure TLS-bind helpers — audit §3.1 decision core)"
+  log "Installer self-test (TLS-bind helpers + env-template posture — audit §3.1 decision core)"
   phlix_selftest_ge29 2.9.5 yes || rc=1
   phlix_selftest_ge29 2.9 yes || rc=1
   phlix_selftest_ge29 2.10.4 yes || rc=1
@@ -212,6 +212,18 @@ phlix_run_self_tests() {
   out="$(phlix_haproxy_render_https_binds live /etc/haproxy/certs no)"
   want=''
   phlix_selftest_assert 'render live/no domains/no extras => empty' "$want" "$out" || rc=1
+
+  # Env-template posture (signup-knob step): the generated env heredoc must
+  # emit the signup switch explicitly. Pure text check on this script's own
+  # source — no execution, no side effects.
+  out="$(awk -v want='cat > "$ENV_FILE" <<EOF' 'index($0, want) == 1 {f = 1; next} f && $0 == "EOF" {f = 0} f && $0 == "HUB_SIGNUPS_ENABLED=true" {found++} END {print found + 0}' "${BASH_SOURCE[0]}")"
+  phlix_selftest_assert 'env template emits HUB_SIGNUPS_ENABLED=true' '1' "$out" || rc=1
+
+  # Secret-echo guard: the post-install summary must never print the raw DB
+  # password. Needle is built from two fragments so this line itself cannot
+  # match it.
+  out="$(awk -v p1='Database pass : ${' -v p2='DB_PASS}' 'index($0, p1 p2) {found++} END {print found + 0}' "${BASH_SOURCE[0]}")"
+  phlix_selftest_assert 'summary never echoes the raw DB password' '0' "$out" || rc=1
 
   if command -v haproxy >/dev/null 2>&1; then
     info "(haproxy found: '$(phlix_haproxy_installed_version)'; supports key-file bind: $(phlix_haproxy_supports_tls_key_file && echo yes || echo no))"
@@ -261,8 +273,9 @@ Options:
                           (prompts before each destructive step)
   --purge                 With --uninstall, also DROP the database and DELETE
                           the Let's Encrypt certificate (data loss)
-  --self-test             Run the installer's pure TLS-bind decision helpers
-                          (no root, no network, no side effects) and exit
+  --self-test             Run the installer's self-checks (pure TLS-bind
+                          decision helpers + env-template posture; no root,
+                          no network, no side effects) and exit
   -y, --non-interactive   Never prompt; use defaults/flags (auto when no TTY)
   --interactive           Force prompts even when piped
   -h, --help              Show this help and exit
@@ -2246,6 +2259,13 @@ HUB_DB_PASSWORD=${DB_PASS}
 
 HUB_JWT_SECRET=${JWT_SECRET}
 
+# Self-service registration switch. true = anyone who can reach /signup can
+# create an account; the FIRST account created after a fresh install is
+# auto-promoted to admin. Set this to false (and restart phlix-hub) once your
+# own account exists, or close signups live from the admin settings page
+# (the auth.signups_disabled row overrides this env limb without a restart).
+HUB_SIGNUPS_ENABLED=true
+
 # DB connection pool size per worker per connection name. Keep
 # (HUB_WORKERS x 3 connection names x DB_POOL_SIZE) under MySQL
 # max_connections (the installer sets 300). The hub logs an ERROR at boot if not.
@@ -2648,7 +2668,12 @@ else
 fi
 info "Service      : systemctl status phlix-hub"
 info "Env file     : ${ENV_FILE}  (HUB_JWT_SECRET + DB password stored here)"
-info "Database pass : ${DB_PASS}"
+info "Database pass : configured — stored in ${ENV_FILE} (never echoed to stdout)"
+echo
+info "Registrations are OPEN (HUB_SIGNUPS_ENABLED=true in ${ENV_FILE})."
+info "After creating your account, set HUB_SIGNUPS_ENABLED=false there and"
+info "restart phlix-hub (or close signups live from the admin settings page)"
+info "so strangers cannot self-register on this hub."
 echo
 info "Next: open the URL and create the first account at /signup — it is"
 info "automatically promoted to admin."
