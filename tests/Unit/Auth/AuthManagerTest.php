@@ -458,9 +458,14 @@ final class AuthManagerTest extends TestCase
 
         // S-hub-once-08 pin: the tried identifier reaches the audit layer only
         // as its truncated-SHA-256 fingerprint, and the client IP rides along.
+        // S-hub-identity-22: the username/email shape boolean joins the row.
         $audit->expects(self::once())->method('logFailedAuth')->with(
             'unknown_user',
-            ['identifier_fp' => AuditLogger::identifierFingerprint('ghost'), 'device_id' => 'device-1'],
+            [
+                'identifier_fp' => AuditLogger::identifierFingerprint('ghost'),
+                'identifier_is_email' => false,
+                'device_id' => 'device-1',
+            ],
             '10.0.0.7',
         );
 
@@ -468,6 +473,66 @@ final class AuthManagerTest extends TestCase
 
         $this->expectException(InvalidArgumentException::class);
         $mgr->login('ghost', 'any-pw', '10.0.0.7', 'device-1');
+    }
+
+    public function testFailedLoginAuditPseudonymizesEmailShapedIdentifier(): void
+    {
+        [$repo, $jwt, $audit, $logger, $rl] = $this->deps();
+        $repo->method('findByUsername')->willReturn(null);
+        $repo->method('findByEmail')->willReturn(null);
+
+        // S-hub-identity-22: an email-shaped submission records the fingerprint
+        // plus identifier_is_email=true — enough to profile email-spraying vs
+        // username-guessing without ever storing the address.
+        $audit->expects(self::once())->method('logFailedAuth')->with(
+            'unknown_user',
+            [
+                'identifier_fp' => AuditLogger::identifierFingerprint('someone@acme.test'),
+                'identifier_is_email' => true,
+                'device_id' => 'device-9',
+            ],
+            '10.0.0.9',
+        );
+
+        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
+
+        $this->expectException(InvalidArgumentException::class);
+        $mgr->login('someone@acme.test', 'any-pw', '10.0.0.9', 'device-9');
+    }
+
+    public function testFailedLoginAuditPseudonymContextCarriesNoRawIdentifier(): void
+    {
+        [$repo, $jwt, $audit, $logger, $rl] = $this->deps();
+        $repo->method('findByUsername')->willReturn(null);
+        $repo->method('findByEmail')->willReturn(null);
+
+        /** @var array<string,mixed>|null $captured */
+        $captured = null;
+        $audit->expects(self::once())->method('logFailedAuth')->with(
+            'unknown_user',
+            self::callback(static function (array $context) use (&$captured): bool {
+                $captured = $context;
+
+                return true;
+            }),
+            '10.0.0.10',
+        );
+
+        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
+        $tried = 'victim.person@corp.example';
+
+        try {
+            $mgr->login($tried, 'any-pw', '10.0.0.10', 'device-10');
+            self::fail('unknown identifier must throw');
+        } catch (InvalidArgumentException) {
+            // expected failure arm — the audit row is the subject of this pin
+        }
+
+        self::assertIsArray($captured);
+        self::assertSame(AuditLogger::identifierFingerprint($tried), $captured['identifier_fp']);
+        self::assertMatchesRegularExpression('/^[0-9a-f]{16}$/', AuditLogger::identifierFingerprint($tried));
+        self::assertTrue($captured['identifier_is_email']);
+        self::assertStringNotContainsString($tried, json_encode($captured, JSON_THROW_ON_ERROR));
     }
 
     public function testRefreshIssuesNewAccessToken(): void

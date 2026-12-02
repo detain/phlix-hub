@@ -111,7 +111,11 @@ final class AuthManagerPasswordResetTest extends TestCase
 
         $manager->requestPasswordReset('member@example.test', self::IP);
 
-        self::assertSame(['revoke:u-1', 'issue:u-1'], $sequence, 'at most one live token: the retire runs BEFORE the mint');
+        self::assertSame(
+            ['revoke:u-1', 'issue:u-1'],
+            $sequence,
+            'at most one live token: the retire runs BEFORE the mint',
+        );
         self::assertSame(1, $limiter->peek(self::BUCKET)->count, 'symmetric law: BOTH forgot arms charge one unit');
     }
 
@@ -124,7 +128,10 @@ final class AuthManagerPasswordResetTest extends TestCase
         $repo->method('findByEmail')->willReturn(null);
         $audit->expects(self::once())->method('logFailedAuth')->with(
             'password_reset_unknown_email',
-            ['identifier_fp' => AuditLogger::identifierFingerprint('nobody@example.test')],
+            [
+                'identifier_fp' => AuditLogger::identifierFingerprint('nobody@example.test'),
+                'identifier_is_email' => true,
+            ],
             self::IP,
         );
         $logger->expects(self::never())->method('warning');
@@ -134,6 +141,28 @@ final class AuthManagerPasswordResetTest extends TestCase
         $manager->requestPasswordReset('nobody@example.test', self::IP);
 
         self::assertSame(1, $limiter->peek(self::BUCKET)->count, 'enumeration probing drains the login budget');
+    }
+
+    public function testFailedLoginAuditPseudonymizesNonEmailResetSubmission(): void
+    {
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->expects(self::never())->method('issue');
+
+        // S-hub-identity-22: the forgot-password arm mirrors login's unknown-user
+        // row — fingerprint plus identifier_is_email=false for a bare username,
+        // never the submitted string.
+        [$manager, $repo, $audit] = $this->manager($resets);
+        $repo->method('findByEmail')->willReturn(null);
+        $audit->expects(self::once())->method('logFailedAuth')->with(
+            'password_reset_unknown_email',
+            [
+                'identifier_fp' => AuditLogger::identifierFingerprint('justausername'),
+                'identifier_is_email' => false,
+            ],
+            self::IP,
+        );
+
+        $manager->requestPasswordReset('justausername', self::IP);
     }
 
     public function testEmptyAddressSkipsTheLookupEntirely(): void

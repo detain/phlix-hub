@@ -205,7 +205,9 @@ class AuthManager
         }
 
         if ($this->db === null) {
-            throw new RuntimeException('Password resets require the transactional connection — AuthManager was constructed without one.');
+            throw new RuntimeException(
+                'Password resets require the transactional connection — AuthManager was constructed without one.',
+            );
         }
 
         return $this->passwordResets = new PasswordResetService($this->db);
@@ -248,6 +250,19 @@ class AuthManager
         return $identifier === ''
             ? ''
             : RateLimitProfiles::LOGIN_ACCOUNT_KEY_PREFIX . AuditLogger::identifierFingerprint($identifier);
+    }
+
+    /**
+     * Email-shape boolean for the pseudonymized failed-auth audits
+     * (S-hub-identity-22, finding phlix-hub-identity-027): an investigator
+     * learns whether the submitted identifier was email-shaped without the
+     * trail ever storing the identifier itself. Same FILTER_VALIDATE_EMAIL
+     * idiom as the register() door; the claim describes the SUBMISSION shape,
+     * not which repository lookup resolves an account.
+     */
+    private static function identifierIsEmail(string $identifier): bool
+    {
+        return filter_var($identifier, FILTER_VALIDATE_EMAIL) !== false;
     }
 
     /**
@@ -642,10 +657,14 @@ class AuthManager
             $this->recordFailedAttempt($clientIp, $usernameOrEmail);
             // S-hub-once-08: the tried identifier ships as a correlation
             // fingerprint — a plaintext unknown-username guess never enters
-            // the audit trail.
+            // the audit trail. S-hub-identity-22 completes the pseudonym: the
+            // row also carries the username/email SHAPE as a boolean, so a
+            // brute-force profile (email spraying vs. username guessing) is
+            // readable from the trail without recovering any identifier.
             $this->auditLogger->logFailedAuth('unknown_user', [
-                'identifier_fp' => AuditLogger::identifierFingerprint($usernameOrEmail),
-                'device_id'     => $deviceId,
+                'identifier_fp'       => AuditLogger::identifierFingerprint($usernameOrEmail),
+                'identifier_is_email' => self::identifierIsEmail($usernameOrEmail),
+                'device_id'           => $deviceId,
             ], $clientIp);
             throw new InvalidArgumentException('Invalid username or password');
         }
@@ -795,8 +814,9 @@ class AuthManager
      * known arm the account's
      * unspent tokens are retired BEFORE the mint, so at most one reset token
      * is ever live and repeats cannot pile up hand-off lines. The audit row
-     * for the unknown arm carries only the hashed identifier fingerprint
-     * (login's unknown-user idiom).
+     * for the unknown arm carries only the hashed identifier fingerprint and
+     * the email-shape boolean (login's unknown-user idiom, S-hub-identity-22)
+     * — never the submitted address.
      *
      * @param string $email    Account address as submitted (already trimmed
      *                         by the controller; '' collapses to unknown).
@@ -822,7 +842,8 @@ class AuthManager
 
         if ($userId === '') {
             $this->auditLogger->logFailedAuth('password_reset_unknown_email', [
-                'identifier_fp' => AuditLogger::identifierFingerprint($email),
+                'identifier_fp'       => AuditLogger::identifierFingerprint($email),
+                'identifier_is_email' => self::identifierIsEmail($email),
             ], $clientIp);
 
             return;
