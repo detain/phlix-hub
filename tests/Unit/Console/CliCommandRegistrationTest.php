@@ -57,6 +57,8 @@ final class CliCommandRegistrationTest extends TestCase
         'user:create',
         'user:promote',
         'user:delete',
+        // S-hub-once-18 (pinned by r1 — the lane registered it but left it unpinned here).
+        'requests:check-availability',
     ];
 
     public function testBinPhlixRegistersEveryExpectedCommandWithoutADatabase(): void
@@ -103,6 +105,49 @@ final class CliCommandRegistrationTest extends TestCase
         foreach (['--redirect-uri', '--scope', '--confidential', 'client-id'] as $token) {
             self::assertStringContainsString($token, $help, $token . ' is missing from the command help');
         }
+    }
+
+    /**
+     * S-hub-once-18 r1: the real bin/phlix sweep on a host with BOTH arr
+     * backends configured and no reachable store must exit through the
+     * command's honest FAILURE render — never 255. The 255 class is the
+     * critical this round convicted: the sweep's CLI transport is the
+     * coroutine-hooked Swoole HTTP client, and an unwrapped dial from a
+     * plain CLI stack raises an uncatchable Swoole\Error that kills the
+     * process before any degrade warning runs. The command now wraps the
+     * sweep in Swoole\Coroutine\run when the extension is present; this
+     * subprocess leg pins the composition as wired into the real binary
+     * (the unit conviction on the wrapper itself lives in
+     * RequestsCheckAvailabilityCommandTest).
+     */
+    public function testTheAvailabilitySweepExitsHonestlyAndNeverWithAFatal(): void
+    {
+        $root = dirname(__DIR__, 3);
+
+        $command = sprintf(
+            'HUB_DB_HOST=127.0.0.1 HUB_DB_PORT=1 HUB_DB_USER=nobody HUB_DB_PASSWORD=nothing '
+            . 'HUB_DB_NAME=nothing HUB_SONARR_ENABLED=1 HUB_SONARR_URL=http://127.0.0.1:1 '
+            . 'HUB_SONARR_API_KEY=test HUB_RADARR_ENABLED=1 HUB_RADARR_URL=http://127.0.0.1:1 '
+            . 'HUB_RADARR_API_KEY=test %s %s requests:check-availability 2>&1',
+            escapeshellarg(PHP_BINARY),
+            escapeshellarg($root . '/bin/phlix'),
+        );
+
+        $lines = [];
+        exec($command, $lines, $exitCode);
+        $output = implode("\n", $lines);
+
+        self::assertNotSame(
+            255,
+            $exitCode,
+            "the sweep died with a PHP fatal instead of the command's own exit path:\n" . $output,
+        );
+        self::assertSame(
+            1,
+            $exitCode,
+            "expected the honest FAILURE render (exit 1), got {$exitCode}:\n" . $output,
+        );
+        self::assertStringContainsString('Availability sweep failed:', $output);
     }
 
     /**

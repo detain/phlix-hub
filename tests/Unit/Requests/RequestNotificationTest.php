@@ -96,8 +96,9 @@ final class RequestNotificationTest extends TestCase
     /**
      * Major 43 (amended by S-hub-once-18): every lifecycle entry must carry
      * the honest delivery status. The note no longer claims "no user was
-     * notified" in the old log-only sense — it must name BOTH sinks (hub log
-     * + member audit trail) and admit the pull-model posture so a record is
+     * notified" in the old log-only sense — it must name BOTH sinks (hub
+     * log + audit_logs row, whose read path is admin-gated per the r1
+     * correction) and admit the pull-model posture so a record is
      * never mistaken for active push delivery.
      */
     public function testEveryEntryCarriesTheDeliveryStatusField(): void
@@ -129,11 +130,13 @@ final class RequestNotificationTest extends TestCase
     }
 
     /**
-     * S-hub-once-18 acceptance: each lifecycle event stamps the member-
-     * queryable audit sink attributed to the REQUESTING member with its event
-     * slug, resource id, and the title/message text.
+     * S-hub-once-18 acceptance (prose corrected by r1): each lifecycle event
+     * stamps the audit sink attributed to the REQUESTING member with its
+     * event slug, resource id, and the title/message text. The stamp is
+     * attribution, not member-visible delivery — the audit read path is
+     * admin-gated.
      */
-    public function testEachEventStampsTheMemberAuditTrail(): void
+    public function testEachEventStampsTheAuditSinkAttributedToTheMember(): void
     {
         $stamps = [];
         $repo = $this->createMock(AuditLogRepository::class);
@@ -181,10 +184,12 @@ final class RequestNotificationTest extends TestCase
 
     /**
      * The availability stamp — the specific law this step exists to enforce:
-     * a title becoming available must reach the observable member-visible
-     * sink, not just the hub log.
+     * a title becoming available must reach the observable audit sink (not
+     * just the hub log). The sink is an audit_logs row attributed to the
+     * member; its read path is admin-gated, so the member's own surface is
+     * the request list status.
      */
-    public function testAvailabilityReachesTheMemberQueryableAuditSink(): void
+    public function testAvailabilityReachesTheAuditSink(): void
     {
         $repo = $this->createMock(AuditLogRepository::class);
         $repo->expects(self::once())

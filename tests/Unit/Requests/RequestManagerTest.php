@@ -497,10 +497,11 @@ final class RequestManagerTest extends TestCase
     }
 
     /**
-     * S-hub-once-18: the availability funnel delivers to the member sink on a
-     * won transition, re-reading the row so the notice carries user + title.
+     * S-hub-once-18: the availability funnel delivers through the
+     * notification sink on a won transition, re-reading the row so the
+     * notice carries user + title.
      */
-    public function testMarkAvailableDeliversToTheMemberSink(): void
+    public function testMarkAvailableDeliversThroughTheNotificationSink(): void
     {
         $notification = $this->createMock(RequestNotification::class);
         $notification->expects(self::once())

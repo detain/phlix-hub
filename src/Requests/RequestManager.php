@@ -70,9 +70,11 @@ class RequestManager
      *        container-memoized CoroutineArrTransport the boot factory was
      *        built with. Null (tests, unwired callers) keeps the shared
      *        default-transport posture on rebuilds.
-     * @param RequestNotification|null  $notification  Member-facing lifecycle
+     * @param RequestNotification|null  $notification  Lifecycle notification
      *        sink (S-hub-once-18): markAvailable funnels the availability
-     *        event through it so the member's audit trail records it. Null
+     *        event through it — hub log plus an audit_logs stamp attributed
+     *        to the member (the audit read path is admin-gated; the
+     *        member-visible surface is the request list status). Null
      *        (tests, unwired hosts) keeps the bare transition.
      */
     public function __construct(
@@ -583,8 +585,10 @@ class RequestManager
     /**
      * Promote an approved request to 'available' — the availability funnel
      * (S-hub-once-18). The CAS transition is the source of truth; on a win
-     * the member-facing notification is funneled through RequestNotification
-     * (hub log + member-queryable audit_logs stamp). A notice failure never
+     * the notification is funneled through RequestNotification (hub log +
+     * audit_logs stamp; the audit read route is admin-gated, so the member
+     * learns of the promotion through the request list status, not the
+     * trail). A notice failure never
      * undoes the committed transition — it degrades to a warning.
      *
      * @param string $requestId Request UUID.

@@ -106,10 +106,15 @@ $cli->add(new UserDeleteCommand($userRepositoryFactory));
 // lazy-factory shape as everything above: `php bin/phlix list` opens no
 // socket. Deliberately boot-config-only (config/server.php 'arr' section):
 // a one-shot CLI process has no live hub-settings store reason to read, and
-// RequestManager degrades honestly per media type when a backend is
-// unreachable. Promotions funnel through RequestNotification, so each
-// member whose title lands gets an audit_logs row (GET /me/audit-logs)
-// alongside the hub log.
+// the command dispatches the sweep inside Swoole\Coroutine\run on hosts
+// with swoole loaded (r1 review) — this transport is the coroutine-hooked
+// client, and on a plain CLI stack the dial is an uncatchable fatal, so
+// without the wrapper the honest per-media-type degrade on an unreachable
+// backend never runs. Promotions funnel through RequestNotification: the
+// hub log keeps the full record and an audit_logs row attributed to the
+// requesting member records the event; that audit read path
+// (GET /api/v1/me/audit-logs) is ADMIN-gated, so the member-visible
+// surface is the request list status ('available'), not the audit trail.
 $cli->add(new RequestsCheckAvailabilityCommand(static function (): RequestManager {
     $db = ConnectionPool::getConnection('mysql');
     /** @var array<array-key, mixed> $serverConfig */
