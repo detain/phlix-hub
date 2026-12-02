@@ -1,5 +1,5 @@
 {
-    "generatedFrom": "338d78df serial junit, pcov + S-hub-identity-26 TlsProbeServerTest single-row insert (1.820s, serial per-file junit measured pre-bless; forward-fix of the row the 338d78df regen predates) + S-hub-once-09 MaintenanceHeartbeatTempHygieneTest single-row insert (0.006s, per-file junit measured pre-bless) + S-hub-identity-28 VersionLockstepGuardTest single-row insert (0.007s, per-file junit measured pre-bless)",
+    "generatedFrom": "338d78df serial junit, pcov + S-hub-identity-26 TlsProbeServerTest single-row insert (1.820s, serial per-file junit measured pre-bless; forward-fix of the row the 338d78df regen predates) + S-hub-once-09 MaintenanceHeartbeatTempHygieneTest single-row insert (0.006s, per-file junit measured pre-bless) + S-hub-identity-28 VersionLockstepGuardTest single-row insert (0.007s, per-file junit measured pre-bless) + S-hub-edge-17 LibraryControllerTest single-row insert (0.014s, per-file junit measured pre-bless)",
     "unit": {
         "tests/Common/Database/MigrationRunnerTest.php": 0.039,
         "tests/Health/HealthControllerTest.php": 0.018,
@@ -140,6 +140,7 @@
         "tests/Unit/Http/Controllers/FederationRelayControllerClassifierTest.php": 0.01,
         "tests/Unit/Http/Controllers/InviteExpirySettingTest.php": 0.005,
         "tests/Unit/Http/Controllers/InviteLinkControllerTest.php": 0.016,
+        "tests/Unit/Http/Controllers/LibraryControllerTest.php": 0.014,
         "tests/Unit/Http/Controllers/LibraryShareControllerTest.php": 0.008,
         "tests/Unit/Http/Controllers/LogControllerTest.php": 0.016,
         "tests/Unit/Http/Controllers/McpControllerTest.php": 0.171,
