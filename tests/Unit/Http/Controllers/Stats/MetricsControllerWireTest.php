@@ -194,13 +194,17 @@ final class MetricsControllerWireTest extends TestCase
         $emptySnapshot = $this->mockRepo();
         $emptySnapshot->expects(self::once())->method('snapshot')->willReturn([]);
 
-        self::assertSame('{"success":true,"data":[]}',
-            $this->controller($emptyHistory)->history($this->request(), [])->body);
+        self::assertSame(
+            '{"success":true,"data":[]}',
+            $this->controller($emptyHistory)->history($this->request(), [])->body
+        );
         // The typed snapshot map is still an empty PHP array on a cold
         // start, so json_encode renders [] not {} — honest pass-through,
         // consumers must tolerate both frames from the same route.
-        self::assertSame('{"success":true,"data":[]}',
-            $this->controller($emptySnapshot)->snapshot($this->request(), [])->body);
+        self::assertSame(
+            '{"success":true,"data":[]}',
+            $this->controller($emptySnapshot)->snapshot($this->request(), [])->body
+        );
     }
 
     public function testConnectionsNullFieldsRideTheWireAsJsonNull(): void
@@ -258,14 +262,22 @@ final class MetricsControllerWireTest extends TestCase
         $connections = $this->respondConnections();
         $routes = $this->respondRoutes();
 
-        self::assertSame(self::SNAPSHOT_WIRE,
-            self::arrayNode(json_decode($snapshot->body, true))['data'] ?? null);
-        self::assertSame(self::HISTORY_ROWS,
-            self::arrayNode(json_decode($history->body, true))['data'] ?? null);
-        self::assertSame(self::CONNECTIONS_ROWS,
-            self::arrayNode(json_decode($connections->body, true))['data'] ?? null);
-        self::assertSame(self::ROUTES_ROWS,
-            self::arrayNode(json_decode($routes->body, true))['data'] ?? null);
+        self::assertSame(
+            self::SNAPSHOT_WIRE,
+            self::arrayNode(json_decode($snapshot->body, true))['data'] ?? null
+        );
+        self::assertSame(
+            self::HISTORY_ROWS,
+            self::arrayNode(json_decode($history->body, true))['data'] ?? null
+        );
+        self::assertSame(
+            self::CONNECTIONS_ROWS,
+            self::arrayNode(json_decode($connections->body, true))['data'] ?? null
+        );
+        self::assertSame(
+            self::ROUTES_ROWS,
+            self::arrayNode(json_decode($routes->body, true))['data'] ?? null
+        );
     }
 
     public function testContentTypeAndFreshnessDirectivePinnedOnEveryEndpoint(): void
