@@ -106,7 +106,7 @@ MAX_START_PERIOD="${MAX_START_PERIOD:-120}"
 # The ports the daemon binds inside the container (Dockerfile EXPOSE, and
 # config/server.php + the DEFAULT_PORT constants).
 HTTP_IN_CONTAINER=8800
-RELAY_PORTS="8802 8803 8804"
+RELAY_PORTS="8802 8803 8804 8805"
 
 FAILURES=0
 
@@ -132,6 +132,7 @@ schema
 daemon-process
 no-cgi
 relay-ports
+relay-handshakes
 spa-shell
 stability
 maintenance-liveness
@@ -659,11 +660,15 @@ fi
 # 8. ASSERT — the relay workers bound their ports INSIDE the container.
 #
 # The HTTP worker answering says nothing about RelayWorker (:8802),
-# ClientRelayWorker (:8803) or SyncPlayRelayWorker (:8804): a hub that serves
-# /health but never accepts a tunnel is the hub's version of a total outage,
-# and nothing else in this gate would notice.
+# ClientRelayWorker (:8803), SyncPlayRelayWorker (:8804) or FederationWorker
+# (:8805): a hub that serves /health but never accepts a tunnel is the hub's
+# version of a total outage, and nothing else in this gate would notice.
 # ---------------------------------------------------------------------------
 say "ASSERT — relay workers are listening on ${RELAY_PORTS}"
+# The floor is the port list itself, not a literal: widening RELAY_PORTS (as
+# 8805 joined for S-tunnel-31) must not silently leave the loop under-checked.
+RELAY_EXPECT="$(printf '%s' "$RELAY_PORTS" | wc -w | tr -d ' ')"
+is_uint "$RELAY_EXPECT" || RELAY_EXPECT=0
 RELAY_OK=1
 RELAY_REPORT=''
 RELAY_CHECKED=0
@@ -675,12 +680,133 @@ for port in $RELAY_PORTS; do
     [[ "$PROBE" == *OPEN* ]] || RELAY_OK=0
 done
 info "probes: ${RELAY_REPORT}"
-if [ "$RELAY_CHECKED" -lt 3 ]; then
+if [ "$RELAY_CHECKED" -lt "$RELAY_EXPECT" ]; then
     fail relay-ports "only probed ${RELAY_CHECKED} port(s) — the loop inspected less than it claims"
 elif [ "$RELAY_OK" = "1" ]; then
     pass relay-ports "${RELAY_CHECKED}/${RELAY_CHECKED} relay ports accepting connections in-container (${RELAY_REPORT})"
 else
     fail relay-ports "a relay worker never bound its port: ${RELAY_REPORT}"
+fi
+
+# ---------------------------------------------------------------------------
+# 8b. ASSERT — each relay worker SPEAKS its protocol, not just its socket.
+#
+# Section 8's fsockopen can only see the accept queue: a listener whose
+# worker dies the moment a connection is admitted (an onConnect fatal, say)
+# still leaves the bound socket there, the kernel still answers SYN, and the
+# TCP probe still reports OPEN while the tunnel is dead. So probe each port
+# with a REAL WebSocket upgrade and require the protocol answer the live
+# worker must produce on a boot-smoke-shaped request (each expectation read
+# off the worker source):
+#
+#   8802 RelayWorker         upgrades any path, then a malformed HELLO frame
+#                            is answered with the reject text 'invalid_hello'
+#   8803 ClientRelayWorker   /client/<id> without a token -> close 4401
+#                            (a bare path-less '/client' never reaches the 101)
+#   8804 SyncPlayRelayWorker /syncplay/<id> without a token -> close 4401
+#   8805 FederationWorker    /relay/federation/<unknown-hub-id> -> close 1008
+#
+# Each probe is self-contained (fresh socket, drain-until-close, 5 s bound)
+# and prints exactly one line: `HSPROBE <port> OK|FAIL <detail>`.
+# ---------------------------------------------------------------------------
+say "ASSERT — relay workers complete WebSocket handshakes on ${RELAY_PORTS}"
+HS_PROBE_PHP=$(cat <<'HS_PROBE'
+// One WebSocket upgrade probe per relay listener. A dead worker cannot fake
+// the per-listener answer below, which is the point (S-tunnel-31).
+$hsKey = 'dGhlIHNhbXBsZSBub25jZQ=='; // the RFC 6455 worked-example nonce
+// port => [upgrade path, payload to mask+send after the 101, bytes to expect, label]
+$hsProbes = [
+    8802 => ['/relay/boot-smoke', '{oops', 'invalid_hello', 'malformed-HELLO reject'],
+    8803 => ['/client/boot-smoke-probe', '', "\x88\x02\x11\x31", 'close 4401 (no token)'],
+    8804 => ['/syncplay/boot-smoke-probe', '', "\x88\x02\x11\x31", 'close 4401 (no token)'],
+    8805 => ['/relay/federation/boot-smoke-probe', '', "\x88\x02\x03\xf0", 'close 1008 (unknown hub)'],
+];
+// Client frames MUST be masked (RFC 6455 5.3); a single-frame text message.
+$hsMask = function (string $payload): string {
+    $mask = random_bytes(4);
+    $masked = '';
+    for ($i = 0, $n = strlen($payload); $i < $n; $i++) {
+        $masked .= $payload[$i] ^ $mask[$i % 4];
+    }
+    return chr(0x81) . chr(0x80 | strlen($payload)) . $mask . $masked;
+};
+foreach ($hsProbes as $port => [$path, $send, $want, $label]) {
+    $errno = 0;
+    $errstr = '';
+    $sock = @stream_socket_client("tcp://127.0.0.1:{$port}", $errno, $errstr, 5.0);
+    if ($sock === false) {
+        echo "HSPROBE {$port} FAIL connect: {$errstr}\n";
+        continue;
+    }
+    stream_set_timeout($sock, 5);
+    $req = "GET {$path} HTTP/1.1\r\nHost: 127.0.0.1:{$port}\r\n"
+        . "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        . "Sec-WebSocket-Key: {$hsKey}\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    if (@fwrite($sock, $req) !== strlen($req)) {
+        echo "HSPROBE {$port} FAIL could not write the upgrade request\n";
+        fclose($sock);
+        continue;
+    }
+    $head = '';
+    while (!feof($sock)) {
+        $line = fgets($sock, 8192);
+        if ($line === false) {
+            break;
+        }
+        $head .= $line;
+        if (str_ends_with($head, "\r\n\r\n") || str_ends_with($head, "\n\n")) {
+            break;
+        }
+    }
+    if (!preg_match('#^HTTP/1\.1 101#m', $head)) {
+        // Socket accepted but no handshake response = the accept-queue lie
+        // section 8 cannot see. This is the branch a dying worker lands in.
+        $first = strtok($head . "\r\n", "\r\n");
+        $detail = ($first === false || $first === '') ? 'socket died before handshake' : $first;
+        echo 'HSPROBE ' . $port . ' FAIL no-handshake: ' . trim(substr($detail, 0, 60)) . "\n";
+        fclose($sock);
+        continue;
+    }
+    if ($send !== '') {
+        @fwrite($sock, $hsMask($send));
+    }
+    $body = '';
+    while (!feof($sock) && strlen($body) < 256) {
+        $chunk = fread($sock, 256);
+        if ($chunk === false || $chunk === '') {
+            break;
+        }
+        $body .= $chunk;
+    }
+    fclose($sock);
+    if ($body !== '' && strpos($body, $want) !== false) {
+        echo "HSPROBE {$port} OK 101 + {$label}\n";
+    } else {
+        echo 'HSPROBE ' . $port . ' FAIL after-101 [' . strtoupper(bin2hex($body))
+            . '] is not the ' . $label . "\n";
+    }
+}
+HS_PROBE
+)
+HS_OUT="$($DOCKER exec "$APP_NAME" php -r "$HS_PROBE_PHP" 2>&1 || true)"
+HS_REPORT="$(printf '%s\n' "$HS_OUT" | tr '\n' ' ')"
+info "handshakes: $(clip 300 "${HS_REPORT//$'\r'/}")"
+HS_OK="$(printf '%s\n' "$HS_OUT" | grep -c '^HSPROBE [0-9]* OK ' || true)"
+HS_FAIL="$(printf '%s\n' "$HS_OUT" | grep -c '^HSPROBE [0-9]* FAIL ' || true)"
+is_uint "$HS_OK" || HS_OK=0
+is_uint "$HS_FAIL" || HS_FAIL=0
+if ! is_uint "$RELAY_EXPECT" || [ "$RELAY_EXPECT" -lt 4 ]; then
+    # The shape of the probe list is pinned to the port list; an empty or
+    # truncated RELAY_PORTS means the gate itself drifted. Fail, never skip.
+    fail relay-handshakes "RELAY_PORTS expected-count is '${RELAY_EXPECT}' — the port list drifted below 4"
+elif [ "$HS_FAIL" -gt 0 ]; then
+    fail relay-handshakes "a relay worker did not answer its protocol: ${HS_REPORT}"
+elif [ "$HS_OK" -lt "$RELAY_EXPECT" ]; then
+    # OK+FAIL must cover every port; fewer lines than ports means the probe
+    # died mid-run or changed shape (same lesson as `schema`'s counters).
+    fail relay-handshakes "only ${HS_OK} OK verdicts for ${RELAY_EXPECT} ports — probe output incomplete: ${HS_REPORT}"
+else
+    pass relay-handshakes "${HS_OK}/${RELAY_EXPECT} relay workers completed a WebSocket handshake with the expected protocol answer"
 fi
 
 # ---------------------------------------------------------------------------
