@@ -5681,7 +5681,7 @@ components:
       pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     Health:
       type: object
-      required: [status, service]
+      required: [status, service, timestamp, maintenance]
       description: |-
         Two payload arms (S-hub-edge-33). Anonymous requests — HAProxy, the
         container HEALTHCHECK, monitors — get the liveness arm: `status`,
