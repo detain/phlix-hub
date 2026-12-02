@@ -1,4 +1,4 @@
-import { createPhlixApp, ServerDetailPage, FederationSharesPage, RequestsPage, InviteLinksPage, AcceptInvitePage, SearchPage, MusicAlbumPage, MusicArtistsPage, MusicArtistPage, MusicTracksPage, MusicPlayerPage, BooksPage, BookDetailPage, BookReaderPage, AudiobooksPage, AudiobookDetailPage, AudiobookPlayerPage, PhotoAlbumsPage, PhotoAlbumPage, PhotoViewPage, PhotoSlideshowPage, buildHubAdminRoutes, mcpTokensMenuItem, useAuthStore, useServerStore } from '@phlix/ui';
+import { createPhlixApp, ServerDetailPage, FederationSharesPage, RequestsPage, InviteLinksPage, AcceptInvitePage, SearchPage, MusicAlbumPage, MusicArtistsPage, MusicArtistPage, MusicTracksPage, MusicPlayerPage, DeviceSessionsPage, buildHubAdminRoutes, mcpTokensMenuItem, useAuthStore, useServerStore } from '@phlix/ui';
 import '@phlix/ui/style.css';
 import '@phlix/ui/fonts.css';
 import { messagesForLocale, resolveLocale } from './i18n';
@@ -9,7 +9,7 @@ import HubManageSharesPage from './pages/HubManageSharesPage.vue';
 import HubSharedWithMePage from './pages/HubSharedWithMePage.vue';
 import HubSecuritySettingsPage from './pages/HubSecuritySettingsPage.vue';
 import HubWatchPartyPage from './pages/HubWatchPartyPage.vue';
-import { needsServerSelection, SERVER_DIRECTORY_PATH } from './utils/mediaGuard';
+import { isHiddenMediaPath, needsServerSelection, SERVER_DIRECTORY_PATH } from './utils/mediaGuard';
 import { installMaintenanceNotice } from './utils/maintenanceNotice';
 
 interface MinimalRouter {
@@ -101,6 +101,19 @@ const app = createPhlixApp({
             // POST /api/v1/me/password + a truthful passkeys statement).
             component: HubSecuritySettingsPage,
         },
+        {
+            path: '/app/settings/sessions',
+            name: 'settings-sessions',
+            // [phlix-hub-once-031] GET/DELETE /api/v1/auth/sessions are
+            // implemented hub-side (src/Application.php) but no hub surface
+            // mounted the page, so a user could not review or revoke their
+            // own live sessions from the hub UI. DeviceSessionsPage speaks
+            // useApiBase() — the HOST's own auth surface, deliberately never
+            // proxied to a paired media server — so a direct hub route is the
+            // honest mount (the vendored SettingsPage ?tab=sessions deep link
+            // reaches the same component; this route is the stable URL).
+            component: DeviceSessionsPage,
+        },
         // NOTE: this dynamic route MUST come after the static /app/servers route
         // Vue router matches in order — static routes first, then dynamic segments.
         {
@@ -178,16 +191,28 @@ const app = createPhlixApp({
             name: 'requests',
             component: RequestsPage,
         },
-        // --- Media routes (music / books / audiobooks / photo) -------------
+        // --- Media routes (search / music surfaces) -------------------------
         // Entered only through in-app navigation: the vendored @phlix/ui
         // library surfaces and Search results push these /app/* paths while a
-        // server is scoped. The hub serves no server-rendered /music, /books,
-        // /audiobooks or /photo URLs to redirect from — verified against the
-        // server route table (zero matches) — so any direct (un-scoped) visit
-        // relies on utils/mediaGuard.ts and lands on /app/servers instead of
-        // a dead API call. (review Minor 52: the per-route comments here
-        // formerly recited a server-rendered redirect flow that was never
-        // wired; the group note above is now the single source of entry truth.)
+        // server is scoped. The hub serves no server-rendered /music or
+        // /search URLs to redirect from — verified against the server route
+        // table (zero matches) — so any direct (un-scoped) visit relies on
+        // utils/mediaGuard.ts and lands on /app/servers instead of a dead API
+        // call. (review Minor 52: the per-route comments here formerly recited
+        // a server-rendered redirect flow that was never wired; the group note
+        // above is now the single source of entry truth.)
+        //
+        // [phlix-hub-once-029] The books / audiobooks / photo families are NOT
+        // mounted here: the hub proxy's browse-scope allowlist
+        // (BROWSE_SCOPE_ALLOWLIST in src/Http/Controllers/
+        // ServerProxyController.php) carries libraries/media/collections/
+        // music and deliberately excludes books/audiobooks/photo, so a hub
+        // mount of those pages was a guaranteed proxy.scope_denied 403 even
+        // WITH a server selected — the pages could never render data here.
+        // Capability-gated hiding was chosen over widening the allowlist (see
+        // the CHANGELOG row); mediaGuard.isHiddenMediaPath answers every
+        // navigation into the family — including pushes from vendored surfaces
+        // such as Search result cards — with the /app/servers redirect.
 
         // Music album detail.
         {
@@ -221,72 +246,6 @@ const app = createPhlixApp({
             name: 'music-player',
             component: MusicPlayerPage,
         },
-        // Books listing.
-        {
-            path: '/app/books',
-            name: 'books',
-            component: BooksPage,
-        },
-        // Book detail.
-        {
-            path: '/app/books/:id',
-            name: 'book-detail',
-            component: BookDetailPage,
-            props: true,
-        },
-        // Book reader.
-        {
-            path: '/app/books/:id/read',
-            name: 'book-reader',
-            component: BookReaderPage,
-            props: true,
-        },
-        // Audiobooks listing.
-        {
-            path: '/app/audiobooks',
-            name: 'audiobooks',
-            component: AudiobooksPage,
-        },
-        // Audiobook detail.
-        {
-            path: '/app/audiobooks/:id',
-            name: 'audiobook-detail',
-            component: AudiobookDetailPage,
-            props: true,
-        },
-        // Audiobook player.
-        {
-            path: '/app/audiobooks/:id/read',
-            name: 'audiobook-player',
-            component: AudiobookPlayerPage,
-            props: true,
-        },
-        // Photo albums listing.
-        {
-            path: '/app/photo/albums',
-            name: 'photo-albums',
-            component: PhotoAlbumsPage,
-        },
-        // Photo album detail.
-        {
-            path: '/app/photo/album/:id',
-            name: 'photo-album',
-            component: PhotoAlbumPage,
-            props: true,
-        },
-        // Single photo view.
-        {
-            path: '/app/photo/photo/:id',
-            name: 'photo-view',
-            component: PhotoViewPage,
-            props: true,
-        },
-        // Photo slideshow.
-        {
-            path: '/app/photo/slideshow',
-            name: 'photo-slideshow',
-            component: PhotoSlideshowPage,
-        },
         // The shared Vue admin section (AdminLayout sidebar + Hub Dashboard, Users,
         // Logs, Settings, Audit Logs) at /app/admin/*. Reachable via the gated
         // "Admin" nav entry above. Audit Logs lives inside this section now — it was
@@ -295,10 +254,12 @@ const app = createPhlixApp({
     ],
 });
 
-// [review hub Major 39] media-surface server-selection guard: every guarded
-// path (law + truth in src/utils/mediaGuard.ts) with no selected server lands
-// on the server directory instead of a guaranteed `{error:'Not found'}` blob —
-// the redirect IS the prompt; nav entries stay clickable by design.
+// The media guard ([review hub Major 39] + [phlix-hub-once-029]; law + truth
+// in src/utils/mediaGuard.ts): a server-scoped media path with no selected
+// server, or ANY navigation into the never-mounted books/audiobooks/photo
+// family, lands on the server directory instead of a guaranteed
+// `{error:'Not found'}` / proxy.scope_denied blob — the redirect IS the
+// prompt; nav entries stay clickable by design.
 // vue-router still installs the router object on globalProperties.$router at
 // app.use() time (vue-router 5.2 verified); a missing one means the vendored
 // shell's install broke — fail loudly rather than silently ship dead-ends.
@@ -307,7 +268,8 @@ if (router === undefined) {
     throw new Error('hub media guard: vue-router did not install $router — shell contract broken');
 }
 router.beforeEach((to) => (
-    needsServerSelection(to.path) && !useServerStore().hasCurrent
+    isHiddenMediaPath(to.path)
+    || (needsServerSelection(to.path) && !useServerStore().hasCurrent)
         ? { path: SERVER_DIRECTORY_PATH }
         : true
 ));

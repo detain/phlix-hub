@@ -24,12 +24,29 @@ phlix-hub/web-ui/node_modules/@phlix/ui/
 phlix-hub/public/assets/app/assets/    ←  committed to git, served by hub Workerman
 ```
 
-Because the bundle under `public/assets/app/` is git-tracked, every ui bump lands as **two
-coupled commits-worth of changes**: the `web-ui/package.json` + `web-ui/package-lock.json` pin,
-and the rebuilt asset tree. CI has pin-skew tripwires
-(`scripts/report-ui-pin-skew.php`, wired in `.github/workflows/ci.yml`) that flag a lock pin
-whose installed `@phlix/ui` version diverges from what the committed bundle was built against —
-so build the bundle in the same change as the pin bump.
+## Rebuild — the commands (hot path)
+
+```bash
+cd /path/to/phlix-hub/web-ui
+NPM_CONFIG_USERCONFIG=/dev/null npm ci   # verifies the lock byte-matches the pinned tarball
+npm run build                            # Vite -> public/assets/app/ (S253 committed bundle)
+git -C /path/to/phlix-hub diff --exit-code -- public/assets/app/   # gate: committed bundle == fresh build
+```
+
+When the change also bumps the pin, commit `web-ui/package.json` +
+`web-ui/package-lock.json` and the rebuilt `public/assets/app/` asset tree in the
+**same** change. Everything else on this page is context for those commands —
+full step-by-step (lock regeneration, rsync-vs-git-pull deploy options, service
+restart) lives in the sections below.
+
+**Notes, after the commands.** Because the bundle under `public/assets/app/` is
+git-tracked, every ui bump lands as two coupled commits-worth of changes; CI has
+pin-skew tripwires (`scripts/report-ui-pin-skew.php`, wired in
+`.github/workflows/ci.yml`) that flag a lock pin whose installed `@phlix/ui`
+version diverges from what the committed bundle was built against — which is why
+the build and the pin move together ([phlix-hub-once-072] restructured this
+runbook command-first so an operator on a hot path reads the commands before the
+caveats).
 
 ## Prerequisites
 
