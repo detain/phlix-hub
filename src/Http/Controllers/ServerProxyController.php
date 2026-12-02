@@ -2056,6 +2056,14 @@ final class ServerProxyController
      * Phase 1 is browse traffic (GET), so bodies are normally empty. When the
      * hub parsed a JSON body, re-encode it so POST proxies still work.
      *
+     * A body that cannot be re-encoded (e.g. malformed UTF-8 smuggled in under
+     * a non-JSON content type) still forwards as an empty body — but now with
+     * one bounded warning trace (phlix-hub-edge-047): the drop is visible to
+     * operators instead of vanishing silently. The trace names the request
+     * coordinates and the encoder complaint only, never the body bytes. This
+     * method runs once per forwarded request, so the trace is once-per-request
+     * by construction.
+     *
      * @param Request $request The inbound request.
      *
      * @return string
@@ -2068,7 +2076,16 @@ final class ServerProxyController
 
         try {
             return json_encode($request->body, JSON_THROW_ON_ERROR);
-        } catch (\JsonException) {
+        } catch (\JsonException $exception) {
+            $this->logger->warning(
+                'Relay proxy: request body could not be re-encoded as JSON; forwarding empty body',
+                [
+                    'method' => $request->method,
+                    'path' => $request->path,
+                    'reason' => $exception->getMessage(),
+                ],
+            );
+
             return '';
         }
     }

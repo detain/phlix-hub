@@ -3239,6 +3239,90 @@ final class ServerProxyControllerTest extends TestCase
     }
 
     // ---------------------------------------------------------------------
+    // S-hub-edge-38 (phlix-hub-edge-047): bounded trace on a dropped body.
+    // ---------------------------------------------------------------------
+
+    /**
+     * A parsed body that cannot be re-encoded still forwards as '' — but the
+     * drop must leave exactly ONE bounded warning per request naming the
+     * request coordinates and the encoder complaint, never the raw bytes.
+     */
+    public function testReconstructBodyDropsUnencodableJsonWithOneBoundedWarning(): void
+    {
+        // Body content a naive logger would embed: a distinctive long filler
+        // tailing a malformed-UTF-8 byte pair (the encoder's throw trigger).
+        $sentinel = 'sentinel-' . str_repeat('A', 64) . "\xB1\x31";
+
+        $observed = [];
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects($this->once())
+            ->method('warning')
+            ->with(
+                $this->stringContains('could not be re-encoded'),
+                $this->callback(function (array $context) use (&$observed, $sentinel): bool {
+                    $observed[] = $context;
+                    if (
+                        ($context['method'] ?? null) !== 'POST'
+                        || !str_contains((string) ($context['path'] ?? ''), '/proxy/')
+                        || !is_string($context['reason'] ?? null)
+                    ) {
+                        return false;
+                    }
+                    // No raw-bytes leak at ANY nesting depth of the trace.
+                    if (str_contains(serialize($context), $sentinel)) {
+                        return false;
+                    }
+                    return true;
+                }),
+            );
+
+        $controller = new ServerProxyController(
+            $this->createMock(ServerInfoHandler::class),
+            $this->bridge(static fn () => null),
+            $logger,
+            $this->createMock(RelaySessionManager::class),
+            new RateLimiter(60, 600),
+        );
+
+        $reflected = new ReflectionMethod(ServerProxyController::class, 'reconstructBody');
+        $reflected->setAccessible(true);
+
+        $request = $this->request('POST', 'user-1');
+        $request->body = ['payload' => $sentinel];
+
+        $this->assertSame('', $reflected->invoke($controller, $request));
+        // Bounded: fixed small metadata, not a body dump.
+        $this->assertLessThan(4096, strlen(serialize($observed[0])));
+    }
+
+    /**
+     * Negative twin: an empty body and a perfectly encodable body log
+     * nothing — the warning marks a real drop, not every reconstruct call.
+     */
+    public function testReconstructBodyIsSilentForEncodableAndEmptyBodies(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects($this->never())->method('warning');
+
+        $controller = new ServerProxyController(
+            $this->createMock(ServerInfoHandler::class),
+            $this->bridge(static fn () => null),
+            $logger,
+            $this->createMock(RelaySessionManager::class),
+            new RateLimiter(60, 600),
+        );
+
+        $reflected = new ReflectionMethod(ServerProxyController::class, 'reconstructBody');
+        $reflected->setAccessible(true);
+
+        $this->assertSame('', $reflected->invoke($controller, $this->request('GET', 'user-1')));
+
+        $good = $this->request('POST', 'user-1');
+        $good->body = ['name' => 'library'];
+        $this->assertSame('{"name":"library"}', $reflected->invoke($controller, $good));
+    }
+
+    // ---------------------------------------------------------------------
     // HB-3.4 G4: cap enforcement at proxy admission.
     // ---------------------------------------------------------------------
 
