@@ -133,9 +133,12 @@ final class CookieAuthCeremonyTest extends TestCase
         $request->method = $method;
         $request->path = $path;
         // Mirror ingress key normalisation: real bags are SCREAMING-keyed (S-hub-edge-10).
-        $request->headers = array_change_key_case($headers, CASE_UPPER);
+        $request->headers = array_change_key_case($headers, CASE_UPPER) + ['X-FORWARDED-FOR' => '203.0.113.7'];
         $request->body = $body;
-        $request->remoteIp = '203.0.113.7';
+        // S-hub-edge-11: the TLS front is a trusted proxy speaking over
+        // loopback (deployment contract); the resolved client IP stays
+        // 203.0.113.7 via the appended XFF hop.
+        $request->remoteIp = '127.0.0.1';
 
         return $request;
     }

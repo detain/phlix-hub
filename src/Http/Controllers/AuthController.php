@@ -460,7 +460,9 @@ final class AuthController
      * Origin or `Sec-Fetch-Site: same-origin` — the hub has no form-era limb,
      * its SSR UI is gone), the `auth.cookie.enabled` master switch is not
      * false, and the §2.4 scheme law holds (https per the first
-     * X-Forwarded-Proto hop, localhost Host, or the explicit insecure
+     * X-Forwarded-Proto hop (trusted-proxy-gated per S-hub-edge-11: an
+     * untrusted peer's proto header is treated as absent), localhost Host,
+     * or the explicit insecure
      * override — which also drops the Secure attribute downstream, so there
      * is never a cookie flagged `Secure` that a plain-HTTP browser would
      * silently discard). Side-effect-free and per-request: resident workers
@@ -485,7 +487,7 @@ final class AuthController
             return CookiePolicy::MODE_BEARER;
         }
 
-        $forwardedProto = $request->getHeader('X-Forwarded-Proto');
+        $forwardedProto = $request->getTrustedForwardedProto();
         $hostHeader = $request->getHeader('Host');
         if (!$this->cookiePolicy->schemeEligible($forwardedProto, $hostHeader)) {
             return CookiePolicy::MODE_BEARER;

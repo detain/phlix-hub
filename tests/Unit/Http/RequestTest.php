@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Http;
 
+use Phlix\Hub\Common\Http\TrustedProxyResolver;
 use Phlix\Hub\Http\Request;
 use PHPUnit\Framework\TestCase;
 use Workerman\Connection\TcpConnection;
@@ -208,6 +209,118 @@ final class RequestTest extends TestCase
             self::assertSame('v', $request->getHeader('x-weird'));
         } finally {
             $_SERVER = $server;
+        }
+    }
+
+    /**
+     * S-hub-edge-11 (phlix-hub-edge-013): the default arm of
+     * getTrustedClientIp() runs on the shared per-worker memo — Request.php
+     * must contain no `new TrustedProxyResolver(` at all, and resolution
+     * semantics (loopback peer → rightmost untrusted XFF hop) are unchanged.
+     */
+    public function testGetTrustedClientIpRunsOnTheSharedResolver(): void
+    {
+        $saved = getenv('TRUSTED_PROXIES');
+        putenv('TRUSTED_PROXIES');
+        TrustedProxyResolver::resetShared();
+
+        try {
+            $shared = TrustedProxyResolver::shared();
+
+            $conn = $this->createMock(TcpConnection::class);
+            $conn->method('getRemoteIp')->willReturn('127.0.0.1');
+            $request = Request::fromWorkerman(
+                $this->workermanRequest('/api/v1/auth/login', ['X-Forwarded-For' => '203.0.113.9']),
+                $conn,
+            );
+
+            self::assertSame('203.0.113.9', $request->getTrustedClientIp());
+            self::assertSame($shared, TrustedProxyResolver::shared(), 'the default arm must not rebuild the resolver');
+
+            $location = (new \ReflectionClass(Request::class))->getFileName();
+            self::assertIsString($location, 'Request must be loaded from a file for the source pin.');
+            $source = file_get_contents($location);
+            self::assertIsString($source);
+            self::assertStringNotContainsString(
+                'new TrustedProxyResolver(',
+                $source,
+                'the hot path must use the memoized shared() resolver, never a per-call build',
+            );
+        } finally {
+            TrustedProxyResolver::resetShared();
+            if ($saved === false) {
+                putenv('TRUSTED_PROXIES');
+            } else {
+                putenv('TRUSTED_PROXIES=' . $saved);
+            }
+        }
+    }
+
+    /**
+     * S-hub-edge-11 (phlix-hub-edge-041): getTrustedForwardedProto() reads
+     * X-Forwarded-Proto ONLY from a trusted proxy peer — a forged 'https'
+     * from a direct peer reads as null (HSTS/cookie-Secure callers can
+     * never mistake a plaintext connection for TLS), the loopback HAProxy
+     * front is honored, an absent header reads as null, and an explicitly
+     * injected resolver overrides the env default.
+     */
+    public function testGetTrustedForwardedProtoGatesOnPeerTrust(): void
+    {
+        $saved = getenv('TRUSTED_PROXIES');
+        putenv('TRUSTED_PROXIES');
+        TrustedProxyResolver::resetShared();
+
+        try {
+            $loopback = $this->createMock(TcpConnection::class);
+            $loopback->method('getRemoteIp')->willReturn('127.0.0.1');
+            $trusted = Request::fromWorkerman(
+                $this->workermanRequest('/x', ['X-Forwarded-Proto' => 'https']),
+                $loopback,
+            );
+            self::assertSame('https', $trusted->getTrustedForwardedProto());
+
+            $direct = $this->createMock(TcpConnection::class);
+            $direct->method('getRemoteIp')->willReturn('203.0.113.7');
+            $forged = Request::fromWorkerman(
+                $this->workermanRequest('/x', ['X-Forwarded-Proto' => 'https']),
+                $direct,
+            );
+            self::assertNull($forged->getTrustedForwardedProto(), 'a non-proxy peer must never fake the scheme');
+
+            $absent = Request::fromWorkerman($this->workermanRequest('/x'), $loopback);
+            self::assertNull($absent->getTrustedForwardedProto());
+
+            $noConnection = Request::fromWorkerman(
+                $this->workermanRequest('/x', ['X-Forwarded-Proto' => 'https']),
+            );
+            self::assertNull(
+                $noConnection->getTrustedForwardedProto(),
+                'a request with no observed connection (peer 0.0.0.0) fails closed',
+            );
+
+            $proxyish = $this->createMock(TcpConnection::class);
+            $proxyish->method('getRemoteIp')->willReturn('198.51.100.4');
+            $nonLoopback = Request::fromWorkerman(
+                $this->workermanRequest('/x', ['X-Forwarded-Proto' => 'https']),
+                $proxyish,
+            );
+            self::assertNull($nonLoopback->getTrustedForwardedProto(), 'loopback-only default denies a foreign proxy');
+            self::assertSame(
+                'https',
+                $nonLoopback->getTrustedForwardedProto(new TrustedProxyResolver(['198.51.100.4'])),
+                'an injected configured resolver honors its real front',
+            );
+            self::assertNull(
+                $nonLoopback->getTrustedForwardedProto(new TrustedProxyResolver(['198.51.100.5'])),
+                'a different configured resolver must not trust the peer',
+            );
+        } finally {
+            TrustedProxyResolver::resetShared();
+            if ($saved === false) {
+                putenv('TRUSTED_PROXIES');
+            } else {
+                putenv('TRUSTED_PROXIES=' . $saved);
+            }
         }
     }
 }

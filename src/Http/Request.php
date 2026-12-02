@@ -404,18 +404,39 @@ class Request
      * The returned value is always a validated IP (≤45 chars).
      *
      * @param TrustedProxyResolver|null $resolver Optional resolver (inject a
-     *        configured one in tests); defaults to the `TRUSTED_PROXIES`-env one.
+     *        configured one in tests); defaults to the memoized per-worker
+     *        {@see TrustedProxyResolver::shared()} (S-hub-edge-11).
      *
      * @return string The trusted client IP.
      */
     public function getTrustedClientIp(?TrustedProxyResolver $resolver = null): string
     {
-        $resolver ??= new TrustedProxyResolver();
+        $resolver ??= TrustedProxyResolver::shared();
         return $resolver->resolve(
             $this->remoteIp,
             $this->getHeader('X-Forwarded-For'),
             $this->getHeader('X-Real-IP'),
         );
+    }
+
+    /**
+     * The `X-Forwarded-Proto` value ONLY when the direct TCP peer is a trusted
+     * proxy (S-hub-edge-11 / phlix-hub-edge-041). An untrusted peer's proto
+     * header is attacker-controlled — the TLS-termination evidence it claims
+     * (HSTS, cookie-Secure posture) must not ride on it — so any header it
+     * sends is treated as absent: null means "no evidence of https".
+     *
+     * @param TrustedProxyResolver|null $resolver Optional resolver, defaulting
+     *        to the memoized per-worker {@see TrustedProxyResolver::shared()}.
+     */
+    public function getTrustedForwardedProto(?TrustedProxyResolver $resolver = null): ?string
+    {
+        $resolver ??= TrustedProxyResolver::shared();
+        if (!$resolver->isTrustedPeer($this->remoteIp)) {
+            return null;
+        }
+        $proto = $this->getHeader('X-Forwarded-Proto');
+        return is_string($proto) && trim($proto) !== '' ? $proto : null;
     }
 
     /**

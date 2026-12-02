@@ -847,16 +847,44 @@ final class ApplicationStaticAssetCacheTest extends TestCase
         // Header->bool seam (review MINOR-1): the delegation matrix. The
         // first hop is what HAProxy makes the browser-visible scheme; junk
         // tiers mirror CookiePolicy::isHttpsForwarded's own pinned behavior.
-        self::assertTrue(Application::hstsEligibleFromForwardedProto('https'));
-        self::assertTrue(Application::hstsEligibleFromForwardedProto('  HTTPS  '));
-        self::assertTrue(Application::hstsEligibleFromForwardedProto('https, http'));
-        self::assertFalse(Application::hstsEligibleFromForwardedProto('http'));
-        self::assertFalse(Application::hstsEligibleFromForwardedProto('http, https'));
-        self::assertFalse(Application::hstsEligibleFromForwardedProto(''));
-        self::assertFalse(Application::hstsEligibleFromForwardedProto(null));
-        // The header bag is untyped (mixed); non-strings never opt in.
-        self::assertFalse(Application::hstsEligibleFromForwardedProto(123));
-        self::assertFalse(Application::hstsEligibleFromForwardedProto(true));
+        $saved = getenv('TRUSTED_PROXIES');
+        putenv('TRUSTED_PROXIES');
+        \Phlix\Hub\Common\Http\TrustedProxyResolver::resetShared();
+
+        try {
+            self::assertTrue(Application::hstsEligibleFromForwardedProto('https'));
+            self::assertTrue(Application::hstsEligibleFromForwardedProto('  HTTPS  '));
+            self::assertTrue(Application::hstsEligibleFromForwardedProto('https, http'));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto('http'));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto('http, https'));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto(''));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto(null));
+            // The header bag is untyped (mixed); non-strings never opt in.
+            self::assertFalse(Application::hstsEligibleFromForwardedProto(123));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto(true));
+
+            // S-hub-edge-11 (phlix-hub-edge-041): with a peer named, the value
+            // counts ONLY from a trusted proxy — the same 'https' forged by a
+            // direct attacker never opts into HSTS, while the loopback HAProxy
+            // front does. The un-armed calls above keep the legacy 1-arg form
+            // (caller-verified) contract intact.
+            self::assertTrue(Application::hstsEligibleFromForwardedProto('https', '127.0.0.1'));
+            self::assertTrue(Application::hstsEligibleFromForwardedProto('https', '::1'));
+            self::assertTrue(Application::hstsEligibleFromForwardedProto('https', '127.5.5.5'));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto('https', '203.0.113.7'));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto('https', '192.168.1.50'));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto('https', '0.0.0.0'));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto('https', 'not-an-ip'));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto('http', '127.0.0.1'));
+            self::assertFalse(Application::hstsEligibleFromForwardedProto(null, '127.0.0.1'));
+        } finally {
+            \Phlix\Hub\Common\Http\TrustedProxyResolver::resetShared();
+            if ($saved === false) {
+                putenv('TRUSTED_PROXIES');
+            } else {
+                putenv('TRUSTED_PROXIES=' . $saved);
+            }
+        }
     }
 
     public function testOnMessageWiresHstsExclusivelyThroughTheSeam(): void
@@ -876,7 +904,17 @@ final class ApplicationStaticAssetCacheTest extends TestCase
             $this->fail('Could not read the Application source for the pin.');
         }
 
-        $assignment = "\$hstsEligible = self::hstsEligibleFromForwardedProto(\$request->header('x-forwarded-proto'));";
+        // S-hub-edge-11 (phlix-hub-edge-041): the needle re-anchored to the
+        // gated form — the seam now receives the direct peer so a forged
+        // x-forwarded-proto from a non-proxy cannot opt into HSTS. Counts,
+        // send-site and constant legs unchanged (fail-closed '0.0.0.0'
+        // fallback mirrors Request::fromWorkerman's no-connection idiom).
+        // The peer coercion is pinned as its own line so both closure source
+        // lines stay within the 120-column corpus gate.
+        $peerLine = '$protoPeerIp = $connection->getRemoteIp() ?: \'0.0.0.0\';';
+        $assignment = '$hstsEligible = self::hstsEligibleFromForwardedProto('
+            . "\$request->header('x-forwarded-proto'), \$protoPeerIp);";
+        $this->assertSame(1, substr_count($source, $peerLine), 'the seam must receive a coerced direct-peer IP');
         $seamReads = substr_count($source, $assignment);
         $this->assertSame(1, $seamReads, 'the seam must be the single eligibility computation');
         $sendSites = substr_count($source, '->toWorkermanResponse($hstsEligible)');

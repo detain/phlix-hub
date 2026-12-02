@@ -74,8 +74,12 @@ final class CookieDualEmitTest extends TestCase
         $request->path = $path;
         $request->body = $body;
         // Mirror ingress key normalisation: real bags are SCREAMING-keyed (S-hub-edge-10).
-        $request->headers = array_change_key_case($headers, CASE_UPPER);
-        $request->remoteIp = '203.0.113.7';
+        $request->headers = array_change_key_case($headers, CASE_UPPER) + ['X-FORWARDED-FOR' => '203.0.113.7'];
+        // S-hub-edge-11: the TLS front is a TRUSTED proxy — the realistic HAProxy
+        // deployment speaks to the hub over loopback (class contract), so the
+        // scheme opt-in rides from a trusted peer. The client IP the surfaces
+        // resolve stays 203.0.113.7 via the appended XFF hop.
+        $request->remoteIp = '127.0.0.1';
 
         return $request;
     }
@@ -200,6 +204,28 @@ final class CookieDualEmitTest extends TestCase
 
         self::assertSame(self::expectedBody(self::TOKENS), $response->body);
         self::assertSame([], $this->queuedCookies($response));
+    }
+
+    public function testForgedHttpsProtoFromAnUntrustedPeerCarriesNoCookies(): void
+    {
+        // S-hub-edge-11 (phlix-hub-edge-041): X-Forwarded-Proto counts ONLY
+        // from a trusted proxy peer. A direct attacker forging `https` at a
+        // plain-HTTP hub must NOT mint a Secure cookie jar — the §2.4 law
+        // sees a null proto plus a non-localhost Host and stays bearer,
+        // while the JSON body envelope is untouched.
+        $request = $this->request(
+            '/api/v1/auth/login',
+            ['username' => 'a', 'password' => 'b'],
+            $this->browserHeaders()
+        );
+        $request->remoteIp = '203.0.113.7'; // direct, non-proxy peer
+
+        $auth = $this->authMgr();
+        $auth->method('login')->willReturn(self::TOKENS);
+        $response = $this->controller($auth)->loginJson($request);
+
+        self::assertSame(self::expectedBody(self::TOKENS), $response->body);
+        self::assertSame([], $this->queuedCookies($response), 'a forged proto must never mint cookies');
     }
 
     public function testInsecureOverrideBypassesSchemeGateAndDropsSecure(): void

@@ -74,12 +74,63 @@ final class TrustedProxyResolver
     private array $trustedProxies;
 
     /**
+     * Per-worker memoization slot (S-hub-edge-11 / phlix-hub-edge-013). The hub
+     * resolves the limiter hot path through {@see self::shared()} instead of
+     * news-ing a resolver per request; the snapshot makes an in-process
+     * `TRUSTED_PROXIES` change (deployment-wise only at boot, but live in the
+     * test suite) rebuild on the next read, preserving per-call env semantics.
+     */
+    private static ?self $shared = null;
+
+    /** The env value the memoized {@see self::$shared} was built from. */
+    private static string $sharedEnvSnapshot = '';
+
+    /**
      * @param list<string>|null $trustedProxies Explicit trusted-proxy list, or
      *        null to source it from the `TRUSTED_PROXIES` env (default: loopback).
      */
     public function __construct(?array $trustedProxies = null)
     {
         $this->trustedProxies = $trustedProxies ?? self::configuredProxies();
+    }
+
+    /**
+     * The memoized resolver for this worker (S-hub-edge-11 / phlix-hub-edge-013):
+     * env parse + CIDR prep happen once per `TRUSTED_PROXIES` value instead of
+     * once per resolved header on the rate-limiter hot path.
+     */
+    public static function shared(): self
+    {
+        $raw = getenv('TRUSTED_PROXIES');
+        $current = is_string($raw) ? $raw : '';
+        if (self::$shared === null || $current !== self::$sharedEnvSnapshot) {
+            self::$shared = new self();
+            self::$sharedEnvSnapshot = $current;
+        }
+        return self::$shared;
+    }
+
+    /**
+     * Drop the memoized resolver (test seam, S-hub-edge-11): the next
+     * {@see self::shared()} rebuilds from the live env.
+     */
+    public static function resetShared(): void
+    {
+        self::$shared = null;
+        self::$sharedEnvSnapshot = '';
+    }
+
+    /**
+     * Is the DIRECT TCP peer a trusted proxy whose forwarding headers (proto,
+     * XFF) may be believed? (S-hub-edge-11 / phlix-hub-edge-041 — the gate
+     * `x-forwarded-proto` consumers must pass through.) The malformed-peer
+     * sanitize fallback never matches a declared range, and the validateIp belt
+     * keeps an exact-match garbage hole shut.
+     */
+    public function isTrustedPeer(string $remoteIp): bool
+    {
+        $peer = self::sanitizeIp($remoteIp);
+        return self::validateIp($peer) !== null && $this->isTrusted($peer);
     }
 
     /**

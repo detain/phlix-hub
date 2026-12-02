@@ -216,4 +216,99 @@ final class TrustedProxyResolverTest extends TestCase
             }
         }
     }
+
+    /**
+     * S-hub-edge-11 (phlix-hub-edge-013): the per-worker memo. shared() hands
+     * out ONE object — no per-call rebuild (the old `new TrustedProxyResolver`
+     * on every getTrustedClientIp() re-parsed the env and re-ran inet_pton per
+     * hop on the limiter hot path) — and rebuilds only when the raw
+     * TRUSTED_PROXIES value actually differs from the build-time snapshot.
+     */
+    public function testSharedMemoizesOneResolverPerWorker(): void
+    {
+        $saved = getenv('TRUSTED_PROXIES');
+        putenv('TRUSTED_PROXIES');
+        TrustedProxyResolver::resetShared();
+
+        try {
+            $first = TrustedProxyResolver::shared();
+            self::assertSame($first, TrustedProxyResolver::shared(), 'shared() must hand out the same object');
+
+            putenv('TRUSTED_PROXIES=198.51.100.7');
+            $second = TrustedProxyResolver::shared();
+            self::assertNotSame($first, $second, 'an env change must rebuild the resolver');
+            self::assertTrue($second->isTrustedPeer('198.51.100.7'));
+            self::assertFalse($second->isTrustedPeer('127.0.0.1'), 'an explicit list replaces the loopback default');
+
+            self::assertSame($second, TrustedProxyResolver::shared(), 'the same env snapshot must not rebuild');
+
+            putenv('TRUSTED_PROXIES');
+            $third = TrustedProxyResolver::shared();
+            self::assertNotSame($second, $third);
+            self::assertTrue($third->isTrustedPeer('127.0.0.1'), 'an unset env falls back to the loopback default');
+        } finally {
+            TrustedProxyResolver::resetShared();
+            if ($saved === false) {
+                putenv('TRUSTED_PROXIES');
+            } else {
+                putenv('TRUSTED_PROXIES=' . $saved);
+            }
+        }
+    }
+
+    /**
+     * S-hub-edge-11: resetShared() is the injectable reload/test seam — it
+     * discards the memo even with an unchanged env snapshot, and the memo
+     * stays stable again immediately after the fresh build.
+     */
+    public function testResetSharedForcesAFreshBuild(): void
+    {
+        $saved = getenv('TRUSTED_PROXIES');
+        putenv('TRUSTED_PROXIES=198.51.100.9');
+
+        try {
+            $first = TrustedProxyResolver::shared();
+            TrustedProxyResolver::resetShared();
+            $second = TrustedProxyResolver::shared();
+            self::assertNotSame($first, $second, 'resetShared() must discard the memo');
+            self::assertSame($second, TrustedProxyResolver::shared(), 'the rebuilt memo must be stable');
+        } finally {
+            TrustedProxyResolver::resetShared();
+            if ($saved === false) {
+                putenv('TRUSTED_PROXIES');
+            } else {
+                putenv('TRUSTED_PROXIES=' . $saved);
+            }
+        }
+    }
+
+    /**
+     * S-hub-edge-11 (phlix-hub-edge-041): isTrustedPeer() is the public gate
+     * for honouring ANY forwarding header (X-Forwarded-Proto first) — the
+     * class deployment contract (loopback-only default, LAN default-deny)
+     * and fail-closed behaviour for malformed/absent peers.
+     */
+    public function testIsTrustedPeerGate(): void
+    {
+        $saved = getenv('TRUSTED_PROXIES');
+        putenv('TRUSTED_PROXIES');
+
+        try {
+            $resolver = new TrustedProxyResolver();
+            self::assertTrue($resolver->isTrustedPeer('127.0.0.1'));
+            self::assertTrue($resolver->isTrustedPeer('127.5.5.5'), 'the whole 127/8 loopback range is trusted');
+            self::assertTrue($resolver->isTrustedPeer(' ::1 '), 'the peer value is sanitised');
+            self::assertFalse($resolver->isTrustedPeer('203.0.113.7'));
+            self::assertFalse($resolver->isTrustedPeer('192.168.1.50'), 'LAN peers are default-deny (class contract)');
+            self::assertFalse($resolver->isTrustedPeer('0.0.0.0'), 'the unconnected default peer is never trusted');
+            self::assertFalse($resolver->isTrustedPeer(''));
+            self::assertFalse($resolver->isTrustedPeer('not-an-ip'), 'a malformed peer fails closed');
+        } finally {
+            if ($saved === false) {
+                putenv('TRUSTED_PROXIES');
+            } else {
+                putenv('TRUSTED_PROXIES=' . $saved);
+            }
+        }
+    }
 }

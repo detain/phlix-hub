@@ -16,6 +16,7 @@ use Phlix\Hub\Common\Container\Providers\HubServicesProvider;
 use Phlix\Hub\Common\Env\EnvConfig;
 use Channel\Client as ChannelClient;
 use Channel\Server as ChannelServer;
+use Phlix\Hub\Common\Http\TrustedProxyResolver;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Logger\StructuredLogger;
@@ -574,9 +575,19 @@ final class Application
      * closure to compute eligibility EXCLUSIVELY through this seam and to
      * forward the result to every send site — flipping the wiring to a
      * constant (the "HSTS on plaintext dev" regression) reddens the pin.
+     *
+     * S-hub-edge-11 (phlix-hub-edge-041): the claim is now gated on peer trust —
+     * `x-forwarded-proto` only evidences a browser-visible https scheme when the
+     * DIRECT TCP peer is a trusted proxy ({@see TrustedProxyResolver::isTrustedPeer()},
+     * default: loopback, matching the HAProxy front). An untrusted peer's proto
+     * header is attacker-controlled and can no longer arm HSTS. Passing a null
+     * $peerIp keeps the ungated header->bool law for existing callers/tests.
      */
-    public static function hstsEligibleFromForwardedProto(mixed $forwardedProto): bool
+    public static function hstsEligibleFromForwardedProto(mixed $forwardedProto, ?string $peerIp = null): bool
     {
+        if ($peerIp !== null && !TrustedProxyResolver::shared()->isTrustedPeer($peerIp)) {
+            return false;
+        }
         return CookiePolicy::isHttpsForwarded(is_string($forwardedProto) ? $forwardedProto : null);
     }
 
@@ -2692,7 +2703,8 @@ final class Application
             // first-hop limb of the hub's CookiePolicy scheme law is exactly
             // what the browser sees; plaintext dev/localhost ships no HSTS.
             // The computation lives behind a pinnable seam (review MINOR-1).
-            $hstsEligible = self::hstsEligibleFromForwardedProto($request->header('x-forwarded-proto'));
+            $protoPeerIp = $connection->getRemoteIp() ?: '0.0.0.0';
+            $hstsEligible = self::hstsEligibleFromForwardedProto($request->header('x-forwarded-proto'), $protoPeerIp);
             try {
                 // 1. Static-file fast path. Serve files under public/
                 //    directly (CSS, JS, images, fonts). GET and HEAD only —
