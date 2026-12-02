@@ -49,6 +49,10 @@ const MAIN_SOURCE = readFileSync(
     fileURLToPath(new URL('../src/main.ts', import.meta.url)),
     'utf8',
 );
+const LIVENESS_SOURCE = readFileSync(
+    fileURLToPath(new URL('../src/utils/shareLiveness.ts', import.meta.url)),
+    'utf8',
+);
 const PHP_MAPPER_SOURCE = readFileSync(
     fileURLToPath(new URL('../../src/Hub/ShareServerLiveness.php', import.meta.url)),
     'utf8',
@@ -235,6 +239,35 @@ describe('page wire-of-component law — the gate is structural, not a vibe', ()
         assert.match(PAGE_SOURCE, /if \(openBlock\(share\) !== null\) \{/);
         assert.match(PAGE_SOURCE, /const safe = safeHref\(/);
         assert.match(PAGE_SOURCE, /window\.open\(safe, '_blank', 'noopener,noreferrer'\)/);
+    });
+
+    it('imports the pages safeHref from the @phlix/ui package, not a hub-local copy', () => {
+        // Wiring-provenance pin (S-ui-once-36 r1): the shipped sink is the
+        // pages window.open, so the primitive provenance must be pinned too.
+        // Without this leg a silent re-point of the import back at a
+        // hub-local copy — the actual security fix — would pass the whole
+        // hub-side unit suite unnoticed.
+        assert.match(
+            PAGE_SOURCE,
+            /import\s*\{[^}]*\bsafeHref\b[^}]*\}\s*from\s*['"]@phlix\/ui['"]/,
+            'HubSharedWithMePage must take safeHref from the @phlix/ui barrel (allow-list), never the retired hub-local blocklist copy',
+        );
+    });
+
+    it('keeps the retired blocklist port extinct from shareLiveness', () => {
+        // Extinction pin (S-ui-once-36 r1): restoring the old hub-local copy
+        // must redden by name, independent of whether the page import is
+        // pointed at the package or the revival.
+        assert.doesNotMatch(
+            LIVENESS_SOURCE,
+            /export function safeHref/,
+            'the retired blocklist export must not be revived in src/utils/shareLiveness.ts',
+        );
+        assert.doesNotMatch(
+            LIVENESS_SOURCE,
+            /javascript\|data\|vbscript/,
+            'the retired blocklist scheme regex must not be revived in src/utils/shareLiveness.ts',
+        );
     });
 
     it('states the hub-vantage framing in page copy', () => {
