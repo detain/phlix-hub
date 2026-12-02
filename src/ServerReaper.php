@@ -39,7 +39,12 @@ use Workerman\Timer;
  *    handshake-then-drop cycle left a permanent row. Same two-phase keyed
  *    delete as the heartbeat sweep.
  *
- * All tasks run on the same timer. The reaper is started from
+ * S-hub-once-057: the four sweeps run as INDEPENDENT time-sliced Timer slots
+ * armed by {@see start()} — one guarded slot per job in {@see sweepJobs()},
+ * staggered across the interval — so a slow or throwing sweep can no longer
+ * starve its siblings the way the old single sequential tick callback did.
+ * The aggregate pass ({@see tick()}, wrapped by {@see runTickGuarded()})
+ * stays public for manual operation and tests. The reaper is started from
  * {@see HubServicesProvider::boot()}.
  *
  * @package Phlix\Hub\Hub
@@ -148,6 +153,28 @@ final class ServerReaper
     private readonly int $auditRetentionDays;
 
     /**
+     * Worst failure seen in the current sweep cycle, carried by
+     * {@see runSweepGuarded()} to every later slot's report.
+     *
+     * `MaintenanceHeartbeat::recordSweep()` is per-task last-write-wins, so
+     * naive per-slot success reporting would let a sibling's clean stamp mask
+     * a failing sweep (a permanently-failing first slot would show healthy
+     * every interval — worse liveness than the old single chain). The
+     * cycle's first job resets this; every later slot re-reports it until the
+     * next cycle begins, so the cycle's final stamp always carries its worst
+     * outcome.
+     */
+    private ?\Throwable $sweepCycleFailure = null;
+
+    /**
+     * Every Timer id armed by {@see start()} (persistent slots plus un-fired
+     * stagger one-shots); cancelled together by {@see stop()}.
+     *
+     * @var list<int>
+     */
+    private array $sweepTimerIds = [];
+
+    /**
      * Normalize a raw retention value into a safe day count.
      *
      * The mass-delete footgun this kills: `HUB_AUDIT_RETENTION_DAYS=0` used
@@ -224,9 +251,82 @@ final class ServerReaper
     }
 
     /**
-     * Start the periodic reaper timer.
+     * The four maintenance sweeps as named, independently schedulable jobs.
      *
-     * ## S312 — the callback is GUARDED, and that is load-bearing
+     * Insertion order IS the cycle order: {@see start()} arms one guarded
+     * Timer slot per entry (S-hub-once-057), and {@see runSweepGuarded()}
+     * treats the first key as the start of a new sweep cycle. The keys appear
+     * verbatim in the per-sweep failure log context, which is what the
+     * maintenance heartbeat operator reads when a sweep is broken.
+     *
+     * @return array<string, callable(): int> job label => sweep closure
+     */
+    public function sweepJobs(): array
+    {
+        return [
+            'mark_stale_servers_offline' => fn (): int => $this->markStaleServersOffline(),
+            'heartbeat_sweep' => fn (): int => $this->sweepHeartbeats(),
+            'audit_sweep' => fn (): int => $this->sweepAuditLogs(),
+            'federation_session_sweep' => fn (): int => $this->sweepDeadFederationSessions(),
+        ];
+    }
+
+    /**
+     * Run exactly one named sweep so that NOTHING escapes to the event loop.
+     *
+     * This is what each Timer slot armed by {@see start()} actually holds
+     * (S-hub-once-057). Public so a test can invoke exactly what a slot holds
+     * without going through Workerman. See {@see start()} for why per-sweep
+     * guarding is not optional.
+     *
+     * The failure passed to `$onSweep` is the cycle's STICKY-WORST outcome,
+     * not just this job's own: within one interval window every slot re-reports
+     * the first failure seen since the cycle's first slot ran, so the
+     * maintenance heartbeat stays DEGRADED across the whole window even when
+     * the failing sweep's siblings stamp success after it.
+     *
+     * @param string                           $job      One of the {@see sweepJobs()} keys.
+     * @param (\Closure(?\Throwable): void)|null $onSweep Cycle reporter, or null.
+     *
+     * @return void
+     *
+     * @throws \InvalidArgumentException On an unknown job label — a wiring
+     *                                   mistake, fail-fast, never swallowed
+     *                                   (the label can only come from code,
+     *                                   never from a timer payload).
+     */
+    public function runSweepGuarded(string $job, ?\Closure $onSweep = null): void
+    {
+        $jobs = $this->sweepJobs();
+
+        if (!isset($jobs[$job])) {
+            throw new \InvalidArgumentException('Unknown ServerReaper sweep job: ' . $job);
+        }
+
+        if ($job === array_key_first($jobs)) {
+            $this->sweepCycleFailure = null;
+        }
+
+        try {
+            $jobs[$job]();
+        } catch (\Throwable $e) {
+            $this->sweepCycleFailure ??= $e;
+            $this->logger->error('ServerReaper: ' . $job . ' sweep failed', [
+                'job' => $job,
+                'error' => $e->getMessage(),
+                'exception' => $e::class,
+            ]);
+        }
+
+        if ($onSweep !== null) {
+            $onSweep($this->sweepCycleFailure);
+        }
+    }
+
+    /**
+     * Start the periodic reaper as independent time-sliced timer slots.
+     *
+     * ## S312 — every slot callback is GUARDED, and that is load-bearing
      *
      * `[$this, 'tick']` used to be the callback. {@see markStaleServersOffline()}
      * is a bare `$this->db->query(...)` and the connection is lazy, so with no
@@ -239,35 +339,99 @@ final class ServerReaper
      * status). See {@see \Phlix\Hub\Health\MaintenanceHeartbeat} for the
      * measurements.
      *
-     * @param (\Closure(?\Throwable): void)|null $onSweep Called after every completed tick with the
-     *                                                    failure, or null on success — the maintenance
+     * ## S-hub-once-057 — one slot per sweep, not one sequential chain
+     *
+     * Even guarded, the single callback ran the four sweeps back-to-back: a
+     * throw inside the first one starved the other three until the next tick,
+     * and one slow sweep (two-phase keyed deletes, deadlock ladder retries)
+     * pushed every later one — and the liveness stamp — out behind it. Now
+     * every job in {@see sweepJobs()} owns a persistent guarded slot of its
+     * own: slot 0 arms immediately and starts each cycle, the rest stagger
+     * their first fire across the interval so one interval's work time-slices
+     * evenly instead of queueing. A failing sweep costs exactly its own slot;
+     * siblings keep running on schedule, each reporting the cycle's
+     * sticky-worst outcome through {@see runSweepGuarded()}.
+     *
+     * @param (\Closure(?\Throwable): void)|null $onSweep Called after every completed sweep slot with the
+     *                                                    cycle's sticky-worst failure, or null when the
+     *                                                    cycle has been clean so far — the maintenance
      *                                                    worker's liveness record.
      *
-     * @return int Timer ID (pass to Timer::del() to cancel).
+     * @return int Timer ID of the first slot (pass to Timer::del() to cancel
+     *             that slot alone; {@see stop()} cancels the whole set).
      */
     public function start(?\Closure $onSweep = null): int
     {
-        $timerId = Timer::add(
-            $this->intervalSeconds,
-            function () use ($onSweep): void {
-                $this->runTickGuarded($onSweep);
-            },
-        );
+        $jobs = array_keys($this->sweepJobs());
+        $count = count($jobs);
+
+        $firstTimerId = $this->armSweepSlot($jobs[0], $onSweep);
+
+        // array_slice preserves the keys, so $index is the job's real slot
+        // number (1..count-1) and the first fires fire evenly spaced.
+        foreach (array_slice($jobs, 1) as $index => $job) {
+            $offset = max(1, intdiv($index * $this->intervalSeconds, $count));
+            $this->sweepTimerIds[] = Timer::add($offset, function () use ($job, $onSweep): void {
+                $this->armSweepSlot($job, $onSweep);
+            }, [], false);
+        }
 
         $this->logger->debug('ServerReaper: started', [
             'interval_seconds' => $this->intervalSeconds,
             'offline_threshold_seconds' => $this->offlineThresholdSeconds,
             'heartbeat_retention_days' => $this->heartbeatRetentionDays,
             'audit_retention_days' => $this->auditRetentionDays,
+            'sweep_slots' => $count,
         ]);
+
+        return $firstTimerId;
+    }
+
+    /**
+     * Arm one persistent guarded Timer slot for a sweep job and record its id.
+     *
+     * The callback shape below is pinned by a source-regex test: the scheduled
+     * path must route through {@see runSweepGuarded()}, never through a bare
+     * sweep call or {@see runTickGuarded()}.
+     */
+    private function armSweepSlot(string $job, ?\Closure $onSweep): int
+    {
+        $timerId = Timer::add(
+            $this->intervalSeconds,
+            function () use ($job, $onSweep): void {
+                $this->runSweepGuarded($job, $onSweep);
+            },
+        );
+
+        $this->sweepTimerIds[] = $timerId;
 
         return $timerId;
     }
 
     /**
-     * Run one reaper tick so that NOTHING escapes to the event loop.
+     * Cancel every timer slot armed by {@see start()}.
      *
-     * Public so a test can invoke exactly what the timer holds without going
+     * The provider ignores start()'s return value, so this is the owner-side
+     * handle for tests and manual operation. Deleting an already-fired
+     * non-persistent stagger one-shot is a harmless Workerman no-op.
+     */
+    public function stop(): void
+    {
+        foreach ($this->sweepTimerIds as $timerId) {
+            Timer::del($timerId);
+        }
+
+        $this->sweepTimerIds = [];
+    }
+
+    /**
+     * Run one full aggregate reaper pass so that NOTHING escapes to the event loop.
+     *
+     * Since S-hub-once-057 the SCHEDULED path is the per-job slots armed by
+     * {@see start()}; this aggregate wrapper stays for manual operation and
+     * tests (it is the last-resort guard around {@see tick()}).
+     *
+     * Public so a test can invoke exactly what it holds without going
      * through Workerman. See {@see start()} for why the guard is not optional.
      *
      * @param (\Closure(?\Throwable): void)|null $onSweep Sweep-outcome reporter, or null.
@@ -294,8 +458,14 @@ final class ServerReaper
     }
 
     /**
-     * Perform a single reaper scan — marks stale servers offline and purges
-     * old heartbeat rows.
+     * Perform a single aggregate reaper scan — every maintenance sweep, back
+     * to back, in {@see sweepJobs()} order.
+     *
+     * Deliberately UNGUARDED and sequential: this is the one-shot manual pass
+     * (and what {@see runTickGuarded()} wraps). The scheduled, starvation-
+     * proof path is the per-job guarded slots from {@see start()} — see
+     * S-hub-once-057. Iterating the job list keeps the two paths from ever
+     * drifting apart.
      *
      * Public so it can be called directly by tests or manually.
      *
@@ -303,10 +473,9 @@ final class ServerReaper
      */
     public function tick(): void
     {
-        $this->markStaleServersOffline();
-        $this->sweepHeartbeats();
-        $this->sweepAuditLogs();
-        $this->sweepDeadFederationSessions();
+        foreach ($this->sweepJobs() as $sweep) {
+            $sweep();
+        }
     }
 
     /**

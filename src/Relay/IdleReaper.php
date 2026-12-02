@@ -235,8 +235,24 @@ final class IdleReaper
      * `$intervalSeconds` later retries, which is a backoff the process cannot
      * give itself (Workerman's master re-forks immediately, with none).
      *
+     * ## S-hub-once-057 — per-job guards inside the slot
+     *
+     * The callback used to be the aggregate {@see reapDbMaintenance()} chain
+     * under ONE guard: a throw in the first section (e.g. the session reap)
+     * starved the other seven for the rest of the cycle — dead rows,
+     * unbounded heartbeat/token tables and an un-purged previous-key sidecar
+     * all waited on their least reliable neighbour. It now dispatches every
+     * {@see dbMaintenanceJobs()} section through its OWN Throwable guard
+     * ({@see runDbMaintenanceJobsGuarded()}): one failure is logged per job,
+     * captured as the cycle's worst outcome, and the remaining jobs still
+     * run. The single Timer slot is deliberate — the integration guard in
+     * tests/Integration/OAuth/OAuthPruneTimerTest.php pins "exactly one
+     * maintenance task armed" (boot-catch-up + no-prune-at-arm-time laws),
+     * so the independence lives in the per-job guards, not in extra timers.
+     *
      * @param (\Closure(?\Throwable): void)|null $onSweep Called after every completed sweep with the
-     *                                                    failure, or null on success. This is how the
+     *                                                    cycle's worst failure, or null on an
+     *                                                    all-clean sweep. This is how the
      *                                                    maintenance worker's liveness record advances —
      *                                                    see {@see \Phlix\Hub\Health\MaintenanceHeartbeat}
      *                                                    for why it must be stamped HERE and not on a
@@ -249,7 +265,7 @@ final class IdleReaper
         $timerId = Timer::add(
             $this->intervalSeconds,
             function () use ($onSweep): void {
-                $this->runDbMaintenanceGuarded($onSweep);
+                $this->runDbMaintenanceJobsGuarded($onSweep);
             },
         );
 
@@ -283,6 +299,126 @@ final class IdleReaper
                 'error' => $e->getMessage(),
                 'exception' => $e::class,
             ]);
+        }
+
+        if ($onSweep !== null) {
+            $onSweep($failure);
+        }
+    }
+
+    /**
+     * The DB-maintenance sections as named, independently guarded jobs.
+     *
+     * THE single source of truth for what a maintenance cycle does:
+     * {@see reapDbMaintenance()} runs the list unguarded (manual/aggregate
+     * pass) and {@see runDbMaintenanceJobsGuarded()} runs it section-guarded
+     * (the scheduled timer callback) — the two can never drift. Insertion
+     * order is the historical order. Each closure wraps one `?->` null-safe
+     * section call, so an unwired service no-ops its job exactly as it always
+     * did (the S62 wiring gate in HubServicesProviderTest guards the wiring,
+     * not this list).
+     *
+     * @return array<string, callable(): void> job label => section closure
+     */
+    public function dbMaintenanceJobs(): array
+    {
+        return [
+            // Reap orphaned open relay_sessions DB rows. This keeps the
+            // dashboard "active relays" count accurate even for rows that no
+            // longer have a live in-memory tunnel.
+            'reap_stale_sessions' => function (): void {
+                $this->sessionManager?->reapStaleSessions();
+            },
+
+            // HB-4.3: Prune server_heartbeats rows, keeping only the most
+            // recent ~100 rows per server to prevent unbounded table growth.
+            'prune_server_heartbeats' => function (): void {
+                $this->heartbeatHandler?->pruneAllServerHeartbeats(100);
+            },
+
+            // HB-4.2: Prune client relay tokens that expired more than 1 day
+            // ago OR were revoked (H-D2). Expired-never-revoked tokens are the
+            // common case (~1 h TTL, rarely revoked), so the OR is what
+            // actually bounds growth. Review hub Minor 42: the OR is now two
+            // indexed batch arms behind KeySweeper (PK-keyed deletes, ≤1000
+            // rows per arm per tick), not one unbounded full-scan DELETE
+            // statement.
+            'prune_client_relay_tokens' => function (): void {
+                $this->clientRelayTokenService?->pruneExpiredTokens();
+            },
+
+            // HB-4.7 (H-A1): Purge the rotated-out Ed25519 previous-key
+            // sidecar once its overlap window has lapsed. Kept OFF the
+            // JWT-verify path (loadPreviousKey does not unlink on expiry);
+            // this low-frequency maintenance-worker filesystem unlink is where
+            // it is reclaimed.
+            'purge_previous_key' => function (): void {
+                $this->keyManager?->purgeExpiredPreviousKey();
+            },
+
+            // S62: Prune MCP personal access tokens that expired more than 30
+            // days ago OR were revoked. Same OR-not-AND reasoning as HB-4.2
+            // above; the grace window is wider because MCP PATs are long-lived
+            // and an operator debugging "why did my agent stop working" wants
+            // to still see the row.
+            'prune_mcp_tokens' => function (): void {
+                $this->mcpTokenService?->pruneExpiredTokens();
+            },
+
+            // S286: prune the three OAuth 2.0 stores. Each owns one table and
+            // one lifetime rule, so each prunes itself — the alternative, one
+            // DELETE reaching across four tables from here, would put the
+            // retention policy of `oauth_authorization_codes` (60-second
+            // codes, purge after an hour) in the same statement as that of
+            // `oauth_tokens` (30-day refresh tokens, purge a day after
+            // expiry), where changing one would silently change the other.
+            'prune_oauth_tokens' => function (): void {
+                $this->oauthTokenService?->pruneExpired();
+            },
+            'prune_oauth_codes' => function (): void {
+                $this->oauthCodeService?->pruneExpired();
+            },
+            'prune_oauth_tickets' => function (): void {
+                $this->oauthTicketService?->pruneExpired();
+            },
+        ];
+    }
+
+    /**
+     * Run every DB-maintenance job, each under its OWN Throwable guard.
+     *
+     * This is what the timer armed by {@see startDbMaintenance()} actually
+     * holds since S-hub-once-057 — previously the slot callback ran the whole
+     * aggregate sweep under a single guard, so the first throwing section
+     * starved the remaining seven until the next cycle. Each job now fails
+     * alone: the failure is logged naming the job, remembered as the cycle's
+     * worst outcome, and the later jobs still run.
+     *
+     * Public so a test can invoke exactly what the timer holds without going
+     * through Workerman. See {@see startDbMaintenance()} for why guarding is
+     * not optional (S312).
+     *
+     * @param (\Closure(?\Throwable): void)|null $onSweep Called once per completed cycle with the
+     *                                                    cycle's worst failure, or null when every
+     *                                                    job completed cleanly.
+     *
+     * @return void
+     */
+    public function runDbMaintenanceJobsGuarded(?\Closure $onSweep = null): void
+    {
+        $failure = null;
+
+        foreach ($this->dbMaintenanceJobs() as $job => $sweep) {
+            try {
+                $sweep();
+            } catch (\Throwable $e) {
+                $failure ??= $e;
+                $this->logger->error('Relay: idle reaper DB-maintenance sweep failed', [
+                    'job' => $job,
+                    'error' => $e->getMessage(),
+                    'exception' => $e::class,
+                ]);
+            }
         }
 
         if ($onSweep !== null) {
@@ -442,52 +578,21 @@ final class IdleReaper
      *    operator state an audit needs to keep, not garbage.
      *
      * This method is public so it can be called directly by tests or manually
-     * triggered. Normally it is called automatically by the timer armed in
-     * {@see startDbMaintenance()}.
+     * triggered. The scheduled path does NOT use it since S-hub-once-057: the
+     * timer armed by {@see startDbMaintenance()} dispatches the same
+     * {@see dbMaintenanceJobs()} list through
+     * {@see runDbMaintenanceJobsGuarded()}, one guard per section, so a
+     * throwing job cannot starve the rest of the cycle. This aggregate remains
+     * the intentionally unguarded one-shot pass ("first failure aborts") for
+     * callers that want it that way.
      *
      * @return void
      */
     public function reapDbMaintenance(): void
     {
-        // Reap orphaned open relay_sessions DB rows. This keeps the dashboard
-        // "active relays" count accurate even for rows that no longer have a
-        // live in-memory tunnel.
-        $this->sessionManager?->reapStaleSessions();
-
-        // HB-4.3: Prune server_heartbeats rows, keeping only the most recent
-        // ~100 rows per server to prevent unbounded table growth.
-        $this->heartbeatHandler?->pruneAllServerHeartbeats(100);
-
-        // HB-4.2: Prune client relay tokens that expired more than 1 day ago OR
-        // were revoked (H-D2). Expired-never-revoked tokens are the common case
-        // (~1 h TTL, rarely revoked), so the OR is what actually bounds growth.
-        // Review hub Minor 42: the OR is now two indexed batch arms behind
-        // KeySweeper (PK-keyed deletes, ≤1000 rows per arm per tick), not one
-        // unbounded full-scan DELETE statement.
-        $this->clientRelayTokenService?->pruneExpiredTokens();
-
-        // HB-4.7 (H-A1): Purge the rotated-out Ed25519 previous-key sidecar once
-        // its overlap window has lapsed. Kept OFF the JWT-verify path
-        // (loadPreviousKey does not unlink on expiry); this low-frequency
-        // maintenance-worker filesystem unlink is where it is reclaimed.
-        $this->keyManager?->purgeExpiredPreviousKey();
-
-        // S62: Prune MCP personal access tokens that expired more than 30 days
-        // ago OR were revoked. Same OR-not-AND reasoning as HB-4.2 above; the
-        // grace window is wider because MCP PATs are long-lived and an operator
-        // debugging "why did my agent stop working" wants to still see the row.
-        $this->mcpTokenService?->pruneExpiredTokens();
-
-        // S286: prune the three OAuth 2.0 stores. Each owns one table and one
-        // lifetime rule, so each prunes itself — the alternative, one DELETE
-        // reaching across four tables from here, would put the retention policy
-        // of `oauth_authorization_codes` (60-second codes, purge after an hour)
-        // in the same statement as that of `oauth_tokens` (30-day refresh
-        // tokens, purge a day after expiry), where changing one would silently
-        // change the other.
-        $this->oauthTokenService?->pruneExpired();
-        $this->oauthCodeService?->pruneExpired();
-        $this->oauthTicketService?->pruneExpired();
+        foreach ($this->dbMaintenanceJobs() as $sweep) {
+            $sweep();
+        }
     }
 
     /**

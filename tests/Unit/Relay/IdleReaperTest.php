@@ -651,4 +651,150 @@ class IdleReaperTest extends TestCase
         $reaper->reapDbMaintenance();
         $this->addToAssertionCount(1);
     }
+
+    // =====================================================================
+    //  S-hub-once-057 — per-job guards in the DB-maintenance cycle
+    // =====================================================================
+
+    public function testDbMaintenanceJobsListEverySectionInHistoricalOrder(): void
+    {
+        $reaper = new IdleReaper(
+            $this->createMock(TunnelManagerInterface::class),
+            $this->logger,
+            60,
+            90,
+        );
+
+        self::assertSame(
+            [
+                'reap_stale_sessions',
+                'prune_server_heartbeats',
+                'prune_client_relay_tokens',
+                'purge_previous_key',
+                'prune_mcp_tokens',
+                'prune_oauth_tokens',
+                'prune_oauth_codes',
+                'prune_oauth_tickets',
+            ],
+            array_keys($reaper->dbMaintenanceJobs()),
+            'The named job list is the scheduled contract; a section added to reapDbMaintenance() '
+            . 'must exist here as its own guarded job, or a failing neighbour can starve it again.',
+        );
+    }
+
+    /**
+     * THE acceptance pin: the FIRST section throwing must not starve the
+     * remaining seven. Under the old single-guard chain the reapStaleSessions
+     * throw aborted the whole cycle — heartbeats kept growing, tokens stopped
+     * being pruned, the previous-key sidecar stayed un-purged — all silently,
+     * because the aggregate guard swallowed the throw and reported one failure.
+     */
+    public function testThrowingDbMaintenanceJobDoesNotStarveSiblings(): void
+    {
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+
+        $sessionManager = $this->createMock(RelaySessionManager::class);
+        $sessionManager
+            ->expects($this->once())
+            ->method('reapStaleSessions')
+            ->willThrowException(new \RuntimeException('cycle-057 test failure'));
+
+        // Sibling 2 (mock): must still run after the throw.
+        $heartbeatHandler = $this->createMock(HeartbeatHandler::class);
+        $heartbeatHandler
+            ->expects($this->once())
+            ->method('pruneAllServerHeartbeats')
+            ->with(100);
+
+        // Sibling 3 (real service over mock DB): its prune statements must
+        // still be issued — two levels past the failure, not just the next one.
+        $db = $this->createMock(Connection::class);
+        /** @var list<string> $statements */
+        $statements = [];
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use (&$statements): mixed {
+                $statements[] = $sql;
+                return str_starts_with($sql, 'SELECT id FROM') ? [['id' => 'crt-fake-1']] : 1;
+            },
+        );
+        $clientRelayTokenService = new ClientRelayTokenService($db);
+
+        // Exactly ONE error log, naming the failing job.
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger
+            ->expects(self::once())
+            ->method('error')
+            ->with(
+                'Relay: idle reaper DB-maintenance sweep failed',
+                self::callback(
+                    static fn (array $ctx): bool => ($ctx['job'] ?? null) === 'reap_stale_sessions'
+                        && ($ctx['error'] ?? null) === 'cycle-057 test failure'
+                        && ($ctx['exception'] ?? null) === \RuntimeException::class,
+                ),
+            );
+
+        $reaper = new IdleReaper(
+            $tunnelManager,
+            $logger,
+            60,
+            90,
+            $sessionManager,
+            $heartbeatHandler,
+            $clientRelayTokenService,
+        );
+
+        /** @var list<\Throwable|null> $reports */
+        $reports = [];
+        $reaper->runDbMaintenanceJobsGuarded(static function (?\Throwable $f) use (&$reports): void {
+            $reports[] = $f;
+        });
+
+        // Nothing escaped the dispatcher, and both wired siblings ran anyway.
+        self::assertCount(1, $reports, 'the cycle must report exactly once');
+        self::assertInstanceOf(\RuntimeException::class, $reports[0]);
+        self::assertNotEmpty($statements, 'client-relay token prune never ran after a sibling threw');
+    }
+
+    /**
+     * All services unwired: every job no-ops through its own guard and the
+     * cycle reports clean — the `?->` semantics of the old sections carry over
+     * unchanged (S62 no-op law).
+     */
+    public function testUnwiredServicesReportCleanThroughTheGuardedDispatcher(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects(self::never())->method('error');
+
+        $reaper = new IdleReaper(
+            $this->createMock(TunnelManagerInterface::class),
+            $logger,
+            60,
+            90,
+        );
+
+        $reported = 'unset';
+        $reaper->runDbMaintenanceJobsGuarded(static function (?\Throwable $f) use (&$reported): void {
+            $reported = $f;
+        });
+
+        self::assertNull($reported, 'an all-unwired cycle must report success, not stay unset or report a failure');
+    }
+
+    /**
+     * Source-shape pin (MaintenanceSweepGuardTest:353 idiom): the SCHEDULED
+     * path — the ONE slot startDbMaintenance() arms (the OAuthPruneTimer
+     * integration pin forbids more) — must hold the guarded per-job
+     * dispatcher, never the bare aggregate chain again.
+     */
+    public function testScheduledDbMaintenanceSlotRoutesThroughTheGuardedDispatcher(): void
+    {
+        $src = file_get_contents(dirname(__DIR__, 3) . '/src/Relay/IdleReaper.php');
+        self::assertIsString($src);
+        self::assertMatchesRegularExpression(
+            '/Timer::add\(\s*\$this->intervalSeconds,\s*function \(\) use \(\$onSweep\): void \{\s*'
+            . '\$this->runDbMaintenanceJobsGuarded\(\$onSweep\);/',
+            $src,
+            'startDbMaintenance() must arm the guarded per-job dispatcher.',
+        );
+    }
 }

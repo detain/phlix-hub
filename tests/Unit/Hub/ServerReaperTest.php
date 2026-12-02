@@ -752,4 +752,194 @@ final class ServerReaperTest extends TestCase
         self::assertSame(14, $reaper->getHeartbeatRetentionDays());
         self::assertSame(45, $reaper->getAuditRetentionDays());
     }
+
+    // =====================================================================
+    //  S-hub-once-057 — independent guarded sweep slots
+    // =====================================================================
+
+    public function testSweepJobsCoverEveryMaintenanceSweepInOrder(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        /** @var list<string> $sqlCalls */
+        $sqlCalls = [];
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use (&$sqlCalls): int|array {
+                $sqlCalls[] = $sql;
+                return str_starts_with(ltrim($sql), 'SELECT') ? [['id' => 'x']] : 1;
+            },
+        );
+
+        $reaper = new ServerReaper($db, $logger, 60, 180, 7);
+
+        self::assertSame(
+            ['mark_stale_servers_offline', 'heartbeat_sweep', 'audit_sweep', 'federation_session_sweep'],
+            array_keys($reaper->sweepJobs()),
+            'The named job list is the scheduled contract; a sweep added to the aggregate must '
+            . 'be added here as its own slot, or it silently re-joins a sequential chain.',
+        );
+
+        $perJobFirstSql = [];
+        $issued = 0;
+        foreach ($reaper->sweepJobs() as $job => $sweep) {
+            $sweep();
+            $slice = array_slice($sqlCalls, $issued);
+            self::assertNotEmpty($slice, "sweep job '{$job}' issued no SQL");
+            $perJobFirstSql[$job] = $slice[0];
+            $issued = count($sqlCalls);
+        }
+
+        self::assertStringContainsString('UPDATE servers', $perJobFirstSql['mark_stale_servers_offline']);
+        self::assertStringContainsString('SELECT id FROM server_heartbeats', $perJobFirstSql['heartbeat_sweep']);
+        self::assertStringContainsString('SELECT id FROM audit_logs', $perJobFirstSql['audit_sweep']);
+        self::assertStringContainsString(
+            'SELECT id FROM federation_sessions',
+            $perJobFirstSql['federation_session_sweep'],
+        );
+    }
+
+    /**
+     * THE acceptance pin: one throwing sweep must not starve the others.
+     *
+     * Under the old single chained callback the UPDATE throw aborted tick()
+     * and no heartbeat/audit/federation SQL ever ran in that cycle. Here each
+     * job runs through its own guard exactly as its Timer slot does; the three
+     * siblings must all still execute, and the cycle reporter must see the
+     * failure on every slot (sticky-worst, see runSweepGuarded docblock).
+     */
+    public function testThrowingSweepDoesNotStarveSiblingSweeps(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        $failure = new \RuntimeException('cycle-057 test failure');
+
+        /** @var list<string> $sqlCalls */
+        $sqlCalls = [];
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use (&$sqlCalls, $failure): int|array {
+                $sqlCalls[] = $sql;
+                if (str_contains($sql, 'UPDATE servers')) {
+                    throw $failure;
+                }
+                return str_starts_with(ltrim($sql), 'SELECT') ? [['id' => 'x']] : 1;
+            },
+        );
+
+        // Exactly ONE error log: the failing sweep. Siblings succeeded and
+        // must not spam; the starved ones no longer exist.
+        $logger->expects(self::once())
+            ->method('error')
+            ->with(
+                'ServerReaper: mark_stale_servers_offline sweep failed',
+                self::callback(
+                    static fn (array $ctx): bool => ($ctx['job'] ?? null) === 'mark_stale_servers_offline'
+                        && ($ctx['error'] ?? null) === 'cycle-057 test failure'
+                        && ($ctx['exception'] ?? null) === \RuntimeException::class,
+                ),
+            );
+
+        $reaper = new ServerReaper($db, $logger, 60, 180, 7);
+
+        /** @var list<\Throwable|null> $reports */
+        $reports = [];
+        foreach (array_keys($reaper->sweepJobs()) as $job) {
+            $reaper->runSweepGuarded($job, static function (?\Throwable $f) use (&$reports): void {
+                $reports[] = $f;
+            });
+        }
+
+        // Siblings ran AFTER the throw: the UPDATE is the first statement,
+        // and every later sweep still reached its own SQL.
+        self::assertStringContainsString('UPDATE servers', $sqlCalls[0]);
+        $siblings = implode("\n", array_slice($sqlCalls, 1));
+        self::assertStringContainsString('SELECT id FROM server_heartbeats', $siblings);
+        self::assertStringContainsString('SELECT id FROM audit_logs', $siblings);
+        self::assertStringContainsString('SELECT id FROM federation_sessions', $siblings);
+
+        // Sticky-worst reporting: one report per slot, all carrying the
+        // cycle's failure, so the final heartbeat stamp of the window stays
+        // DEGRADED instead of being masked by later clean siblings.
+        self::assertCount(4, $reports);
+        self::assertSame([$failure, $failure, $failure, $failure], $reports);
+    }
+
+    /**
+     * A clean cycle clears the sticky failure: the next window's first slot
+     * resets it, and every slot of that window reports success again.
+     */
+    public function testStickyCycleFailureResetsOnTheNextCleanCycle(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        /** @var bool $failUpdate toggled between the two report windows below */
+        $failUpdate = true;
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use (&$failUpdate): int|array {
+                if (str_contains($sql, 'UPDATE servers') && $failUpdate) {
+                    throw new \RuntimeException('window one');
+                }
+                return str_starts_with(ltrim($sql), 'SELECT') ? [] : 0;
+            },
+        );
+
+        $logger->expects(self::once())->method('error');
+
+        $reaper = new ServerReaper($db, $logger, 60, 180, 7);
+        $jobs = array_keys($reaper->sweepJobs());
+
+        /** @var list<\Throwable|null> $reports */
+        $reports = [];
+        $report = static function (?\Throwable $f) use (&$reports): void {
+            $reports[] = $f;
+        };
+
+        foreach ($jobs as $job) {
+            $reaper->runSweepGuarded($job, $report);
+        }
+        self::assertCount(4, $reports);
+        self::assertNotNull($reports[3]);
+
+        // Window two: the UPDATE recovers before the cycle restarts.
+        $failUpdate = false;
+        $reports = [];
+        foreach ($jobs as $job) {
+            $reaper->runSweepGuarded($job, $report);
+        }
+        self::assertSame([null, null, null, null], $reports, 'A recovered cycle must report clean '
+            . 'on every slot; a stuck sticky failure would keep the heartbeat DEGRADED forever.');
+    }
+
+    public function testRunSweepGuardedRejectsUnknownJob(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+        $db->expects(self::never())->method('query');
+
+        $reaper = new ServerReaper($db, $logger);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $reaper->runSweepGuarded('no_such_sweep');
+    }
+
+    /**
+     * Source-shape pin (MaintenanceSweepGuardTest:353 idiom): the SCHEDULED
+     * path — what the Timer callback actually holds — must route each slot
+     * through the per-sweep guard. If someone re-chains start() back onto
+     * runTickGuarded()/tick(), this reds even though every behavioural test
+     * above would still pass.
+     */
+    public function testScheduledSlotsRouteThroughThePerSweepGuard(): void
+    {
+        $src = file_get_contents(dirname(__DIR__, 3) . '/src/ServerReaper.php');
+        self::assertIsString($src);
+        self::assertMatchesRegularExpression(
+            '/Timer::add\(\s*\$this->intervalSeconds,\s*function \(\) use \(\$job, \$onSweep\): void \{\s*'
+            . '\$this->runSweepGuarded\(\$job, \$onSweep\);/',
+            $src,
+            'start() must arm each slot with the guarded per-job callback.',
+        );
+    }
 }
