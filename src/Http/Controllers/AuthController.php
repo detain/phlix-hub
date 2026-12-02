@@ -287,7 +287,11 @@ final class AuthController
      * is the SECOND lineage source (a cookie-mode SPA stops sending the body
      * token; the holder of the JWT is the owner either way — the same
      * validation gates both). When the caller presents one,
-     * {@see AuthManager::logout()} validates it, revokes its `jti`, and uses
+     * {@see AuthManager::logout()} validates it, revokes its `jti` AND kills
+     * the session family the token names (identity-002: the logged-out
+     * device's access JWTs stop authenticating at once, its sibling refresh
+     * tokens stop rotating, and a within-grace replay cannot mint a fresh
+     * pair behind the logout), then uses
      * the signed `sub` for the audit trail; this finally makes the spec's
      * "invalidates the refresh token" promise true for cookie clients too.
      * Both cookie names are cleared on every ACCEPTED logout, NOT gated by the

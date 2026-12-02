@@ -5,7 +5,9 @@
  *
  * Mirrors the server's TokenSessionFamilyTest (413765b6) leg for leg where
  * the hub has the same seam, and pins the documented hub deviations by name:
- * the collapsed refusal text (no-probe law), the carrier-only logout, the
+ * the collapsed refusal text (no-probe law), the family-kill logout
+ * (identity-002: carrier cut + presented family death, NOT the server's
+ * account-wide sweep), the
  * absent watermark/nuclear choke, and the claims echo that never grows a
  * `sid` key (the fixed-field JwtClaims DTO is the reason — pinned here so a
  * future shared-DTO change cannot silently widen the wire).
@@ -649,10 +651,16 @@ final class TokenSessionFamilyTest extends TestCase
     }
 
     // ------------------------------------------------------------------
-    // Carrier-only logout (hub deviation, pinned)
+    // Family-kill logout (identity-002): carrier cut + family death together.
+    // The hub deliberately kills exactly the PRESENTED device's family (the
+    // server's logout() is account-wide); the per-device DELETE seam stays
+    // revokeTokenSession(). Pinned three ways below — access JWT liveness,
+    // live-sibling rotation, within-grace replay — plus the arms that must
+    // NOT move: legacy no-sid tokens stay carrier-only, and a foreign family
+    // claim writes nothing.
     // ------------------------------------------------------------------
 
-    public function testLogoutNeverConsultsTheFamilyStore(): void
+    public function testLogoutOfFamilyTokenKillsTheFamilyAndCutsTheCarrierTogether(): void
     {
         $token = $this->familyRefreshToken('fam-1');
 
@@ -660,11 +668,161 @@ final class TokenSessionFamilyTest extends TestCase
         $carrier->expects(self::once())->method('revoke');
 
         $store = $this->createMock(TokenSessionRepository::class);
+        $store->method('sessionBelongsToUser')->with('fam-1', self::USER_ID)->willReturn(true);
+        $store->expects(self::once())->method('revokeSession')->with('fam-1', 'logout');
+        // Logout is a cut, not an adjudication: it must never consult the
+        // grant table (the presented jti may already be consumed — that is
+        // exactly the finding's worst case) nor flip a consume.
+        $store->expects(self::never())->method('findGrant');
+        $store->expects(self::never())->method('markGrantConsumed');
+
+        $audited = [];
+        $this->manager($store, $carrier, $audited)->logout(self::USER_ID, 'ip-slot', 'explicit', $token);
+
+        self::assertSame([['logout:' . self::USER_ID . ':ip-slot', []]], $audited);
+    }
+
+    public function testLogoutOfLegacyTokenWithoutSidNeverConsultsTheFamilyStore(): void
+    {
+        $token = $this->legacyRefreshToken();
+
+        $carrier = $this->createMock(RefreshTokenRevocationService::class);
+        $carrier->expects(self::once())->method('revoke');
+
+        $store = $this->createMock(TokenSessionRepository::class);
+        $store->expects(self::never())->method('sessionBelongsToUser');
         $store->expects(self::never())->method('revokeSession');
-        $store->expects(self::never())->method('isSessionActive');
         $store->expects(self::never())->method('findGrant');
 
+        $audited = [];
+        $this->manager($store, $carrier, $audited)->logout(self::USER_ID, 'ip-slot', 'explicit', $token);
+
+        self::assertSame([['logout:' . self::USER_ID . ':ip-slot', []]], $audited);
+    }
+
+    public function testLogoutRefusesToKillAFamilyTheSignedSubjectDoesNotOwn(): void
+    {
+        // A validly signed family-naming token is still not a license to
+        // revoke a family the signer does not own — the ownership gate runs
+        // before the kill; the orthogonal carrier cut still lands.
+        $token = $this->familyRefreshToken('fam-victim');
+
+        $carrier = $this->createMock(RefreshTokenRevocationService::class);
+        $carrier->expects(self::once())->method('revoke');
+
+        $store = $this->createMock(TokenSessionRepository::class);
+        $store->method('sessionBelongsToUser')->willReturn(false);
+        $store->expects(self::never())->method('revokeSession');
+
         $this->manager($store, $carrier)->logout(self::USER_ID, 'ip-slot', 'explicit', $token);
+    }
+
+    public function testLogoutFamilyKillDeniesTheAccessJwtThroughTheSessionGate(): void
+    {
+        $sessions = [];
+        $grants = [];
+        $audited = [];
+        $carrierRevoke = [];
+        [$store, $manager, $pair1, , $pair3] = $this->familyKillCeremony($sessions, $grants, $audited, $carrierRevoke);
+
+        // Control premise: the newest pair authenticates while the family lives.
+        // Assigned before the assertion so the post-logout probe below is a
+        // fresh expression, not a narrowed repeat of this one.
+        $liveProbe = $this->middleware($store)($this->apiRequest($pair3['access_token']));
+        self::assertNull($liveProbe);
+
+        // Logout presented with the STALE first pair — the finding's worst
+        // case: the carrier cut alone lands on an already-consumed jti while
+        // the live device keeps sailing. Only the family kill closes the hole.
+        $manager->logout(self::USER_ID, 'ip-slot', 'explicit', $pair1['refresh_token']);
+
+        $response = $this->middleware($store)($this->apiRequest($pair3['access_token']));
+        self::assertNotNull($response);
+        self::assertSame(401, $response->statusCode);
+        self::assertSame(
+            ['error' => 'Unauthorized', 'code' => 'auth.invalid_token'],
+            json_decode($response->body, true),
+            'identity-002: a logged-out family must die at once, not at token expiry',
+        );
+    }
+
+    public function testLogoutFamilyKillRefusesTheLiveSiblingGrant(): void
+    {
+        $sessions = [];
+        $grants = [];
+        $audited = [];
+        $carrierRevoke = [];
+        [, $manager, $pair1, , $pair3] = $this->familyKillCeremony($sessions, $grants, $audited, $carrierRevoke);
+
+        $jwt = new JwtHandler(self::SECRET);
+        $siblingJti = self::jtiOf($jwt->validateRefreshTokenWithSession($pair3['refresh_token']));
+
+        $manager->logout(self::USER_ID, 'ip-slot', 'explicit', $pair1['refresh_token']);
+
+        try {
+            $manager->refresh($pair3['refresh_token']);
+            self::fail('the live sibling of a killed family must not rotate');
+        } catch (InvalidArgumentException $refusal) {
+            self::assertSame('Invalid or expired refresh token', $refusal->getMessage());
+        }
+
+        $final = $audited[count($audited) - 1];
+        self::assertSame('token_session_revoked', $final[0], 'the refusal must name the family death');
+        self::assertSame(
+            ['user_id' => self::USER_ID, 'context' => 'refresh', 'session_id' => 'fam-1', 'jti' => $siblingJti],
+            $final[1],
+        );
+        self::assertCount(3, $grants, 'a refused rotation mints no fresh grant');
+        self::assertSame('revoked', $sessions['fam-1']['status']);
+        self::assertSame('logout', $sessions['fam-1']['reason']);
+        self::assertSame(
+            [self::jtiOf($jwt->validateRefreshTokenWithSession($pair1['refresh_token']))],
+            $carrierRevoke,
+            'the carrier still cuts exactly the presented jti — one kill, one bank row',
+        );
+    }
+
+    public function testLogoutFamilyKillRefusesTheWithinGraceReplay(): void
+    {
+        $sessions = [];
+        /** @var array<string, array{sid: string, consumedAt: int|null}> $grants */
+        $grants = [];
+        $audited = [];
+        $carrierRevoke = [];
+        [, $manager, $pair1, $pair2] = $this->familyKillCeremony($sessions, $grants, $audited, $carrierRevoke);
+
+        $jwt = new JwtHandler(self::SECRET);
+        $consumedJti = self::jtiOf($jwt->validateRefreshTokenWithSession($pair2['refresh_token']));
+        // Premise pins: the replayed grant really is a consumed one inside
+        // the grace window of a STILL-ACTIVE family — the exact state the
+        // rotate-on arm (g) serves. The cure must not break that arm in
+        // general (pinned alive by testReplayInsideGraceRotatesOnWithoutRevocation);
+        // it must die only when the family itself is already killed.
+        self::assertNotNull($grants[$consumedJti]['consumedAt'], 'premise: the replayed grant is already consumed');
+        self::assertGreaterThanOrEqual(
+            time() - 10,
+            $grants[$consumedJti]['consumedAt'],
+            'premise: inside the grace window',
+        );
+        self::assertSame('active', $sessions['fam-1']['status']);
+
+        $manager->logout(self::USER_ID, 'ip-slot', 'explicit', $pair1['refresh_token']);
+        self::assertSame('revoked', $sessions['fam-1']['status']);
+
+        try {
+            $manager->refresh($pair2['refresh_token']);
+            self::fail('a within-grace replay must die with its family, not mint a fresh pair after logout');
+        } catch (InvalidArgumentException $refusal) {
+            self::assertSame('Invalid or expired refresh token', $refusal->getMessage());
+        }
+
+        $final = $audited[count($audited) - 1];
+        self::assertSame('token_session_revoked', $final[0]);
+        self::assertSame(
+            ['user_id' => self::USER_ID, 'context' => 'refresh', 'session_id' => 'fam-1', 'jti' => $consumedJti],
+            $final[1],
+        );
+        self::assertCount(3, $grants, 'the grace-window arm must mint no fresh pair after logout');
     }
 
     public function testMintSurvivesPruneOutageAndLogsItLoudly(): void
@@ -972,5 +1130,147 @@ final class TokenSessionFamilyTest extends TestCase
         $request->path = '/api/v1/me';
         $request->bearerToken = $bearerToken;
         return $request;
+    }
+
+    /**
+     * A family store with real rotating state, built on the mock seam:
+     * sessions/grants live in the CALLER's arrays (bound by reference into
+     * the stub callbacks) so tests can pin premises and effects directly.
+     * The shapes mirror the real repository's vocabulary exactly — same
+     * `fam-` style ids, same findGrant tuple semantics, the session status
+     * JOINED into the grant read like the SQL twin does.
+     *
+     * @param array<string, array{user: string, status: string, reason: string|null}> $sessions
+     * @param array<string, array{sid: string, consumedAt: int|null}>                 $grants
+     */
+    private function statefulStore(array &$sessions, array &$grants): TokenSessionRepository
+    {
+        $store = $this->createMock(TokenSessionRepository::class);
+
+        $store->method('createSession')->willReturnCallback(
+            /**
+             * @param string|null $deviceName intentionally unused — the fake
+             *     does not model device columns; rotation only needs the id.
+             */
+            static function (
+                string $userId,
+                ?string $deviceType = null,
+                ?string $deviceName = null
+            ) use (&$sessions): string {
+                $sessionId = 'fam-' . (count($sessions) + 1);
+                $sessions[$sessionId] = ['user' => $userId, 'status' => 'active', 'reason' => null];
+                return $sessionId;
+            }
+        );
+        $store->method('isSessionActive')->willReturnCallback(
+            static function (string $sessionId) use (&$sessions): bool {
+                return ($sessions[$sessionId]['status'] ?? null) === 'active';
+            }
+        );
+        $store->method('findGrant')->willReturnCallback(
+            /**
+             * @return array{jti: string, sessionId: string, sessionStatus: string,
+             *     consumed: bool, withinGrace: bool}|null
+             */
+            static function (string $jti, int $graceSeconds) use (&$sessions, &$grants): ?array {
+                $grant = $grants[$jti] ?? null;
+                if ($grant === null) {
+                    return null;
+                }
+
+                return [
+                    'jti' => $jti,
+                    'sessionId' => $grant['sid'],
+                    'sessionStatus' => $sessions[$grant['sid']]['status'] ?? 'revoked',
+                    'consumed' => $grant['consumedAt'] !== null,
+                    'withinGrace' => $grant['consumedAt'] !== null
+                        && $grant['consumedAt'] >= time() - $graceSeconds,
+                ];
+            }
+        );
+        $store->method('recordGrant')->willReturnCallback(
+            /**
+             * @param int|null $expiresAt intentionally unused — the fake
+             *     needs no sweep horizon, only the grant roster.
+             */
+            static function (string $jti, string $sessionId, ?int $expiresAt = null) use (&$grants): void {
+                $grants[$jti] = ['sid' => $sessionId, 'consumedAt' => null];
+            }
+        );
+        $store->method('markGrantConsumed')->willReturnCallback(
+            static function (string $jti) use (&$grants): bool {
+                if (!isset($grants[$jti]) || $grants[$jti]['consumedAt'] !== null) {
+                    return false;
+                }
+
+                $grants[$jti]['consumedAt'] = time();
+                return true;
+            }
+        );
+        $store->method('touchSession')->willReturnCallback(
+            static function (string $sessionId) use (&$sessions): void {
+                self::assertArrayHasKey($sessionId, $sessions, 'a rotation must only touch a family that exists');
+            }
+        );
+        $store->method('revokeSession')->willReturnCallback(
+            static function (string $sessionId, string $reason) use (&$sessions): void {
+                if (isset($sessions[$sessionId])) {
+                    $sessions[$sessionId]['status'] = 'revoked';
+                    $sessions[$sessionId]['reason'] = $reason;
+                }
+            }
+        );
+        $store->method('sessionBelongsToUser')->willReturnCallback(
+            static function (string $sessionId, string $userId) use (&$sessions): bool {
+                return ($sessions[$sessionId]['user'] ?? null) === $userId;
+            }
+        );
+
+        return $store;
+    }
+
+    /**
+     * Genesis→rotate→rotate through the stateful store: a three-generation
+     * family (grant j1 consumed by the j2 mint, j2 consumed within grace by
+     * the j3 mint, j3 live). Returns the players; the caller performs the
+     * logout and its chosen kill-probe leg.
+     *
+     * @param array<string, array{user: string, status: string, reason: string|null}> $sessions
+     * @param array<string, array{sid: string, consumedAt: int|null}>                 $grants
+     * @param array<int, array{0: string, 1: array<string, mixed>}>                   $audited
+     * @param list<string>                                                            $carrierRevoke
+     *
+     * @return array{0: TokenSessionRepository, 1: AuthManager,
+     *     2: array{access_token: string, refresh_token: string, token_type: string,
+     *         expires_in: int, user: array<string, mixed>, claims: array<string, mixed>},
+     *     3: array{access_token: string, refresh_token: string, token_type: string,
+     *         expires_in: int, user: array<string, mixed>, claims: array<string, mixed>},
+     *     4: array{access_token: string, refresh_token: string, token_type: string,
+     *         expires_in: int, user: array<string, mixed>, claims: array<string, mixed>}}
+     */
+    private function familyKillCeremony(array &$sessions, array &$grants, array &$audited, array &$carrierRevoke): array
+    {
+        $store = $this->statefulStore($sessions, $grants);
+
+        $carrier = $this->createMock(RefreshTokenRevocationService::class);
+        $carrier->method('revoke')->willReturnCallback(
+            static function (string $jti, string $userId, int $expiresAt) use (&$carrierRevoke): bool {
+                $carrierRevoke[] = $jti;
+                return true;
+            }
+        );
+        $carrier->method('isRevoked')->willReturnCallback(
+            static function (string $jti) use (&$carrierRevoke): bool {
+                return in_array($jti, $carrierRevoke, true);
+            }
+        );
+
+        $manager = $this->manager($store, $carrier, $audited);
+
+        $pair1 = $manager->refresh($this->handcraftedRefreshToken(null));
+        $pair2 = $manager->refresh($pair1['refresh_token']);
+        $pair3 = $manager->refresh($pair2['refresh_token']);
+
+        return [$store, $manager, $pair1, $pair2, $pair3];
     }
 }

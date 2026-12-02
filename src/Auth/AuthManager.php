@@ -893,8 +893,9 @@ class AuthManager
      *
      *  1. cryptography — signature/issuer/audience/expiry via {@see JwtHandler};
      *  2. revocation   — a `jti` cut by {@see logout()} is dead even while the
-     *                    JWT itself still verifies (this is what makes logout
-     *                    actually end the session, per the openapi promise);
+     *                    JWT itself still verifies (with the family kill of
+     *                    arm 4, this is what makes logout end the session
+     *                    for real, per the openapi promise);
      *  3. existence    — a deleted user must not keep minting fresh 7-day
      *                    rolling pairs from a pre-deletion token.
      *  4. family       — CP-029 / D-1a: a token carrying a `sid` claim must
@@ -1129,12 +1130,31 @@ class AuthManager
 
     /**
      * Mark the user as logged out and, when the caller presents the refresh
-     * JWT it is ending the session with, revoke it for real: its `jti` goes
-     * into {@see RefreshTokenRevocationService} and every later `refresh()`
-     * of that token is refused as though it had expired.
+     * JWT it is ending the session with, end that lineage for real:
+     *
+     *  - the carrier cut (historical): the token's `jti` goes into
+     *    {@see RefreshTokenRevocationService} and that exact token is dead
+     *    even while its JWT still verifies;
+     *  - the family kill (identity-002): when the token names a session
+     *    family (`sid` claim) owned by its signed subject, the WHOLE family
+     *    is revoked with reason `logout`. Every access JWT of that device
+     *    then fails the {@see AuthMiddleware} liveness gate at once, live
+     *    sibling refresh tokens are refused, and a consumed grant replayed
+     *    inside the rotation-grace window can no longer rotate on to a
+     *    fresh pair behind the logout. Without this arm the presented jti
+     *    was the only thing cut: a stale presentation severed an
+     *    already-consumed grant while the logged-out device kept
+     *    authenticating until its access JWT expired — and kept minting
+     *    fresh pairs indefinitely.
+     *
+     * The kill is exactly the presented device's family; the account's
+     * other families are untouched (deliberate divergence from the
+     * server's account-wide logout(); per-device sign-out stays
+     * {@see revokeTokenSession()} behind DELETE /auth/sessions/{id}).
      *
      * A token that does not verify is ignored (logout stays the friendly 204
      * it has always been — nothing here may error on a best-effort cleanup).
+     * A legacy token with no `sid` claim degrades to the carrier cut alone.
      * When a token DOES verify, its signed `sub` wins over the `$userId`
      * argument for the audit/event identity: the JWT is the authority on
      * which lineage was cut.
@@ -1145,11 +1165,23 @@ class AuthManager
         string $reason = UserLoggedOut::REASON_EXPLICIT,
         string $refreshToken = '',
     ): void {
-        if ($refreshToken !== '' && $this->revocations !== null) {
-            $claims = $this->jwtHandler->validateRefreshToken($refreshToken);
-            if ($claims !== null && $claims->jti !== null) {
-                $this->revocations->revoke($claims->jti, $claims->sub, $claims->exp);
+        if ($refreshToken !== '' && ($this->revocations !== null || $this->tokenSessions !== null)) {
+            $lineage = $this->jwtHandler->validateRefreshTokenWithSession($refreshToken);
+            if ($lineage !== null) {
+                $claims = $lineage['claims'];
+                if ($this->revocations !== null && $claims->jti !== null) {
+                    $this->revocations->revoke($claims->jti, $claims->sub, $claims->exp);
+                }
                 $userId = $claims->sub;
+
+                $familyId = $lineage['session_id'];
+                if (
+                    $familyId !== null
+                    && $this->tokenSessions !== null
+                    && $this->tokenSessions->sessionBelongsToUser($familyId, $claims->sub)
+                ) {
+                    $this->tokenSessions->revokeSession($familyId, 'logout');
+                }
             }
         }
 
