@@ -55,12 +55,25 @@ return [
     ),
 
     // Copy-to-clipboard command surfaced by GET /api/v1/admin/updates/status.
-    // VERBATIM from README.md's "Updating an existing install" one-liner — do
-    // not paraphrase it, an operator pastes this into a root shell.
+    // Pinned to a RELEASE TAG, never trunk (phlix-hub-once-002; ritual:
+    // docs/release-ritual.md). Every executable byte — installer script AND
+    // checked-out code — resolves under refs/tags/v<marker>. The lone read of
+    // `master/VERSION` is metadata only: it is the same marker the hub itself
+    // polls, and tests/Unit/VersionLockstepGuardTest.php pins trunk's VERSION
+    // to the newest RELEASED CHANGELOG heading, so the tag it names is by
+    // construction the newest release — the command never installs trunk.
+    // This DIVERGES ON PURPOSE from README.md's "Updating an existing install"
+    // one-liner, which bootstraps a fresh install and stays trunk-tracking;
+    // the README row and scripts/install.sh's update reset (which cannot
+    // resolve tag refs yet — it dies LOUD at checkout there, never silently
+    // on trunk) are rotation surfaces named in the ritual doc. Before the
+    // first release tag is cut this command 404s loudly (curl -f) rather than
+    // falling back to trunk: trunk is not a release; the tag cut is step 1.
     'update_command' => $envStr(
         'HUB_UPDATES_COMMAND',
-        'curl -fsSL https://raw.githubusercontent.com/detain/phlix-hub/master/scripts/install.sh'
-        . ' | sudo bash -s -- --update -y',
+        'V="$(curl -fsSL https://raw.githubusercontent.com/detain/phlix-hub/master/VERSION)"'
+        . ' && curl -fsSL "https://raw.githubusercontent.com/detain/phlix-hub/v${V}/scripts/install.sh"'
+        . ' | sudo bash -s -- --update --branch "v${V}" -y',
     ),
 
     // Steady-state poll interval, seconds (default: daily). NOTHING fetches on

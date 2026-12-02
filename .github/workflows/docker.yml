@@ -255,15 +255,34 @@ jobs:
 
       # Built as an explicit list rather than a conditional line inside
       # `tags: |`, so there is never an empty entry whose handling depends on
-      # the action's input parsing. `:latest` moves only on master/tags.
+      # the action's input parsing. `:latest` is the RELEASE pointer: it moves
+      # only on a tag push whose ref equals the VERSION this tree ships
+      # (docs/release-ritual.md / phlix-hub-once-002). A master merge publishes
+      # its immutable per-sha tag and nothing else — an image a consumer pins to
+      # `:latest` is then always a boot-gated release, never a trunk snapshot.
+      # The mismatch arms below fail LOUD on purpose: the v1.0.0-era stale tags
+      # (pre-versioning-scheme, cut while VERSION said 0.1.0) must not be able
+      # to hijack `:latest` if one is ever re-pushed.
       - name: Compute image tags
         id: meta
         run: |
           set -euo pipefail
           SHA="${GITHUB_SHA::12}"
-          TAGS="${REGISTRY}/${{ github.repository }}:${SHA}"
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
-            TAGS="${REGISTRY}/${{ github.repository }}:latest,${TAGS}"
+          IMAGE="${REGISTRY}/${{ github.repository }}"
+          TAGS="${IMAGE}:${SHA}"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            REF="${GITHUB_REF_NAME:-}"
+            if [[ ! "${REF}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              echo "::error::tag push '${REF}' is not a v<semver> release ref; refusing to publish a release image from it."
+              exit 1
+            fi
+            VERSION="${BASH_REMATCH[1]}"
+            TREE_VERSION="$(tr -d '[:space:]' < VERSION)"
+            if [ "${VERSION}" != "${TREE_VERSION}" ]; then
+              echo "::error::tag '${REF}' does not match VERSION=${TREE_VERSION} in this tree — releases are cut from the matching tree (docs/release-ritual.md)."
+              exit 1
+            fi
+            TAGS="${IMAGE}:latest,${IMAGE}:${VERSION},${TAGS}"
           fi
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
           echo "publishing: ${TAGS} (push=${{ github.event_name != 'pull_request' }})"
