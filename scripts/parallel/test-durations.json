@@ -1,5 +1,5 @@
 {
-    "generatedFrom": "338d78df serial junit, pcov + S-hub-identity-26 TlsProbeServerTest single-row insert (1.820s, serial per-file junit measured pre-bless; forward-fix of the row the 338d78df regen predates) + S-hub-once-09 MaintenanceHeartbeatTempHygieneTest single-row insert (0.006s, per-file junit measured pre-bless) + S-hub-identity-28 VersionLockstepGuardTest single-row insert (0.007s, per-file junit measured pre-bless) + S-hub-edge-17 LibraryControllerTest single-row insert (0.014s, per-file junit measured pre-bless)",
+    "generatedFrom": "338d78df serial junit, pcov + S-hub-identity-26 TlsProbeServerTest single-row insert (1.820s, serial per-file junit measured pre-bless; forward-fix of the row the 338d78df regen predates) + S-hub-once-09 MaintenanceHeartbeatTempHygieneTest single-row insert (0.006s, per-file junit measured pre-bless) + S-hub-identity-28 VersionLockstepGuardTest single-row insert (0.007s, per-file junit measured pre-bless) + S-hub-edge-17 LibraryControllerTest single-row insert (0.014s, per-file junit measured pre-bless) + S-hub-edge-42 MetricsControllerWireTest single-row insert (0.010s, per-file junit measured pre-bless)",
     "unit": {
         "tests/Common/Database/MigrationRunnerTest.php": 0.039,
         "tests/Health/HealthControllerTest.php": 0.018,
@@ -165,6 +165,7 @@
         "tests/Unit/Http/Controllers/ServerProxyControllerTest.php": 2.445,
         "tests/Unit/Http/Controllers/SharedUiControllerCspTest.php": 0.047,
         "tests/Unit/Http/Controllers/Stats/MetricsControllerParamSourceCharacterizationTest.php": 0.008,
+        "tests/Unit/Http/Controllers/Stats/MetricsControllerWireTest.php": 0.010,
         "tests/Unit/Http/Controllers/SubdomainControllerTest.php": 0.009,
         "tests/Unit/Http/Controllers/ThemesControllerTest.php": 0.002,
         "tests/Unit/Http/Controllers/UserPasswordControllerTest.php": 0.004,
