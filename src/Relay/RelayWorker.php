@@ -13,6 +13,7 @@ namespace Phlix\Hub\Relay;
 
 use Channel\Client as ChannelClient;
 use Phlix\Hub\Common\Container\Providers\HubServicesProvider;
+use Phlix\Hub\Common\Http\TrustedProxyResolver;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Logger\StructuredLogger;
@@ -71,13 +72,29 @@ final class RelayWorker
     /**
      * Per-worker relay-connect rate limiter (`rate_limiter.relay_connect`,
      * 10/60s), resolved in {@see onWorkerStart()} and memoized. Keyed by the
-     * connecting server's remote IP in {@see onWebSocketConnect()}. Null keeps
-     * the connect hook unlimited (limiter unavailable / not registered). The
-     * relay worker is `count=1`, so this per-worker limit is a true global limit.
+     * RESOLVED client IP (trusted-proxy-aware, phlix-hub-tunnel-040) in
+     * {@see onWebSocketConnect()}. Null keeps the connect hook unlimited
+     * (limiter unavailable / not registered). The relay worker is `count=1`,
+     * so this per-worker limit is a true global limit.
      *
      * @var RateLimiterInterface|null
      */
     private ?RateLimiterInterface $relayConnectLimiter = null;
+
+    /**
+     * Trusted-proxy-aware client-IP resolver for the relay-connect limiter key
+     * (phlix-hub-tunnel-040), memoized per worker and sourced from the
+     * `TRUSTED_PROXIES` env — the same object the :8803/:8804/:8805 upgrade
+     * hooks use. On the shipped topology `:8802` is a DIRECT listener, so the
+     * default loopback-only trust set makes every real server peer untrusted
+     * and the resolver falls back to the raw peer verbatim (today's behavior);
+     * an operator who fronts the port (TLS terminator etc.) names that front
+     * in `TRUSTED_PROXIES` and the buckets follow the real clients instead of
+     * collapsing into the front's single address.
+     *
+     * @var TrustedProxyResolver|null
+     */
+    private ?TrustedProxyResolver $trustedProxyResolver = null;
 
     /**
      * Warn-once latch (finding hub-once-010): a limiter that cannot be
@@ -593,10 +610,24 @@ final class RelayWorker
         // HB-4.6e: throttle inbound server relay-connects by remote IP BEFORE any
         // HELLO processing, closing the H-H1 tunnel-displacement DoS surface (a
         // flood of connects on :8802). The server_id is not yet known here (it
-        // arrives in the first deframed HELLO), so we key on the remote IP.
+        // arrives in the first deframed HELLO), so we key on the client address.
+        // phlix-hub-tunnel-040: resolve that address through TrustedProxyResolver
+        // exactly like the :8803/:8804/:8805 upgrade hooks. :8802 is the DIRECT
+        // listener per the pairing law, so with the shipped loopback-only default
+        // trust set a real remote server peer is untrusted and the resolver
+        // returns the raw peer verbatim — unchanged behavior, pinned. The delta
+        // only appears when an operator deliberately fronts the port and names
+        // that front in TRUSTED_PROXIES: the bucket then keys the resolved
+        // client (right-to-left XFF walk, forged leftmost hops ignored) instead
+        // of collapsing every server behind the front into one 10/60s bucket.
         $limiter = $this->relayConnectLimiter ??= $this->resolveRelayConnectLimiter();
         if ($limiter !== null) {
-            $ip = $connection->getRemoteIp();
+            $this->trustedProxyResolver ??= new TrustedProxyResolver();
+            $ip = $this->trustedProxyResolver->resolve(
+                $connection->getRemoteIp(),
+                self::upgradeHeader($request, 'x-forwarded-for'),
+                self::upgradeHeader($request, 'x-real-ip'),
+            );
             $state = $limiter->hit('relay_connect:' . $ip);
             if ($state->limited) {
                 LoggerFactory::get(LogChannels::RELAY)->warning(
@@ -659,6 +690,22 @@ final class RelayWorker
         }
 
         return $limiter instanceof RateLimiterInterface ? $limiter : null;
+    }
+
+    /**
+     * Read a single header value from the parsed WS upgrade request as a string,
+     * or null when absent/non-scalar. {@see WorkermanRequest::header()} returns
+     * `mixed`, so we coerce defensively for the {@see TrustedProxyResolver}
+     * (phlix-hub-tunnel-040) — same helper shape as the sibling workers.
+     *
+     * @param WorkermanRequest $request The WS upgrade HTTP request.
+     * @param string           $name    Lower-case header name to read.
+     */
+    private static function upgradeHeader(WorkermanRequest $request, string $name): ?string
+    {
+        /** @var mixed $value */
+        $value = $request->header($name);
+        return is_string($value) ? $value : null;
     }
 
     /**

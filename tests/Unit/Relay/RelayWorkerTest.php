@@ -22,6 +22,7 @@ use Phlix\Hub\Relay\WebSocketCloseFrame;
 use Phlix\Shared\Relay\RelayFrameType;
 use Phlix\Shared\Relay\RelayWireCodecInterface;
 use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
+use Phlix\Hub\Tests\Support\Relay\RecordingMountLimiter;
 use Phlix\Hub\Tests\Support\ScriptedEventDriver;
 use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -72,10 +73,15 @@ final class RelayWorkerTest extends TestCase
     private StructuredLogger $logger;
     private TunnelManager $tunnelManager;
     private string $tmpDir;
+    // phlix-hub-tunnel-040: trusted-proxy tests bind TRUSTED_PROXIES; snapshot
+    // it and put it back, so nothing escapes this class (same discipline as
+    // the Alexa signature rate-limit tests). `TRUSTED_PROXIES` is process-global.
+    private string|false $savedTrustedProxies = false;
 
     protected function setUp(): void
     {
         parent::setUp();
+        $this->savedTrustedProxies = getenv('TRUSTED_PROXIES');
 
         // The relay-connect rate-limit path (HB-4.6e) logs a warning through the
         // static LoggerFactory when it closes an over-limit handshake (and since
@@ -150,6 +156,13 @@ final class RelayWorkerTest extends TestCase
 
     protected function tearDown(): void
     {
+        // Restore the trusted-proxy env before any later test in this process
+        // can inherit a list these tests invented (phlix-hub-tunnel-040).
+        if ($this->savedTrustedProxies === false) {
+            putenv('TRUSTED_PROXIES');
+        } else {
+            putenv('TRUSTED_PROXIES=' . $this->savedTrustedProxies);
+        }
         parent::tearDown();
         RelayWorker::reset();
         InboundHandshakeGuard::resetForTests();
@@ -675,6 +688,85 @@ final class RelayWorkerTest extends TestCase
     }
 
     /**
+     * phlix-hub-tunnel-040: when an operator fronts :8802 and names the front
+     * in TRUSTED_PROXIES, the bucket keys on the RESOLVED client IP (same
+     * rightmost-untrusted-hop semantics as :8803/:8804/:8805 through
+     * TrustedProxyResolver) — not the shared fronting peer. The client-forged
+     * leftmost XFF hop must never win.
+     */
+    public function testRelayConnectKeysOnResolvedClientBehindTrustedFront(): void
+    {
+        putenv('TRUSTED_PROXIES=198.51.100.9');
+        $limiter = new RecordingMountLimiter();
+        $relay = new RelayWorker($this->buildContainerWithLimiter($limiter), 0);
+
+        $conn = $this->createMock(TcpConnection::class);
+        $conn->method('getRemoteIp')->willReturn('198.51.100.9');
+        $conn->expects($this->never())->method('close');
+        // Trusted front at the socket; forged leftmost hop, real client
+        // appended rightmost by the front itself.
+        $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest([
+            'X-Forwarded-For' => '203.0.113.66, 192.0.2.10',
+        ]));
+
+        self::assertSame(
+            ['relay_connect:192.0.2.10'],
+            $limiter->hits,
+            'a named front must shift the bucket onto the resolved client, never the shared peer or the forged hop',
+        );
+    }
+
+    /**
+     * phlix-hub-tunnel-040: the collapse this fix closes — two distinct real
+     * servers behind one trusted front get DISTINCT buckets, so one noisy
+     * server throttling cannot silently DoS every other server behind the
+     * same front (the 10/60s relay-connect budget is per RESOLVED client).
+     */
+    public function testDistinctClientsBehindTrustedFrontGetDistinctRelayConnectBuckets(): void
+    {
+        putenv('TRUSTED_PROXIES=198.51.100.9');
+        $limiter = new RecordingMountLimiter();
+        $relay = new RelayWorker($this->buildContainerWithLimiter($limiter), 0);
+
+        foreach (['192.0.2.1', '192.0.2.2'] as $clientIp) {
+            $conn = $this->createMock(TcpConnection::class);
+            $conn->method('getRemoteIp')->willReturn('198.51.100.9');
+            $conn->expects($this->never())->method('close');
+            $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest([
+                'X-Forwarded-For' => '10.9.9.9, ' . $clientIp,
+            ]));
+        }
+
+        self::assertSame(
+            ['relay_connect:192.0.2.1', 'relay_connect:192.0.2.2'],
+            $limiter->hits,
+        );
+    }
+
+    /**
+     * phlix-hub-tunnel-040 safety pin: with NO trusted front configured (the
+     * direct-listener default, loopback-only trust), an untrusted peer's
+     * X-Forwarded-For / X-Real-IP must not move the bucket key AT ALL — the
+     * pre-fix raw-peer behavior is unchanged and adversarial headers inert.
+     */
+    public function testRelayConnectUntrustedPeerIgnoresForgedForwardedHeaders(): void
+    {
+        putenv('TRUSTED_PROXIES');
+        $limiter = new RecordingMountLimiter();
+        $relay = new RelayWorker($this->buildContainerWithLimiter($limiter), 0);
+
+        $conn = $this->createMock(TcpConnection::class);
+        $conn->method('getRemoteIp')->willReturn('192.0.2.10');
+        $conn->expects($this->never())->method('close');
+        $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest([
+            'X-Forwarded-For' => '203.0.113.99',
+            'X-Real-IP' => '203.0.113.98',
+        ]));
+
+        self::assertSame(['relay_connect:192.0.2.10'], $limiter->hits);
+    }
+
+    /**
      * hub-once-010: an unresolvable relay-connect limiter profile still fails
      * OPEN (null → no throttle) but must announce itself EXACTLY ONCE per
      * worker — a silent fail-open is an invisibly disabled safety control.
@@ -806,15 +898,24 @@ final class RelayWorkerTest extends TestCase
     }
 
     /**
-     * Build a minimal Workerman WS-upgrade Request. RelayWorker does not read the
-     * request in onWebSocketConnect (the server_id arrives in the first HELLO
-     * message), so a bare upgrade buffer is sufficient.
+     * Build a minimal Workerman WS-upgrade Request. RelayWorker does not read
+     * the request for routing (the server_id arrives in the first HELLO
+     * message); since phlix-hub-tunnel-040 it DOES read the forwarded-IP
+     * headers for the relay-connect limiter bucket key, so extra headers may
+     * be injected here — `['X-Forwarded-For' => '…, …']` style pairs are added
+     * after the base set (Workerman lower-cases header names at parse).
+     *
+     * @param array<string, string> $extraHeaders header name => value pairs
      */
-    private function makeUpgradeRequest(): WorkermanRequest
+    private function makeUpgradeRequest(array $extraHeaders = []): WorkermanRequest
     {
         $raw = "GET / HTTP/1.1\r\nHost: hub.example.com\r\nUpgrade: websocket\r\n"
             . "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-            . "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+            . "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        foreach ($extraHeaders as $name => $value) {
+            $raw .= $name . ': ' . $value . "\r\n";
+        }
+        $raw .= "\r\n";
 
         return new WorkermanRequest($raw);
     }
