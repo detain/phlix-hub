@@ -47,4 +47,36 @@ final class ApplicationRateLimitResponseTest extends TestCase
         self::assertSame(429, $response->statusCode);
         self::assertSame('0', $response->headers['Retry-After']);
     }
+
+    /**
+     * hub-once-067: when the `logger.http` channel is absent (container
+     * outage at resolve time) the 500 backstops must STILL emit their trace via
+     * the SAPI error_log — a null channel logger must never swallow the only
+     * record of a 500. The onMessage closure has no per-request test seam and
+     * this step's lock forbade helper extraction, so the law is pinned by
+     * source shape (the repo's established static-extraction convention, cf.
+     * the token_get_all pins in SyncPlayRelayWorkerTest): both catch sites
+     * carry an explicit null branch that calls error_log(), and the null-
+     * swallowing `$logger?->error(` chain is gone.
+     */
+    public function testFiftyZeroBackstopFallsBackToTheSapiErrorLogWhenTheChannelLoggerIsNull(): void
+    {
+        $src = (string) file_get_contents(dirname(__DIR__, 2) . '/src/Application.php');
+
+        self::assertSame(
+            0,
+            substr_count($src, '$logger?->error('),
+            'the null-swallow chain must be retired at every 500 backstop',
+        );
+        self::assertSame(
+            2,
+            substr_count($src, "->error('Unhandled exception"),
+            'both 500 backstops (buffered + streaming) keep the channel logger path',
+        );
+        self::assertSame(
+            2,
+            substr_count($src, 'no http logger channel'),
+            'both 500 backstops carry the error_log() fallback',
+        );
+    }
 }

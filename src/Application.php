@@ -2696,12 +2696,24 @@ final class Application
                         $streamProducer($connection);
                     } catch (Throwable $e) {
                         $status = 500;
-                        $logger?->error('Unhandled exception in streaming response producer', [
-                            'exception' => $e::class,
-                            'message' => $e->getMessage(),
-                            'file' => $e->getFile(),
-                            'line' => $e->getLine(),
-                        ]);
+                        if ($logger !== null) {
+                            $logger->error('Unhandled exception in streaming response producer', [
+                                'exception' => $e::class,
+                                'message' => $e->getMessage(),
+                                'file' => $e->getFile(),
+                                'line' => $e->getLine(),
+                            ]);
+                        } else {
+                            // Finding hub-once-067: a null channel logger must
+                            // not swallow the 500 trace — fall back to the
+                            // SAPI error log so the failure stays attributable.
+                            error_log(
+                                'phlix-hub: Unhandled exception in streaming response producer '
+                                . '— no http logger channel: '
+                                . $e::class . ': ' . $e->getMessage()
+                                . ' in ' . $e->getFile() . ':' . $e->getLine(),
+                            );
+                        }
                         $connection->close();
                     }
                 } else {
@@ -2719,12 +2731,23 @@ final class Application
                 $connection->send(self::rateLimitResponse($e)->toWorkermanResponse($hstsEligible));
             } catch (Throwable $e) {
                 $status = 500;
-                $logger?->error('Unhandled exception in hub request', [
-                    'exception' => $e::class,
-                    'message' => $e->getMessage(),
-                    'file' => $e->getFile(),
-                    'line' => $e->getLine(),
-                ]);
+                if ($logger !== null) {
+                    $logger->error('Unhandled exception in hub request', [
+                        'exception' => $e::class,
+                        'message' => $e->getMessage(),
+                        'file' => $e->getFile(),
+                        'line' => $e->getLine(),
+                    ]);
+                } else {
+                    // Finding hub-once-067: a null channel logger must not
+                    // swallow the 500 trace — fall back to the SAPI error log
+                    // so the failure stays attributable.
+                    error_log(
+                        'phlix-hub: Unhandled exception in hub request — no http logger channel: '
+                        . $e::class . ': ' . $e->getMessage()
+                        . ' in ' . $e->getFile() . ':' . $e->getLine(),
+                    );
+                }
                 // Never echo $e->getMessage() to the client: driver exceptions
                 // carry SQL fragments, file paths, and hostnames. The operator
                 // detail lives in the log line above; the wire gets a constant.

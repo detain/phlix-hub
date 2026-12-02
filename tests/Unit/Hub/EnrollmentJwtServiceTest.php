@@ -6,8 +6,11 @@ namespace Phlix\Hub\Tests\Unit\Hub;
 
 use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Hub\EnrollmentJwtService;
+use Phlix\Hub\Hub\HubSettingsRepository;
 use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
+use Phlix\Hub\Tests\Support\TempLoggerCapture;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
 /**
  * Unit tests for {@see EnrollmentJwtService}.
@@ -17,6 +20,7 @@ use PHPUnit\Framework\TestCase;
 final class EnrollmentJwtServiceTest extends TestCase
 {
     use DecodedJsonAssertions;
+    use TempLoggerCapture;
 
     private string $tmpDir;
     private Ed25519KeyManager $keyManager;
@@ -25,6 +29,7 @@ final class EnrollmentJwtServiceTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->startLoggerCapture();
         $this->tmpDir = sys_get_temp_dir() . '/phlix-hub-enrollment-test-' . uniqid();
         mkdir($this->tmpDir, 0700, true);
         $keyPath = $this->tmpDir . '/signing-key.pem';
@@ -34,6 +39,7 @@ final class EnrollmentJwtServiceTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->stopLoggerCapture();
         parent::tearDown();
         $files = glob($this->tmpDir . '/*');
         self::assertIsArray($files);
@@ -400,5 +406,44 @@ final class EnrollmentJwtServiceTest extends TestCase
             'malformed',
             $this->service->classifyEnrollmentJwt("{$header}.{$payload}.{$sig}", $kid),
         );
+    }
+
+    /**
+     * hub-once-033: a hub-settings outage during TTL resolution degrades to
+     * DEFAULT_TTL (unchanged law) but now ANNOUNCES the degrade exactly once
+     * per service instance — resident workers construct the service per fork,
+     * so one notice per process covers the outage without log-flooding.
+     */
+    public function testTtlStoreOutageIsAnnouncedOnce(): void
+    {
+        $settings = $this->createMock(HubSettingsRepository::class);
+        $settings->method('getEffective')->willReturnCallback(
+            static function (string $key): mixed {
+                // Runtime ALWAYS throws: the store is only ever asked for
+                // named keys. The dead '' branch exists so the closure's
+                // declared return stays satisfiable to Psalm's NoValue rule;
+                // the value pins below use assertEquals because PHPStan
+                // folds the outage path to the DEFAULT_TTL literal, and a
+                // strict literal-vs-folded-literal compare would itself be
+                // flagged as a static tautology.
+                if ($key === '') {
+                    return random_int(604800, 604801);
+                }
+
+                throw new RuntimeException('store down');
+            },
+        );
+        $service = new EnrollmentJwtService($this->keyManager, 'https://hub.example.com', $settings);
+
+        self::assertEquals(EnrollmentJwtService::DEFAULT_TTL, $service->effectiveTtl());
+        self::assertEquals(EnrollmentJwtService::DEFAULT_TTL, $service->effectiveTtl());
+
+        $log = $this->capturedLoggerOutput();
+        self::assertSame(
+            1,
+            substr_count($log, 'enrollment-TTL settings read failed'),
+            'the TTL degrade must be announced exactly once per instance',
+        );
+        self::assertStringContainsString('"error":"store down"', $log);
     }
 }

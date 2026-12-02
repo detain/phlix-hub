@@ -80,6 +80,13 @@ final class RelayWorker
     private ?RateLimiterInterface $relayConnectLimiter = null;
 
     /**
+     * Warn-once latch (finding hub-once-010): a limiter that cannot be
+     * resolved fails the connect hook OPEN forever for this worker, so the
+     * outage is announced exactly once instead of silently each call.
+     */
+    private bool $limiterFailureAnnounced = false;
+
+    /**
      * This worker's metrics collector, resolved in {@see onWorkerStart()} when
      * metrics is enabled. Null keeps every connection hook a no-op.
      *
@@ -445,7 +452,8 @@ final class RelayWorker
                 $flushService = $this->container->get(MetricsFlushService::class);
                 if ($flushService instanceof MetricsFlushService) {
                     $flushInterval = $flushService->flushIntervalSeconds();
-                    Timer::add($flushInterval, static function () use ($flushService, $logger): void {
+                    $flushRegistry = $collector->registry();
+                    Timer::add($flushInterval, static function () use ($flushService, $logger, $flushRegistry): void {
                         // Best-effort: a transient DB error on a flush tick must
                         // never escape the timer and crash the relay worker.
                         try {
@@ -459,6 +467,10 @@ final class RelayWorker
                             $flushService->flush(0, time(), true);
                         } catch (Throwable $e) {
                             $logger->warning('Metrics: relay flush tick failed', ['error' => $e->getMessage()]);
+                            // Keep-until-ack (finding hub-once-068): hand the
+                            // drained window back so the failed tick's rows
+                            // ride the next flush instead of being lost.
+                            $flushRegistry->restoreUnsentRollups();
                         }
                     });
                     // Push each live tunnel's current cumulative bytes into the
@@ -616,7 +628,18 @@ final class RelayWorker
         try {
             /** @var mixed $limiter */
             $limiter = $this->container->get(RateLimitProfiles::RELAY_CONNECT);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            // Fail-open is deliberate (cost cap, not authz) but must not be
+            // silent (finding hub-once-010): announce the outage once, then
+            // stay quiet for the worker's life.
+            if (!$this->limiterFailureAnnounced) {
+                $this->limiterFailureAnnounced = true;
+                LoggerFactory::get(LogChannels::RELAY)->warning(
+                    'Relay connect rate limiter unresolvable — failing OPEN (unlimited connect hook)',
+                    ['profile' => RateLimitProfiles::RELAY_CONNECT, 'error' => $e->getMessage()],
+                );
+            }
+
             return null;
         }
 

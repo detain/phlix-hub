@@ -101,13 +101,14 @@ final class ClientRelayWorkerTest extends TestCase
         mkdir($this->tmpDir, 0700, true);
 
         // The production ClientMountController resolves its logger through the
-        // static LoggerFactory. Point it at a memory-stream config so tests do
-        // not write to real log files or emit output. Reset in tearDown().
+        // static LoggerFactory. Point it at a real temp file inside the dir the
+        // tearDown wipes, so tests can read back announcements (hub-once-010
+        // limiter fail-open). Reset in tearDown().
         $loggerConfig = $this->tmpDir . '/logger.php';
         file_put_contents(
             $loggerConfig,
             "<?php return ['default' => 'mem', 'handlers' => ['mem' => "
-            . "['type' => 'stream', 'path' => 'php://memory', 'level' => 'debug']]];",
+            . "['type' => 'stream', 'path' => '" . $this->tmpDir . "/capture.log', 'level' => 'debug']]];",
         );
         LoggerFactory::reset();
         LoggerFactory::init($loggerConfig);
@@ -858,6 +859,46 @@ final class ClientRelayWorkerTest extends TestCase
 
         // Closing must not raise even though nothing was recorded.
         $worker->onClose($clientWs);
+    }
+
+    /**
+     * hub-once-010: an unresolvable client-mount limiter profile still fails
+     * OPEN (unlimited mount hook) but must announce itself EXACTLY ONCE per
+     * worker — a silent fail-open is an invisibly disabled safety control.
+     */
+    public function testUnresolvableClientMountLimiterIsAnnouncedOnce(): void
+    {
+        // Container that throws for EVERY id (limiter resolution only ever
+        // asks for the CLIENT_MOUNT profile) → resolver returns null twice.
+        $worker = new ClientRelayWorker(new class () implements ContainerInterface {
+            public function get(string $id): mixed
+            {
+                throw new \RuntimeException("Unknown service: {$id}");
+            }
+
+            public function has(string $id): bool
+            {
+                return false;
+            }
+        });
+        $resolve = new \ReflectionMethod(ClientRelayWorker::class, 'resolveClientMountLimiter');
+
+        self::assertNull($resolve->invoke($worker));
+        self::assertNull($resolve->invoke($worker));
+
+        $log = is_file($this->tmpDir . '/capture.log')
+            ? (string) file_get_contents($this->tmpDir . '/capture.log')
+            : '';
+        self::assertSame(
+            1,
+            substr_count($log, 'Client mount rate limiter unresolvable'),
+            'the fail-open warning must be announced exactly once across repeated resolutions',
+        );
+        self::assertStringContainsString('failing OPEN', $log);
+        self::assertStringContainsString(
+            sprintf('"profile":"%s"', RateLimitProfiles::CLIENT_MOUNT),
+            $log,
+        );
     }
 
     // ---- Helpers ---------------------------------------------------------

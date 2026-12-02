@@ -307,4 +307,118 @@ final class MetricsRegistryTest extends TestCase
         $this->assertArrayHasKey(1000, $drained['overall']);
         $this->assertArrayHasKey(1001, $drained['overall']);
     }
+
+    // ------------------------------------------ hub-once-068 drain-until-ack
+
+    /**
+     * hub-once-068: a drain hands the rows to the flush call; until the NEXT
+     * successful drain acks them, a failed flush may hand them BACK. After a
+     * restore the window is in the accumulator again — counters, sums, max,
+     * bytes and the per-route rollup all merge exactly (no double-count of the
+     * rows themselves, no loss of either copy).
+     */
+    public function testUnsentDrainIsRestoredOnFailedFlush(): void
+    {
+        $reg = $this->registry(10);
+        $reg->recordRequest('GET', '/a', 200, 5.0, 1, 2, 1000);
+
+        $first = $reg->drainRollups(1000);
+        $this->assertNotEmpty($first['overall']);
+
+        // Second window: same bucket ts (fresh accumulator after the drain).
+        $reg->recordRequest('GET', '/a', 200, 5.0, 1, 2, 1000);
+
+        // Flush of the FIRST window failed (its copy is still unsent) → restore.
+        $reg->restoreUnsentRollups();
+
+        $second = $reg->drainRollups(1000);
+        $this->assertSame(
+            2,
+            $second['overall'][1000]['request_count'],
+            'the restored window and the live window must merge, not clobber',
+        );
+        $this->assertSame(2, $second['overall'][1000]['bytes_in']);
+        $this->assertSame(10, $second['overall'][1000]['duration_ms_sum']);
+
+        $routes = [];
+        foreach ($second['routes'] as $row) {
+            $routes[$row['method'] . ' ' . $row['route']] = $row;
+        }
+        $this->assertArrayHasKey('GET /a', $routes);
+        $this->assertSame(2, $routes['GET /a']['request_count']);
+    }
+
+    /**
+     * hub-once-068: the retention copy is REPLACED on every drain — a later
+     * restore hands back only the LATEST unsent window (successful drains ack
+     * their predecessors implicitly; two failures never resurrect old rows
+     * twice).
+     */
+    public function testSuccessfulDrainAcksThePriorWindow(): void
+    {
+        $reg = $this->registry(10);
+        $reg->recordRequest('GET', '/a', 200, 5.0, 0, 0, 1000);
+        $reg->drainRollups(1000); // copy #1 (never acked by a flush, but…)
+
+        $reg->recordRequest('GET', '/b', 200, 5.0, 0, 0, 1010);
+        $reg->drainRollups(1010); // …copy #2 replaces it (flush 1 is assumed delivered)
+
+        $reg->restoreUnsentRollups(); // only copy #2 is still held
+
+        $drained = $reg->drainRollups(1010);
+        $this->assertArrayHasKey(1010, $drained['overall']);
+        $this->assertArrayNotHasKey(
+            1000,
+            $drained['overall'],
+            'a restored-later copy must not resurrect the already-replaced window',
+        );
+    }
+
+    /**
+     * hub-once-068 (server-parity law): restoring more buckets than
+     * MAX_RETAINED_BUCKETS trims to the NEWEST 720 — memory-bound, never a
+     * silent loss of the current window.
+     */
+    public function testRestoreTrimRetainsNewestBuckets(): void
+    {
+        $reg = $this->registry(10);
+
+        $overall = [];
+        for ($i = 0; $i <= MetricsRegistry::MAX_RETAINED_BUCKETS; $i++) {
+            $ts = $i * 10;
+            $overall[$ts] = [
+                'bucket_started_at' => $ts,
+                'request_count' => 1,
+                'error_count' => 0,
+                'duration_ms_sum' => 5,
+                'duration_ms_max' => 5,
+                'bytes_in' => 0,
+                'bytes_out' => 0,
+                'histogram' => [],
+            ];
+        }
+        $this->assertCount(MetricsRegistry::MAX_RETAINED_BUCKETS + 1, $overall);
+
+        $reg->restoreRollups($overall, []);
+
+        $drained = $reg->drainRollups(100000);
+        $this->assertCount(MetricsRegistry::MAX_RETAINED_BUCKETS, $drained['overall']);
+        $this->assertArrayNotHasKey(0, $drained['overall'], 'the oldest bucket is the one trimmed');
+        $this->assertArrayHasKey(10, $drained['overall']);
+        $this->assertArrayHasKey(7200, $drained['overall']);
+    }
+
+    /**
+     * hub-once-068: restore before ANY drain is a safe no-op (fresh worker,
+     * timer fires a failure before its first success).
+     */
+    public function testRestoreUnsentOnFreshRegistryIsNoOp(): void
+    {
+        $reg = $this->registry(10);
+        $reg->restoreUnsentRollups();
+
+        $drained = $reg->drainRollups(1000);
+        $this->assertSame([], $drained['overall']);
+        $this->assertSame([], $drained['routes']);
+    }
 }

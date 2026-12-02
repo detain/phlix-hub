@@ -7,6 +7,7 @@ namespace Phlix\Hub\Tests\Unit\Hub;
 use Phlix\Hub\Common\Database\ConnectionPool;
 use Phlix\Hub\Hub\HubSettingsResolvers;
 use Phlix\Hub\Tests\Support\InMemoryHubSettingsConnection;
+use Phlix\Hub\Tests\Support\TempLoggerCapture;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionProperty;
@@ -25,6 +26,8 @@ use Workerman\MySQL\Connection;
  */
 final class HubSettingsResolversTest extends TestCase
 {
+    use TempLoggerCapture;
+
     /** The W5 float key (long enough to break line limits inline). */
     private const string GRACE = 'server.relay.reconnect_drain_grace_seconds';
     /** @var array<string, mixed> */
@@ -40,6 +43,11 @@ final class HubSettingsResolversTest extends TestCase
     {
         parent::setUp();
 
+        // hub-once-033: the outage notice is a per-PROCESS latch; tests assert
+        // on it, so each case starts from a cleared latch + a readable capture.
+        HubSettingsResolvers::resetFallbackAnnouncements();
+        $this->startLoggerCapture();
+
         $this->snapshotTaken = true;
         /** @var array<string, mixed> $connections */
         $connections = self::poolProperty('connections')->getValue();
@@ -54,6 +62,8 @@ final class HubSettingsResolversTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->stopLoggerCapture();
+
         if ($this->snapshotTaken) {
             self::poolProperty('connections')->setValue(null, $this->connectionsSnapshot);
             self::poolProperty('configPath')->setValue(null, $this->configPathSnapshot);
@@ -354,5 +364,39 @@ final class HubSettingsResolversTest extends TestCase
         self::assertSame(9.0, (HubSettingsResolvers::float(self::GRACE, 9.0, 0.0, 300.0))());
         self::assertSame('boot-url', (HubSettingsResolvers::string('server.arr.sonarr.url', 'boot-url'))());
         self::assertSame(['boot' => true], (HubSettingsResolvers::array('server.rate_limit', ['boot' => true]))());
+    }
+
+    /**
+     * hub-once-033: the Throwable→boot-default degrade is VISIBLE — exactly ONE
+     * notice per affected key for the process, never one per read and never
+     * silence. (The one-notice-per-key law is what keeps a resident worker's
+     * log usable while the outage lasts.)
+     */
+    public function testSettingsOutageIsAnnouncedOncePerKey(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willThrowException(new RuntimeException('store down'));
+        $this->primePool($db);
+
+        self::assertTrue((HubSettingsResolvers::bool('federation.enabled', true))());
+        self::assertTrue((HubSettingsResolvers::bool('federation.enabled', true))());
+        self::assertTrue((HubSettingsResolvers::bool('federation.enabled', true))());
+        self::assertSame(7, (HubSettingsResolvers::int('server.metrics.retention_days', 7, 1, 3650))());
+
+        $log = $this->capturedLoggerOutput();
+        self::assertSame(
+            2,
+            substr_count($log, 'hub-settings read failed'),
+            'four failing reads across two keys → one notice per key',
+        );
+        self::assertSame(
+            1,
+            substr_count($log, sprintf('"key":"%s"', 'federation.enabled')),
+        );
+        self::assertSame(
+            1,
+            substr_count($log, sprintf('"key":"%s"', 'server.metrics.retention_days')),
+        );
+        self::assertStringContainsString('"error":"store down"', $log);
     }
 }

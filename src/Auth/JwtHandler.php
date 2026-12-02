@@ -12,6 +12,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Auth;
 
 use InvalidArgumentException;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Shared\Auth\JwtClaims;
 use Phlix\Shared\Auth\SessionFamily;
 use Phlix\Shared\Security\Jwt;
@@ -94,6 +96,12 @@ final class JwtHandler
      * @var \Closure(string, int): int|null
      */
     private ?\Closure $ttlResolver;
+
+    /**
+     * Warn-once latch for the resolver-outage notice in
+     * {@see self::resolveTtl()} (finding hub-once-033).
+     */
+    private bool $ttlFallbackAnnounced = false;
 
     /**
      * Build a JwtHandler.
@@ -415,7 +423,17 @@ final class JwtHandler
 
         try {
             $resolved = ($this->ttlResolver)($key, $fallback);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            // The boot fallback keeps minting healthy — but announce the
+            // resolver outage once (finding hub-once-033).
+            if (!$this->ttlFallbackAnnounced) {
+                $this->ttlFallbackAnnounced = true;
+                LoggerFactory::get(LogChannels::AUTH)->notice(
+                    'live-TTL resolver failed; boot TTL in effect',
+                    ['key' => $key, 'error' => $e->getMessage()],
+                );
+            }
+
             return $fallback;
         }
 

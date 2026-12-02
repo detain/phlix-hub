@@ -59,6 +59,16 @@ final class FederationFrameHandler
     private FrameEncoder $encoder;
 
     /**
+     * Drop counters for the previously-silent frame-loss paths (finding
+     * hub-once-069): logged first-drop + every-20th so a hostile or broken
+     * peer cannot spam the relay channel, yet the outage stays visible.
+     */
+    private int $unknownFrameDrops = 0;
+
+    /** @see self::$unknownFrameDrops */
+    private int $malformedDataDrops = 0;
+
+    /**
      * Statuses from which a `hub_hello` is accepted. 'pending' is the first
      * hello; 'connected' re-attaches after a crash that never fired onClose
      * (registerSession retires the stale live row); 'disconnected' is the
@@ -184,8 +194,21 @@ final class FederationFrameHandler
 
         try {
             $type = RelayFrameType::fromValue($frameType);
-        } catch (Throwable) {
-            return; // Unknown frame type — ignore
+        } catch (Throwable $e) {
+            // Unknown frame type — ignore the frame, but say so (finding
+            // hub-once-069): the drop used to be fully silent.
+            $this->unknownFrameDrops++;
+            if ($this->unknownFrameDrops === 1 || $this->unknownFrameDrops % 20 === 0) {
+                $this->log()->info('Federation inbound binary frame dropped: unknown frame type', [
+                    'route_hub_id' => $hubId,
+                    'frame_type' => $frameType,
+                    'payload_bytes' => strlen($payload),
+                    'drop_count' => $this->unknownFrameDrops,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+
+            return;
         }
 
         match ($type) {
@@ -801,11 +824,32 @@ final class FederationFrameHandler
         try {
             /** @var mixed $data */
             $data = Json::decodeInbound($payload, 4);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            // Malformed DATA payload — dropped, but now audible (finding
+            // hub-once-069), rate-limited like the unknown-type path.
+            $this->malformedDataDrops++;
+            if ($this->malformedDataDrops === 1 || $this->malformedDataDrops % 20 === 0) {
+                $this->log()->info('Federation DATA frame payload dropped: malformed JSON', [
+                    'route_hub_id' => $hubId,
+                    'payload_bytes' => strlen($payload),
+                    'drop_count' => $this->malformedDataDrops,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+
             return;
         }
 
         if (!is_array($data)) {
+            $this->malformedDataDrops++;
+            if ($this->malformedDataDrops === 1 || $this->malformedDataDrops % 20 === 0) {
+                $this->log()->info('Federation DATA frame payload dropped: non-object JSON', [
+                    'route_hub_id' => $hubId,
+                    'payload_bytes' => strlen($payload),
+                    'drop_count' => $this->malformedDataDrops,
+                ]);
+            }
+
             return;
         }
 

@@ -6,8 +6,10 @@ namespace Phlix\Hub\Tests\Unit\Auth;
 
 use InvalidArgumentException;
 use Phlix\Hub\Auth\JwtHandler;
+use Phlix\Hub\Tests\Support\TempLoggerCapture;
 use Phlix\Shared\Auth\JwtClaims;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
 /**
  * Unit tests for {@see JwtHandler}.
@@ -16,7 +18,71 @@ use PHPUnit\Framework\TestCase;
  */
 final class JwtHandlerTest extends TestCase
 {
+    use TempLoggerCapture;
+
     private const SECRET = 'a-pretty-long-test-secret-that-is-32+-bytes';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        // hub-once-033 asserts read the live-TTL degrade notice.
+        $this->startLoggerCapture();
+    }
+
+    protected function tearDown(): void
+    {
+        $this->stopLoggerCapture();
+        parent::tearDown();
+    }
+
+    /**
+     * hub-once-033: the injected ttlResolver throwing degrades to the boot
+     * TTL (unchanged law) but announces the outage exactly once per handler
+     * instance — across BOTH keys, because one broken settings path is one
+     * story, not two log lines.
+     */
+    public function testTtlResolverOutageIsAnnouncedOnce(): void
+    {
+        $handler = new JwtHandler(
+            self::SECRET,
+            JwtClaims::ISS_PHLIX_HUB,
+            JwtClaims::AUD_HUB,
+            600,
+            1200,
+            static function (string $key, int $fallback): int {
+                // Runtime ALWAYS throws: JwtHandler only ever queries named
+                // keys. The dead '' branch exists so the declared int return
+                // stays satisfiable to Psalm's NoValue rule. The value pins
+                // below use assertEquals because PHPStan folds the outage
+                // path to the literal boot defaults — a strict comparison of
+                // two already-proven-equal literals would itself be flagged
+                // as a static tautology, and the getters' declared int
+                // return means the loose compare loses no fidelity.
+                if ($key === '') {
+                    return $fallback + random_int(0, 1);
+                }
+
+                throw new RuntimeException('resolver down');
+            },
+        );
+
+        $handler->getAccessTtl();
+        // Value law survives through this outage path as well (PHPUnit's
+        // loose compare: PHPStan has already folded the fallback to the
+        // literal boot TTL, so a strict duplicate of that literal would be
+        // flagged as a static tautology; the getters' declared int return
+        // means loose compare loses no fidelity here).
+        self::assertEquals(600, $handler->getAccessTtl());
+        self::assertEquals(1200, $handler->getRefreshTtl());
+
+        $log = $this->capturedLoggerOutput();
+        self::assertSame(
+            1,
+            substr_count($log, 'live-TTL resolver failed'),
+            'the TTL degrade must be announced exactly once per handler',
+        );
+        self::assertStringContainsString('"error":"resolver down"', $log);
+    }
 
     public function testConstructorRejectsShortSecret(): void
     {

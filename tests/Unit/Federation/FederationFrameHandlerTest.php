@@ -61,13 +61,14 @@ final class FederationFrameHandlerTest extends TestCase
         $this->sentFrames = [];
 
         // The mismatch/zombie/dataframe paths log via LoggerFactory::get(RELAY);
-        // unit context has no config path — seed the established in-memory one.
+        // unit context has no config path — seed one pointing at a REAL file so
+        // the hub-once-069 drop announcements can be read back.
         $this->loggerTmp = sys_get_temp_dir() . '/phlix-hub-fed-frame-' . bin2hex(random_bytes(6));
         mkdir($this->loggerTmp, 0700, true);
         file_put_contents(
             $this->loggerTmp . '/logger.php',
             "<?php return ['default' => 'mem', 'handlers' => ['mem' => "
-            . "['type' => 'stream', 'path' => 'php://memory', 'level' => 'debug']]];",
+            . "['type' => 'stream', 'path' => '" . $this->loggerTmp . "/capture.log', 'level' => 'debug']]];",
         );
         LoggerFactory::reset();
         LoggerFactory::init($this->loggerTmp . '/logger.php');
@@ -83,6 +84,9 @@ final class FederationFrameHandlerTest extends TestCase
         LoggerFactory::reset();
         if ($this->loggerTmp !== null && is_file($this->loggerTmp . '/logger.php')) {
             unlink($this->loggerTmp . '/logger.php');
+            if (is_file($this->loggerTmp . '/capture.log')) {
+                unlink($this->loggerTmp . '/capture.log');
+            }
             rmdir($this->loggerTmp);
         }
         $this->loggerTmp = null;
@@ -1343,5 +1347,99 @@ final class FederationFrameHandlerTest extends TestCase
         $result = $this->handler()->handleTextFrame('hub-1', 'null', $this->recordingConnection());
 
         self::assertSame('Invalid JSON payload', $result);
+    }
+
+    // ------------------------------------------------- hub-once-069 drop audio
+
+    /**
+     * hub-once-069: an inbound frame whose type byte matches no RelayFrameType
+     * used to vanish without a trace. It is still dropped (fail-closed is the
+     * law), but now announced with type + length, rate-limited first-and-
+     * every-20th so a hostile or mis-versioned peer cannot flood the log.
+     */
+    public function testUnknownBinaryFrameDropIsAnnouncedAndRateLimited(): void
+    {
+        $handler = $this->handler();
+        for ($attempt = 0; $attempt < 25; $attempt++) {
+            $handler->handleBinaryFrame('hub-1', 'xyz', 9999);
+        }
+
+        $log = $this->capturedFrameLog();
+        self::assertSame(
+            2,
+            substr_count($log, 'Federation inbound binary frame dropped: unknown frame type'),
+            '25 drops must announce exactly twice (first + twentieth)',
+        );
+        self::assertStringContainsString('"frame_type":9999', $log);
+        self::assertStringContainsString('"payload_bytes":3', $log);
+        self::assertStringContainsString('"drop_count":1,', $log);
+        self::assertStringContainsString('"drop_count":20', $log);
+    }
+
+    /**
+     * hub-once-069: a verified channel sending undecodable DATA payload used to
+     * vanish silently. Arm map (Json::decodeInbound contract): a SYNTAX error
+     * or a JSON null comes back as `null` and lands in the !is_array arm;
+     * only DEPTH exhaustion throws, landing in the catch arm. Both arms now
+     * announce the drop with payload length + counter.
+     */
+    public function testDataFrameMalformedPayloadIsAnnounced(): void
+    {
+        $conn = $this->createMock(ConnectionInterface::class);
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+        $this->realConnMgr->markVerified('leaf-hub-1', $conn);
+
+        // Syntax error → decodeInbound returns null → non-object arm.
+        $this->handler()->handleBinaryFrame('leaf-hub-1', 'not-json{', 5);
+
+        $log = $this->capturedFrameLog();
+        self::assertSame(
+            1,
+            substr_count($log, 'Federation DATA frame payload dropped: non-object JSON'),
+        );
+        self::assertStringContainsString('"payload_bytes":9', $log);
+        self::assertStringContainsString('"drop_count":1', $log);
+
+        // Depth exhaustion (6 bracket levels vs the depth-4 ceiling) → the
+        // catch arm, announced with the same law.
+        $deep = str_repeat('[', 6) . str_repeat(']', 6);
+        $this->handler()->handleBinaryFrame('leaf-hub-1', $deep, 5);
+
+        $log = $this->capturedFrameLog();
+        self::assertSame(
+            1,
+            substr_count($log, 'Federation DATA frame payload dropped: malformed JSON'),
+        );
+        self::assertStringContainsString('"error":"Maximum stack depth exceeded"', $log);
+    }
+
+    /**
+     * hub-once-069: the scalar arm — decodes fine but is a JSON NUMBER, not an
+     * object. Same reason line, same counter law (fresh handler → drop #1).
+     */
+    public function testNonObjectDataFrameIsAnnounced(): void
+    {
+        $conn = $this->createMock(ConnectionInterface::class);
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+        $this->realConnMgr->markVerified('leaf-hub-1', $conn);
+
+        $this->handler()->handleBinaryFrame('leaf-hub-1', '"5"', 5);
+
+        $log = $this->capturedFrameLog();
+        self::assertSame(
+            1,
+            substr_count($log, 'Federation DATA frame payload dropped: non-object JSON'),
+        );
+        self::assertStringContainsString('"payload_bytes":3', $log);
+    }
+
+    /**
+     * Read back everything the seeded logger config has written this test.
+     */
+    private function capturedFrameLog(): string
+    {
+        $file = (string) $this->loggerTmp . '/capture.log';
+
+        return is_file($file) ? (string) file_get_contents($file) : '';
     }
 }

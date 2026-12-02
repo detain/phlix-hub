@@ -29,11 +29,15 @@ namespace Phlix\Hub\Stats\Metrics;
  * `relayLatencyHistogram`, `relayError503`, `relayError504`,
  * `relayDecodeBufferBytes`, drained via `drainRelayMetrics()`) plus the
  * public `bucketStart()` accessor — all hub-only by design. The server
- * instead carries `DEFAULT_LATENCY_BUCKETS_MS` (schema-locked SSOT) and the
- * outage-merge path `restoreRollups()`/`trimRetainedBuckets()`, which its
- * flush service uses to hand drained buckets back after a failed write;
- * this class has NO restore path, so a failed hub flush loses its drained
- * rows — an unratified reliability asymmetry banked for the shared lift.
+ * instead carries `DEFAULT_LATENCY_BUCKETS_MS` (schema-locked SSOT). The
+ * server's outage-merge path has since landed here too (S-hub-once-07,
+ * finding hub-once-068): `restoreRollups()`/`trimRetainedBuckets()` mirror
+ * the server semantics, and drain rows are KEPT UNTIL SEND-ACK —
+ * {@see drainRollups()} retains the drained copy, the next successful drain
+ * replaces it (implicit ack of the prior window), and a failed flush hands
+ * the rows back via {@see restoreUnsentRollups()}. The relay + client-relay
+ * worker flush-timer catches call it; the HTTP-worker flush catch wiring is
+ * a disclosed follow-up (outside the file hunks that step may touch).
  * The default histogram bounds also arrive differently per side (hub inline
  * constructor literal + `latency_buckets_ms` config knob vs server const +
  * deliberately knob-less schema lock) — same values, divergent knob surface,
@@ -47,9 +51,11 @@ namespace Phlix\Hub\Stats\Metrics;
  * obtain the accumulated deltas (which resets the counters) and
  * {@see snapshotConnections()} to persist the live-connection map.
  *
- * Memory safety: the rollup maps are drained + reset on every flush, and the
+ * Memory safety: the rollup maps are drained + reset on every flush, the
  * per-route map is capped at `routeCardinalityCap` distinct routes per bucket
- * (further routes fold into a single "__other__" route).
+ * (further routes fold into a single "__other__" route), and restored history
+ * is trimmed to the newest `MAX_RETAINED_BUCKETS` buckets so a long outage
+ * cannot grow the in-memory maps without bound.
  *
  * @package Phlix\Hub\Stats\Metrics
  * @since S4
@@ -60,6 +66,14 @@ final class MetricsRegistry
      * Sentinel route name that all routes beyond the cardinality cap fold into.
      */
     public const OTHER_ROUTE = '__other__';
+
+    /**
+     * Upper bound on overall/route buckets retained after an outage restore —
+     * the newest `MAX_RETAINED_BUCKETS` windows survive, older ones drop
+     * (server-parity ceiling, same value and trim law as phlix-server's
+     * `MetricsRegistry::MAX_RETAINED_BUCKETS`, finding hub-once-068).
+     */
+    public const MAX_RETAINED_BUCKETS = 720;
 
     /** @var int Bucket granularity in seconds (buckets aligned to floor(ts/N)*N). */
     private int $bucketSeconds;
@@ -125,6 +139,29 @@ final class MetricsRegistry
      * }>>
      */
     private array $routeBuckets = [];
+
+    /**
+     * The copy of the most recent {@see drainRollups()} result that has not
+     * yet been acknowledged by a subsequent successful drain. Kept so a failed
+     * flush window can hand its rows back (kept-until-ack law, S-hub-once-07 /
+     * finding hub-once-068); {@see restoreUnsentRollups()} merges and clears
+     * it, the next drain replaces it (implicit ack once the new window is
+     * drained for sending).
+     *
+     * @var array{
+     *     overall: array<int, array{
+     *         bucket_started_at: int, request_count: int, error_count: int,
+     *         duration_ms_sum: int, duration_ms_max: int,
+     *         bytes_in: int, bytes_out: int, histogram: array<int, int>
+     *     }>,
+     *     routes: list<array{
+     *         bucket_started_at: int, method: string, route: string,
+     *         request_count: int, error_count: int,
+     *         duration_ms_sum: int, duration_ms_max: int
+     *     }>
+     * }|null
+     */
+    private ?array $unsentRollups = null;
 
     /**
      * Active connections keyed by connection id.
@@ -408,6 +445,11 @@ final class MetricsRegistry
             }
         }
 
+        // Keep-until-ack (finding hub-once-068): retain the drained copy so a
+        // failed flush can hand these exact rows back; the NEXT successful
+        // drain replaces this copy, which implicitly acks the prior window.
+        $this->unsentRollups = ['overall' => $overall, 'routes' => $routes];
+
         // Reset accumulators.
         $this->buckets      = [];
         $this->routeBuckets = [];
@@ -416,6 +458,116 @@ final class MetricsRegistry
             'overall' => $overall,
             'routes'  => $routes,
         ];
+    }
+
+    /**
+     * Hand drained rollup rows back after a failed flush window (server-
+     * parity outage-merge path, finding hub-once-068): counters add, maxima
+     * take, histograms merge per index, then retained history is trimmed.
+     *
+     * @param array<int, array{
+     *     bucket_started_at: int,
+     *     request_count: int,
+     *     error_count: int,
+     *     duration_ms_sum: int,
+     *     duration_ms_max: int,
+     *     bytes_in: int,
+     *     bytes_out: int,
+     *     histogram: array<int, int>
+     * }> $overall Rows shaped like drainRollups()['overall'].
+     * @param list<array{
+     *     bucket_started_at: int,
+     *     method: string,
+     *     route: string,
+     *     request_count: int,
+     *     error_count: int,
+     *     duration_ms_sum: int,
+     *     duration_ms_max: int
+     * }> $routes Rows shaped like drainRollups()['routes'].
+     *
+     * @return void
+     */
+    public function restoreRollups(array $overall, array $routes): void
+    {
+        foreach ($overall as $row) {
+            $ts = $row['bucket_started_at'];
+            if (!isset($this->buckets[$ts])) {
+                $this->buckets[$ts] = [
+                    'request_count'   => 0,
+                    'error_count'     => 0,
+                    'duration_ms_sum' => 0,
+                    'duration_ms_max' => 0,
+                    'bytes_in'        => 0,
+                    'bytes_out'       => 0,
+                    'histogram'       => $this->emptyHistogram(),
+                ];
+            }
+            $b = $this->buckets[$ts];
+            $b['request_count']   += $row['request_count'];
+            $b['error_count']     += $row['error_count'];
+            $b['duration_ms_sum'] += $row['duration_ms_sum'];
+            $b['duration_ms_max']  = max($b['duration_ms_max'], $row['duration_ms_max']);
+            $b['bytes_in']        += $row['bytes_in'];
+            $b['bytes_out']       += $row['bytes_out'];
+            foreach ($row['histogram'] as $idx => $count) {
+                $b['histogram'][$idx] = ($b['histogram'][$idx] ?? 0) + $count;
+            }
+            $this->buckets[$ts] = $b;
+        }
+
+        foreach ($routes as $row) {
+            $ts  = $row['bucket_started_at'];
+            $key = $row['method'] . ' ' . $row['route'];
+            if (!isset($this->routeBuckets[$ts][$key])) {
+                $this->routeBuckets[$ts][$key] = [
+                    'method'          => $row['method'],
+                    'route'           => $row['route'],
+                    'request_count'   => 0,
+                    'error_count'     => 0,
+                    'duration_ms_sum' => 0,
+                    'duration_ms_max' => 0,
+                ];
+            }
+            $r = $this->routeBuckets[$ts][$key];
+            $r['request_count']   += $row['request_count'];
+            $r['error_count']     += $row['error_count'];
+            $r['duration_ms_sum'] += $row['duration_ms_sum'];
+            $r['duration_ms_max']  = max($r['duration_ms_max'], $row['duration_ms_max']);
+            $this->routeBuckets[$ts][$key] = $r;
+        }
+
+        $this->trimRetainedBuckets();
+    }
+
+    /**
+     * Merge the still-unacked drained window back into the live accumulators
+     * and clear the retained copy (the keep-until-ack arm of the failed-flush
+     * path, finding hub-once-068). No-op when nothing is pending.
+     */
+    public function restoreUnsentRollups(): void
+    {
+        if ($this->unsentRollups === null) {
+            return;
+        }
+
+        $pending = $this->unsentRollups;
+        $this->unsentRollups = null;
+        $this->restoreRollups($pending['overall'], $pending['routes']);
+    }
+
+    /**
+     * Drop the oldest buckets beyond {@see self::MAX_RETAINED_BUCKETS}.
+     */
+    private function trimRetainedBuckets(): void
+    {
+        if (count($this->buckets) > self::MAX_RETAINED_BUCKETS) {
+            ksort($this->buckets);
+            $this->buckets = array_slice($this->buckets, -self::MAX_RETAINED_BUCKETS, null, true);
+        }
+        if (count($this->routeBuckets) > self::MAX_RETAINED_BUCKETS) {
+            ksort($this->routeBuckets);
+            $this->routeBuckets = array_slice($this->routeBuckets, -self::MAX_RETAINED_BUCKETS, null, true);
+        }
     }
 
     /**

@@ -60,9 +60,16 @@ use function trim;
 /**
  * WebSocket worker that handles inbound SyncPlay relay connections.
  *
- * SyncPlay clients connect via WSS to `ws://hub:8804/syncplay/{server_id}` to
- * participate in synchronized playback sessions. This worker maintains room
- * state locally and broadcasts playback messages to all clients in a room.
+ * SyncPlay clients connect to `ws://hub:8804/syncplay/{server_id}` to
+ * participate in synchronized playback sessions. The scheme is per transport:
+ * this listener is plaintext `ws://` by default (the direct form); TLS-served
+ * browser paths ride the managed frontend's `/syncplay/` pass-through as the
+ * same-origin `wss://<hub-domain>/syncplay/…` route (the `HUB_WS_URL` /
+ * `HUB_WS_PATH` seam), and the opt-in SH-064 family (`HUB_SYNCPLAY_TLS*`)
+ * serves THIS listener natively as `wss://` — there is no blanket "WSS" law
+ * for the surface. See `docs/websockets.md` §:8804. This worker maintains
+ * room state locally and broadcasts playback messages to all clients in a
+ * room.
  *
  * The relay token travels in the upgrade request's `Authorization: Bearer`
  * header or its `Sec-WebSocket-Protocol: bearer, <token>` subprotocol — the
@@ -86,16 +93,28 @@ use function trim;
  * 1. The **bare room vocabulary** (`group_join` / `group_leave` /
  *    `playback_*` / `time_sync` and their `room_state` / `client_joined` /
  *    `client_left` / `time_sync_reply` replies) — the original :8804 dialect.
- *    Its only proven live consumers in the estate are NONE: every client's
- *    `:8804` code path is the `pending_command` family (a DIFFERENT,
- *    type-gated frame family this worker also carries), and the room frames
- *    were consumed by nobody (evidence: each hubRelay consumer gates strictly
- *    on `type === 'pending_command'` — mobile `hubRelay.ts`, console
- *    `HubRelayConsumer.php`, roku `HubCommandTask.brs`).
+ *    Its only proven live consumers in the estate are NONE (re-censused
+ *    2026-12-03 against every client repo, finding hub-once-074): every
+ *    client's `:8804` code path is the `pending_command` family (a DIFFERENT,
+ *    type-gated frame family this worker also carries), and the bare room
+ *    frames are consumed by nobody (evidence: each hubRelay consumer gates
+ *    strictly on `type === 'pending_command'` — mobile `hubRelay.ts` discards
+ *    every other type, console `HubRelayConsumer.php`, roku
+ *    `HubCommandTask.brs`). The openapi surface note "`:8804` — SyncPlay
+ *    rooms relayed between clients" refers to the LIVE room lane below, not
+ *    to this vocabulary.
  * 2. The **canonical `syncplay_*` catalog** (phlix-syncplay SPEC.md §3, the
  *    vocabulary the server speaks on `:8097` and every syncplay client
  *    already parses) — learned inbound and answered in-kind so relay-mode
- *    clients need no dialect shim.
+ *    clients need no dialect shim. THIS is the live room lane: the hub portal
+ *    bundle and the vendored `@phlix/ui` syncplay clients (windows/tizen
+ *    desktops and the server/hub `/app` SPA) dial it through the
+ *    `HUB_WS_URL`/`HUB_WS_PATH` seam — `wss://<hub-domain>/syncplay/…` on a
+ *    TLS-built frontend, `ws://` on the plain managed frontend, with the
+ *    legacy direct `ws(s)://<page-host>:8804/…` fallback law where the
+ *    bootstrap is absent — and mobile `SyncPlayService` relay mode speaks
+ *    `syncplay_group_join` (pinned in its suite). `docs/websockets.md`
+ *    §:8804 carries the full transport census.
  *
  * A connection LATCHES its dialect with the first `syncplay_`-prefixed frame
  * it sends ({@see SyncPlayClient::$canonical}); every room reply is then
@@ -571,6 +590,13 @@ final class SyncPlayRelayWorker
     private ?RateLimiterInterface $mountLimiter = null;
 
     /**
+     * Warn-once latch (finding hub-once-010): an unresolvable limiter fails
+     * the connect hook OPEN; announce the outage once, never silently per
+     * connect.
+     */
+    private bool $limiterFailureAnnounced = false;
+
+    /**
      * Trusted-proxy-aware resolver used to derive the REAL client IP for the
      * per-IP connect rate-limit key. The managed install fronts `:8804`
      * through HAProxy over loopback (82bd762d era), so `getRemoteIp()` alone
@@ -1034,7 +1060,9 @@ final class SyncPlayRelayWorker
      * connect hook) rather than an exception, because the SyncPlay surface must
      * keep admitting clients when a container hiccup takes the throttle away —
      * the limiter is a cost cap, not an authorization gate, and failing it
-     * CLOSED would turn a limiter outage into a product outage.
+     * CLOSED would turn a limiter outage into a product outage. The outage is
+     * announced once via a warning (finding hub-once-010) — fail-open stays
+     * visible, never silent.
      *
      * @return RateLimiterInterface|null The connect limiter, or null.
      */
@@ -1043,7 +1071,17 @@ final class SyncPlayRelayWorker
         try {
             /** @var mixed $limiter */
             $limiter = $this->container->get(RateLimitProfiles::SYNCPLAY_MOUNT);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            // Fail-open stays (cost cap, not authz) but is announced once
+            // (finding hub-once-010) rather than silently per connect.
+            if (!$this->limiterFailureAnnounced) {
+                $this->limiterFailureAnnounced = true;
+                LoggerFactory::get(LogChannels::RELAY)->warning(
+                    'SyncPlay connect rate limiter unresolvable — failing OPEN (unlimited connect hook)',
+                    ['profile' => RateLimitProfiles::SYNCPLAY_MOUNT, 'error' => $e->getMessage()],
+                );
+            }
+
             return null;
         }
 

@@ -161,6 +161,12 @@ final class ClientRelayWorker
     private ?RateLimiterInterface $clientMountLimiter = null;
 
     /**
+     * Warn-once latch (finding hub-once-010): an unresolvable limiter fails
+     * the mount hook OPEN; announce the outage once, never silently per call.
+     */
+    private bool $limiterFailureAnnounced = false;
+
+    /**
      * Trusted-proxy-aware resolver used to derive the REAL client IP for the
      * per-IP client-mount rate-limit key. The `:8803` WS surface is fronted by
      * HAProxy over loopback, so `$connection->getRemoteIp()` is ALWAYS the
@@ -411,7 +417,8 @@ final class ClientRelayWorker
             }
 
             $flushInterval = $flushService->flushIntervalSeconds();
-            Timer::add($flushInterval, static function () use ($flushService): void {
+            $flushRegistry = $collector->registry();
+            Timer::add($flushInterval, static function () use ($flushService, $flushRegistry): void {
                 // Best-effort: a transient DB error on a flush tick must never
                 // escape the timer and crash the client-relay worker.
                 try {
@@ -425,6 +432,9 @@ final class ClientRelayWorker
                         'Metrics: client-relay flush tick failed',
                         ['error' => $e->getMessage()],
                     );
+                    // Keep-until-ack (finding hub-once-068): the failed tick's
+                    // drained rows ride the next flush instead of being lost.
+                    $flushRegistry->restoreUnsentRollups();
                 }
             });
 
@@ -849,7 +859,15 @@ final class ClientRelayWorker
         try {
             /** @var mixed $limiter */
             $limiter = $this->container->get(RateLimitProfiles::CLIENT_MOUNT);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            if (!$this->limiterFailureAnnounced) {
+                $this->limiterFailureAnnounced = true;
+                LoggerFactory::get(LogChannels::RELAY)->warning(
+                    'Client mount rate limiter unresolvable — failing OPEN (unlimited mount hook)',
+                    ['profile' => RateLimitProfiles::CLIENT_MOUNT, 'error' => $e->getMessage()],
+                );
+            }
+
             return null;
         }
 

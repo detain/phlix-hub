@@ -13,6 +13,8 @@ namespace Phlix\Hub\Hub;
 
 use Closure;
 use Phlix\Hub\Common\Database\ConnectionPool;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Throwable;
 
 /**
@@ -197,11 +199,38 @@ final class HubSettingsResolvers
             }
 
             return $repository->getEffective($key);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
             // Settings outage: the caller's boot fallback keeps behaviour
-            // exactly at the pre-setting status quo.
+            // exactly at the pre-setting status quo — but the degrade is now
+            // VISIBLE once per key (finding hub-once-033), not silent.
+            if (!isset(self::$outageAnnounced[$key])) {
+                self::$outageAnnounced[$key] = true;
+                LoggerFactory::get(LogChannels::HUB)->notice(
+                    'hub-settings read failed; boot default in effect',
+                    ['key' => $key, 'error' => $e->getMessage()],
+                );
+            }
+
             return null;
         }
+    }
+
+    /**
+     * Per-key warn-once latch for the {@see self::live()} outage notice.
+     *
+     * @var array<string, bool>
+     */
+    private static array $outageAnnounced = [];
+
+    /**
+     * Clear the outage announce latches. Test seam only — production latches
+     * live for the process by design (one notice per key, not per read).
+     *
+     * @internal
+     */
+    public static function resetFallbackAnnouncements(): void
+    {
+        self::$outageAnnounced = [];
     }
 
     private static function clampInt(int $value, int $min, int $max): int

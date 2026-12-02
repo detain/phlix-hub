@@ -75,16 +75,17 @@ final class RelayWorkerTest extends TestCase
         parent::setUp();
 
         // The relay-connect rate-limit path (HB-4.6e) logs a warning through the
-        // static LoggerFactory when it closes an over-limit handshake. Point it at
-        // a memory-stream config so tests neither write real log files nor fail on
-        // an uninitialised factory. Reset in tearDown().
+        // static LoggerFactory when it closes an over-limit handshake (and since
+        // hub-once-010, when the limiter profile itself is unresolvable). Point
+        // it at a real temp file inside the temp dir the tearDown wipes, so
+        // tests can read the announcements back. Reset in tearDown().
         $this->tmpDir = sys_get_temp_dir() . '/phlix-hub-relay-worker-test-' . uniqid();
         mkdir($this->tmpDir, 0700, true);
         $loggerConfig = $this->tmpDir . '/logger.php';
         file_put_contents(
             $loggerConfig,
             "<?php return ['default' => 'mem', 'handlers' => ['mem' => "
-            . "['type' => 'stream', 'path' => 'php://memory', 'level' => 'debug']]];",
+            . "['type' => 'stream', 'path' => '" . $this->tmpDir . "/capture.log', 'level' => 'debug']]];",
         );
         LoggerFactory::reset();
         LoggerFactory::init($loggerConfig);
@@ -664,6 +665,37 @@ final class RelayWorkerTest extends TestCase
         $b1->method('getRemoteIp')->willReturn('192.0.2.2');
         $b1->expects($this->never())->method('close');
         $relay->onWebSocketConnect($b1, $this->makeUpgradeRequest());
+    }
+
+    /**
+     * hub-once-010: an unresolvable relay-connect limiter profile still fails
+     * OPEN (null → no throttle) but must announce itself EXACTLY ONCE per
+     * worker — a silent fail-open is an invisibly disabled safety control.
+     */
+    public function testUnresolvableRelayConnectLimiterIsAnnouncedOnce(): void
+    {
+        // buildContainer() has no RELAY_CONNECT service → get() throws →
+        // resolveRelayConnectLimiter() catches and returns null.
+        $relay = new RelayWorker($this->buildContainer(), 0);
+        $resolve = new \ReflectionMethod(RelayWorker::class, 'resolveRelayConnectLimiter');
+
+        self::assertNull($resolve->invoke($relay));
+        self::assertNull($resolve->invoke($relay));
+
+        $log = is_file($this->tmpDir . '/capture.log')
+            ? (string) file_get_contents($this->tmpDir . '/capture.log')
+            : '';
+        self::assertSame(
+            1,
+            substr_count($log, 'Relay connect rate limiter unresolvable'),
+            'the fail-open warning must be announced exactly once across repeated resolutions',
+        );
+        self::assertStringContainsString('failing OPEN', $log);
+        self::assertStringContainsString(
+            sprintf('"profile":"%s"', RateLimitProfiles::RELAY_CONNECT),
+            $log,
+        );
+        self::assertStringContainsString('Unknown service', $log);
     }
 
     // ---- Helpers ----------------------------------------------------------

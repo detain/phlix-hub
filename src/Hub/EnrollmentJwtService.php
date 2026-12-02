@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Hub;
 
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Shared\Security\Base64Url;
 use Phlix\Shared\Support\Json;
 
@@ -39,6 +41,12 @@ class EnrollmentJwtService
 
     /** Fallback TTL (7 days) when no setting and no explicit override apply. */
     public const int DEFAULT_TTL = 604800;
+
+    /**
+     * Warn-once latch for the settings-outage notice in
+     * {@see self::effectiveTtl()} (finding hub-once-033).
+     */
+    private bool $ttlFallbackAnnounced = false;
 
     /**
      * @param Ed25519KeyManager           $keyManager Key manager for signing.
@@ -79,7 +87,17 @@ class EnrollmentJwtService
         try {
             /** @var mixed $value */
             $value = $this->settings->getEffective('server.enrollment_ttl');
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            // Store outage degrades to the default — announce it once per
+            // instance rather than silently (finding hub-once-033).
+            if (!$this->ttlFallbackAnnounced) {
+                $this->ttlFallbackAnnounced = true;
+                LoggerFactory::get(LogChannels::AUTH)->notice(
+                    'enrollment-TTL settings read failed; DEFAULT_TTL in effect',
+                    ['key' => 'server.enrollment_ttl', 'error' => $e->getMessage()],
+                );
+            }
+
             return self::DEFAULT_TTL;
         }
 

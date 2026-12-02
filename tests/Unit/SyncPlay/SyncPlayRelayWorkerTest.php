@@ -38,6 +38,7 @@ use function json_decode;
 use function json_encode;
 use function microtime;
 use function round;
+use function sprintf;
 use function substr_count;
 use function token_get_all;
 
@@ -113,13 +114,15 @@ final class SyncPlayRelayWorkerTest extends TestCase
         $this->tmpDir = sys_get_temp_dir() . '/phlix-hub-syncplay-test-' . uniqid();
         mkdir($this->tmpDir, 0700, true);
 
-        // Point the static LoggerFactory at an in-memory stream so tests do not
-        // write real log files or emit output.
+        // Point the static LoggerFactory at a real temp file so tests can
+        // read back what the workers logged (e.g. the limiter fail-open
+        // announcement below); it never leaves this directory, which the
+        // tearDown wipes.
         $loggerConfig = $this->tmpDir . '/logger.php';
         file_put_contents(
             $loggerConfig,
             "<?php return ['default' => 'mem', 'handlers' => ['mem' => "
-            . "['type' => 'stream', 'path' => 'php://memory', 'level' => 'debug']]];",
+            . "['type' => 'stream', 'path' => '" . $this->tmpDir . "/capture.log', 'level' => 'debug']]];",
         );
         LoggerFactory::reset();
         LoggerFactory::init($loggerConfig);
@@ -391,6 +394,23 @@ final class SyncPlayRelayWorkerTest extends TestCase
             5,
             SyncPlayRelayWorker::getActiveConnectionCount(),
             'an unavailable limiter must not refuse any connect',
+        );
+
+        // hub-once-010: the fail-open is loud exactly once — five connects
+        // through an unresolvable profile must produce ONE warning, never a
+        // silent unlimited hook and never a line-per-connection stampede.
+        $log = is_file($this->tmpDir . '/capture.log')
+            ? (string) file_get_contents($this->tmpDir . '/capture.log')
+            : '';
+        self::assertSame(
+            1,
+            substr_count($log, 'SyncPlay connect rate limiter unresolvable'),
+            'the fail-open warning must be announced exactly once across repeated connects',
+        );
+        self::assertStringContainsString('failing OPEN', $log);
+        self::assertStringContainsString(
+            sprintf('"profile":"%s"', RateLimitProfiles::SYNCPLAY_MOUNT),
+            $log,
         );
     }
 
