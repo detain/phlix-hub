@@ -11,6 +11,10 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Health;
 
+use Phlix\Hub\Auth\JwtHandler;
+use Phlix\Hub\Auth\TokenSessionRepository;
+use Phlix\Hub\Auth\UserRepository;
+use Phlix\Hub\Http\Request;
 use Phlix\Hub\Version;
 use Phlix\Shared\Version as SharedVersion;
 
@@ -52,6 +56,32 @@ use Phlix\Shared\Version as SharedVersion;
  * alive-but-failing case (an unreachable database, most often) precisely so
  * that condition is visible WITHOUT pulling a reachable hub out of a pool.
  *
+ * ## Two arms: public liveness, admin-gated detail (S-hub-edge-33)
+ *
+ * Finding phlix-hub-edge-042: the body disclosed `version`, `phlixShared`,
+ * `maintenance.consecutive_failures` and the `channel_broker` probe verdict
+ * to every unauthenticated caller. Package versions map a hub to known CVEs,
+ * and the broker verdict plus a failure counter sketch the internals — a
+ * public probe does not need any of it, and neither does `curl -fsS`.
+ *
+ * The payload therefore splits on the PRESENCE of an admin credential:
+ *
+ * - **Liveness arm (anonymous):** `status`, `service`, `timestamp`,
+ *   `maintenance` — everything HAProxy, the container `HEALTHCHECK` and the
+ *   boot smokes already read, and the basis of the 503 verdict, unchanged.
+ *   `maintenance.consecutive_failures` is WITHHELD (key absent, not a
+ *   sentinel): the failure-count trajectory is crash-loop forensics, not
+ *   liveness.
+ * - **Detail arm (admin bearer):** the full pre-split body — `version`,
+ *   `phlixShared`, `consecutive_failures`, and the `channel_broker` probe.
+ *   The broker probe now runs ONLY on this arm: an anonymous scrape must not
+ *   open a TCP connect per request against the broker port.
+ *
+ * `statusCodeFor()` semantics are untouched: a crash-looping worker answers
+ * 503 to everyone, admin or not. The gate is fail-CLOSED in every direction
+ * — no injected gate, a gate that refuses, or a gate that throws all serve
+ * the liveness arm, so this split can never 500 the endpoint it guards.
+ *
  * The read is failure-proof by construction: {@see MaintenanceHeartbeat} never
  * throws, and an absent or malformed record is reported as `down`, not as an
  * exception. A missing heartbeat dependency (a container built without one)
@@ -69,11 +99,19 @@ final class HealthController
      *                                               accepting connections?". Null (a bare controller) omits
      *                                               the `channel_broker` key entirely. Informational only:
      *                                               it never flips `status`, same precedent as
-     *                                               `maintenance.status = degraded`.
+     *                                               `maintenance.status = degraded`. S-hub-edge-33: the probe
+     *                                               runs ONLY on the detail arm — an anonymous request never
+     *                                               opens the TCP connect.
+     * @param (\Closure(Request): bool)|null $adminGate S-hub-edge-33: decides whether a request earns the
+     *                                               detail arm. Null (a bare controller) means NO request
+     *                                               ever does — the fail-closed default, mirroring the
+     *                                               S312 explicitness lesson above. Production wires
+     *                                               {@see self::bearerAdminGate()}.
      */
     public function __construct(
         private readonly ?MaintenanceHeartbeat $maintenance = null,
         private readonly ?\Closure $channelProbe = null,
+        private readonly ?\Closure $adminGate = null,
     ) {
     }
 
@@ -101,13 +139,102 @@ final class HealthController
     }
 
     /**
+     * The production admin gate (S-hub-edge-33).
+     *
+     * Grants the detail arm to an ACCESS token presented as a BEARER
+     * credential that is (a) cryptographically valid and unexpired, (b) still
+     * inside a live CP-029 session family when it carries a `sid` claim, and
+     * (c) whose subject is an active admin per
+     * {@see UserRepository::findAdminById()} — the same admission
+     * AdminMiddleware applies to `/admin` routes.
+     *
+     * Deliberately bearer-only: no cookie fallback. `/health` detail answers
+     * to monitors and operators, and an ambient browser session must never
+     * silently upgrade a scrape endpoint into version disclosure — the same
+     * posture reasoning behind the SH-061 redaction of `last_error`.
+     *
+     * @return \Closure(Request): bool
+     */
+    public static function bearerAdminGate(
+        JwtHandler $jwt,
+        UserRepository $users,
+        TokenSessionRepository $sessions,
+    ): \Closure {
+        return static function (Request $request) use ($jwt, $users, $sessions): bool {
+            $token = $request->bearerToken;
+            if (!is_string($token) || $token === '') {
+                return false;
+            }
+
+            $lineage = $jwt->validateAccessTokenWithSession($token);
+            if ($lineage === null) {
+                return false;
+            }
+
+            $sessionId = $lineage['session_id'];
+            if ($sessionId !== null && !$sessions->isSessionActive($sessionId)) {
+                return false;
+            }
+
+            return $users->findAdminById($lineage['claims']->sub) !== null;
+        };
+    }
+
+    /**
+     * The production admin gate, with the DB-backed repos deferred (S-hub-edge-33).
+     *
+     * Behaves identically to {@see self::bearerAdminGate()} from the first
+     * credential-bearing request onward, but the repository factories are not
+     * invoked until a request actually carries a bearer token. That keeps
+     * `get(HealthController::class)` resolvable in containers whose connection
+     * pool is not initialized yet (boot order, and the S312 wiring test): the
+     * anonymous monitor scrapes that make up the overwhelming majority of
+     * `/health` traffic never touch the DB path at all. Once a bearer attempt
+     * appears, the repos resolve once and the eager gate is memoized behind it.
+     *
+     * @param \Closure(): UserRepository           $usersFactory   Lazy repo accessor.
+     * @param \Closure(): TokenSessionRepository   $sessionsFactory Lazy repo accessor.
+     *
+     * @return \Closure(Request): bool
+     */
+    public static function deferredBearerAdminGate(
+        JwtHandler $jwt,
+        \Closure $usersFactory,
+        \Closure $sessionsFactory,
+    ): \Closure {
+        $gate = null;
+
+        return static function (Request $request) use ($jwt, $usersFactory, $sessionsFactory, &$gate): bool {
+            $token = $request->bearerToken;
+            if (!is_string($token) || $token === '') {
+                return false;
+            }
+
+            $gate ??= self::bearerAdminGate($jwt, $usersFactory(), $sessionsFactory());
+
+            return $gate($request);
+        };
+    }
+
+    /**
      * Build the health payload.
+     *
+     * S-hub-edge-33: the `$request` decides the arm. Carrying an admin
+     * credential per the injected gate yields the full body; anything else
+     * (no request, no gate, a refusal, a throwing gate) yields the liveness
+     * arm — `status`, `service`, `timestamp`, and `maintenance` without
+     * `consecutive_failures`. `status` and the 503 verdict are IDENTICAL on
+     * both arms.
+     *
+     * @param Request|null $request The live HTTP request; null keeps the
+     *                              non-HTTP callers (CLI, tests) on the
+     *                              liveness arm.
      *
      * @return array{
      *     status: string,
      *     service: string,
-     *     version: string,
-     *     phlixShared: string,
+     *     version?: string,
+     *     phlixShared?: string,
      *     timestamp: int,
      *     channel_broker?: string,
      *     maintenance: array{
@@ -117,15 +244,20 @@ final class HealthController
      *         pid: int|null,
      *         incarnations: int|null,
      *         age_seconds: int|null,
-     *         consecutive_failures: int|null,
+     *         consecutive_failures?: int|null,
      *         last_error: string|null,
      *         stale_after_seconds: int
      *     }
      * }
      *
      */
-    public function __invoke(): array
+    public function __invoke(?Request $request = null): array
     {
+        $gate = $this->adminGate;
+        $detail = $request !== null
+            && $gate !== null
+            && $this->gateAllowsDetail($request, $gate);
+
         $maintenance = $this->maintenance?->snapshot() ?? [
             'status' => MaintenanceHeartbeat::STATUS_DISABLED,
             'reason' => 'no_heartbeat_configured',
@@ -138,16 +270,27 @@ final class HealthController
             'stale_after_seconds' => MaintenanceHeartbeat::DEFAULT_STALE_AFTER_SECONDS,
         ];
 
+        if (!$detail) {
+            // Crash-loop forensics ride the detail arm only (S-hub-edge-33):
+            // absent key, not a sentinel — a withheld field must not look
+            // like a measured zero.
+            unset($maintenance['consecutive_failures']);
+        }
+
         $payload = [
             'status' => MaintenanceHeartbeat::isProbeFailure($maintenance) ? 'unhealthy' : 'ok',
             'service' => 'phlix-hub',
-            'version' => Version::VERSION,
-            'phlixShared' => SharedVersion::VERSION,
-            'timestamp' => time(),
-            'maintenance' => $maintenance,
         ];
+        if ($detail) {
+            $payload['version'] = Version::VERSION;
+            $payload['phlixShared'] = SharedVersion::VERSION;
+        }
+        $payload['timestamp'] = time();
+        $payload['maintenance'] = $maintenance;
 
-        if ($this->channelProbe !== null) {
+        // HUB-28 probe, S-hub-edge-33 arm: detail requests only. An anonymous
+        // scrape never opens the loopback connect.
+        if ($detail && $this->channelProbe !== null) {
             try {
                 $up = ($this->channelProbe)();
             } catch (\Throwable) {
@@ -157,6 +300,21 @@ final class HealthController
         }
 
         return $payload;
+    }
+
+    /**
+     * Run the admin gate fail-closed: anything but an unambiguous true —
+     * including a gate that throws, e.g. its admin lookup hitting a down
+     * database — serves the liveness arm. A disclosure decision must never
+     * break the endpoint it guards.
+     */
+    private function gateAllowsDetail(Request $request, \Closure $gate): bool
+    {
+        try {
+            return (bool) $gate($request);
+        } catch (\Throwable) {
+            return false;
+        }
     }
 
     /**

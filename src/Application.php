@@ -731,8 +731,12 @@ final class Application
         // whose maintenance worker is crash-looping stops reporting `healthy` —
         // which, measured on master, it did not: `docker inspect` said `healthy`
         // and `RestartCount=0` while the worker was re-forked every 60s.
-        $this->router->get('/health', static function () use ($health): Response {
-            $payload = $health();
+        //
+        // S-hub-edge-33: the Request rides into the controller so the payload
+        // can split — liveness stays public, detail fields require an admin
+        // bearer credential. The 503-on-unhealthy semantics are untouched.
+        $this->router->get('/health', static function (Request $request) use ($health): Response {
+            $payload = $health($request);
 
             return (new Response())->json($payload, HealthController::statusCodeFor($payload));
         });

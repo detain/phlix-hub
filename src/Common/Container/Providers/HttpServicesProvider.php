@@ -29,6 +29,7 @@ use Phlix\Hub\Http\Controllers\ServerListController;
 use Phlix\Hub\Http\Controllers\ServerManageController;
 use Phlix\Hub\Http\Middleware\AdminMiddleware;
 use Phlix\Hub\Http\Middleware\AuthMiddleware;
+use Psr\Container\ContainerInterface;
 use Workerman\MySQL\Connection;
 
 use function DI\factory;
@@ -62,8 +63,21 @@ final class HttpServicesProvider implements ServiceProviderInterface
             // `ok` for a crash-looping maintenance worker — the exact defect
             // S312 exists to remove, silently reinstated by an omission that
             // reads like working code.
+            //
+            // S-hub-edge-33 — same law for the admin gate: an omitted gate would
+            // silently reinstate the anonymous version disclosure that edge-042
+            // reports, so it is wired explicitly. The two DB-backed repos are
+            // DEFERRED behind the container lookup on first bearer attempt (see
+            // HealthController::deferredBearerAdminGate()): eager typed params
+            // would resolve UserRepository/TokenSessionRepository -> Connection
+            // at get(HealthController::class) time, which throws in a
+            // pool-uninitialized container (the S312 wiring test proves the
+            // boot-order contract: health must be constructible before any DB).
+            // JwtHandler is config-only and safe to resolve eagerly.
             HealthController::class => factory(static function (
                 MaintenanceHeartbeat $maintenance,
+                JwtHandler $jwt,
+                ContainerInterface $container,
             ) use ($appConfig): HealthController {
                 // HUB-28: surface the channel broker's bind health.
                 /** @var mixed $portRaw */
@@ -75,6 +89,25 @@ final class HttpServicesProvider implements ServiceProviderInterface
                 return new HealthController(
                     $maintenance,
                     HealthController::tcpChannelProbe('127.0.0.1', $port),
+                    HealthController::deferredBearerAdminGate(
+                        $jwt,
+                        static function () use ($container): UserRepository {
+                            $users = $container->get(UserRepository::class);
+                            if (!$users instanceof UserRepository) {
+                                throw new \RuntimeException('Container returned an unexpected UserRepository instance');
+                            }
+                            return $users;
+                        },
+                        static function () use ($container): TokenSessionRepository {
+                            $sessions = $container->get(TokenSessionRepository::class);
+                            if (!$sessions instanceof TokenSessionRepository) {
+                                throw new \RuntimeException(
+                                    'Container returned an unexpected TokenSessionRepository instance'
+                                );
+                            }
+                            return $sessions;
+                        },
+                    ),
                 );
             })->parameter('maintenance', get(MaintenanceHeartbeat::class)),
 

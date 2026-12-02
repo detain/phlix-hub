@@ -5681,7 +5681,14 @@ components:
       pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     Health:
       type: object
-      required: [status, service, version]
+      required: [status, service]
+      description: |-
+        Two payload arms (S-hub-edge-33). Anonymous requests — HAProxy, the
+        container HEALTHCHECK, monitors — get the liveness arm: `status`,
+        `service`, `timestamp`, `maintenance` (without `consecutive_failures`).
+        A request carrying a valid admin bearer access token additionally gets
+        the detail fields below. The HTTP verdict is arm-independent: `ok` →
+        200, `unhealthy` → 503 either way.
       properties:
         status:
           type: string
@@ -5695,10 +5702,12 @@ components:
           const: phlix-hub
         version:
           type: string
-          description: "Phlix\\Hub\\Version::VERSION."
+          description: "Phlix\\Hub\\Version::VERSION. Detail arm (S-hub-edge-33): present only for a
+            request carrying an admin bearer credential; absent anonymously."
         phlixShared:
           type: string
-          description: "Version of the shared detain/phlix-shared package."
+          description: "Version of the shared detain/phlix-shared package. Detail arm (S-hub-edge-33):
+            present only for an admin bearer credential; absent anonymously."
         timestamp:
           type: integer
           description: "Unix seconds."
@@ -5708,6 +5717,8 @@ components:
           description: |-
             Whether the cross-process channel broker (loopback `channel_port`) accepts
             connections. Informational: `down` never changes `status` or the HTTP code.
+            Detail arm (S-hub-edge-33): probed and present only for an admin bearer
+            credential — an anonymous scrape opens no broker connection.
         maintenance:
           $ref: "#/components/schemas/MaintenanceHealth"
     MaintenanceHealth:
@@ -5764,6 +5775,11 @@ components:
           description: "Seconds since the last completed sweep (or since the lineage armed, if none)."
         consecutive_failures:
           type: [integer, "null"]
+          description: |-
+            Failed sweeps recorded for the verdict's task. Detail arm
+            (S-hub-edge-33): the key is ABSENT (not null) for anonymous
+            requests — the failure-count trajectory is crash-loop forensics,
+            not liveness.
         last_error:
           type: [string, "null"]
           description: |-
