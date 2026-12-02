@@ -91,6 +91,23 @@ class ClaimRequestHandler
     private const int MAX_CLAIM_TABLE_ROWS = 1000;
 
     /**
+     * Structural whitelist for peer-supplied JWK members (S-tunnel-20 /
+     * review phlix-hub-tunnel-049): the Ed25519 key material the hub
+     * actually consumes — type, curve, public scalar — plus the two
+     * harmless identifiers (key id, algorithm). Everything else a peer
+     * bolts on (`d` private scalar, `crit`, `use`, a conflicting `alg`)
+     * is stripped before persistence: the stored column is re-served to
+     * every consumer of `server_claims`/`servers.public_key_jwk`, and
+     * verbatim peer-chosen extras turn that feed into an alg-confusion /
+     * key-theater surface. READ COUPLING: consumers of the stored column
+     * (claim path, My Servers listing, heartbeat family) can rely on this
+     * exact member set for rows written from here forward.
+     *
+     * @var array<string, true>
+     */
+    private const array JWK_ALLOWED_MEMBERS = ['kty' => true, 'crv' => true, 'x' => true, 'kid' => true, 'alg' => true];
+
+    /**
      * @param Connection          $db         MySQL connection.
      * @param Ed25519KeyManager   $keyManager Key manager (used indirectly via EnrollmentJwtService).
      * @param StructuredLogger     $logger     Application logger.
@@ -203,7 +220,14 @@ class ClaimRequestHandler
     {
         $this->validateClaimRequest($request);
 
-        $existingRow = $this->findExistingPendingClaim($request->publicKeysJwk);
+        // S-tunnel-20 (tunnel-049): validation ran on the RAW shape (the
+        // HUB-12 non-finite guard must see every member a peer sent,
+        // stripped or not); what is fingerprinted and persisted from here
+        // is the canonical whitelist rebuild. Peer-chosen extras never
+        // reach server_claims.
+        $publicKeyJwk = self::canonicalJwk($request->publicKeysJwk);
+
+        $existingRow = $this->findExistingPendingClaim($publicKeyJwk);
         if ($existingRow !== null) {
             /** @var array<string, mixed> $row */
             $row = $existingRow;
@@ -264,7 +288,7 @@ class ClaimRequestHandler
                 'claim_code_hash' => self::claimCodeHash(self::normalizeClaimCode($claimCode)),
                 'server_name' => $request->serverName,
                 'version' => $request->version,
-                'public_key_jwk' => json_encode($request->publicKeysJwk, JSON_THROW_ON_ERROR),
+                'public_key_jwk' => json_encode($publicKeyJwk, JSON_THROW_ON_ERROR),
                 'hostname_candidates_json' => json_encode($request->hostnameCandidates, JSON_THROW_ON_ERROR),
                 'protocol_version' => $request->protocolVersion,
                 'expires_at' => $expiresAt,
@@ -418,7 +442,24 @@ class ClaimRequestHandler
             $serverId = Ids::uuidV4();
             $nowUnix = time();
 
-            $publicKeyJwk = RowMap::str($row, 'public_key_jwk', '');
+            // S-tunnel-20 (tunnel-049): the servers column is a COPY of the
+            // claim column, so it inherits whatever is stored there. Rows
+            // predating the write whitelist may carry peer-chosen extras —
+            // rebuild canonically for this INSERT too, and fail closed (the
+            // existing 400 server.key_invalid envelope via mapError) on a
+            // stored column that is not a JSON object at all.
+            /** @var array<array-key, mixed>|null $storedJwk */
+            $storedJwk = json_decode(RowMap::str($row, 'public_key_jwk', ''), true);
+            if (!is_array($storedJwk) || $storedJwk === [] || array_is_list($storedJwk)) {
+                $this->logger->warning('Server claim refused: stored public key is malformed', [
+                    'event' => 'auth_failure',
+                    'reason' => 'SERVER_KEY_INVALID',
+                    'claim_code_fp' => self::claimCodeFingerprint($normalizedCode),
+                ]);
+                throw new InvalidArgumentException('SERVER_KEY_INVALID');
+            }
+            /** @var array<string, mixed> $storedJwk */
+            $publicKeyJwk = json_encode(self::canonicalJwk($storedJwk), JSON_THROW_ON_ERROR);
             $hostnameCandidates = RowMap::str($row, 'hostname_candidates_json', '[]');
             $serverName = RowMap::str($row, 'server_name', '');
             $version = RowMap::str($row, 'version', '');
@@ -773,6 +814,14 @@ class ClaimRequestHandler
         if ($decoded === false || strlen($decoded) !== 32) {
             throw new InvalidArgumentException('SERVER_KEY_INVALID');
         }
+        // S-tunnel-20 (tunnel-049): the algorithm is not a peer-negotiable
+        // hint — when present it must state the key type actually validated
+        // above. A conflicting `alg` (e.g. 'none') is exactly the confusion
+        // vector the whitelist below defends at rest; refusing it here means
+        // it never even reaches storage.
+        if (array_key_exists('alg', $jwk) && $jwk['alg'] !== 'EdDSA') {
+            throw new InvalidArgumentException('SERVER_KEY_INVALID');
+        }
     }
 
     /**
@@ -818,7 +867,11 @@ class ClaimRequestHandler
                 continue;
             }
             try {
-                $existingFp = $this->jwkFingerprint($existingJwk);
+                // S-tunnel-20 (tunnel-049): legacy rows predating the write
+                // whitelist can carry peer-chosen extras — canonicalising
+                // BOTH sides keeps dedupe matching (the request side enters
+                // already canonical by construction in handleNewClaim).
+                $existingFp = $this->jwkFingerprint(self::canonicalJwk($existingJwk));
             } catch (\JsonException) {
                 continue; // unencodable stored JWK can never match
             }
@@ -840,6 +893,22 @@ class ClaimRequestHandler
     {
         ksort($jwk);
         return hash('sha256', json_encode($jwk, JSON_THROW_ON_ERROR), true);
+    }
+
+    /**
+     * Reduce a JWK to {@see self::JWK_ALLOWED_MEMBERS} (S-tunnel-20 /
+     * tunnel-049). Insertion order of surviving members is preserved; the
+     * raw shape must already have passed {@see validateJwkStructure} (or be
+     * a stored row being re-canonicalised), so a stripped member here is
+     * deliberate peer-trimming, never a validation hole.
+     *
+     * @param array<string, mixed> $jwk
+     *
+     * @return array<string, mixed>
+     */
+    private static function canonicalJwk(array $jwk): array
+    {
+        return array_intersect_key($jwk, self::JWK_ALLOWED_MEMBERS);
     }
 
     /**
