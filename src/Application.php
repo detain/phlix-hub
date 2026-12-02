@@ -34,6 +34,7 @@ use Phlix\Hub\SyncPlay\SyncPlayRelayWorker;
 use Phlix\Hub\Hub\CookiePolicy;
 use Phlix\Hub\Hub\MaintenanceGate;
 use Phlix\Hub\Http\Controllers\AdminDashboardController;
+use Phlix\Hub\Http\Controllers\AdminOAuthClientController;
 use Phlix\Hub\Http\Controllers\AdminUpdatesController;
 use Phlix\Hub\Http\Controllers\AdminUserController;
 use Phlix\Hub\Http\Controllers\AlexaSkillController;
@@ -1058,6 +1059,12 @@ final class Application
         // always-empty per-user profiles list) so the shared admin Users page
         // works on the hub. Same auth + admin gate.
         $this->registerAdminUserRoutes();
+
+        // OAuth client admin surface (S-hub-once-17) — the `oauth:client:*`
+        // CLI trio lifted onto `/api/v1/admin/oauth-clients*` so an operator
+        // can onboard a client from the admin console without shell access.
+        // Same auth + admin gate as the other admin APIs.
+        $this->registerAdminOAuthClientRoutes();
 
         // Shared admin console dashboard routes — the @phlix/ui
         // AdminHubDashboardApi (HubDashboardPage) calls
@@ -2113,6 +2120,52 @@ final class Application
         $controller = $this->container->get(AdminUserController::class);
         if (!$controller instanceof AdminUserController) {
             throw new \RuntimeException('Container returned an unexpected AdminUserController instance');
+        }
+        return $controller;
+    }
+
+    /**
+     * Wire the OAuth client admin API (admin-only) under
+     * `/api/v1/admin/oauth-clients` (S-hub-once-17). The three routes are the
+     * `bin/phlix oauth:client:{list,register,disable}` trio lifted onto HTTP —
+     * there is deliberately no per-row GET, no update verb (re-registering the
+     * same `client_id` IS the update, exactly as in the CLI), and no hard
+     * delete (disable is the supported end-of-life). {@see
+     * AdminOAuthClientController} documents the secret-once law that is the
+     * reason this surface was CLI-only until now.
+     *
+     * The controller is resolved WITHOUT an explicit `HubServicesProvider`
+     * binding: both constructor arguments are required, typed, already-bound
+     * services, which is precisely the shape PHP-DI's enabled autowiring
+     * handles correctly (the S269 lesson bites OPTIONAL parameters, which
+     * `autowire()` skips — this constructor has none). A future optional or
+     * scalar parameter must gain an explicit binding in the same commit.
+     */
+    private function registerAdminOAuthClientRoutes(): void
+    {
+        $authMiddleware  = $this->resolveAuthMiddleware();
+        $adminMiddleware = $this->resolveAdminMiddleware();
+        $controller      = $this->resolveAdminOAuthClientController();
+
+        $this->router->group('/api/v1/admin/oauth-clients', static function (Router $r) use ($controller): void {
+            $r->get('', static fn (Request $req): Response => $controller->list($req));
+            $r->post('', static fn (Request $req): Response => $controller->create($req));
+            $r->post(
+                '/{id}/disable',
+                static function (Request $req, array $params) use ($controller): Response {
+                    /** @var array<string, string> $typedParams */
+                    $typedParams = $params;
+                    return $controller->disable($req, $typedParams);
+                },
+            );
+        }, [$authMiddleware, $adminMiddleware]);
+    }
+
+    private function resolveAdminOAuthClientController(): AdminOAuthClientController
+    {
+        $controller = $this->container->get(AdminOAuthClientController::class);
+        if (!$controller instanceof AdminOAuthClientController) {
+            throw new \RuntimeException('Container returned an unexpected AdminOAuthClientController instance');
         }
         return $controller;
     }

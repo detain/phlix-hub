@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Http\RouteRegistration;
 
 /**
- * Hand-written golden manifest of every route the hub's NINETEEN
+ * Hand-written golden manifest of every route the hub's TWENTY
  * `Application::register*Routes()` methods are expected to register.
  *
  * WHY A HAND-WRITTEN LIST — the whole point of S174 is that a test must fail
@@ -185,6 +185,11 @@ final class RouteManifest
             \Phlix\Hub\Http\Middleware\AuthMiddleware::class,
             \Phlix\Hub\Http\Middleware\AdminMiddleware::class,
             \Phlix\Hub\Http\Controllers\AdminUserController::class,
+        ],
+        'registerAdminOAuthClientRoutes' => [
+            \Phlix\Hub\Http\Middleware\AuthMiddleware::class,
+            \Phlix\Hub\Http\Middleware\AdminMiddleware::class,
+            \Phlix\Hub\Http\Controllers\AdminOAuthClientController::class,
         ],
         'registerAdminDashboardRoutes' => [
             \Phlix\Hub\Http\Middleware\AuthMiddleware::class,
@@ -720,6 +725,21 @@ final class RouteManifest
                 [
                     'method' => 'GET', 'path' => '/api/v1/admin/users/{id}/profiles',
                     'url' => '/api/v1/admin/users/u-1/profiles', 'gate' => self::GATE_ADMIN,
+                ],
+            ],
+
+            'registerAdminOAuthClientRoutes' => [
+                [
+                    'method' => 'GET', 'path' => '/api/v1/admin/oauth-clients',
+                    'url' => '/api/v1/admin/oauth-clients', 'gate' => self::GATE_ADMIN,
+                ],
+                [
+                    'method' => 'POST', 'path' => '/api/v1/admin/oauth-clients',
+                    'url' => '/api/v1/admin/oauth-clients', 'gate' => self::GATE_ADMIN,
+                ],
+                [
+                    'method' => 'POST', 'path' => '/api/v1/admin/oauth-clients/{id}/disable',
+                    'url' => '/api/v1/admin/oauth-clients/c-1/disable', 'gate' => self::GATE_ADMIN,
                 ],
             ],
 
