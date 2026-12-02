@@ -13,6 +13,7 @@ use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Hub\Hub\RelaySessionManager;
 use Phlix\Hub\Relay\ClientConnection;
 use Phlix\Hub\Relay\FrameDecoder;
+use Phlix\Hub\Relay\InboundHandshakeGuard;
 use Phlix\Hub\Relay\RelayWorker;
 use Phlix\Hub\Relay\Tunnel;
 use Phlix\Hub\Relay\TunnelManager;
@@ -21,12 +22,14 @@ use Phlix\Hub\Relay\WebSocketCloseFrame;
 use Phlix\Shared\Relay\RelayFrameType;
 use Phlix\Shared\Relay\RelayWireCodecInterface;
 use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
+use Phlix\Hub\Tests\Support\ScriptedEventDriver;
 use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 use Workerman\Connection\TcpConnection;
 use Workerman\Protocols\Http\Request as WorkermanRequest;
+use Workerman\Timer;
 use Workerman\Worker;
 
 use function chr;
@@ -105,6 +108,9 @@ final class RelayWorkerTest extends TestCase
         );
 
         RelayWorker::reset();
+        // The guard map is process-global static state; bound it per test so
+        // arms from the upgrade hook (tunnel-011 re-arm) cannot leak slots.
+        InboundHandshakeGuard::resetForTests();
     }
 
     /**
@@ -146,6 +152,7 @@ final class RelayWorkerTest extends TestCase
     {
         parent::tearDown();
         RelayWorker::reset();
+        InboundHandshakeGuard::resetForTests();
         LoggerFactory::reset();
 
         $files = glob($this->tmpDir . '/*');
@@ -696,6 +703,80 @@ final class RelayWorkerTest extends TestCase
             $log,
         );
         self::assertStringContainsString('Unknown service', $log);
+    }
+
+    // ---- phlix-hub-tunnel-011: post-upgrade first-message window -----------
+
+    /**
+     * The real :8802 hook wiring: an upgrade RE-ARMS the first-message
+     * deadline at the worker's configured bound (default 30 s here), and the
+     * first deframed payload — a valid HELLO promoting a tunnel — cancels it.
+     * A late fire of the adversarially-retained callback is then inert: the
+     * promoted tunnel is never closed by an expired guard (identity gate),
+     * and cancel-first ordering means the arrival itself acts before any
+     * handleHello branch.
+     */
+    public function testUpgradeArmsFirstMessageDeadlineAndHelloCancelsIt(): void
+    {
+        $loop = new ScriptedEventDriver();
+        (new \ReflectionProperty(Timer::class, 'event'))->setValue(null, $loop);
+
+        $relay = new RelayWorker($this->buildContainer(), 0);
+
+        $connection = $this->createMock(TcpConnection::class);
+        $connection->method('getRemoteIp')->willReturn('192.0.2.5');
+        $connection->method('getStatus')->willReturn(TcpConnection::STATUS_ESTABLISHED);
+        $connection->method('send')->willReturn(true);
+        $connection->expects($this->never())->method('close');
+
+        $relay->onWebSocketConnect($connection, $this->makeUpgradeRequest());
+
+        self::assertSame([30.0], $loop->delays, 'the upgraded socket must arm the first-message deadline');
+        self::assertSame(1, InboundHandshakeGuard::armedCount());
+
+        $relay->onMessage($connection, $this->encodeServerHello('server-fm'));
+
+        self::assertSame([0], $loop->cancelled, 'the first frame releases the deadline whatever its fate');
+        self::assertSame(0, InboundHandshakeGuard::armedCount());
+        self::assertInstanceOf(Tunnel::class, $this->tunnelManager->getTunnelForServer('server-fm'));
+
+        $loop->fire(0);
+        self::assertSame(0, InboundHandshakeGuard::armedCount(), 'late fire must be inert');
+    }
+
+    /**
+     * Arm ORDERING: the deadline is armed after every refuse branch, so a
+     * rate-limited connection — already on its rejection-close path — never
+     * gains a second deadline of its own.
+     */
+    public function testRateLimitedUpgradeDoesNotArmFirstMessageDeadline(): void
+    {
+        $loop = new ScriptedEventDriver();
+        (new \ReflectionProperty(Timer::class, 'event'))->setValue(null, $loop);
+
+        $limiter = new RateLimiter(60, 2, 10000);
+        $relay = new RelayWorker($this->buildContainerWithLimiter($limiter), 0);
+
+        // First connect from the IP passes the limiter and arms (count 1 < 2).
+        $passed = $this->createMock(TcpConnection::class);
+        $passed->method('getRemoteIp')->willReturn('192.0.2.9');
+        $passed->expects($this->never())->method('close');
+        $relay->onWebSocketConnect($passed, $this->makeUpgradeRequest());
+        self::assertSame([30.0], $loop->delays);
+
+        // Second trips the limiter (count >= 2) → rejected with close 1013 and
+        // NOTHING further armed for it.
+        $limited = $this->createMock(TcpConnection::class);
+        $limited->method('getRemoteIp')->willReturn('192.0.2.9');
+        $relay->onWebSocketConnect($limited, $this->makeUpgradeRequest());
+        $this->assertRejectedWithCloseFrame($limited, RelayWorker::CLOSE_TRY_AGAIN_LATER);
+
+        self::assertSame(
+            [30.0],
+            $loop->delays,
+            'a refused connection must not arm a first-message deadline',
+        );
+        self::assertSame(1, InboundHandshakeGuard::armedCount(), 'only the passed connection holds a slot');
     }
 
     // ---- Helpers ----------------------------------------------------------

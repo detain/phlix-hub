@@ -612,8 +612,20 @@ final class RelayWorker
             }
         }
 
-        // Otherwise nothing to do on upgrade — the first deframed message carries
-        // the JSON HELLO (and the server_id) which onMessage handles.
+        // phlix-hub-tunnel-011: the upgrade ending the pre-101 window must not
+        // leave the socket unguarded — an upgraded-then-silent connection used
+        // to hold a hub-wide conn slot forever (IdleReaper scans tunnels, the
+        // limiter above caps rate not count, no vendor ping/pong). Re-arm the
+        // same one-shot machinery for the first-message window; onMessage
+        // cancels it whatever the first payload is, onClose keeps the belt.
+        // Arms AFTER the refuse branches above: a rate-limited connection is
+        // already on its closing path and must not gain a second deadline.
+        // Shared knob: timeout 0 disables both windows (documented off-switch).
+        InboundHandshakeGuard::armFirstMessageDeadline(
+            $connection,
+            $this->handshakeTimeoutSeconds,
+            'relay-ws :' . $this->port,
+        );
     }
 
     /**
@@ -669,6 +681,13 @@ final class RelayWorker
 
         // First message — expect JSON HELLO
         if (!isset(self::$connTunnels[$connId])) {
+            // phlix-hub-tunnel-011: the first-message deadline has done its
+            // job the moment any frame arrives (a malformed HELLO is refused
+            // by handleHello and must not be punished by a second close).
+            // Identity-gated + idempotent: no-op for connections that never
+            // armed (guard disabled, or pre-upgrade-era callers).
+            InboundHandshakeGuard::cancel($connection);
+
             $this->handleHello($connection, $data);
             return;
         }

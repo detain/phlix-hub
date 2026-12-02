@@ -18,10 +18,12 @@ use Workerman\Connection\TcpConnection;
 use Workerman\Timer;
 
 use function count;
+use function error_log;
 use function is_numeric;
 use function microtime;
 use function round;
 use function spl_object_id;
+use function sprintf;
 
 /**
  * Repo-owned deadline between TCP-accept and the WebSocket upgrade.
@@ -48,8 +50,10 @@ use function spl_object_id;
  * timer-id identity check inside the armed callback is the second belt).
  *
  * When the deadline fires on a still-silent socket: ONE WARN line on the
- * relay channel (`reason=handshake_timeout`, `remote_ip`, `listener`,
- * `timeout_seconds`, `bytes_read`, `bytes_written`) and a plain
+ * relay channel (`reason=handshake_timeout` on the pre-upgrade window,
+ * `reason=first_message_timeout` on the post-upgrade window below; plus
+ * `remote_ip`, `listener`, `timeout_seconds`, `bytes_read`,
+ * `bytes_written`) and a plain
  * `$connection->close()`. Redaction law (F-4): `remote_ip` is the only peer
  * identity logged and NO payload bytes are ever logged — on this path none
  * are trusted to exist in the first place; the transport byte counters are
@@ -57,6 +61,28 @@ use function spl_object_id;
  * ~0), not payload. The close destroys the socket, which fires the surface's
  * own `onClose` — so the F-3 lifecycle INFO line follows the WARN, giving
  * operators the pair (policy reason + confirmed teardown).
+ *
+ * WINDOW EXTENSION (phlix-hub-tunnel-011): the upgrade itself ends the
+ * pre-`101` guard, and a socket that upgrades then never speaks used to sit
+ * on a hub-wide connection slot forever — `IdleReaper` scans tunnels (not
+ * bare connections), the `relay_connect` limiter caps rate (not count), and
+ * the vendored WS transport has no ping/pong liveness. The `:8802` protocol
+ * law (see {@see RelayWorker::handleHello()}) is that the first deframed
+ * message is the JSON HELLO, so {@see self::armFirstMessageDeadline()}
+ * re-arms the SAME one-shot machinery with reason `first_message_timeout`
+ * at upgrade; `onMessage` cancels it whatever the first payload turns out to
+ * be (a malformed HELLO path must not be punished twice), and the existing
+ * `onClose` belt covers teardown. `:8803`/`:8804` are immune by design
+ * (their authorization is checked synchronously at upgrade, so an upgraded
+ * socket is already an authenticated tunnel) and never call this method.
+ *
+ * LOG SAFETY (phlix-hub-tunnel-037): `fire()` runs inside a timer callback
+ * of a `count=1` worker. A log write that throws there would either consume
+ * the armed slot without closing the socket or crash the whole worker —
+ * both defeat the guard. The warning (and the close-threw breadcrumb) are
+ * emitted through {@see self::emitGuardLog()}, whose catch arm falls back
+ * to `error_log()` (the repo's last-resort idiom, cf.
+ * `StructuredLogger::warnOnce`), so the close always proceeds.
  *
  * WIRE LAW: the guard answers NOTHING on a socket that never completed its
  * upgrade (a pre-`101` close frame would be HTTP-garbage per
@@ -162,7 +188,7 @@ final class InboundHandshakeGuard
                 return;
             }
 
-            self::arm($connection, $timeoutSeconds, $listener);
+            self::arm($connection, $timeoutSeconds, $listener, 'handshake_timeout');
         };
     }
 
@@ -185,6 +211,45 @@ final class InboundHandshakeGuard
         $timerId = self::$armed[$connectionId];
         unset(self::$armed[$connectionId]);
         Timer::del($timerId);
+    }
+
+    /**
+     * Re-arm the one-shot deadline for the POST-upgrade first-message window.
+     *
+     * phlix-hub-tunnel-011: `onWebSocketConnect` cancels the pre-upgrade
+     * deadline, leaving an upgraded-then-silent socket without any repo-side
+     * teardown — it held a hub-wide connection slot indefinitely (the
+     * incident class: `IdleReaper` scans tunnels, the connect limiter caps
+     * rate, no vendor ping/pong). Callers invoke this at the end of their
+     * upgrade handling, after every refuse branch, so rejected connections
+     * never arm a second deadline; the connection's first frame (whatever
+     * its fate) reaches `onMessage` where the caller cancels.
+     *
+     * Cancels any still-held pre-upgrade slot first (the caller's cancel
+     * normally already released it — this makes the arm site self-ordering
+     * regardless of call sequence), then arms with reason
+     * `first_message_timeout`. `$timeoutSeconds <= 0` disables (same "`0` =
+     * off" law as the pre-upgrade window: the knob is shared, one env value
+     * governs both windows).
+     *
+     * @param TcpConnection $connection Upgraded connection awaiting its first frame.
+     * @param float         $timeoutSeconds Deadline in seconds; <= 0 arms nothing.
+     * @param string        $listener   Surface label for the WARN line.
+     *
+     * @return void
+     */
+    public static function armFirstMessageDeadline(
+        TcpConnection $connection,
+        float $timeoutSeconds,
+        string $listener,
+    ): void {
+        self::cancel($connection);
+
+        if ($timeoutSeconds <= 0.0) {
+            return;
+        }
+
+        self::arm($connection, $timeoutSeconds, $listener, 'first_message_timeout');
     }
 
     /**
@@ -217,14 +282,24 @@ final class InboundHandshakeGuard
      * path — the connection then simply keeps yesterday's behavior (held
      * until peer/vendor teardown) and the failure is logged, never silent.
      *
-     * @param TcpConnection $connection Accepted connection (no upgrade yet).
+     * @param TcpConnection $connection Accepted connection (no upgrade yet),
+     *                                  or an upgraded one awaiting its first
+     *                                  frame via {@see self::armFirstMessageDeadline()}.
      * @param float         $timeoutSeconds Deadline in seconds (> 0).
      * @param string        $listener   Surface label for the WARN line.
+     * @param string        $reason     Policy reason carried in the WARN line:
+     *                                  'handshake_timeout' (pre-upgrade
+     *                                  window) or 'first_message_timeout'
+     *                                  (post-upgrade window).
      *
      * @return void
      */
-    private static function arm(TcpConnection $connection, float $timeoutSeconds, string $listener): void
-    {
+    private static function arm(
+        TcpConnection $connection,
+        float $timeoutSeconds,
+        string $listener,
+        string $reason,
+    ): void {
         $connectionId = spl_object_id($connection);
         $armedAt = microtime(true);
 
@@ -242,10 +317,11 @@ final class InboundHandshakeGuard
                 $connectionId,
                 $timeoutSeconds,
                 $listener,
+                $reason,
                 $armedAt,
                 &$timerId,
             ): void {
-                self::fire($connection, $connectionId, $timeoutSeconds, $listener, $armedAt, $timerId);
+                self::fire($connection, $connectionId, $timeoutSeconds, $listener, $reason, $armedAt, $timerId);
             };
             $timerId = Timer::add($timeoutSeconds, $expire, [], false);
         } catch (Throwable $e) {
@@ -273,6 +349,8 @@ final class InboundHandshakeGuard
      * @param int           $connectionId spl_object_id captured at arm time.
      * @param float         $timeoutSeconds Configured deadline (log context).
      * @param string        $listener   Surface label (log context).
+     * @param string        $reason     'handshake_timeout' or
+     *                                  'first_message_timeout' (log context).
      * @param float         $armedAt    Microtime at arm (elapsed in log context).
      * @param int           $timerId    This callback's own timer id (by-ref
      *                                  from {@see self::arm()}).
@@ -282,6 +360,7 @@ final class InboundHandshakeGuard
         int $connectionId,
         float $timeoutSeconds,
         string $listener,
+        string $reason,
         float $armedAt,
         int $timerId,
     ): void {
@@ -302,18 +381,32 @@ final class InboundHandshakeGuard
             return;
         }
 
-        LoggerFactory::get(LogChannels::RELAY)->warning(
-            'Relay: inbound WS upgrade never arrived — closing on handshake timeout',
-            [
-                'reason' => 'handshake_timeout',
-                'listener' => $listener,
-                'remote_ip' => $connection->getRemoteIp(),
-                'timeout_seconds' => $timeoutSeconds,
-                'elapsed_seconds' => round(microtime(true) - $armedAt, 3),
-                // Transport counters (F-3 fingerprint idiom), never payload.
-                'bytes_read' => $connection->bytesRead,
-                'bytes_written' => $connection->bytesWritten,
-            ],
+        $firstMessage = $reason === 'first_message_timeout';
+        $message = $firstMessage
+            ? 'Relay: upgraded connection never sent its first message — closing on first-message timeout'
+            : 'Relay: inbound WS upgrade never arrived — closing on handshake timeout';
+
+        // Contained (phlix-hub-tunnel-037): this runs in a count=1 worker's
+        // timer callback — a throwing log write must never consume the armed
+        // slot's closing action nor crash the loop; emitGuardLog's catch arm
+        // leaves the last-resort error_log() breadcrumb instead.
+        self::emitGuardLog(
+            static function () use ($message, $reason, $listener, $connection, $timeoutSeconds, $armedAt): void {
+                LoggerFactory::get(LogChannels::RELAY)->warning(
+                    $message,
+                    [
+                        'reason' => $reason,
+                        'listener' => $listener,
+                        'remote_ip' => $connection->getRemoteIp(),
+                        'timeout_seconds' => $timeoutSeconds,
+                        'elapsed_seconds' => round(microtime(true) - $armedAt, 3),
+                        // Transport counters (F-3 fingerprint idiom), never payload.
+                        'bytes_read' => $connection->bytesRead,
+                        'bytes_written' => $connection->bytesWritten,
+                    ],
+                );
+            },
+            'handshake-timeout warning',
         );
 
         try {
@@ -323,10 +416,43 @@ final class InboundHandshakeGuard
             // fires the surface's onClose, which logs the F-3 lifecycle line.
             $connection->close();
         } catch (Throwable $e) {
-            LoggerFactory::get(LogChannels::RELAY)->error(
-                'Relay: handshake-timeout close threw',
-                ['listener' => $listener, 'remote_ip' => $connection->getRemoteIp(), 'error' => $e->getMessage()],
+            self::emitGuardLog(
+                static function () use ($e, $listener, $connection): void {
+                    LoggerFactory::get(LogChannels::RELAY)->error(
+                        'Relay: handshake-timeout close threw',
+                        [
+                            'listener' => $listener,
+                            'remote_ip' => $connection->getRemoteIp(),
+                            'error' => $e->getMessage(),
+                        ],
+                    );
+                },
+                'handshake-timeout close-threw error',
             );
+        }
+    }
+
+    /**
+     * Emit one guard log line, containing a throwing logger.
+     *
+     * The guard's actions run inside timer callbacks of a `count=1` worker
+     * (phlix-hub-tunnel-037): an exception escaping here would take the
+     * process down or short-circuit the close that follows. The fallback is
+     * the repo's last-resort `error_log()` idiom (cf. StructuredLogger's
+     * own failure path) so the failure is never silent — both the original
+     * guard event and the log-write failure are recorded.
+     *
+     * @param callable $emit      The LoggerFactory emission to attempt.
+     * @param string   $description Which guard emission this is (breadcrumb).
+     *
+     * @return void
+     */
+    private static function emitGuardLog(callable $emit, string $description): void
+    {
+        try {
+            $emit();
+        } catch (Throwable $e) {
+            error_log(sprintf('[phlix-hub] relay guard %s log write failed (%s)', $description, $e->getMessage()));
         }
     }
 }

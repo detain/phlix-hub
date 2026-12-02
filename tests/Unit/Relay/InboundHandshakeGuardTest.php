@@ -11,6 +11,9 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Relay;
 
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Relay\ClientRelayWorker;
 use Phlix\Hub\Relay\FederationWorker;
 use Phlix\Hub\Relay\InboundHandshakeGuard;
@@ -31,10 +34,14 @@ use Workerman\Timer;
 use Workerman\Worker;
 
 use function file_get_contents;
+use function ini_set;
 use function preg_match_all;
 use function sort;
 use function stream_socket_pair;
 use function substr_count;
+use function sys_get_temp_dir;
+use function tempnam;
+use function unlink;
 
 /**
  * HOST-3 (flag H3-3) — the hub must not keep silent inbound sockets.
@@ -364,17 +371,41 @@ final class InboundHandshakeGuardTest extends TestCase
 
     // ---- worker wiring ----------------------------------------------------------
 
-    public function testRelayWorkerUpgradeCancelsTheArmedDeadline(): void
+    /**
+     * phlix-hub-tunnel-011 behaviour: the upgrade cancels the pre-upgrade
+     * deadline FIRST (limiter/refuse ordering law, H3-3) and then RE-ARMS the
+     * first-message window on the shared configured bound — an upgraded-then-
+     * silent socket is exactly the class that used to hold a hub-wide conn
+     * slot forever. The stale pre-upgrade callback stays inert (identity
+     * gate); the first-message deadline owns the close.
+     */
+    public function testRelayWorkerUpgradeCancelsThenReArmsFirstMessageDeadline(): void
     {
         $relay = new RelayWorker($this->makeThrowingContainer(), 0);
 
         $connection = $this->makeSilentConnection();
-        $connection->expects($this->never())->method('close');
+        // Silent now means silent-POST-upgrade: the re-armed deadline closes it.
+        $connection->expects($this->once())->method('close');
         $this->armGuard(10.0)($connection);
 
         $relay->onWebSocketConnect($connection, $this->makeUpgradeRequest());
 
         $this->assertSame([0], $this->loop->cancelled, 'the upgrade hook must cancel before any limiter/refuse branch');
+        $this->assertSame(
+            [10.0, 30.0],
+            $this->loop->delays,
+            'the upgrade must re-arm the first-message deadline at the worker bound (default 30 s)',
+        );
+        $this->assertSame(1, InboundHandshakeGuard::armedCount());
+
+        // Late fire of the adversarially-retained pre-upgrade callback is inert:
+        // the identity gate hands sole ownership to the first-message deadline.
+        $this->loop->fire(0);
+        $this->assertStringNotContainsString('handshake_timeout', $this->capturedLoggerOutput());
+
+        $this->loop->fire(1);
+        $log = $this->capturedLoggerOutput();
+        $this->assertStringContainsString('"reason":"first_message_timeout"', $log);
         $this->assertSame(0, InboundHandshakeGuard::armedCount());
     }
 
@@ -402,6 +433,112 @@ final class InboundHandshakeGuardTest extends TestCase
         // worker's own refusal.
         $this->loop->fire(0);
         $this->assertStringNotContainsString('handshake_timeout', $this->capturedLoggerOutput());
+    }
+
+    // ---- first-message window (phlix-hub-tunnel-011) -------------------------
+
+    /**
+     * phlix-hub-tunnel-011: the post-upgrade window alone must close a silent
+     * upgraded socket — ONE WARN line with `reason=first_message_timeout` at
+     * the configured bound plus the plain close (the surface's onClose then
+     * logs the F-3 teardown line, same pair law as the pre-upgrade window).
+     */
+    public function testFirstMessageDeadlineClosesSilentUpgradedSocket(): void
+    {
+        $connection = $this->makeSilentConnection();
+        $connection->expects($this->once())->method('close');
+
+        InboundHandshakeGuard::armFirstMessageDeadline($connection, 10.0, 'relay-ws :8802');
+
+        $this->assertSame([10.0], $this->loop->delays);
+        $this->assertSame(1, InboundHandshakeGuard::armedCount());
+
+        $this->loop->fire(0);
+
+        $log = $this->capturedLoggerOutput();
+        $this->assertStringContainsString('"reason":"first_message_timeout"', $log);
+        $this->assertStringContainsString('"listener":"relay-ws :8802"', $log);
+        $this->assertStringContainsString('upgraded connection never sent its first message', $log);
+        // Redaction: still only the bare IP and transport counters, never payload.
+        $this->assertStringNotContainsString(self::CREDENTIAL_CANARY, $log);
+        $this->assertSame(0, InboundHandshakeGuard::armedCount());
+    }
+
+    /**
+     * The first frame releases the deadline whatever its fate: cancel() is
+     * identity-gated and idempotent, so the worker's own HELLO handling
+     * (accept or refuse) is never followed by a guard close.
+     */
+    public function testCancelReleasesTheFirstMessageDeadline(): void
+    {
+        $connection = $this->makeSilentConnection();
+        $connection->expects($this->never())->method('close');
+
+        InboundHandshakeGuard::armFirstMessageDeadline($connection, 10.0, 'relay-ws :8802');
+        $this->assertSame(1, InboundHandshakeGuard::armedCount());
+
+        InboundHandshakeGuard::cancel($connection);
+
+        $this->assertSame([0], $this->loop->cancelled);
+        $this->assertSame(0, InboundHandshakeGuard::armedCount());
+
+        // Late fire of the adversarially-retained callback must be inert.
+        $this->loop->fire(0);
+        $this->assertStringNotContainsString('first_message_timeout', $this->capturedLoggerOutput());
+    }
+
+    /**
+     * A `0` bound disables BOTH windows through the shared knob (same
+     * "`0` = off" law as the pre-upgrade deadline).
+     */
+    public function testZeroBoundDisablesTheFirstMessageWindow(): void
+    {
+        $connection = $this->makeSilentConnection();
+        $connection->expects($this->never())->method('close');
+
+        InboundHandshakeGuard::armFirstMessageDeadline($connection, 0.0, 'relay-ws :8802');
+
+        $this->assertSame([], $this->loop->delays);
+        $this->assertSame(0, InboundHandshakeGuard::armedCount());
+    }
+
+    // ---- fire() log safety (phlix-hub-tunnel-037) ----------------------------
+
+    /**
+     * phlix-hub-tunnel-037: fire() runs inside a timer callback of a count=1
+     * worker. A WARN emission that THROWS must neither consume the armed
+     * slot's closing action nor crash the loop — the socket still closes and
+     * the failure leaves a last-resort error_log() breadcrumb.
+     */
+    public function testFireSwallowsThrowingLoggerAndStillCloses(): void
+    {
+        $connection = $this->makeSilentConnection();
+        $connection->expects($this->once())->method('close');
+
+        $throwing = $this->createStub(StructuredLogger::class);
+        $throwing->method('warning')->willThrowException(new RuntimeException('logging stack down'));
+        (new ReflectionProperty(LoggerFactory::class, 'loggers'))->setValue(null, [LogChannels::RELAY => $throwing]);
+
+        $fallbackFile = tempnam(sys_get_temp_dir(), 'phlix-hub-guard-elog-');
+        $this->assertIsString($fallbackFile);
+        $previousErrorLog = ini_set('error_log', $fallbackFile);
+
+        try {
+            $this->armGuard(10.0)($connection);
+            $this->loop->fire(0);
+
+            $this->assertSame(
+                0,
+                InboundHandshakeGuard::armedCount(),
+                'a throwing WARN must not leave the slot or suppress the close',
+            );
+            $captured = (string) file_get_contents($fallbackFile);
+            $this->assertStringContainsString('handshake-timeout warning log write failed', $captured);
+            $this->assertStringContainsString('logging stack down', $captured);
+        } finally {
+            ini_set('error_log', $previousErrorLog === false ? '' : $previousErrorLog);
+            unlink($fallbackFile);
+        }
     }
 
     /**
@@ -457,17 +594,27 @@ final class InboundHandshakeGuardTest extends TestCase
         $this->assertStringNotContainsString('handshake_timeout', $this->capturedLoggerOutput());
     }
 
-    public function testEveryGuardedWorkerComposesTheGuardAndCancelsTwice(): void
+    /**
+     * Structural pin: every guarded surface composes the pre-upgrade deadline
+     * over its declared cap and cancels on every exit of that window; only
+     * :8802 adds the post-upgrade first-message re-arm (phlix-hub-tunnel-011),
+     * because its HELLO arrives asynchronously — :8803/:8804 authorize
+     * synchronously at upgrade time, so an upgraded socket there is already an
+     * authenticated tunnel and owes no second window.
+     */
+    public function testEveryGuardedWorkerComposesTheGuardAndCancelsOnEveryExit(): void
     {
         $root = dirname(__DIR__, 3);
 
         $guarded = [
-            'src/Relay/RelayWorker.php',
-            'src/Relay/ClientRelayWorker.php',
-            'src/SyncPlay/SyncPlayRelayWorker.php',
+            // upgrade + first-message arrival + onClose.
+            'src/Relay/RelayWorker.php' => 3,
+            // upgrade + onClose (pre-upgrade window only).
+            'src/Relay/ClientRelayWorker.php' => 2,
+            'src/SyncPlay/SyncPlayRelayWorker.php' => 2,
         ];
 
-        foreach ($guarded as $relative) {
+        foreach ($guarded as $relative => $cancelSites) {
             $source = file_get_contents($root . '/' . $relative);
             $this->assertIsString($source, $relative . ' must exist');
             $this->assertStringContainsString(
@@ -481,9 +628,24 @@ final class InboundHandshakeGuardTest extends TestCase
                 $relative . ' must keep the declared cap visibly composed',
             );
             $this->assertSame(
-                2,
+                $cancelSites,
                 substr_count($source, 'InboundHandshakeGuard::cancel($connection);'),
-                $relative . ' owes exactly two cancel sites: onWebSocketConnect + onClose',
+                $relative . ' owes exactly ' . $cancelSites . ' cancel sites',
+            );
+        }
+
+        $relaySource = (string) file_get_contents($root . '/src/Relay/RelayWorker.php');
+        $this->assertSame(
+            1,
+            substr_count($relaySource, 'InboundHandshakeGuard::armFirstMessageDeadline('),
+            'the :8802 upgrade hook owes exactly one first-message re-arm',
+        );
+        foreach (['src/Relay/ClientRelayWorker.php', 'src/SyncPlay/SyncPlayRelayWorker.php'] as $immune) {
+            $immuneSource = (string) file_get_contents($root . '/' . $immune);
+            $this->assertSame(
+                0,
+                substr_count($immuneSource, 'InboundHandshakeGuard::armFirstMessageDeadline('),
+                $immune . ' is immune by design: sync auth at upgrade, no first-message window',
             );
         }
     }
