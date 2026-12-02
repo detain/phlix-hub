@@ -206,11 +206,11 @@ final class AuthManagerPasswordResetTest extends TestCase
         self::assertSame(0, $limiter->peek(self::BUCKET)->count, 'a successful recovery spends no budget');
     }
 
-    public function testSuccessfulResetClearsTheSharedBudget(): void
+    public function testSuccessfulResetClearsTheAccountLegNotTheSharedBucket(): void
     {
-        // Login parity (issue 4): a member with earlier mis-typed attempts
-        // must NOT be met with a 429 on the immediate login after a winning
-        // reset — success clears the shared bucket exactly as login does.
+        // S-hub-identity-01: a winning recovery clears ONLY the recovered
+        // account's per-account leg. The shared per-IP bucket keeps its
+        // charge — a reset must never launder another member's failures.
         $resets = $this->createMock(PasswordResetService::class);
         $resets->method('findByToken')->with('good-token')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
         $resets->method('consume')->with('r-1')->willReturn(true);
@@ -218,12 +218,24 @@ final class AuthManagerPasswordResetTest extends TestCase
         [$manager, $repo, , , $limiter] = $this->manager($resets);
         $repo->method('update')->with('u-1', ['password' => 'brand-new-secret']);
 
+        $acctKey = 'auth:login:acct:' . AuditLogger::identifierFingerprint('u-1');
         $limiter->hit(self::BUCKET);
-        self::assertSame(1, $limiter->peek(self::BUCKET)->count, 'pre-condition: a charged attempt is on the bucket');
+        $limiter->hit($acctKey);
+        self::assertSame(
+            1,
+            $limiter->peek(self::BUCKET)->count,
+            'pre-condition: a charged attempt is on the IP bucket',
+        );
+        self::assertSame(1, $limiter->peek($acctKey)->count, 'pre-condition: a charged attempt is on the account leg');
 
         $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
 
-        self::assertSame(0, $limiter->peek(self::BUCKET)->count, 'the winning reset clears the shared bucket');
+        self::assertSame(
+            1,
+            $limiter->peek(self::BUCKET)->count,
+            'the shared IP bucket keeps its charge across a recovery (S-hub-identity-01)',
+        );
+        self::assertSame(0, $limiter->peek($acctKey)->count, 'the recovered account clears its own leg');
     }
 
     public function testPolicyIsCheckedBeforeTheTokenIsSpent(): void

@@ -113,15 +113,19 @@ final class McpControllerTest extends TestCase
     }
 
     /**
-     * ...and a SUCCESSFUL call resets the bucket instead of consuming it, which
-     * is login's behaviour and the reason a busy agent never locks itself out.
+     * ...and a SUCCESSFUL call neither consumes nor CLEARS the bucket
+     * (S-hub-identity-01). The old success-time reset laundered one tenant's
+     * failed-token history through another tenant's (or the same user's own)
+     * successful call on the same shared IP bucket; under the de-laundered
+     * law, failures stand until the window expires. A busy agent still never
+     * locks itself out because success never HITS the bucket at all.
      */
-    public function testAValidTokenResetsTheLimiterAndNeverHitsIt(): void
+    public function testAValidTokenResetsNothingAndNeverHitsIt(): void
     {
         $limiter = $this->createMock(RateLimiterInterface::class);
         $limiter->method('peek')->willReturn(new RateLimitState(0, 10, 0, false, 10));
         $limiter->expects(self::never())->method('hit');
-        $limiter->expects(self::once())->method('reset');
+        $limiter->expects(self::never())->method('reset');
 
         $response = $this->controller(limiter: $limiter)
             ->handle($this->request('{"jsonrpc":"2.0","id":1,"method":"ping"}', self::GOOD_TOKEN));

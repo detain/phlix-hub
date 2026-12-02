@@ -362,7 +362,13 @@ final class McpController
             );
         }
 
-        $this->rateLimiter->reset($key);
+        // S-hub-identity-01 (finding phlix-hub-identity-024): success does NOT
+        // reset the bucket. The old reset here laundered the IP leg — other
+        // tenants' pending failures recorded against the same shared
+        // `mcp:auth:<ip>` bucket (the IP may be a CGNAT/NAT eon shared by many
+        // members) were wiped whenever any single member authenticated. A
+        // successful call now neither consumes nor clears budget: prior
+        // failures stand until the window expires.
         $this->tokens->touch($token->id);
 
         return $token;

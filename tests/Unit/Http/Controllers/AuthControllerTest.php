@@ -188,7 +188,12 @@ final class AuthControllerTest extends TestCase
 
         $controller($request);
 
-        self::assertSame(['auth:login:203.0.113.50'], $limiter->hits);
+        // S-hub-identity-01: a failed login charges BOTH the per-IP leg and
+        // the per-account leg (IP first, then the account fingerprint).
+        self::assertSame(
+            ['auth:login:203.0.113.50', 'auth:login:acct:' . AuditLogger::identifierFingerprint('nobody')],
+            $limiter->hits,
+        );
         self::assertNotContains('auth:login:0.0.0.0', $limiter->hits);
         self::assertNotContains('auth:login:127.0.0.1', $limiter->hits);
         self::assertNotContains('auth:login:198.51.100.66', $limiter->hits);

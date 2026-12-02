@@ -400,8 +400,11 @@ final class AuthManagerTest extends TestCase
     }
 
     /**
-     * S1: rate-limit buckets are keyed on the real client IP, so a second IP
-     * is unaffected by another IP's exhausted bucket.
+     * S1: the per-IP legs are independent, so a second IP is unaffected by
+     * another IP's exhausted bucket. NOTE (S-hub-identity-01): the SAME
+     * account across IPs is deliberately NOT independent any more — the
+     * per-account leg follows the member everywhere. This test therefore
+     * finishes with a DIFFERENT account from the fresh IP.
      */
     public function testDifferentIpsGetIndependentRateLimitBuckets(): void
     {
@@ -409,8 +412,20 @@ final class AuthManagerTest extends TestCase
         self::addToAssertionCount(1);
 
         [$repo, $jwt, $audit, $logger, $rl] = $this->deps();
-        $repo->method('findByUsername')->willReturn(['id' => 'u-1', 'username' => 'alice']);
-        $repo->method('findById')->willReturn(['id' => 'u-1', 'username' => 'alice', 'password_hash' => $hash]);
+        $repo->method('findByUsername')->willReturnCallback(
+            static fn (string $username): ?array => match ($username) {
+                'alice' => ['id' => 'u-1', 'username' => 'alice'],
+                'bob' => ['id' => 'u-2', 'username' => 'bob'],
+                default => null,
+            }
+        );
+        $repo->method('findById')->willReturnCallback(
+            static fn (string $id): ?array => match ($id) {
+                'u-1' => ['id' => 'u-1', 'username' => 'alice', 'password_hash' => $hash],
+                'u-2' => ['id' => 'u-2', 'username' => 'bob', 'password_hash' => $hash],
+                default => null,
+            }
+        );
         // Wrong password fails; correct password succeeds.
         $repo->method('verifyPassword')->willReturnCallback(
             static fn (string $id, string $pw): bool => $pw === 'correct-pw'
@@ -439,16 +454,20 @@ final class AuthManagerTest extends TestCase
         }
         self::assertTrue($lockedOut, 'IP-A must be locked out after five failures.');
 
-        // A DIFFERENT IP has its own fresh bucket and can still log in.
-        $result = $mgr->login('alice', 'correct-pw', '203.0.113.99', 'dev-b');
+        // A DIFFERENT IP has its own fresh bucket and a DIFFERENT account can
+        // still log in through it (alice's own per-account leg is exhausted —
+        // that is the point of S-hub-identity-01, tested in (b) of
+        // LoginAttemptBudgetNoResetTest).
+        $result = $mgr->login('bob', 'correct-pw', '203.0.113.99', 'dev-b');
         self::assertArrayHasKey('access_token', $result);
     }
 
     /**
-     * S1/B1: a successful login clears the failed-attempt bucket for that IP,
-     * so the next attempt window starts clean.
+     * S-hub-identity-01: a successful login clears ONLY that account's
+     * per-account leg. The shared per-IP bucket keeps its charge — one
+     * member's success must never wash away another member's failures.
      */
-    public function testSuccessfulLoginResetsTheIpBucket(): void
+    public function testSuccessfulLoginClearsAccountLegNotTheIpBucket(): void
     {
         $hash = password_hash('correct-pw', PASSWORD_ARGON2ID);
         self::addToAssertionCount(1);
@@ -462,7 +481,10 @@ final class AuthManagerTest extends TestCase
 
         $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
 
-        // Four failures (one short of the lockout threshold).
+        $ipKey = 'auth:login:192.0.2.5';
+        $acctKey = 'auth:login:acct:' . AuditLogger::identifierFingerprint('alice');
+
+        // Four failures (one short of the lockout threshold): both legs charge.
         for ($i = 0; $i < 4; $i++) {
             try {
                 $mgr->login('alice', 'wrong-pw', '192.0.2.5', 'dev');
@@ -471,26 +493,25 @@ final class AuthManagerTest extends TestCase
                 // expected
             }
         }
+        self::assertSame(4, $rl->peek($acctKey)->count, 'the per-account leg charges every failure');
+        self::assertSame(4, $rl->peek($ipKey)->count, 'the shared IP leg charges every failure');
 
-        // A successful login resets the bucket for this IP.
+        // A successful login clears THIS account's leg — and nothing else.
         $ok = $mgr->login('alice', 'correct-pw', '192.0.2.5', 'dev');
         self::assertArrayHasKey('access_token', $ok);
+        self::assertSame(0, $rl->peek($acctKey)->count, 'the account that succeeded starts clean');
+        self::assertSame(4, $rl->peek($ipKey)->count, 'the shared IP bucket is NOT washed by a success');
 
-        // The bucket is clean: five MORE failures are tolerated as
-        // InvalidArgument (had the reset NOT happened, lockout would have
-        // tripped far sooner — the pre-reset four plus these would exceed the
-        // threshold long before the fifth here).
-        for ($i = 0; $i < 5; $i++) {
-            try {
-                $mgr->login('alice', 'wrong-pw', '192.0.2.5', 'dev');
-                self::fail('Bad password must throw.');
-            } catch (InvalidArgumentException) {
-                // expected — still InvalidArgument, NOT RateLimit
-            }
+        // One more failure tops the shared bucket; the next attempt from this
+        // IP is refused even though alice's own leg is still only at one.
+        try {
+            $mgr->login('alice', 'wrong-pw', '192.0.2.5', 'dev');
+            self::fail('Bad password must throw.');
+        } catch (InvalidArgumentException) {
+            // expected
         }
+        self::assertSame(5, $rl->peek($ipKey)->count);
 
-        // Confirm the bucket really was reset: only now (after a fresh five
-        // failures) does lockout trip, proving the counter restarted at 0.
         $this->expectException(RateLimitException::class);
         $mgr->login('alice', 'wrong-pw', '192.0.2.5', 'dev');
     }

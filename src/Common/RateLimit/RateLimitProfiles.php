@@ -53,8 +53,10 @@ namespace Phlix\Hub\Common\RateLimit;
  * DoS amplification.
  *
  * `login` is enforced in
- * {@see \Phlix\Hub\Auth\AuthManager} (keyed `auth:login:<ip>`) on the HTTP
- * workers, but its {@see LOGIN} binding is repointed (in
+ * {@see \Phlix\Hub\Auth\AuthManager} on the HTTP workers, keyed on TWO
+ * dimensions that share this one budget (S-hub-identity-01): the per-IP leg
+ * `auth:login:<ip>` and the per-account leg {@see LOGIN_ACCOUNT_KEY_PREFIX}
+ * + the identifier fingerprint. Its {@see LOGIN} binding is repointed (in
  * {@see \Phlix\Hub\Common\Container\Providers\CommonServicesProvider}) to the
  * shared, DB-backed {@see DbRateLimiter} (table `login_rate_limit`, migration
  * `040_login_rate_limit`), so ALL workers share one counter per key and the
@@ -323,6 +325,31 @@ final class RateLimitProfiles
      * per-target and total-queue vectors the time window alone cannot.
      */
     public const string CLIENT_REQUEST_CREATE = 'rate_limiter.client_request_create';
+
+    /**
+     * S-hub-identity-01 (finding phlix-hub-identity-001) — the per-account
+     * key prefix of the LOGIN budget's second leg.
+     *
+     * LOGIN carries TWO bucket dimensions on ONE shared limiter instance
+     * (the same 5 / 900 budget governs both legs; this is a key namespace,
+     * not a seventeenth profile — defaults() stays 16):
+     *
+     *  - per-IP leg:      `auth:login:<client-ip>` (the historical shape);
+     *  - per-account leg: this prefix + the 16-char hex
+     *    {@see \Phlix\Hub\Common\Logger\AuditLogger::identifierFingerprint()}
+     *    of the submitted identifier — never the plaintext identifier.
+     *
+     * Why the second leg exists: with only the IP leg, an attacker who
+     * exhausts five failures against a chosen account simply rotates to a
+     * fresh IP (or lets any other account's successful login at the shared
+     * IP clear it) and the budget is worth nothing against targeted
+     * credential stuffing. The account leg trips independently of source IP.
+     *
+     * Future account-shaped dimensions — S11's OAUTH_TOKEN account leg
+     * follows exactly this shape — reuse the const-plus-fingerprint pattern
+     * rather than inventing new key layouts.
+     */
+    public const string LOGIN_ACCOUNT_KEY_PREFIX = 'auth:login:acct:';
 
     /**
      * Map of `container id => {config key, default max, default window}`.

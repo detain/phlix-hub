@@ -15,6 +15,7 @@ use InvalidArgumentException;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
+use Phlix\Hub\Common\RateLimit\RateLimitProfiles;
 use Phlix\Shared\Auth\FamilyRefusalReason;
 use Phlix\Shared\Auth\SessionFamily;
 use Phlix\Shared\Events\Auth\UserCreated;
@@ -211,13 +212,42 @@ class AuthManager
     }
 
     /**
-     * Build the per-IP login rate-limit bucket key. Empty/unknown IPs collapse
-     * to a single shared bucket rather than going unlimited.
+     * Build the per-IP leg of the two-leg login rate-limit budget. Empty/unknown
+     * IPs collapse to a single shared bucket rather than going unlimited.
+     *
+     * S-hub-identity-01: this is the IP dimension only. The account dimension
+     * ({@see accountRateLimitKey()}) rides the SAME limiter instance and the
+     * same 5 / 900 profile budget, so spending either leg refuses further
+     * attempts until the window passes.
      */
     private static function rateLimitKey(string $clientIp): string
     {
         $ip = $clientIp !== '' ? $clientIp : 'unknown';
         return 'auth:login:' . $ip;
+    }
+
+    /**
+     * Build the per-account leg of the login budget (S-hub-identity-01,
+     * finding phlix-hub-identity-001) — or `''` when no account dimension is
+     * in play, which means "IP leg only, no second peek/hit".
+     *
+     * Keyed on the 16-char hex {@see AuditLogger::identifierFingerprint()} of
+     * the SUBMITTED identifier (username-or-email as typed, or the user id on
+     * the change-password door), never the plaintext — the same redaction
+     * shape the audit trail already uses. Keying on the submitted string is
+     * what keeps the forgot-password arms collapse-symmetric: known and
+     * unknown addresses charge the identical key, so bucket behaviour is not
+     * an existence oracle.
+     *
+     * Registered in the profile catalogue at
+     * {@see RateLimitProfiles::LOGIN_ACCOUNT_KEY_PREFIX}; S11's OAUTH_TOKEN
+     * account leg follows this shape.
+     */
+    private static function accountRateLimitKey(string $identifier): string
+    {
+        return $identifier === ''
+            ? ''
+            : RateLimitProfiles::LOGIN_ACCOUNT_KEY_PREFIX . AuditLogger::identifierFingerprint($identifier);
     }
 
     /**
@@ -231,39 +261,72 @@ class AuthManager
     }
 
     /**
-     * Reject the attempt if the client IP is already over the limit, WITHOUT
-     * recording an attempt (the attempt itself is counted only on failure via
+     * Reject the attempt if EITHER login-budget leg (client IP, or the
+     * submitted account) is already over the limit, WITHOUT recording an
+     * attempt (the attempt itself is counted only on failure via
      * {@see recordFailedAttempt()}). Preserves the historical semantics: once
-     * the threshold of failures within the window is reached, subsequent
-     * attempts are blocked until the window resets.
+     * the threshold of failures within the window is reached on either leg,
+     * subsequent attempts are blocked until the window resets.
+     *
+     * Both refusals carry the identical envelope (same exception, same
+     * resetAt/remaining shape) — which leg tripped is not a distinguishable
+     * outcome, so the account leg leaks nothing about account existence.
      *
      * @throws RateLimitException When the rate limit is exceeded.
      */
-    private function checkRateLimit(string $clientIp): void
+    private function checkRateLimit(string $clientIp, string $identifier = ''): void
     {
-        $state = $this->rateLimiter->peek(self::rateLimitKey($clientIp));
-        if ($state->limited) {
-            throw new RateLimitException(
-                resetAt: $state->resetAt,
-                remaining: 0,
-            );
+        foreach ([self::rateLimitKey($clientIp), self::accountRateLimitKey($identifier)] as $key) {
+            if ($key === '') {
+                continue;
+            }
+            $state = $this->rateLimiter->peek($key);
+            if ($state->limited) {
+                throw new RateLimitException(
+                    resetAt: $state->resetAt,
+                    remaining: 0,
+                );
+            }
         }
     }
 
     /**
-     * Record a failed authentication attempt for the client IP.
+     * Record a failed authentication attempt against BOTH login-budget legs:
+     * the client IP, and — when an identifier was submitted — the account.
+     *
+     * Parity with {@see checkSignupRateLimit()}'s hit-every-attempt model:
+     * every failure at this door is charged, symmetric arms included, so the
+     * per-account counter cannot be sidestepped by rotating source IPs.
      */
-    private function recordFailedAttempt(string $clientIp): void
+    private function recordFailedAttempt(string $clientIp, string $identifier = ''): void
     {
         $this->rateLimiter->hit(self::rateLimitKey($clientIp));
+        $accountKey = self::accountRateLimitKey($identifier);
+        if ($accountKey !== '') {
+            $this->rateLimiter->hit($accountKey);
+        }
     }
 
     /**
-     * Clear rate-limit data for a client IP after successful auth.
+     * Clear the per-account leg of the login budget after this account's own
+     * successful auth (S-hub-identity-01, findings phlix-hub-identity-001/-024).
+     *
+     * The old clear took the client IP and reset the SHARED IP bucket — which
+     * laundered every pending failure recorded there against OTHER accounts
+     * (an attacker four-strikes deep on a victim was restored to a clean
+     * budget by any successful login at the same IP, including the victim's
+     * own). The clear is now scoped to the (ip, account) pair actually
+     * exercised: the exercising account's own leg is reset, and the IP bucket
+     * — which carries the collective history of every account tried from that
+     * address — is never touched. A returning member still gets a clean per-
+     * account budget; they were never blocked by their own successes.
      */
-    private function clearRateLimit(string $clientIp): void
+    private function clearRateLimit(string $identifier): void
     {
-        $this->rateLimiter->reset(self::rateLimitKey($clientIp));
+        $accountKey = self::accountRateLimitKey($identifier);
+        if ($accountKey !== '') {
+            $this->rateLimiter->reset($accountKey);
+        }
     }
 
     /**
@@ -490,18 +553,19 @@ class AuthManager
      *
      * @param string $usernameOrEmail Either the username or the email — looked up against both indexes.
      * @param string $password        Plain password.
-     * @param string $clientIp        Real client IP (from `Request::$remoteIp`); the key the
+     * @param string $clientIp        Real client IP (from `Request::$remoteIp`); the IP leg the
      *                                login limiter buckets on. Distinct from `$deviceId`.
      * @param string $deviceId        Opaque device/session identifier (no formal session rows yet).
      *
      * @return array{access_token:string,refresh_token:string,token_type:string,expires_in:int,user:array<string,mixed>,claims:array<string,mixed>}
      *
      * @throws InvalidArgumentException When the credentials do not match.
-     * @throws RateLimitException       When the client IP exceeded the login rate limit.
+     * @throws RateLimitException       When either leg of the login budget — the client
+     *                                  IP or the submitted account — is spent.
      */
     public function login(string $usernameOrEmail, string $password, string $clientIp, string $deviceId = ''): array
     {
-        $this->checkRateLimit($clientIp);
+        $this->checkRateLimit($clientIp, $usernameOrEmail);
 
         $user = $this->userRepository->findByUsername($usernameOrEmail);
         if ($user === null) {
@@ -515,7 +579,7 @@ class AuthManager
             // (deterministic canonical-cost dummy constant) so entry points
             // beyond this one inherit the equalisation.
             $this->userRepository->burnPasswordVerifyTime($password);
-            $this->recordFailedAttempt($clientIp);
+            $this->recordFailedAttempt($clientIp, $usernameOrEmail);
             // S-hub-once-08: the tried identifier ships as a correlation
             // fingerprint — a plaintext unknown-username guess never enters
             // the audit trail.
@@ -528,12 +592,14 @@ class AuthManager
 
         $userId = self::asString($user['id'] ?? null);
         if ($userId === '' || !$this->userRepository->verifyPassword($userId, $password)) {
-            $this->recordFailedAttempt($clientIp);
+            $this->recordFailedAttempt($clientIp, $usernameOrEmail);
             $this->auditLogger->logLogin($userId, $deviceId, false, 'bad_password', $clientIp);
             throw new InvalidArgumentException('Invalid username or password');
         }
 
-        $this->clearRateLimit($clientIp);
+        // S-hub-identity-01: success clears THIS account's leg only — never the
+        // shared IP bucket, whose failures belong to every account tried there.
+        $this->clearRateLimit($usernameOrEmail);
         $this->userRepository->updateLastLogin($userId);
         $this->auditLogger->logLogin($userId, $deviceId, true, null, $clientIp);
         $this->logger->info('User logged in', ['user_id' => $userId, 'device_id' => $deviceId]);
@@ -613,9 +679,10 @@ class AuthManager
      * @param string $userId          Authenticated user id (from the JWT claim).
      * @param string $currentPassword Plain current secret, presented as proof.
      * @param string $newPassword     Plain replacement secret (8..4096 chars).
-     * @param string $clientIp        Real client IP the login limiter buckets on.
+     * @param string $clientIp        Real client IP — the IP leg of the login budget.
      *
-     * @throws RateLimitException            When the client IP exceeded the login budget.
+     * @throws RateLimitException            When the login budget (IP or account leg)
+     *                                        is spent.
      * @throws CurrentPasswordInvalidException When the proof does not verify.
      * @throws InvalidArgumentException      When the new secret violates the policy.
      */
@@ -625,10 +692,10 @@ class AuthManager
         string $newPassword,
         string $clientIp = '',
     ): void {
-        $this->checkRateLimit($clientIp);
+        $this->checkRateLimit($clientIp, $userId);
 
         if ($userId === '' || !$this->userRepository->verifyPassword($userId, $currentPassword)) {
-            $this->recordFailedAttempt($clientIp);
+            $this->recordFailedAttempt($clientIp, $userId);
             $this->auditLogger->logFailedAuth('password_change_current_invalid', [
                 'user_id' => $userId,
             ], $clientIp);
@@ -662,7 +729,10 @@ class AuthManager
      * one unit of the shared login budget — what a failed login costs — so
      * neither timing nor 429 pressure distinguishes a known address from an
      * unknown one (an asymmetric charge would itself be the oracle: only
-     * misses would ever exhaust the bucket). On the known arm the account's
+     * misses would ever exhaust the bucket). The account leg keys on the
+     * SUBMITTED address (S-hub-identity-01), so known and unknown arms charge
+     * the identical key and the symmetry holds on both dimensions. On the
+     * known arm the account's
      * unspent tokens are retired BEFORE the mint, so at most one reset token
      * is ever live and repeats cannot pile up hand-off lines. The audit row
      * for the unknown arm carries only the hashed identifier fingerprint
@@ -670,13 +740,13 @@ class AuthManager
      *
      * @param string $email    Account address as submitted (already trimmed
      *                         by the controller; '' collapses to unknown).
-     * @param string $clientIp Real client IP the login limiter buckets on.
+     * @param string $clientIp Real client IP — the IP leg of the login budget.
      *
-     * @throws RateLimitException When the client IP exceeded the login budget.
+     * @throws RateLimitException When the login budget (IP or account leg) is spent.
      */
     public function requestPasswordReset(string $email, string $clientIp = ''): void
     {
-        $this->checkRateLimit($clientIp);
+        $this->checkRateLimit($clientIp, $email);
 
         $user = $email !== '' ? $this->userRepository->findByEmail($email) : null;
         $userId = '';
@@ -688,7 +758,7 @@ class AuthManager
         // docblock law). The helper name describes the login-failure arm —
         // here it is the attempt-budget tax for every request through this
         // door, known address or not.
-        $this->recordFailedAttempt($clientIp);
+        $this->recordFailedAttempt($clientIp, $email);
 
         if ($userId === '') {
             $this->auditLogger->logFailedAuth('password_reset_unknown_email', [
@@ -746,20 +816,22 @@ class AuthManager
      *
      * @param string $token       Raw reset secret from the hand-off channel.
      * @param string $newPassword Plain replacement secret (8..4096 chars).
-     * @param string $clientIp    Real client IP the login limiter buckets on.
+     * @param string $clientIp    Real client IP — the IP leg of the login budget.
      *
-     * @throws RateLimitException             When the client IP exceeded the login budget.
+     * @throws RateLimitException             When the login budget (IP leg; this door
+     *                                        has no submitted account until the token
+     *                                        resolves) is spent.
      * @throws PasswordResetInvalidException  When the token is unknown/expired/spent.
      * @throws InvalidArgumentException       When the new secret violates the policy.
      */
     public function completePasswordReset(string $token, string $newPassword, string $clientIp = ''): void
     {
-        $this->checkRateLimit($clientIp);
+        $this->checkRateLimit($clientIp, '');
 
         $entry = $token !== '' ? $this->resets()->findByToken($token) : null;
 
         if (!is_array($entry)) {
-            $this->recordFailedAttempt($clientIp);
+            $this->recordFailedAttempt($clientIp, '');
             $this->auditLogger->logFailedAuth('password_reset_token_invalid', [], $clientIp);
 
             throw new PasswordResetInvalidException('Invalid or expired reset token');
@@ -773,7 +845,7 @@ class AuthManager
         if ($entryId === '' || $userId === '' || !$this->resets()->consume($entryId)) {
             // Lost the atomic spend (concurrent confirm) or a malformed row:
             // same collapse as the proof miss — the outcome is final either way.
-            $this->recordFailedAttempt($clientIp);
+            $this->recordFailedAttempt($clientIp, '');
             $this->auditLogger->logFailedAuth('password_reset_token_spent', [], $clientIp);
 
             throw new PasswordResetInvalidException('Invalid or expired reset token');
@@ -794,9 +866,12 @@ class AuthManager
         ]);
         $this->logger->info('Password reset completed', ['user_id' => $userId]);
 
-        // Parity with login success: the member who just recovered must not
-        // be met with a 429 on the immediate next login (shared bucket).
-        $this->clearRateLimit($clientIp);
+        // S-hub-identity-01: this door's success clears the RECOVERED
+        // account's own leg — the member who just recovered must not be met
+        // with a 429 on the immediate next login. The shared IP bucket keeps
+        // its probe history: the old reset here wiped every other account's
+        // pending failures recorded at the same address (the laundering arm).
+        $this->clearRateLimit($userId);
     }
 
     /**
