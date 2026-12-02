@@ -213,6 +213,15 @@ final class McpController
      * trip. (This is why a bare `curl http://…/mcp` — which sends a wildcard
      * `Accept` — is refused: pass `-H 'Accept: text/event-stream'`.)
      *
+     * Revocation law (finding phlix-hub-identity-020): the token validated
+     * here authorizes OPENING the stream only. A PAT revoked afterwards keeps
+     * its live socket until {@see McpSseStream::DEFAULT_MAX_SECONDS} — safe
+     * because the stream is comment-only, so that revoked window discloses
+     * nothing, while `POST /mcp` 401s on the next call regardless. Any future
+     * server-initiated payload on this channel must re-check revocation per
+     * write; the law and its test pins live on {@see McpSseStream}'s class
+     * docblock.
+     *
      * @param Request               $request The inbound HTTP request.
      * @param array<string, string> $params  Unused; the route has no parameters.
      *

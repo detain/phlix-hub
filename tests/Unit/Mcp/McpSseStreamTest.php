@@ -14,16 +14,22 @@ use PHPUnit\Framework\TestCase;
 use Workerman\Connection\TcpConnection;
 
 use function bin2hex;
+use function dirname;
+use function explode;
 use function file_get_contents;
 use function file_put_contents;
+use function hexdec;
+use function implode;
 use function is_string;
 use function json_decode;
 use function mkdir;
+use function preg_match;
 use function random_bytes;
 use function rmdir;
 use function str_contains;
 use function str_starts_with;
 use function strlen;
+use function strpos;
 use function strtolower;
 use function substr;
 use function substr_count;
@@ -575,6 +581,148 @@ final class McpSseStreamTest extends TestCase
         self::assertFalse(str_contains($written, 'event:'), 'the quiet stream fabricated an event.');
         // ...and the run was not vacuous: real frames WERE written.
         self::assertGreaterThan(1, substr_count($written, ': keep-alive'));
+    }
+
+    // ------------------------------------------------------------------
+    // Revocation law (S-hub-identity-13 / finding phlix-hub-identity-020)
+    // ------------------------------------------------------------------
+
+    /**
+     * The revocation window — between open-time authentication and the
+     * lifetime ceiling — is safe only because the stream is SILENT. Asserted
+     * as a wire-shape census, not a substring absence: every frame written
+     * over the whole window (open, two keep-alive ticks, ceiling teardown)
+     * is unpacked from its HTTP chunk framing, and every SSE field line must
+     * be a comment (`:`) or the `retry:` hint — the only kinds the class
+     * docblock admits. The day a timer callback pushes a `data:`/`event:`/
+     * `id:` payload into this window, this pin reddens before it ships.
+     */
+    public function testSseRevocationLifetimeWindowWritesNoPayloadFramesWhileTokenCouldBeRevoked(): void
+    {
+        $timers = new RecordingStreamTimers();
+        $written = '';
+        $connection = $this->connection($written);
+
+        $stream = new McpSseStream($timers);
+        $stream->open($connection);
+        $keepaliveId = $timers->firstLiveIdWithPersistence(true);
+        self::assertNotNull($keepaliveId);
+        $timers->fire($keepaliveId);
+        $timers->fire($keepaliveId);
+        $deadlineId = $timers->firstLiveIdWithPersistence(false);
+        self::assertNotNull($deadlineId);
+        $timers->fire($deadlineId);
+
+        $headEnd = strpos($written, "\r\n\r\n");
+        self::assertIsInt($headEnd, 'no completed HTTP head — there is nothing to census.');
+        $body = substr($written, $headEnd + 4);
+
+        /** @var list<string> $frames */
+        $frames = [];
+        $sawTerminator = false;
+        while ($body !== '') {
+            $sizeEnd = strpos($body, "\r\n");
+            self::assertIsInt($sizeEnd, 'chunked framing broken: a size line never ended.');
+            $sizeHex = substr($body, 0, $sizeEnd);
+            self::assertMatchesRegularExpression('/^[0-9a-f]+$/', $sizeHex, 'not a chunk size line.');
+            $size = (int) hexdec($sizeHex);
+            if ($size === 0) {
+                self::assertSame(
+                    "\r\n",
+                    substr($body, $sizeEnd + 2),
+                    'the zero chunk must be the last write on the wire.',
+                );
+                $sawTerminator = true;
+                break;
+            }
+            $payloadStart = $sizeEnd + 2;
+            $payload = substr($body, $payloadStart, $size);
+            self::assertSame(
+                "\r\n",
+                substr($body, $payloadStart + $size, 2),
+                'chunk payload not terminated by CRLF.',
+            );
+            $body = substr($body, $payloadStart + $size + 2);
+            foreach (explode("\n\n", $payload) as $frame) {
+                if ($frame !== '') {
+                    $frames[] = $frame;
+                }
+            }
+        }
+
+        self::assertTrue($sawTerminator, 'the censused window never ended in a terminating zero chunk.');
+        self::assertNotEmpty($frames, 'the census window wrote no SSE frames at all — vacuous.');
+
+        $keepaliveComments = 0;
+        foreach ($frames as $frame) {
+            foreach (explode("\n", $frame) as $line) {
+                self::assertTrue(
+                    str_starts_with($line, ':') || preg_match('/^retry: \d+$/', $line) === 1,
+                    'the revocation window wrote a field no silent stream may write: ' . $line,
+                );
+                if ($line === ': keep-alive') {
+                    $keepaliveComments++;
+                }
+            }
+        }
+
+        self::assertGreaterThanOrEqual(
+            2,
+            $keepaliveComments,
+            'fewer than two keep-alive comments in the window — the ticks did not really run.',
+        );
+    }
+
+    /**
+     * The law itself is a documented artifact: if it is ever edited out of
+     * the docblocks while the frame census still passes, the next reader of
+     * this stream has no way to learn WHY the silence is load-bearing. Pin
+     * the canonical sentence at its source seam.
+     */
+    public function testSseRevocationLifetimeLawIsDocumentedAtTheOpenSeam(): void
+    {
+        $src = file_get_contents(dirname(__DIR__, 3) . '/src/Mcp/McpSseStream.php');
+        self::assertIsString($src);
+        self::assertStringContainsString(
+            'server-initiated payloads require a per-write revocation check',
+            $src,
+            'the revocation law left the docblock while tests still pin the census it justifies.',
+        );
+    }
+
+    /**
+     * The frame census covers what McpSseStream writes BY ITSELF. The other
+     * door is {@see McpSseStream::message()}: nothing in `src/` may call it
+     * today, which is exactly why a revoked PAT cannot currently leak
+     * anything down a live stream. Census the whole production tree — the
+     * day a notification path adds its first producer, this pin reddens and
+     * forces the per-write revocation check the class docblock demands.
+     */
+    public function testSseRevocationLifetimeMessageSeamHasNoProducerInSrc(): void
+    {
+        /** @var list<string> $producers */
+        $producers = [];
+        $files = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator(dirname(__DIR__, 3) . '/src', \FilesystemIterator::SKIP_DOTS),
+        );
+        foreach ($files as $file) {
+            if (!$file instanceof \SplFileInfo || !$file->isFile() || $file->getExtension() !== 'php') {
+                continue;
+            }
+            $contents = file_get_contents($file->getPathname());
+            if (is_string($contents) && preg_match('/\b(?:self|static|McpSseStream)::message\(/', $contents) === 1) {
+                $producers[] = $file->getPathname();
+            }
+        }
+
+        self::assertSame(
+            [],
+            $producers,
+            'a producer of McpSseStream::message() entered src/ (' . implode(', ', $producers) . '). '
+            . 'The SSE channel is no longer silent, and by the revocation law on the McpSseStream '
+            . 'class docblock every payload write must re-check the token before it ships — '
+            . 'implement that check with this census, never around it.',
+        );
     }
 
     /**

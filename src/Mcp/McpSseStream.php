@@ -86,6 +86,35 @@ use const JSON_UNESCAPED_SLASHES;
  *    ceiling exists to prevent, so a refused deadline must never degrade to
  *    "keep serving without it".
  *
+ * ## Revocation law: authorized once at open, safe only because it is silent
+ *
+ * The PAT is validated exactly once, by
+ * {@see \Phlix\Hub\Http\Controllers\McpController::stream()}, before the head
+ * is written. A token revoked afterwards does NOT tear the live stream down:
+ * it runs to its {@see $maxSeconds} ceiling and the client reconnects — and
+ * only then is it refused. That window is acceptable because of one property,
+ * and one property only: after the head this stream writes NOTHING BUT SSE
+ * comments and the `retry:` hint, which every conformant parser discards. A
+ * revoked-but-live stream therefore discloses nothing, and tool capability
+ * rides `POST /mcp`, which re-authenticates every request. The moment that
+ * stops being true the containment promise breaks, so the law is:
+ *
+ *  - server-initiated payloads require a per-write revocation check.
+ *
+ * The law is pinned by tests, not prose: the `SseRevocationLifetime` tests in
+ * `tests/Unit/Mcp/McpSseStreamTest.php` classify every frame this class can
+ * write by itself (only `:` comments and `retry:` are admitted) and census
+ * `src/` for any producer of {@see message()} — the day a push path lands,
+ * that census reddens and its author must implement the per-write check (or
+ * revalidate in the keep-alive tick) before the payload ships.
+ *
+ * The keep-alive-recheck arm was declined deliberately: it puts a database
+ * round trip every {@see DEFAULT_KEEPALIVE_SECONDS} on a channel that
+ * carries no data, and there is nothing to recheck WITH inside the stream —
+ * {@see \Phlix\Hub\Mcp\McpTokenService::validate()} takes the plaintext
+ * credential the connection never holds after open, and an id-based liveness
+ * query would mean new McpTokenService API.
+ *
  * @package Phlix\Hub\Mcp
  * @since   S63 (MCP SSE/protocol correctness + flagged playback tool)
  */
@@ -209,6 +238,12 @@ final class McpSseStream
 
     /**
      * Take ownership of `$connection` and run the stream on it.
+     *
+     * Authorization here is for OPENING the stream, not for its whole
+     * lifetime: a PAT revoked mid-stream keeps this socket alive until the
+     * ceiling, which is safe only while everything written below is a comment
+     * or a `retry:` hint. See the class docblock's revocation law —
+     * server-initiated payloads require a per-write revocation check.
      *
      * @param TcpConnection $connection The live browser/client connection.
      */
