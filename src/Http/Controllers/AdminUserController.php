@@ -288,11 +288,16 @@ final class AdminUserController
         if (($request->userId ?? '') === $id) {
             return ControllerErrorFrames::conflict('cannot_delete_self', 'Cannot delete your own account');
         }
-        if ($this->intFlag($existing, 'is_admin') === 1 && $this->users->countAdmins() <= 1) {
+        // S-hub-identity-07: the count check and the write are one locked
+        // transaction in the repository (BEGIN → SELECT admins FOR UPDATE →
+        // guard → DELETE → COMMIT); a read-then-delete window here could
+        // race a concurrent demote. Envelope byte-identical to the old
+        // refusal (contract law: no new wire codes).
+        $committed = $this->users->deleteGuardingLastAdmin($id);
+        if (!$committed) {
             return ControllerErrorFrames::conflict('last_admin', 'Cannot delete the last admin');
         }
 
-        $this->users->delete($id);
         $this->audit->logAdminAction($request->userId ?? '', 'user.delete', $id);
 
         return (new Response())->json(['message' => 'User deleted successfully']);
@@ -320,11 +325,15 @@ final class AdminUserController
         if (!$isAdmin && $actingId === $id) {
             return ControllerErrorFrames::conflict('cannot_demote_self', 'Cannot demote yourself');
         }
-        if (!$isAdmin && $this->intFlag($existing, 'is_admin') === 1 && $this->users->countAdmins() <= 1) {
+        // S-hub-identity-07: demotion and its last-admin check converge on
+        // the repository's locked transaction (BEGIN → SELECT admins FOR
+        // UPDATE → guard → UPDATE → COMMIT); promotion is monotone-safe and
+        // takes the plain write. Envelope byte-identical (no new codes).
+        $committed = $this->users->setAdminGuardingLastAdmin($id, $isAdmin);
+        if (!$committed) {
             return ControllerErrorFrames::conflict('last_admin', 'Cannot demote the last admin');
         }
 
-        $this->users->setAdmin($id, $isAdmin);
         $this->audit->logAdminAction($actingId, 'user.set_admin', $id, ['is_admin' => $isAdmin]);
 
         return (new Response())->json(['message' => 'User admin status updated successfully']);

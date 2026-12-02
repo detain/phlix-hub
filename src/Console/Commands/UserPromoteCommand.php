@@ -27,14 +27,16 @@ use function is_string;
  * `user:promote {user} [--revoke] [--json]` — toggle an account's admin flag.
  *
  * Promotes the resolved user (username, falling back to email) to admin, or,
- * with `--revoke`, demotes them. Demotion is gated by the last-admin invariant
- * read straight off the repository's public {@see UserRepository::countAdmins()}:
- * the final administrator cannot be demoted, mirroring the hub's HTTP admin
- * surface. Promotion needs no guard — it can only ever add an administrator.
- *
- * (The server sibling routes this check through a repository `isLastAdmin()`
- * helper; the hub deliberately has no such method, so the predicate lives here
- * rather than adding API to `UserRepository` that nothing else would use.)
+ * with `--revoke`, demotes them. Both arms route through the repository's
+ * single guarded primitive {@see UserRepository::setAdminGuardingLastAdmin()},
+ * which S-hub-identity-07 converged all four last-admin surfaces onto:
+ * demotion runs BEGIN → `SELECT … FROM users WHERE is_admin = 1 FOR UPDATE`
+ * → guard → UPDATE → COMMIT (refusal rolls back, nothing is written), so the
+ * check-then-write window cannot be raced by a concurrent demote; the final
+ * administrator cannot be demoted, mirroring the hub's HTTP admin surface and
+ * the server's B2 AuthMethodPolicy protocol. Promotion is monotone-safe — it
+ * can only ever add an administrator — so the primitive takes the plain
+ * UPDATE path with no transaction or lock read.
  *
  * With `--json` the resulting admin flag is emitted under the shared success
  * envelope. The {@see UserRepository} is resolved lazily through the injected
@@ -92,11 +94,10 @@ final class UserPromoteCommand extends Command
                 return $this->fail($input, $output, 'User record is missing a valid id.');
             }
 
-            if ($revoke && self::isLastAdmin($repository, $user)) {
+            $committed = $repository->setAdminGuardingLastAdmin($id, !$revoke);
+            if (!$committed) {
                 return $this->fail($input, $output, 'Cannot demote the last admin.');
             }
-
-            $repository->setAdmin($id, !$revoke);
         } catch (Throwable $e) {
             return $this->fail($input, $output, 'Admin change failed: ' . $e->getMessage());
         }
@@ -115,22 +116,6 @@ final class UserPromoteCommand extends Command
         $output->writeln('User "' . $identifier . '" ' . $verb . ' admin.');
 
         return Command::SUCCESS;
-    }
-
-    /**
-     * The last-admin predicate, read directly off the public count so the hub
-     * needs no repository change. True only when the target row is itself an
-     * admin AND no other admin exists.
-     *
-     * @param array<string, mixed> $user
-     */
-    private static function isLastAdmin(UserRepository $repository, array $user): bool
-    {
-        if (empty($user['is_admin'])) {
-            return false;
-        }
-
-        return $repository->countAdmins() <= 1;
     }
 
     /**

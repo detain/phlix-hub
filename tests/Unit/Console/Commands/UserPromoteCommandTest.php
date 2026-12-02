@@ -14,9 +14,13 @@ use Symfony\Component\Console\Tester\CommandTester;
 /**
  * Unit tests for {@see UserPromoteCommand}.
  *
- * The last-admin guard is proven at the repository boundary: demotion of the
- * sole admin is refused (no write), promotion never consults the admin count,
- * and demotion proceeds only when another admin exists.
+ * Since S-hub-identity-07 the command routes BOTH arms through the
+ * repository's guarded primitive {@see UserRepository::setAdminGuardingLastAdmin()}
+ * (the last-admin check lives in the BEGIN → lock → guard → write → COMMIT
+ * transaction itself); these tests pin that the command converges on it and
+ * re-emits the refusal, while the no-raw-setAdmin / no-countAdmins boundary
+ * laws prove the command itself never performs an unguarded write and never
+ * re-implements the predicate.
  *
  * @package Phlix\Hub\Tests\Unit\Console\Commands
  */
@@ -39,7 +43,11 @@ final class UserPromoteCommandTest extends TestCase
             'is_admin' => 0,
         ]);
         $repository->expects(self::never())->method('countAdmins');
-        $repository->expects(self::once())->method('setAdmin')->with('u1', true);
+        $repository->expects(self::never())->method('setAdmin');
+        $repository->expects(self::once())
+            ->method('setAdminGuardingLastAdmin')
+            ->with('u1', true)
+            ->willReturn(true);
 
         $tester = $this->tester($repository);
         $exitCode = $tester->execute(['user' => 'alice']);
@@ -56,7 +64,7 @@ final class UserPromoteCommandTest extends TestCase
             'username' => 'alice',
             'is_admin' => 0,
         ]);
-        $repository->method('setAdmin');
+        $repository->method('setAdminGuardingLastAdmin')->willReturn(true);
 
         $tester = $this->tester($repository);
         $exitCode = $tester->execute(['user' => 'alice', '--json' => true]);
@@ -76,8 +84,11 @@ final class UserPromoteCommandTest extends TestCase
             'username' => 'alice',
             'is_admin' => 1,
         ]);
-        $repository->method('countAdmins')->willReturn(2);
-        $repository->expects(self::once())->method('setAdmin')->with('u1', false);
+        $repository->expects(self::never())->method('countAdmins');
+        $repository->expects(self::once())
+            ->method('setAdminGuardingLastAdmin')
+            ->with('u1', false)
+            ->willReturn(true);
 
         $tester = $this->tester($repository);
         $exitCode = $tester->execute(['user' => 'alice', '--revoke' => true]);
@@ -94,8 +105,15 @@ final class UserPromoteCommandTest extends TestCase
             'username' => 'alice',
             'is_admin' => 1,
         ]);
-        $repository->method('countAdmins')->willReturn(1);
+        // The primitive answers false (refused inside its own locked
+        // transaction); the command must surface it verbatim and never touch
+        // the raw setAdmin path.
+        $repository->expects(self::once())
+            ->method('setAdminGuardingLastAdmin')
+            ->with('u1', false)
+            ->willReturn(false);
         $repository->expects(self::never())->method('setAdmin');
+        $repository->expects(self::never())->method('countAdmins');
 
         $tester = $this->tester($repository);
         $exitCode = $tester->execute(['user' => 'alice', '--revoke' => true, '--json' => true]);
@@ -113,6 +131,7 @@ final class UserPromoteCommandTest extends TestCase
         $repository->method('findByUsername')->willReturn(null);
         $repository->method('findByEmail')->willReturn(null);
         $repository->expects(self::never())->method('setAdmin');
+        $repository->expects(self::never())->method('setAdminGuardingLastAdmin');
 
         $plain = $this->tester($repository);
         self::assertSame(Command::FAILURE, $plain->execute(['user' => 'ghost']));

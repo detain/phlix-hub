@@ -136,7 +136,8 @@ final class AdminUserRoutesTest extends TestCase
      *     findByEmail?: array<string, mixed>|null,
      *     emailExists?: bool,
      *     usernameExists?: bool,
-     *     adminCount?: int
+     *     adminCount?: int,
+     *     lockAdminIds?: list<string>
      * } $opts
      */
     private function makeDb(array $opts = []): Connection
@@ -150,6 +151,17 @@ final class AdminUserRoutesTest extends TestCase
             function (string $sql, mixed $params = null) use ($opts): array|bool {
                 $this->queries[] = $sql;
 
+                // S-hub-identity-07: the locked admin-set read of the guarded
+                // repository primitives; served from lockAdminIds so the
+                // last-admin decision is made on the same row set the test
+                // intends (the FOR UPDATE lock is a read here — the recorder
+                // already serialises through single-threaded dispatch).
+                if (str_contains($sql, 'FOR UPDATE')) {
+                    return array_map(
+                        static fn (string $adminId): array => ['id' => $adminId],
+                        $opts['lockAdminIds'] ?? []
+                    );
+                }
                 if (str_contains($sql, 'COUNT(*) AS c')) {
                     return [['c' => $opts['adminCount'] ?? 2]];
                 }
@@ -720,7 +732,11 @@ final class AdminUserRoutesTest extends TestCase
     public function testDeleteRejectsLastAdmin(): void
     {
         $this->asAdmin('admin-1', true);
-        $db = $this->makeDb(['findById' => ['id' => 'u-2', 'is_admin' => 1], 'adminCount' => 1]);
+        $db = $this->makeDb([
+            'findById' => ['id' => 'u-2', 'is_admin' => 1],
+            'adminCount' => 1,
+            'lockAdminIds' => ['u-2'],
+        ]);
         $router = $this->buildRouter($db);
 
         $res = $router->dispatch($this->request('DELETE', '/api/v1/admin/users/u-2', 'admin-1'));
@@ -734,7 +750,10 @@ final class AdminUserRoutesTest extends TestCase
     public function testDeleteSucceedsForPlainUser(): void
     {
         $this->asAdmin('admin-1', true);
-        $db = $this->makeDb(['findById' => ['id' => 'u-2', 'is_admin' => 0]]);
+        $db = $this->makeDb([
+            'findById' => ['id' => 'u-2', 'is_admin' => 0],
+            'lockAdminIds' => ['admin-1'],
+        ]);
         $router = $this->buildRouter($db);
 
         $res = $router->dispatch($this->request('DELETE', '/api/v1/admin/users/u-2', 'admin-1'));
@@ -745,7 +764,11 @@ final class AdminUserRoutesTest extends TestCase
     public function testDeleteSucceedsForAdminWhenOthersExist(): void
     {
         $this->asAdmin('admin-1', true);
-        $db = $this->makeDb(['findById' => ['id' => 'u-2', 'is_admin' => 1], 'adminCount' => 3]);
+        $db = $this->makeDb([
+            'findById' => ['id' => 'u-2', 'is_admin' => 1],
+            'adminCount' => 3,
+            'lockAdminIds' => ['u-2', 'other'],
+        ]);
         $router = $this->buildRouter($db);
 
         $res = $router->dispatch($this->request('DELETE', '/api/v1/admin/users/u-2', 'admin-1'));
@@ -799,7 +822,11 @@ final class AdminUserRoutesTest extends TestCase
     public function testSetAdminRejectsDemotingLastAdmin(): void
     {
         $this->asAdmin('admin-1', true);
-        $db = $this->makeDb(['findById' => ['id' => 'u-2', 'is_admin' => 1], 'adminCount' => 1]);
+        $db = $this->makeDb([
+            'findById' => ['id' => 'u-2', 'is_admin' => 1],
+            'adminCount' => 1,
+            'lockAdminIds' => ['u-2'],
+        ]);
         $router = $this->buildRouter($db);
 
         $res = $router->dispatch($this->request('POST', '/api/v1/admin/users/u-2/set-admin', 'admin-1', [
@@ -815,7 +842,11 @@ final class AdminUserRoutesTest extends TestCase
     public function testSetAdminDemotesWhenOtherAdminsExist(): void
     {
         $this->asAdmin('admin-1', true);
-        $db = $this->makeDb(['findById' => ['id' => 'u-2', 'is_admin' => 1], 'adminCount' => 2]);
+        $db = $this->makeDb([
+            'findById' => ['id' => 'u-2', 'is_admin' => 1],
+            'adminCount' => 2,
+            'lockAdminIds' => ['u-2', 'admin-1'],
+        ]);
         $router = $this->buildRouter($db);
 
         $res = $router->dispatch($this->request('POST', '/api/v1/admin/users/u-2/set-admin', 'admin-1', [

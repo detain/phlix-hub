@@ -138,15 +138,24 @@ final class UserCommandOutputByteMatrixTest extends TestCase
 
         $repository->method('create')->willReturn('new-id');
 
+        // S-hub-identity-07: both commands route their writes through the
+        // repository's guarded primitives; the byte pins below must stay
+        // identical, so the primitives default to success and only the
+        // named spec flags flip them.
+        $repository->method('setAdminGuardingLastAdmin')
+            ->willReturn(!isset($spec['refuseDemote']) || $spec['refuseDemote'] !== true);
+        $repository->method('deleteGuardingLastAdmin')
+            ->willReturn(!isset($spec['refuseDelete']) || $spec['refuseDelete'] !== true);
+
         $throwOn = $spec['throwOn'] ?? '';
         if ($throwOn === 'setAdmin') {
-            $repository->method('setAdmin')->willThrowException(new RuntimeException('db down'));
+            $repository->method('setAdminGuardingLastAdmin')->willThrowException(new RuntimeException('db down'));
         }
         if ($throwOn === 'create') {
             $repository->method('create')->willThrowException(new RuntimeException('db down'));
         }
         if ($throwOn === 'delete') {
-            $repository->method('delete')->willThrowException(new RuntimeException('db down'));
+            $repository->method('deleteGuardingLastAdmin')->willThrowException(new RuntimeException('db down'));
         }
 
         return $repository;
@@ -212,7 +221,7 @@ final class UserCommandOutputByteMatrixTest extends TestCase
                 "User \"root\" demoted from admin.\n",
             ],
             'promote.revoke_last_json' => [
-                ['byUsername' => self::ROOT, 'adminCount' => 1],
+                ['byUsername' => self::ROOT, 'adminCount' => 1, 'refuseDemote' => true],
                 ['user' => 'root', '--revoke' => true, '--json' => true],
                 1,
                 "{\"ok\":false,\"error\":\"Cannot demote the last admin.\"}\n",

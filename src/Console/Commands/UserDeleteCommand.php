@@ -28,10 +28,19 @@ use function is_string;
  *
  * Two distinct gates, deliberately ordered:
  *
- *  1. The last-admin invariant, read straight off the repository's public
- *     {@see UserRepository::countAdmins()}, is checked FIRST and is absolute:
- *     the final administrator is never deletable, `--force` included. Deleting
- *     an account is irreversible, so this runs before any convenience.
+ *  1. The last-admin invariant is checked FIRST and is absolute: the final
+ *     administrator is never deletable, `--force` included. The check here
+ *     reads the repository's public {@see UserRepository::countAdmins()}
+ *     advisory-only — it exists so the refusal message keeps its precedence
+ *     over the confirmation gate (pinned by the byte matrix) — while the
+ *     authoritative enforcement is the transactional guard inside
+ *     {@see UserRepository::deleteGuardingLastAdmin()} below: the DELETE
+ *     itself runs BEGIN → `SELECT … FROM users WHERE is_admin = 1 FOR UPDATE`
+ *     → guard → DELETE → COMMIT (S-hub-identity-07), so a concurrent demote
+ *     of the same admin set cannot slip through a check-then-write window
+ *     and cannot evade the guard either — deleting is serialised against
+ *     the locked admin set. Deleting an account is irreversible, so this
+ *     runs before any convenience.
  *  2. `--force` is only a CONFIRMATION bypass. A deletion without it is refused
  *     with a message telling the operator to re-run — the human-facing "are you
  *     sure?" made scriptable — and never overrides gate 1.
@@ -97,8 +106,10 @@ final class UserDeleteCommand extends Command
                 return $this->fail($input, $output, 'User record is missing a valid id.');
             }
 
-            // Gate 1 — absolute, before --force.
-            if (self::isLastAdmin($repository, $user)) {
+            // Gate 1 — absolute, before --force. Advisory read for message
+            // precedence only; the authoritative enforcement is the locked
+            // transaction in deleteGuardingLastAdmin() below.
+            if (!empty($user['is_admin']) && $repository->countAdmins() <= 1) {
                 return $this->fail($input, $output, 'Cannot delete the last admin.');
             }
 
@@ -111,7 +122,9 @@ final class UserDeleteCommand extends Command
                 );
             }
 
-            $repository->delete($id);
+            if (!$repository->deleteGuardingLastAdmin($id)) {
+                return $this->fail($input, $output, 'Cannot delete the last admin.');
+            }
         } catch (Throwable $e) {
             return $this->fail($input, $output, 'User deletion failed: ' . $e->getMessage());
         }
@@ -129,22 +142,6 @@ final class UserDeleteCommand extends Command
         $output->writeln('Deleted user "' . $identifier . '" (' . $id . ').');
 
         return Command::SUCCESS;
-    }
-
-    /**
-     * The last-admin predicate, read directly off the public count so the hub
-     * needs no repository change. True only when the target row is itself an
-     * admin AND no other admin exists.
-     *
-     * @param array<string, mixed> $user
-     */
-    private static function isLastAdmin(UserRepository $repository, array $user): bool
-    {
-        if (empty($user['is_admin'])) {
-            return false;
-        }
-
-        return $repository->countAdmins() <= 1;
     }
 
     /**

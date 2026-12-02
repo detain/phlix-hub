@@ -18,6 +18,13 @@ use Symfony\Component\Console\Tester\CommandTester;
  * and survives `--force`, so no combination can delete the sole administrator.
  * Deleting a non-admin never consults the admin count.
  *
+ * Since S-hub-identity-07 the gate here is advisory (message precedence only):
+ * the authoritative enforcement is the repository's locked transaction behind
+ * {@see UserRepository::deleteGuardingLastAdmin()}, pinned by
+ * tests/Unit/Auth/LastAdminAtomicGuardTest.php. These boundary tests prove the
+ * command always routes the write through that guarded primitive and never
+ * calls the raw {@see UserRepository::delete()}.
+ *
  * Cross-repo law note (A-15/H-04): this "guard precedes confirmation and
  * survives `--force`" ordering law is asserted HUB-side only — the server twin
  * (`phlix-server` tests/Unit/Console/Commands/UserDeleteCommandTest.php)
@@ -49,6 +56,7 @@ final class UserDeleteCommandTest extends TestCase
         // A non-admin target short-circuits the guard before any admin count.
         $repository->expects(self::never())->method('countAdmins');
         $repository->expects(self::never())->method('delete');
+        $repository->expects(self::never())->method('deleteGuardingLastAdmin');
 
         $tester = $this->tester($repository);
         $exitCode = $tester->execute(['user' => 'alice']);
@@ -66,7 +74,11 @@ final class UserDeleteCommandTest extends TestCase
             'is_admin' => 0,
         ]);
         $repository->expects(self::never())->method('countAdmins');
-        $repository->expects(self::once())->method('delete')->with('u1');
+        $repository->expects(self::never())->method('delete');
+        $repository->expects(self::once())
+            ->method('deleteGuardingLastAdmin')
+            ->with('u1')
+            ->willReturn(true);
 
         $tester = $this->tester($repository);
         $exitCode = $tester->execute(['user' => 'alice', '--force' => true, '--json' => true]);
@@ -88,6 +100,7 @@ final class UserDeleteCommandTest extends TestCase
         ]);
         $repository->method('countAdmins')->willReturn(1);
         $repository->expects(self::never())->method('delete');
+        $repository->expects(self::never())->method('deleteGuardingLastAdmin');
 
         $tester = $this->tester($repository);
         // --force is present yet MUST NOT bypass the guard.
@@ -110,6 +123,7 @@ final class UserDeleteCommandTest extends TestCase
         ]);
         $repository->method('countAdmins')->willReturn(1);
         $repository->expects(self::never())->method('delete');
+        $repository->expects(self::never())->method('deleteGuardingLastAdmin');
 
         $tester = $this->tester($repository);
         // No --force: the guard must still be the reported reason, not confirmation.
@@ -130,13 +144,45 @@ final class UserDeleteCommandTest extends TestCase
             'is_admin' => 1,
         ]);
         $repository->method('countAdmins')->willReturn(2);
-        $repository->expects(self::once())->method('delete')->with('u1');
+        $repository->expects(self::never())->method('delete');
+        $repository->expects(self::once())
+            ->method('deleteGuardingLastAdmin')
+            ->with('u1')
+            ->willReturn(true);
 
         $tester = $this->tester($repository);
         $exitCode = $tester->execute(['user' => 'root', '--force' => true]);
 
         self::assertSame(Command::SUCCESS, $exitCode);
         self::assertStringContainsString('Deleted user "root" (u1).', $tester->getDisplay());
+    }
+
+    public function testAuthoritativeGuardRefusalAfterAdvisoryPasses(): void
+    {
+        $repository = $this->createMock(UserRepository::class);
+        $repository->method('findByUsername')->willReturn([
+            'id' => 'u1',
+            'username' => 'root',
+            'is_admin' => 1,
+        ]);
+        // Advisory sees two admins (a race window the old code could not
+        // close); the locked transaction in the repository answers false,
+        // and the command must still refuse with the same message.
+        $repository->method('countAdmins')->willReturn(2);
+        $repository->expects(self::once())
+            ->method('deleteGuardingLastAdmin')
+            ->with('u1')
+            ->willReturn(false);
+        $repository->expects(self::never())->method('delete');
+
+        $tester = $this->tester($repository);
+        $exitCode = $tester->execute(['user' => 'root', '--force' => true, '--json' => true]);
+
+        self::assertSame(Command::FAILURE, $exitCode);
+        self::assertSame(
+            '{"ok":false,"error":"Cannot delete the last admin."}',
+            trim($tester->getDisplay()),
+        );
     }
 
     public function testUserNotFoundExitsOne(): void

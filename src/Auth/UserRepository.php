@@ -325,6 +325,117 @@ class UserRepository
     }
 
     /**
+     * Read the current admin id set under row locks (S-hub-identity-07).
+     *
+     * This is the transactional "count admins FOR UPDATE" read: the
+     * result's count is only honest while the rows are locked, so callers
+     * must run it inside an open transaction — {@see self::mutateRemovingAdmin()}
+     * composes that. Under autocommit the FOR UPDATE lock would release
+     * the instant the SELECT returned and could not serialise a concurrent
+     * demote/delete of the same last admin; an explicit transaction holds
+     * it until COMMIT/ROLLBACK. A locking read sees the latest committed
+     * rows (not the transaction's snapshot), which is exactly what the
+     * guard needs. Mirrors the hub's existing `SELECT … FOR UPDATE`
+     * precedent in {@see \Phlix\Hub\ClaimRequestHandler} /
+     * {@see \Phlix\Hub\HeartbeatHandler} and the server's B2
+     * AuthMethodPolicy::guardAndPersistThrough protocol.
+     *
+     * @return list<string> admin user ids as locked by this statement
+     */
+    public function lockedAdminIds(): array
+    {
+        $rows = $this->db->query('SELECT id FROM users WHERE is_admin = 1 FOR UPDATE');
+        if (!is_array($rows)) {
+            return [];
+        }
+        $ids = [];
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            /**
+             * @var mixed $id
+             * @psalm-suppress MixedAssignment
+             */
+            $id = $row['id'] ?? null;
+            if (is_string($id) && $id !== '') {
+                $ids[] = $id;
+            }
+        }
+        return $ids;
+    }
+
+    /**
+     * Single protocol for every "admin-removing" mutation (demote or
+     * delete): BEGIN → locked admin read → last-admin guard → persist →
+     * COMMIT; refusal and failure paths ROLLBACK (S-hub-identity-07).
+     *
+     * All four guard surfaces (user:promote --revoke, user:delete,
+     * PUT /api/v1/admin/users/{id}/admin, DELETE /api/v1/admin/users/{id})
+     * converge here, so the count-admins-FOR-UPDATE shape is pinned once
+     * and the check-then-write window cannot be raced by a concurrent
+     * demote of the same admin set. Returns false (having written
+     * nothing) when $targetId is one of the admins and it is the only
+     * one; true once $persist has run inside the committed transaction.
+     *
+     * @param callable(): void $persist the guarded write
+     */
+    public function mutateRemovingAdmin(string $targetId, callable $persist): bool
+    {
+        $this->db->beginTrans();
+        try {
+            $adminIds = $this->lockedAdminIds();
+            if (in_array($targetId, $adminIds, true) && count($adminIds) <= 1) {
+                $this->db->rollBackTrans();
+                return false;
+            }
+            $persist();
+            $this->db->commitTrans();
+            return true;
+        } catch (Throwable $e) {
+            $this->db->rollBackTrans();
+            throw $e;
+        }
+    }
+
+    /**
+     * Guarded counterpart of {@see self::setAdmin()} (S-hub-identity-07).
+     *
+     * Promotion is monotone-safe — it can never remove an admin, so it
+     * needs neither the transaction nor the lock read (mirrors the
+     * server B2 pinned law) and delegates the plain UPDATE. Demotion
+     * runs the full BEGIN → LOCK → guard → WRITE → COMMIT protocol via
+     * {@see self::mutateRemovingAdmin()}.
+     *
+     * @return bool false when the demote was refused (last admin).
+     */
+    public function setAdminGuardingLastAdmin(string $id, bool $isAdmin): bool
+    {
+        if ($isAdmin) {
+            $this->setAdmin($id, true);
+            return true;
+        }
+        return $this->mutateRemovingAdmin($id, function () use ($id): void {
+            $this->setAdmin($id, false);
+        });
+    }
+
+    /**
+     * Guarded counterpart of {@see self::delete()} (S-hub-identity-07):
+     * the DELETE runs inside the same BEGIN → LOCK(admins) → guard →
+     * WRITE → COMMIT protocol, so deleting the last admin — or racing a
+     * concurrent demote against the same admin set — is impossible.
+     *
+     * @return bool false when the delete was refused (last admin).
+     */
+    public function deleteGuardingLastAdmin(string $id): bool
+    {
+        return $this->mutateRemovingAdmin($id, function () use ($id): void {
+            $this->delete($id);
+        });
+    }
+
+    /**
      * Refresh `updated_at` for a user — the hub treats this as a
      * surrogate for "last activity" (there is no dedicated
      * `last_login_at` column).
