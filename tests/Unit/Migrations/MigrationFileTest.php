@@ -140,8 +140,9 @@ final class MigrationFileTest extends TestCase
             // to be self-idempotent. When a re-run-safe ALTER is genuinely
             // wanted, the blessed pattern is a guarded information_schema probe
             // (`SET @phlix_guard ...`, enforced by
-            // testGuardedDdlProbesEveryObjectKindItCreates; see the 034
-            // COLUMNS/STATISTICS probes and the 048/050 nested-CASE arms) or
+            // testGuardedDdlProbesEveryObjectKindItCreates; see the STATISTICS
+            // probe in 034, the COLUMNS probes in 006/036/038, and the
+            // 048/050 nested-IF guards that carry both) or
             // expand -> backfill -> contract spread across separate migrations.
             // `ALTER ... IF NOT EXISTS` is MariaDB-only: MySQL 8 rejects it with
             // error 1064, and AGENTS.md forbids the idiom outright.
