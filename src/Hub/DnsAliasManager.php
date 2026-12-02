@@ -283,11 +283,11 @@ class DnsAliasManager
      * Generate a deterministic subdomain from a server ID.
      *
      * Uses the first 8 characters of the sha256 hash of the server ID,
-     * encoded in base62 (alphanumeric).
+     * taken verbatim from the lowercase hex digest (charset [0-9a-f]).
      *
      * @param string $serverId Server UUID.
      *
-     * @return string 8-character subdomain label.
+     * @return string 8-character subdomain label matching /^[0-9a-f]{8}$/.
      *
      */
     private function generateSubdomain(string $serverId): string

@@ -81,7 +81,10 @@ class DnsAliasManagerTest extends TestCase
         $subdomain = $this->manager->allocateSubdomain($serverId);
 
         $this->assertSame(8, strlen($subdomain));
-        $this->assertMatchesRegularExpression('/^[a-f0-9]+$/', $subdomain);
+        // phlix-hub-tunnel-024: the label is the first 8 chars of the
+        // lowercase hex sha256 digest verbatim — [0-9a-f]{8}, never a
+        // base62/alphanumeric encoding (docblock now tells the truth).
+        $this->assertMatchesRegularExpression('/^[0-9a-f]{8}$/', $subdomain);
     }
 
     public function testGetSubdomainReturnsNullWhenNotAllocated(): void
