@@ -18,6 +18,15 @@
  * Pure + dependency-free (Law 3): tested by `npm test` (node --test) without a
  * DOM, so the truth table is pinned at the module boundary, not behind Vue.
  *
+ * Retired at [tag-wave C2] (S-ui-once-36): this file used to carry a
+ * byte-faithful PORT of `@phlix/ui`'s `safeHref` in its old blocklist shape
+ * (M-UI-11 law, home `src/utils/safeHref.ts` in the phlix-ui repo). The
+ * vendored v1.0.3 package exports the hardened allow-list primitive from the
+ * barrel, so the copy is deleted and both former consumers —
+ * HubSharedWithMePage.vue and the node liveness suite — import `safeHref`
+ * from `@phlix/ui` directly. Deleting the copy is what keeps the
+ * dependency-free law above literally true again.
+ *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
  */
@@ -133,25 +142,4 @@ export function formatLastSeen(unixSeconds: number | null | undefined, nowMs: nu
         return `last seen: ${hours} h ago`;
     }
     return `last seen: ${Math.floor(hours / 24)} days ago`;
-}
-
-/**
- * Blocklist sanitizer for wire-supplied link destinations — PORT of @phlix/ui's
- * `safeHref` (M-UI-11 law, home `src/utils/safeHref.ts` in the phlix-ui repo),
- * reproduced byte-faithfully. The pin this file last named predates the
- * primitive's barrel publication; the vendored v1.0.3 package DOES export
- * `safeHref` (`dist/index.d.ts:220`), so this copy is now RETIRABLE — the
- * retire (delete the port, import from the package, re-pin the node tests onto
- * the package export) is registered as a follow-up at [tag-wave C2], kept out
- * of this lane to keep the re-pin pure.
- *
- * Returns `undefined` for script-y schemes (after control/space stripping) so
- * callers bind it straight into `:href`/guard `window.open` with one check.
- */
-export function safeHref(href: string): string | undefined {
-    // The control chars ARE the point: browsers ignore them inside URL schemes,
-    // so the sanitizer must strip them before the scheme test.
-    // eslint-disable-next-line no-control-regex
-    const probe = href.replace(/[\x00-\x20]/g, '');
-    return /^(javascript|data|vbscript):/i.test(probe) ? undefined : href;
 }

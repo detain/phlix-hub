@@ -6,8 +6,9 @@
  *  1. TRUTH TABLE on `src/utils/shareLiveness.ts` (pure module, importable
  *     under node's native TS type stripping — same posture as
  *     i18n-seam.test.ts): the block-reason gate, the badge registers, the
- *     unknown floor for absent/garbage wire values, and the ported `safeHref`
- *     blocklist.
+ *     unknown floor for absent/garbage wire values, and the `@phlix/ui`
+ *     allow-list `safeHref` the page now imports from the package export
+ *     (the hub's old blocklist port was retired at [tag-wave C2]).
  *  2. WIRE-OF-COMPONENT law pins reading the .vue / main.ts / PHP sources as
  *     text (same posture as error-envelope.test.ts reading the pinned ui
  *     client): the Open button's `:disabled` binding MUST be gated by
@@ -36,9 +37,9 @@ import {
     livenessBadge,
     shareLiveness,
     formatLastSeen,
-    safeHref,
 } from '../src/utils/shareLiveness.ts';
 import type { HubIncomingShare } from '../src/utils/shareLiveness.ts';
+import { safeHref } from '@phlix/ui';
 
 const PAGE_SOURCE = readFileSync(
     fileURLToPath(new URL('../src/pages/HubSharedWithMePage.vue', import.meta.url)),
@@ -154,7 +155,7 @@ describe('formatLastSeen — hub-clock prose', () => {
     });
 });
 
-describe('safeHref port — same sink guard as the vendored page', () => {
+describe('safeHref — the @phlix/ui allow-list export the page imports (S-ui-once-36)', () => {
     it('blocks script-y schemes', () => {
         assert.equal(safeHref('javascript:alert(1)'), undefined);
         assert.equal(safeHref('data:text/html,<script>'), undefined);
@@ -166,9 +167,50 @@ describe('safeHref port — same sink guard as the vendored page', () => {
         assert.equal(safeHref('\x01javascript:alert(1)'), undefined);
     });
 
-    it('passes ordinary and inert schemes', () => {
+    it('passes ordinary web schemes', () => {
         assert.equal(safeHref('https://server.example.com'), 'https://server.example.com');
         assert.equal(safeHref('http://192.168.1.5:32400'), 'http://192.168.1.5:32400');
+    });
+
+    // Allow-list teeth the retired hub blocklist never had (phlix-ui-once-008):
+    // the old copy refused only javascript/data/vbscript, so every scheme
+    // nobody enumerated slipped through. These legs pin the package's
+    // default-deny shape on the data class this page actually renders —
+    // owner-advertised `access_urls`.
+    it('refuses protocol-relative references (they re-point at any host)', () => {
+        assert.equal(safeHref('//evil.example.com'), undefined);
+        assert.equal(safeHref(' \t//evil.example.com'), undefined);
+    });
+
+    it('refuses blob:/file:/about: (never enumerated by the old blocklist)', () => {
+        assert.equal(safeHref('blob:https://server.example.com/uuid'), undefined);
+        assert.equal(safeHref('file:///etc/passwd'), undefined);
+        assert.equal(safeHref('about:config'), undefined);
+    });
+
+    it('refuses mailto:/tel: — disclosed behavior change of the retire', () => {
+        // Documented in the package source: pass-through was documented
+        // capability, not used capability; the hub share wire advertises
+        // server URLs, not contact addresses.
+        assert.equal(safeHref('mailto:someone@example.com'), undefined);
+        assert.equal(safeHref('tel:+1234567890'), undefined);
+    });
+
+    it('admits relative, fragment, and query references', () => {
+        assert.equal(safeHref('/share/token-abc'), '/share/token-abc');
+        assert.equal(safeHref('./nearby'), './nearby');
+        assert.equal(safeHref('#section'), '#section');
+        assert.equal(safeHref('?query=1'), '?query=1');
+        assert.equal(safeHref(''), '');
+    });
+
+    it('returns the ORIGINAL bytes for an admitted value (identity, never a rewrite)', () => {
+        // Signed/encoded query strings must survive byte-for-byte to the sink;
+        // classification runs on the stripped probe, the return is `href`.
+        assert.equal(
+            safeHref('https://server.example.com/p?a=1&sig=x%20y'),
+            'https://server.example.com/p?a=1&sig=x%20y',
+        );
     });
 });
 

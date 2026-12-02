@@ -13,14 +13,13 @@
  * this file only binds it to the DOM.
  */
 import { ref, onMounted } from 'vue';
-import { ApiClient, errMessage } from '@phlix/ui';
+import { ApiClient, errMessage, safeHref } from '@phlix/ui';
 import type { HubIncomingShare } from '../utils/shareLiveness';
 import {
     shareOpenBlockReason,
     livenessBadge,
     shareLiveness,
     formatLastSeen,
-    safeHref,
 } from '../utils/shareLiveness';
 
 const http = new ApiClient();
