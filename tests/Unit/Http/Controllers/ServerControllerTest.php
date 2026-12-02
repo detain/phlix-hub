@@ -304,9 +304,11 @@ final class ServerControllerTest extends TestCase
         self::assertSame(400, $response->statusCode);
         /** @var array<string, mixed> $decoded */
         $decoded = json_decode($response->body, true);
-        // Envelope byte-shape follows the existing strict-DTO parse-failure arm:
-        // 'error' => 'Bad Request' + descriptive 'message'. No new wire codes.
+        // Envelope byte-shape follows the existing strict-DTO parse-failure
+        // arm: 'error' => 'Bad Request' + the registered 'invalid_payload'
+        // code + descriptive 'message' (code key added by S-hub-edge-06).
         self::assertSame('Bad Request', $decoded['error'] ?? null);
+        self::assertSame('invalid_payload', $decoded['code'] ?? null);
         self::assertIsString($decoded['message'] ?? null);
         self::assertStringContainsString('500 entries', (string) $decoded['message']);
     }
@@ -339,6 +341,7 @@ final class ServerControllerTest extends TestCase
         /** @var array<string, mixed> $decoded */
         $decoded = json_decode($response->body, true);
         self::assertSame('Bad Request', $decoded['error'] ?? null);
+        self::assertSame('invalid_payload', $decoded['code'] ?? null);
         $message = $decoded['message'] ?? null;
         self::assertIsString($message);
         self::assertStringContainsString('library_name', $message);

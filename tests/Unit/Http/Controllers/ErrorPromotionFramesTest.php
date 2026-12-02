@@ -36,6 +36,7 @@ use function base64_encode;
 use function json_decode;
 use function json_encode;
 use function strtr;
+use function time;
 
 use const JSON_UNESCAPED_SLASHES;
 use const JSON_THROW_ON_ERROR;
@@ -272,6 +273,69 @@ final class ErrorPromotionFramesTest extends TestCase
         );
     }
 
+    /**
+     * S-hub-edge-06 (edge-008 + edge-023): both heartbeat 400 arms must carry
+     * the registered `invalid_payload` code beside {error, message}; the
+     * parse-failure arm now speaks a CONSTANT message (the DTO's exception
+     * prose is operator-side only — the frame below is what a client sees),
+     * while the size-cap arm keeps the hub-authored violation prose (it names
+     * the offending leg and is a deliberate client-facing message).
+     */
+    public function testHeartbeatBadRequestArmsCarryInvalidPayloadCode(): void
+    {
+        // Parse arm: body that cannot become a HeartbeatDto.
+        $parseController = $this->makeServerController();
+        $parseRequest = new Request();
+        $parseRequest->method = 'POST';
+        $parseRequest->path = '/api/v1/servers/srv-1/heartbeat';
+        $parseRequest->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
+        $parseRequest->serverId = 'srv-1';
+        $parseRequest->bearerToken = 'enrollment-jwt';
+        $parseRequest->body = [];
+
+        $parseResponse = $parseController->heartbeat($parseRequest, ['id' => 'srv-1']);
+
+        self::assertSame(400, $parseResponse->statusCode);
+        self::assertSame(
+            ['error' => 'Bad Request', 'code' => 'invalid_payload', 'message' => 'Heartbeat payload is invalid.'],
+            json_decode((string) $parseResponse->body, true, 512, JSON_THROW_ON_ERROR),
+        );
+
+        // Size-cap arm: parses cleanly, trips libraryListViolation (501 > 500).
+        $libraries = [];
+        for ($i = 0; $i <= HeartbeatHandler::MAX_LIBRARY_COUNT; $i++) {
+            $libraries[] = ['library_id' => 'lib-' . $i, 'library_name' => 'Lib ' . $i];
+        }
+        $capController = $this->makeServerController();
+        $capRequest = new Request();
+        $capRequest->method = 'POST';
+        $capRequest->path = '/api/v1/servers/srv-1/heartbeat';
+        $capRequest->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
+        $capRequest->serverId = 'srv-1';
+        $capRequest->bearerToken = 'enrollment-jwt';
+        $capRequest->body = [
+            'serverId' => 'srv-1',
+            'version' => '1.0.0',
+            'timestamp' => time(),
+            'uptimeSeconds' => 100,
+            'activeSessions' => 0,
+            'activeTranscodes' => 0,
+            'libraries' => $libraries,
+        ];
+
+        $capResponse = $capController->heartbeat($capRequest, ['id' => 'srv-1']);
+
+        self::assertSame(400, $capResponse->statusCode);
+        $capFrame = json_decode((string) $capResponse->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($capFrame);
+
+        self::assertSame(['error', 'code', 'message'], array_keys($capFrame));
+        self::assertSame('Bad Request', $capFrame['error']);
+        self::assertSame('invalid_payload', $capFrame['code']);
+        self::assertIsString($capFrame['message']);
+        self::assertStringContainsString('500 entries', $capFrame['message']);
+    }
+
     private function makeServerController(): ServerController
     {
         return new ServerController(
@@ -433,10 +497,13 @@ final class ErrorPromotionFramesTest extends TestCase
 
     public function testSubdomainGateFramesAreWholeFramePinned(): void
     {
+        // S-hub-edge-06 (edge-023): the invalid-argument catch no longer
+        // threads the JWT-parser prose into the wire — the frame carries the
+        // constant message and the exception text goes to the operator log.
         $catch = [
             'error' => 'UNAUTHORIZED',
             'code' => 'auth.required',
-            'message' => 'sub pin boom',
+            'message' => 'Invalid or expired enrollment token.',
         ];
 
         $bare = $this->makeSubdomainController($this->createMock(EnrollmentJwtService::class));
@@ -490,7 +557,9 @@ final class ErrorPromotionFramesTest extends TestCase
      * rode the SCREAMING `SERVER_NOT_FOUND` as error TEXT only — the residual
      * named in the #321 CHANGELOG. This frame pin proves the promotion: dotted
      * `server.not_found` on the `code` channel, legacy text byte-identical in
-     * `error`, exception message threaded unchanged through `message`.
+     * `error`. S-hub-edge-06 (edge-023): the `message` is now the hub constant
+     * 'Server not found.' — the exception's per-server prose ('Server {id} not
+     * found') is threaded to the operator log instead of the wire.
      */
     public function testSubdomainNotFoundFrameCarriesRegisteredTwinCode(): void
     {
@@ -512,7 +581,7 @@ final class ErrorPromotionFramesTest extends TestCase
             [
                 'error' => 'SERVER_NOT_FOUND',
                 'code' => 'server.not_found',
-                'message' => 'Server srv-1 not found',
+                'message' => 'Server not found.',
             ],
             $response,
             'SubdomainController::allocate SERVER_NOT_FOUND',
@@ -534,7 +603,9 @@ final class ErrorPromotionFramesTest extends TestCase
         $catch = [
             'error' => 'UNAUTHORIZED',
             'code' => 'auth.required',
-            'message' => 'relay pin boom',
+            // S-hub-edge-06 (edge-023): constant wire message — the parser
+            // prose ('relay pin boom') stays in the operator log.
+            'message' => 'Invalid or expired enrollment token.',
         ];
 
         $gate = new RelayController($this->createMock(EnrollmentJwtService::class));

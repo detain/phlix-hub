@@ -303,6 +303,7 @@ final class HubSettingsController
      * {
      *   "success": false,
      *   "error": "Validation failed",
+     *   "code": "validation_failed",
      *   "errors": { "<key>": "<human message>", ... }
      * }
      *
@@ -311,10 +312,12 @@ final class HubSettingsController
      * `e.body.errors` into its `fieldErrors` state (400 arm) and
      * `envelope.errors` in `describeSaveRejection()` (422 lock-out arm) to
      * paint inline per-field messages — symbols cited, not line numbers:
-     * coordinate cites rot (the sibling re-anchor precedent @d1be13f8). It is
-     * identical, field for field, to the server's
+     * coordinate cites rot (the sibling re-anchor precedent @d1be13f8). The
+     * `errors` map itself is identical, field for field, to the server's
      * {@see \Phlix\Server\Http\Controllers\Admin\AdminSettingsController::update()}
-     * so one page component can serve both back ends. Every submitted key is
+     * so one page component can serve both back ends; the machine-readable
+     * `code` key is the hub's additive `code`-channel law (S-hub-edge-06) and
+     * the server frame may follow with its own twin. Every submitted key is
      * checked, so the user sees ALL problems at once rather than one per
      * round-trip.
      *
@@ -333,6 +336,7 @@ final class HubSettingsController
             return (new Response())->status(400)->json([
                 'success' => false,
                 'error' => 'Invalid payload',
+                'code' => 'invalid_payload',
                 'message' => 'Body must contain a non-empty "settings" object.',
             ]);
         }
@@ -381,6 +385,7 @@ final class HubSettingsController
             return (new Response())->status(400)->json([
                 'success' => false,
                 'error' => 'Validation failed',
+                'code' => 'validation_failed',
                 'errors' => $errors,
             ]);
         }

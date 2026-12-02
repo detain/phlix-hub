@@ -606,6 +606,9 @@ final class AdminUpdatesRouteRegistrationTest extends TestCase
         // if the body had failed to parse at all.
         $payload = $this->decode((string) $response->body);
         self::assertSame('Validation failed', $payload['error'] ?? null);
+        // S-hub-edge-06 (edge-008): the type-rejection frame carries the
+        // registered machine code beside its human error text.
+        self::assertSame('validation_failed', $payload['code'] ?? null);
         $errors = Narrow::arr($payload['errors']);
         self::assertArrayHasKey('checkEnabled', $errors);
         self::assertStringContainsString('bool', Narrow::castString($errors['checkEnabled']));

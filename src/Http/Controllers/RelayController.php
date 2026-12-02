@@ -12,6 +12,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Http\Controllers;
 
 use Phlix\Hub\Common\Env\EnvConfig;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
 use Phlix\Hub\Hub\EnrollmentJwtService;
@@ -103,8 +105,14 @@ final class RelayController
                 ]);
             }
         } catch (\InvalidArgumentException $e) {
+            // S-hub-edge-06 (edge-023): JWT-parser prose is operator detail —
+            // logged, never echoed; the wire message is constant.
+            LoggerFactory::get(LogChannels::HTTP)->warning(
+                'Relay signpost: enrollment JWT rejected: ' . $e->getMessage(),
+                ['server_id' => $serverId],
+            );
             return (new Response())->error(401, 'auth.required', 'UNAUTHORIZED', [
-                'message' => $e->getMessage(),
+                'message' => 'Invalid or expired enrollment token.',
             ]);
         }
 

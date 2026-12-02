@@ -119,6 +119,7 @@ final class AdminUpdatesController
             return (new Response())->status(400)->json([
                 'success' => false,
                 'error'   => 'Validation failed',
+                'code'    => 'validation_failed',
                 'errors'  => [
                     'checkEnabled' => sprintf('Expected type bool, got %s.', gettype($value)),
                 ],

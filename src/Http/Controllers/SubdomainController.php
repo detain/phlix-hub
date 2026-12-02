@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Http\Controllers;
 
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Hub\DnsAliasManager;
 use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Hub\Hub\TlsCertificateManager;
@@ -137,16 +139,26 @@ final class SubdomainController
                 ]);
             }
         } catch (\InvalidArgumentException $e) {
+            // S-hub-edge-06 (edge-023): JWT-parser prose is operator detail —
+            // logged, never echoed; the wire message is constant.
+            LoggerFactory::get(LogChannels::HTTP)->warning(
+                'Subdomain allocate: enrollment JWT rejected: ' . $e->getMessage(),
+                ['server_id' => $serverIdFromPath],
+            );
             return (new Response())->error(401, 'auth.required', 'UNAUTHORIZED', [
-                'message' => $e->getMessage(),
+                'message' => 'Invalid or expired enrollment token.',
             ]);
         }
 
         try {
             $subdomain = $this->dnsAliasManager->allocateSubdomain($serverIdFromPath);
         } catch (\InvalidArgumentException $e) {
+            LoggerFactory::get(LogChannels::HTTP)->warning(
+                'Subdomain allocate: server lookup failed: ' . $e->getMessage(),
+                ['server_id' => $serverIdFromPath],
+            );
             return (new Response())->error(404, 'server.not_found', 'SERVER_NOT_FOUND', [
-                'message' => $e->getMessage(),
+                'message' => 'Server not found.',
             ]);
         }
 
@@ -198,10 +210,18 @@ final class SubdomainController
         try {
             $this->dnsAliasManager->refreshCertificate($serverIdFromPath);
         } catch (\RuntimeException $e) {
+            // S-hub-edge-06 (edge-023): the only RuntimeException this leg can
+            // raise is TlsCertificateManager::NOT_IMPLEMENTED_MESSAGE — the
+            // constant below carries its first sentence (the frame's `docs`
+            // key covers the out-of-band pointer); the full text is logged.
+            LoggerFactory::get(LogChannels::HTTP)->warning(
+                'Subdomain refresh-cert refused: ' . $e->getMessage(),
+                ['server_id' => $serverIdFromPath],
+            );
             return (new Response())
                 ->header('Link', '<https://detain.github.io/phlix-docs/hub-admin/tls>; rel="help"')
                 ->error(501, 'tls.acme_not_implemented', 'NOT_IMPLEMENTED', [
-                    'message' => $e->getMessage(),
+                    'message' => 'ACME certificate provisioning is not implemented in this build.',
                     'docs' => 'https://detain.github.io/phlix-docs/hub-admin/tls',
                 ]);
         }
@@ -261,8 +281,14 @@ final class SubdomainController
                 ]);
             }
         } catch (\InvalidArgumentException $e) {
+            // S-hub-edge-06 (edge-023): JWT-parser prose is operator detail —
+            // logged, never echoed; the wire message is constant.
+            LoggerFactory::get(LogChannels::HTTP)->warning(
+                'Subdomain revoke: enrollment JWT rejected: ' . $e->getMessage(),
+                ['server_id' => $serverIdFromPath],
+            );
             return (new Response())->error(401, 'auth.required', 'UNAUTHORIZED', [
-                'message' => $e->getMessage(),
+                'message' => 'Invalid or expired enrollment token.',
             ]);
         }
 

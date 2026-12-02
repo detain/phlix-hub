@@ -12,6 +12,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Http\Controllers;
 
 use Phlix\Hub\Auth\RateLimitException;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Hub\DeregisterHandler;
 use Phlix\Hub\Hub\HeartbeatHandler;
 use Phlix\Hub\Hub\RenewHandler;
@@ -83,22 +85,32 @@ final class ServerController
         try {
             $heartbeat = HeartbeatDto::fromPayload($request->body, true);
         } catch (\InvalidArgumentException $e) {
+            // S-hub-edge-06 (edge-023): the DTO's exception prose is operator
+            // detail — logged, never echoed. The wire frame carries the
+            // registered `invalid_payload` code and a constant message.
+            LoggerFactory::get(LogChannels::HTTP)->warning(
+                'Heartbeat payload rejected: ' . $e->getMessage(),
+                ['server_id' => $serverIdFromPath],
+            );
             return (new Response())->status(400)->json([
                 'error' => 'Bad Request',
-                'message' => $e->getMessage(),
+                'code' => 'invalid_payload',
+                'message' => 'Heartbeat payload is invalid.',
             ]);
         }
 
         // M-HUB-15: the shared DTO guarantees types, not sizes. The hub owns
         // the size caps (they mirror server_libraries' column widths — see
         // HeartbeatHandler::libraryListViolation). Oversized lists are rejected
-        // here with the SAME 400 envelope the parse-failure arm above uses: no
-        // new wire codes, nothing oversized ever reaches the write leg, and no
-        // rate-limit bucket or DB write is spent on a doomed beat.
+        // here with the SAME 400 envelope the parse-failure arm above uses: the
+        // frame carries the registered `invalid_payload` code (no new wire
+        // vocabulary — S-hub-edge-06), nothing oversized ever reaches the write
+        // leg, and no rate-limit bucket or DB write is spent on a doomed beat.
         $libraryViolation = HeartbeatHandler::libraryListViolation($heartbeat->libraries);
         if ($libraryViolation !== null) {
             return (new Response())->status(400)->json([
                 'error' => 'Bad Request',
+                'code' => 'invalid_payload',
                 'message' => $libraryViolation,
             ]);
         }

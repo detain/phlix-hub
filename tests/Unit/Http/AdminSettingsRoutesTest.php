@@ -363,7 +363,9 @@ final class AdminSettingsRoutesTest extends TestCase
 
     /**
      * The hub PUT must emit the SERVER's validation-error shape:
-     * `{success:false, error:'Validation failed', errors:{key: message}}`.
+     * `{success:false, error:'Validation failed', code:'validation_failed', errors:{key: message}}`
+     * (the `code` channel is the hub's additive machine-readable key —
+     * S-hub-edge-06; the `errors` map stays field-for-field server parity).
      *
      * `phlix-ui`'s shared admin SettingsPage reads `e.body.errors` into its
      * `fieldErrors` state to paint inline per-field messages — symbol cite,
@@ -389,6 +391,7 @@ final class AdminSettingsRoutesTest extends TestCase
         self::assertIsArray($payload);
         self::assertSame(false, $payload['success'] ?? null);
         self::assertSame('Validation failed', $payload['error'] ?? null);
+        self::assertSame('validation_failed', $payload['code'] ?? null);
         self::assertIsArray($payload['errors'] ?? null);
         self::assertArrayHasKey('bogus.key', $payload['errors']);
     }
@@ -409,6 +412,7 @@ final class AdminSettingsRoutesTest extends TestCase
         self::assertIsArray($payload);
         self::assertSame(false, $payload['success'] ?? null);
         self::assertSame('Validation failed', $payload['error'] ?? null);
+        self::assertSame('validation_failed', $payload['code'] ?? null);
         $errors = Narrow::arr($payload['errors'] ?? null);
         self::assertArrayHasKey('server.enrollment_ttl', $errors);
         self::assertStringContainsString('int', Narrow::castString($errors['server.enrollment_ttl']));
@@ -458,5 +462,6 @@ final class AdminSettingsRoutesTest extends TestCase
         self::assertIsArray($payload);
         self::assertSame(false, $payload['success'] ?? null);
         self::assertSame('Invalid payload', $payload['error'] ?? null);
+        self::assertSame('invalid_payload', $payload['code'] ?? null);
     }
 }

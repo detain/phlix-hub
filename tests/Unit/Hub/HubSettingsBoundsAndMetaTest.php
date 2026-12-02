@@ -171,6 +171,7 @@ final class HubSettingsBoundsAndMetaTest extends TestCase
         self::assertSame(400, $response->statusCode);
         $body = self::arrayNode(json_decode((string) $response->body, true));
         self::assertSame('Validation failed', $body['error']);
+        self::assertSame('validation_failed', $body['code'] ?? null);
         $errors = self::arrayNode($body['errors']);
         self::assertSame('Must be <= 1000.', $errors['server.max_servers_per_user']);
     }
