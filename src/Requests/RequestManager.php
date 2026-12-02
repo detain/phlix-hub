@@ -18,6 +18,7 @@ use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Shared\Arr\ArrClientFactory;
 use Phlix\Shared\Arr\RadarrClient;
 use Phlix\Shared\Arr\SonarrClient;
+use Phlix\Shared\Arr\Transport\ArrTransportInterface;
 use Phlix\Shared\Database\WriteResult;
 use Workerman\MySQL\Connection;
 
@@ -63,6 +64,11 @@ class RequestManager
      *        api_key, enabled — boot config merged with the effective
      *        `server.arr.*` url/enabled overrides; api keys stay env-only per
      *        the DENIED_KEYS law). Null keeps the boot-time factory verbatim.
+     * @param ArrTransportInterface|null $arrTransport Transport forwarded into
+     *        every effective-config factory rebuild (S-hub-edge-02): the same
+     *        container-memoized CoroutineArrTransport the boot factory was
+     *        built with. Null (tests, unwired callers) keeps the shared
+     *        default-transport posture on rebuilds.
      */
     public function __construct(
         private readonly Connection $db,
@@ -70,6 +76,7 @@ class RequestManager
         ?StructuredLogger $logger = null,
         private readonly mixed $autoApproveResolver = null,
         private readonly mixed $arrConfigResolver = null,
+        private readonly ?ArrTransportInterface $arrTransport = null,
     ) {
         $this->logger = $logger ?? LoggerFactory::get(LogChannels::HUB);
     }
@@ -80,13 +87,15 @@ class RequestManager
      * stateless config wrapper) so no per-request state is retained on this
      * long-lived, resident-memory manager.
      *
-     * Honest equivalence note: the rebuild carries CONFIG only — the hub's
-     * boot ArrClientFactory is itself built without an injected transport
-     * (`HubServicesProvider::ArrClientFactory` definition), so the effective
-     * factory keeps the same default-transport posture. If a future wire ever
-     * injects an async transport into the boot factory, this rebuild must
-     * forward it too — until then ArrClientFactory exposes no transport getter
-     * to copy it from.
+     * Transport-forwarding law (S-hub-edge-02): the rebuild carries CONFIG and
+     * the injected transport. Under the hub's curated hook mask the curl hooks
+     * are OFF (SwooleRuntime::resolveHookFlags drops them; the delivery
+     * re-assert proves it), so a default-transport rebuild would make every
+     * effective-config approval a blocking-curl WORKER STALL. The container
+     * memoizes one CoroutineArrTransport and hands it to both the boot
+     * ArrClientFactory and this seam, so the effective factory keeps the same
+     * coroutine-native posture as the boot one; a null seam (tests, unwired
+     * callers) keeps the shared default-transport posture verbatim.
      *
      * @return ArrClientFactory
      */
@@ -100,7 +109,7 @@ class RequestManager
         /** @var array{sonarr?: array{url?: string, api_key?: string, enabled?: bool}, radarr?: array{url?: string, api_key?: string, enabled?: bool}} $config */
         $config = $resolver();
 
-        return new ArrClientFactory($config);
+        return new ArrClientFactory($config, $this->arrTransport);
     }
 
     /**

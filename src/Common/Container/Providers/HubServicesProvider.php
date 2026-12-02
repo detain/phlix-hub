@@ -19,6 +19,7 @@ use Phlix\Hub\Alexa\CurlCertChainFetcher;
 use Phlix\Hub\Auth\JwtHandler;
 use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
+use Phlix\Hub\Common\Http\CoroutineArrTransport;
 use Phlix\Hub\Federation\FederationAdminDelegationRepository;
 use Phlix\Hub\Federation\FederationConnectionManager;
 use Phlix\Hub\Federation\FederationFrameHandler;
@@ -1084,41 +1085,46 @@ final class HubServicesProvider implements ServiceProviderInterface
                 return new LibraryController($sharingHandler);
             })->parameter('sharingHandler', get(LibrarySharingHandler::class)),
 
-            // S425 ADJUDICATION — deliberately NO ArrTransportInterface injected here.
-            // The clients this factory builds therefore use phlix-shared's blocking
-            // CurlArrTransport, and that is SAFE on this runtime — it must not be
-            // "fixed" by porting the server's transport. The hub's resident workers run
-            // on Workerman\Events\Swoole (start.php sets Worker::$eventLoopClass to it
-            // and calls Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL); the driver
-            // re-affirms hook_flags SWOOLE_HOOK_ALL in Coroutine::set and wraps every
-            // event callback in Coroutine::create), so SWOOLE_HOOK_NATIVE_CURL is ON:
-            // curl_exec() inside the only *arr call chain in this repo (Application.php
-            // route POST /api/v1/admin/requests/{id}/approve -> RequestController::approveRequest
-            // -> RequestManager::approveMovieRequest/approveSeriesRequest -> shared
-            // RadarrClient/SonarrClient) yields its coroutine rather than stalling the
-            // worker. phlix-server needs its explicit \Phlix\Server\Arr\WorkermanArrTransport
-            // precisely because its curated hook mask EXCLUDES SWOOLE_HOOK_NATIVE_CURL
-            // (server src/Server/Runtime/SwooleRuntime.php) — the inverse posture. Porting
-            // it here would be a production no-op (the hook already yields curl) AND a
-            // degraded-mode regression: with ext-swoole absent, start.php degrades to the
-            // stream-select loop where the blocking transport still WORKS (slowly) while
-            // the Swoole-native class hard-throws on every approve. No hub CLI path builds
-            // this factory (bin/phlix boots no worker and registers no request command),
-            // and RequestManagerTest constructs the factory with an empty config (clients
-            // resolve null; no I/O in tests). Re-open S425 (async hub Arr transport, e.g.
-            // over workerman/http-client as AsyncVersionMarkerFetcher does) if and only if
-            // the SWOOLE_HOOK_ALL posture above changes or a swoole-less resident deployment
-            // becomes supported; the full census is recorded in the S425 PR body
-            // (branch s425-hub-arr-posture).
-            ArrClientFactory::class => factory(static function () use ($appConfig): ArrClientFactory {
+            // S-hub-edge-02 — the hub DOES own an async Arr transport (supersedes
+            // the S425 adjudication that deferred it). The S425 premise that the
+            // resident workers yield curl is FALSE on the current runtime: start.php
+            // enables the CURATED hook mask from SwooleRuntime::resolveHookFlags(),
+            // whose allowlist excludes both curl hooks (Workerman\Events\Swoole's
+            // constructor re-installs ALL hooks, but onWorkerStart re-asserts the
+            // curated mask and the HookDelivery probe proves the re-assert sticks).
+            // So shared's blocking CurlArrTransport does not yield here — it is a
+            // plain WORKER STALL of up to its 30 s total timeout on every approval
+            // that reaches an *arr. CoroutineArrTransport is coroutine-native
+            // (Swoole\Coroutine\Http\Client consults no hook flags), so an *arr
+            // round-trip suspends one coroutine and the worker keeps serving.
+            // Degraded hosts (ext-swoole absent) fail loud BEFORE any socket is
+            // touched; RequestManager's best-effort approval catch then keeps the
+            // row pending with a warning — an honest refusal, never the silent
+            // stall the stale note guaranteed on exactly those hosts.
+            // The container memoizes this one instance; it is injected into BOTH
+            // ArrClientFactory surfaces below, and RequestManager forwards the
+            // same instance into every effective-config factory rebuild (its old
+            // 'no transport getter to copy from' excuse is retired by the seam).
+            // allow_insecure is fail-closed: only a literal true in the arr boot
+            // config permits plaintext http to non-loopback hosts (key-leak law).
+            CoroutineArrTransport::class => factory(static function () use ($arrBootConfig): CoroutineArrTransport {
+                return new CoroutineArrTransport(
+                    allowInsecure: ($arrBootConfig['allow_insecure'] ?? null) === true,
+                );
+            }),
+
+            ArrClientFactory::class => factory(static function (
+                CoroutineArrTransport $arrTransport,
+            ) use ($appConfig): ArrClientFactory {
                 /** @var array{sonarr?: array{url?: string, api_key?: string, enabled?: bool}, radarr?: array{url?: string, api_key?: string, enabled?: bool}} $arrConfig */
                 $arrConfig = is_array($appConfig['arr'] ?? null) ? $appConfig['arr'] : [];
-                return new ArrClientFactory($arrConfig);
-            }),
+                return new ArrClientFactory($arrConfig, $arrTransport);
+            })->parameter('arrTransport', get(CoroutineArrTransport::class)),
 
             RequestManager::class => factory(static function (
                 Connection $db,
                 ArrClientFactory $arrClientFactory,
+                CoroutineArrTransport $arrTransport,
             ) use (
                 $autoApproveBoot,
                 $arrBootConfig,
@@ -1171,9 +1177,13 @@ final class HubServicesProvider implements ServiceProviderInterface
                             ],
                         ];
                     },
+                    // Same memoized transport the boot factory carries — the
+                    // effective-config rebuild must forward it (S-hub-edge-02).
+                    $arrTransport,
                 );
             })->parameter('db', get(Connection::class))
-                ->parameter('arrClientFactory', get(ArrClientFactory::class)),
+                ->parameter('arrClientFactory', get(ArrClientFactory::class))
+                ->parameter('arrTransport', get(CoroutineArrTransport::class)),
 
             RequestNotification::class => factory(static function (): RequestNotification {
                 return new RequestNotification(LoggerFactory::get(LogChannels::HUB));

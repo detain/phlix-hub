@@ -5,12 +5,20 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Requests;
 
 use Closure;
+use DI\ContainerBuilder;
+use DI\Definition\FactoryDefinition;
+use DI\Definition\Helper\FactoryDefinitionHelper;
+use DI\Definition\Reference;
+use Phlix\Hub\Common\Container\Providers\HubServicesProvider;
+use Phlix\Hub\Common\Http\CoroutineArrTransport;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Requests\RequestManager;
 use Phlix\Hub\Tests\Support\StubArrTransport;
 use Phlix\Shared\Arr\ArrClientFactory;
+use Phlix\Shared\Arr\Transport\ArrTransportInterface;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use RuntimeException;
 use Workerman\MySQL\Connection;
 
@@ -115,6 +123,7 @@ final class RequestManagerAutoApproveTest extends TestCase
         ?callable $arrConfigResolver = null,
         ?ArrClientFactory $factory = null,
         ?StructuredLogger $logger = null,
+        ?ArrTransportInterface $transport = null,
     ): RequestManager {
         return new RequestManager(
             $this->db,
@@ -122,6 +131,7 @@ final class RequestManagerAutoApproveTest extends TestCase
             $logger ?? $this->createMock(StructuredLogger::class),
             $autoApproveResolver,
             $arrConfigResolver,
+            $transport,
         );
     }
 
@@ -278,5 +288,150 @@ final class RequestManagerAutoApproveTest extends TestCase
 
         $manager->createRequest('user-1', 'movie', 556, 'Second');
         self::assertGreaterThan(4, $this->statementCount(), 'second create observes the flipped flag immediately');
+    }
+
+    // ------------------------------------------- S-hub-edge-02 transport law
+
+    /**
+     * The wiring pin. With a live arrConfigResolver the manager REBUILDS the
+     * factory from effective config — the rebuild must carry the injected
+     * transport. Strip the seam forwarding and this is the single pin that
+     * reddens: the rebuild falls back to clients whose credentials never dial
+     * the stub (the blocking-curl default the cure exists to retire), the
+     * approve fails best-effort, and the row stays pending.
+     */
+    public function testTransportSurvivesTheEffectiveFactoryRebuild(): void
+    {
+        $this->scriptDb([]);
+        $transport = new StubArrTransport();
+        $factory   = new ArrClientFactory(
+            ['radarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+
+        $arrResolver = static fn (): array => [
+            'radarr' => ['enabled' => true, 'url' => 'http://127.0.0.1:9', 'api_key' => 'k'],
+        ];
+
+        $result = $this->manager(static fn (): bool => true, $arrResolver, $factory, null, $transport)
+            ->createRequest('user-1', 'movie', 555, 'Auto Movie');
+
+        self::assertTrue(
+            $transport->addMovieCalled(),
+            'the rebuild must dial the injected transport, never a fresh curl client',
+        );
+        self::assertSame('approved', $result['status']);
+        self::assertSame(5, $this->statementCount());
+    }
+
+    /**
+     * DI-shape guard (server-twin law): the provider must wire ONE memoized
+     * CoroutineArrTransport into BOTH arr surfaces — the boot ArrClientFactory
+     * and the RequestManager rebuild seam. A hand-wired unit test passing with
+     * the provider line deleted is exactly the S62 trap this pattern exists
+     * for, so the check reads the real definitions without building anything.
+     */
+    public function testProviderWiresTheCoroutineTransportIntoBothArrSurfaces(): void
+    {
+        $factoryParams = self::factoryParametersFor(ArrClientFactory::class);
+        self::assertArrayHasKey(
+            'arrTransport',
+            $factoryParams,
+            'ArrClientFactory must receive the coroutine transport — without it the boot clients fall '
+                . 'back to blocking curl under the curated (curl-off) hook mask and stall the worker',
+        );
+
+        $managerParams = self::factoryParametersFor(RequestManager::class);
+        self::assertArrayHasKey(
+            'arrTransport',
+            $managerParams,
+            'RequestManager must receive the transport to forward into every effective-config rebuild — '
+                . 'this is the exact leak S-hub-edge-02 cures (the rebuild dropped it)',
+        );
+
+        foreach (
+            [
+                'arrTransport (boot factory)' => $factoryParams['arrTransport'],
+                'arrTransport (manager)' => $managerParams['arrTransport'],
+            ] as $label => $ref
+        ) {
+            self::assertInstanceOf(
+                Reference::class,
+                $ref,
+                $label . ' must be a get() reference to the single memoized instance, not a per-entry copy',
+            );
+            self::assertSame(
+                CoroutineArrTransport::class,
+                $ref->getTargetEntryName(),
+                $label . ' must target the hub-local CoroutineArrTransport',
+            );
+        }
+
+        $sources = self::definitionSources();
+        self::assertArrayHasKey(
+            CoroutineArrTransport::class,
+            $sources,
+            'the transport must be a registered container entry so PHP-DI memoizes one shared instance',
+        );
+    }
+
+    /**
+     * The stale-premise pin: the S425 note that swore start.php enabled
+     * SWOOLE_HOOK_ALL was FALSE against the curated-mask runtime and is dead
+     * prose. It must never come back.
+     */
+    public function testStaleHookAllPremiseIsGoneFromProviderSource(): void
+    {
+        $providerSrc = file_get_contents(
+            dirname(__DIR__, 3) . '/src/Common/Container/Providers/HubServicesProvider.php',
+        );
+        self::assertIsString($providerSrc);
+        self::assertStringNotContainsString('enableCoroutine(SWOOLE_HOOK_ALL)', $providerSrc);
+        self::assertStringContainsString('CoroutineArrTransport::class', $providerSrc);
+    }
+
+    /**
+     * @return array<string, mixed> entry id => raw definition helper.
+     */
+    private static function definitionSources(): array
+    {
+        $builder = new ContainerBuilder();
+        (new HubServicesProvider())->register($builder, []);
+
+        $property = new ReflectionProperty(ContainerBuilder::class, 'definitionSources');
+        /** @var mixed $rawSources */
+        $rawSources = $property->getValue($builder);
+
+        if (!is_array($rawSources)) {
+            return [];
+        }
+
+        $merged = [];
+        foreach ($rawSources as $source) {
+            if (is_array($source)) {
+                $merged += $source;
+            }
+        }
+
+        return $merged;
+    }
+
+    /**
+     * @return array<string, mixed> Parameter name => raw definition value.
+     */
+    private static function factoryParametersFor(string $id): array
+    {
+        foreach (self::definitionSources() as $key => $helper) {
+            if ($key !== $id || !$helper instanceof FactoryDefinitionHelper) {
+                continue;
+            }
+
+            $definition = $helper->getDefinition($id);
+            self::assertInstanceOf(FactoryDefinition::class, $definition);
+
+            return $definition->getParameters();
+        }
+
+        return [];
     }
 }
