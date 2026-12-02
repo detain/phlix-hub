@@ -36,6 +36,14 @@ use Phlix\Hub\Hub\AuditLogRepository;
  * so nothing ever filled the gap. Every `$this->auditRepo?->log(...)` below then
  * short-circuited silently. If you add a construction site, pass the repository.
  *
+ * PII discipline (S-hub-once-08 / hub-once-034, hub-once-038): signup and
+ * auth-failure events carry username/email/identifier context ONLY as
+ * correlation fingerprints — plaintext signup identifiers never land in the
+ * `audit_logs` resource/context columns, nor in the audit file channel.
+ * Security rows additionally persist the request IP and User-Agent into their
+ * dedicated columns when the caller has them ("when available" is enforced by
+ * {@see self::presentOrNull()}: empty strings never reach the DB).
+ *
  * @package Phlix\Hub\Common\Logger
  */
 class AuditLogger
@@ -53,22 +61,97 @@ class AuditLogger
     }
 
     /**
+     * Context keys whose string values are plaintext PII and must never be
+     * persisted verbatim in an audit trail (S-hub-once-08).
+     */
+    private const PII_CONTEXT_KEYS = ['username', 'email', 'identifier'];
+
+    /**
+     * Correlation fingerprint for a plaintext identifier (username, email, …).
+     *
+     * The estate hashing idiom: the same truncated SHA-256 used by
+     * `phlix-server`'s `SdApiClient::usernameFingerprint()` (16 hex chars) and
+     * by this hub's R20-04 claim-code fingerprints. Not intended as a secret
+     * hash — it exists so an investigator can correlate a known identifier
+     * across audit rows without the trail ever storing the plaintext.
+     */
+    public static function identifierFingerprint(string $identifier): string
+    {
+        return substr(hash('sha256', $identifier), 0, 16);
+    }
+
+    /**
+     * Structural PII guard for free-form audit context arrays.
+     *
+     * String values under a {@see PII_CONTEXT_KEYS} key are replaced by their
+     * {@see identifierFingerprint()} and renamed to `<key>_fp`, so the
+     * redaction is visible in the row itself. Pre-fingerprinted `<key>_fp`
+     * keys and every other key pass through untouched — this is the
+     * defense-in-depth net beneath call sites that already fingerprint.
+     *
+     * @param array<string, mixed> $context
+     * @return array<string, mixed>
+     */
+    private static function redactPii(array $context): array
+    {
+        $redacted = [];
+        foreach ($context as $key => $value) {
+            if (is_string($value) && in_array($key, self::PII_CONTEXT_KEYS, true)) {
+                $redacted[$key . '_fp'] = self::identifierFingerprint($value);
+                continue;
+            }
+            $redacted[$key] = $value;
+        }
+
+        return $redacted;
+    }
+
+    /**
+     * "When available" normaliser for request-scoped client facts: null and
+     * the empty string both mean "the caller has nothing" — an empty
+     * ip_address/user_agent column is never written.
+     */
+    private static function presentOrNull(?string $value): ?string
+    {
+        return $value !== null && $value !== '' ? $value : null;
+    }
+
+    /**
      * Record a successful or failed login attempt.
      *
-     * @param string  $userId   UUID of the user (or empty string when unknown).
-     * @param string  $deviceId  Opaque device/session identifier.
-     * @param bool    $success  Whether authentication succeeded.
-     * @param ?string $reason   Optional human-readable reason (e.g. "bad_password").
+     * @param string  $userId     UUID of the user (or empty string when unknown).
+     * @param string  $deviceId   Opaque device/session identifier.
+     * @param bool    $success    Whether authentication succeeded.
+     * @param ?string $reason     Optional human-readable reason (e.g. "bad_password").
+     * @param ?string $ipAddress  Requesting client IP when the caller has one (S-hub-once-08).
+     * @param ?string $userAgent  Client User-Agent when the caller has one (S-hub-once-08).
      */
-    public function logLogin(string $userId, string $deviceId, bool $success, ?string $reason = null): void
-    {
-        $this->logger->info('User login attempt', [
+    public function logLogin(
+        string $userId,
+        string $deviceId,
+        bool $success,
+        ?string $reason = null,
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+    ): void {
+        $ip = self::presentOrNull($ipAddress);
+        $ua = self::presentOrNull($userAgent);
+
+        $context = [
             'event' => 'login',
             'user_id' => $userId,
             'device_id' => $deviceId,
             'success' => $success,
             'reason' => $reason,
-        ]);
+        ];
+        if ($ip !== null) {
+            $context['ip_address'] = $ip;
+        }
+        if ($ua !== null) {
+            $context['user_agent'] = $ua;
+        }
+
+        $this->logger->info('User login attempt', $context);
 
         $this->auditRepo?->log(
             event: 'login',
@@ -76,6 +159,8 @@ class AuditLogger
             deviceId: $deviceId,
             success: $success,
             reason: $reason,
+            ipAddress: $ip,
+            userAgent: $ua,
         );
     }
 
@@ -100,20 +185,44 @@ class AuditLogger
     /**
      * Record a generic auth failure (rate limiting, invalid credentials, etc.).
      *
-     * @param string               $reason  Short machine-friendly tag.
-     * @param array<string, mixed> $context Additional structured context.
+     * The context passes through {@see redactPii()} before EITHER sink sees
+     * it: a plaintext username/email/identifier value can never land in the
+     * audit file channel or the `audit_logs` columns (S-hub-once-08).
+     *
+     * @param string               $reason     Short machine-friendly tag.
+     * @param array<string, mixed> $context    Additional structured context.
+     * @param ?string              $ipAddress  Requesting client IP when the caller has one.
+     * @param ?string              $userAgent  Client User-Agent when the caller has one.
      */
-    public function logFailedAuth(string $reason, array $context = []): void
-    {
-        $this->logger->warning('Authentication failure', array_merge([
+    public function logFailedAuth(
+        string $reason,
+        array $context = [],
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+    ): void {
+        $safeContext = self::redactPii($context);
+        $ip = self::presentOrNull($ipAddress);
+        $ua = self::presentOrNull($userAgent);
+
+        $fileContext = array_merge([
             'event' => 'auth_failure',
             'reason' => $reason,
-        ], $context));
+        ], $safeContext);
+        if ($ip !== null) {
+            $fileContext['ip_address'] = $ip;
+        }
+        if ($ua !== null) {
+            $fileContext['user_agent'] = $ua;
+        }
+
+        $this->logger->warning('Authentication failure', $fileContext);
 
         $this->auditRepo?->log(
             event: 'auth_failure',
             reason: $reason,
-            context: $context,
+            context: $safeContext,
+            ipAddress: $ip,
+            userAgent: $ua,
         );
     }
 
@@ -140,21 +249,48 @@ class AuditLogger
     /**
      * Record a fresh user signup. Separate from login so dashboards can
      * count the two cardinalities independently.
+     *
+     * PII discipline (S-hub-once-08 / hub-once-034): the username and email
+     * are persisted only as {@see identifierFingerprint()} correlation
+     * hashes — `resource` carries the username fingerprint, `context_json`
+     * the `*_fp` pair — so a plaintext signup identifier never lands in the
+     * audit trail (nor in the audit file channel).
+     *
+     * @param string  $userId     New user's UUID.
+     * @param string  $username   Plaintext username; fingerprinted at the boundary.
+     * @param string  $email      Plaintext email; fingerprinted at the boundary.
+     * @param ?string $ipAddress  Requesting client IP when the caller has one.
+     * @param ?string $userAgent  Client User-Agent when the caller has one.
      */
-    public function logSignup(string $userId, string $username, string $email): void
-    {
-        $this->logger->info('User signup', [
-            'event' => 'signup',
-            'user_id' => $userId,
-            'username' => $username,
-            'email' => $email,
-        ]);
+    public function logSignup(
+        string $userId,
+        string $username,
+        string $email,
+        ?string $ipAddress = null,
+        ?string $userAgent = null,
+    ): void {
+        $resource = self::identifierFingerprint($username);
+        $safeContext = self::redactPii(['username' => $username, 'email' => $email]);
+        $ip = self::presentOrNull($ipAddress);
+        $ua = self::presentOrNull($userAgent);
+
+        $context = array_merge(['event' => 'signup', 'user_id' => $userId], $safeContext);
+        if ($ip !== null) {
+            $context['ip_address'] = $ip;
+        }
+        if ($ua !== null) {
+            $context['user_agent'] = $ua;
+        }
+
+        $this->logger->info('User signup', $context);
 
         $this->auditRepo?->log(
             event: 'signup',
             userId: $userId,
-            resource: $username,
-            context: ['email' => $email],
+            resource: $resource,
+            context: $safeContext,
+            ipAddress: $ip,
+            userAgent: $ua,
         );
     }
 

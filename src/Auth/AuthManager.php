@@ -373,7 +373,7 @@ class AuthManager
         }
 
         $this->logger->info('User registered', ['user_id' => $userId, 'username' => $username]);
-        $this->auditLogger->logSignup($userId, $username, $email);
+        $this->auditLogger->logSignup($userId, $username, $email, $clientIp);
         $this->dispatchUserCreated($userId, $username, $email);
 
         return $this->createAuthResponse($userId);
@@ -472,23 +472,26 @@ class AuthManager
             // beyond this one inherit the equalisation.
             $this->userRepository->burnPasswordVerifyTime($password);
             $this->recordFailedAttempt($clientIp);
+            // S-hub-once-08: the tried identifier ships as a correlation
+            // fingerprint — a plaintext unknown-username guess never enters
+            // the audit trail.
             $this->auditLogger->logFailedAuth('unknown_user', [
-                'identifier' => $usernameOrEmail,
-                'device_id'  => $deviceId,
-            ]);
+                'identifier_fp' => AuditLogger::identifierFingerprint($usernameOrEmail),
+                'device_id'     => $deviceId,
+            ], $clientIp);
             throw new InvalidArgumentException('Invalid username or password');
         }
 
         $userId = self::asString($user['id'] ?? null);
         if ($userId === '' || !$this->userRepository->verifyPassword($userId, $password)) {
             $this->recordFailedAttempt($clientIp);
-            $this->auditLogger->logLogin($userId, $deviceId, false, 'bad_password');
+            $this->auditLogger->logLogin($userId, $deviceId, false, 'bad_password', $clientIp);
             throw new InvalidArgumentException('Invalid username or password');
         }
 
         $this->clearRateLimit($clientIp);
         $this->userRepository->updateLastLogin($userId);
-        $this->auditLogger->logLogin($userId, $deviceId, true);
+        $this->auditLogger->logLogin($userId, $deviceId, true, null, $clientIp);
         $this->logger->info('User logged in', ['user_id' => $userId, 'device_id' => $deviceId]);
         $this->dispatchUserLoggedIn($userId, $deviceId);
 
@@ -584,7 +587,7 @@ class AuthManager
             $this->recordFailedAttempt($clientIp);
             $this->auditLogger->logFailedAuth('password_change_current_invalid', [
                 'user_id' => $userId,
-            ]);
+            ], $clientIp);
             throw new CurrentPasswordInvalidException('Current password is incorrect');
         }
 

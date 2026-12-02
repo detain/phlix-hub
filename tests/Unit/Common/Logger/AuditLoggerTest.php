@@ -6,6 +6,7 @@ namespace Phlix\Hub\Tests\Unit\Common\Logger;
 
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Hub\AuditLogRepository;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -59,16 +60,21 @@ final class AuditLoggerTest extends TestCase
         (new AuditLogger($logger))->logLogout('u-2', 'sess-9');
     }
 
-    public function testLogFailedAuthEmitsWarning(): void
+    public function testLogFailedAuthEmitsWarningWithPiiRedacted(): void
     {
         $logger = $this->createMock(StructuredLogger::class);
+        // S-hub-once-08 flipped law: this pin previously asserted the
+        // plaintext username 'attacker' reached the audit channel — that was
+        // the defect. The redaction net now fingerprints it at the boundary.
         $logger->expects(self::once())
             ->method('warning')
             ->with('Authentication failure', self::callback(static function ($context): bool {
                 return is_array($context)
                     && ($context['event'] ?? null) === 'auth_failure'
                     && ($context['reason'] ?? null) === 'rate_limited'
-                    && ($context['username'] ?? null) === 'attacker';
+                    && ($context['username_fp'] ?? null) === AuditLogger::identifierFingerprint('attacker')
+                    && !array_key_exists('username', $context)
+                    && !in_array('attacker', $context, true);
             }));
 
         (new AuditLogger($logger))->logFailedAuth('rate_limited', ['username' => 'attacker']);
@@ -89,18 +95,212 @@ final class AuditLoggerTest extends TestCase
         (new AuditLogger($logger))->logPermissionDenied('u-3', 'admin', 'access');
     }
 
-    public function testLogSignupEmitsInfoWithUsernameAndEmail(): void
+    public function testLogSignupEmitsInfoWithFingerprintedIdentifiers(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        // S-hub-once-08 flipped law: signup context reaches the audit channel
+        // only as correlation fingerprints — never plaintext username/email.
+        $logger->expects(self::once())
+            ->method('info')
+            ->with('User signup', [
+                'event'       => 'signup',
+                'user_id'     => 'u-4',
+                'username_fp' => AuditLogger::identifierFingerprint('dave'),
+                'email_fp'    => AuditLogger::identifierFingerprint('d@example.com'),
+            ]);
+
+        (new AuditLogger($logger))->logSignup('u-4', 'dave', 'd@example.com');
+    }
+
+    public function testIdentifierFingerprintIsTheEstateTruncatedSha256Idiom(): void
+    {
+        self::assertSame(
+            substr(hash('sha256', 'alice'), 0, 16),
+            AuditLogger::identifierFingerprint('alice')
+        );
+        self::assertSame(16, strlen(AuditLogger::identifierFingerprint('alice')));
+        self::assertMatchesRegularExpression('/^[0-9a-f]{16}$/', AuditLogger::identifierFingerprint('alice'));
+        // Deterministic correlation key, never the plaintext.
+        self::assertSame(AuditLogger::identifierFingerprint('alice'), AuditLogger::identifierFingerprint('alice'));
+        self::assertNotSame('alice', AuditLogger::identifierFingerprint('alice'));
+    }
+
+    /**
+     * Adapts an assertion closure to {@see AuditLogRepository::log()}'s
+     * signature so the mock binds PHPUnit's reconstructed arguments reliably
+     * (named production calls arrive at mock callbacks positionally); the
+     * assertion receives the full row as a name-keyed array.
+     *
+     * @param \Closure(array<string, mixed>): void $assert
+     */
+    private static function onRepoLog(\Closure $assert): \Closure
+    {
+        return static function (
+            string $event,
+            ?string $userId = null,
+            ?string $sessionId = null,
+            ?string $deviceId = null,
+            ?string $resource = null,
+            ?string $action = null,
+            bool $success = true,
+            ?string $reason = null,
+            ?string $ipAddress = null,
+            ?string $userAgent = null,
+            array $context = [],
+        ) use ($assert): void {
+            $assert(compact(
+                'event',
+                'userId',
+                'sessionId',
+                'deviceId',
+                'resource',
+                'action',
+                'success',
+                'reason',
+                'ipAddress',
+                'userAgent',
+                'context',
+            ));
+        };
+    }
+
+    public function testSignupPersistsOnlyFingerprintedResourceAndContextToRepository(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $repo = $this->createMock(AuditLogRepository::class);
+
+        $repo->expects(self::once())
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
+                self::assertSame('signup', $row['event']);
+                self::assertSame('u-4', $row['userId']);
+                self::assertSame(
+                    AuditLogger::identifierFingerprint('dave'),
+                    $row['resource'],
+                    'resource column must carry the username fingerprint'
+                );
+                self::assertSame([
+                    'username_fp' => AuditLogger::identifierFingerprint('dave'),
+                    'email_fp'    => AuditLogger::identifierFingerprint('d@example.com'),
+                ], $row['context'], 'context must carry only *_fp fingerprints');
+
+                // The step's "never lands" pin: no plaintext identifier is
+                // present anywhere in what the repository receives.
+                $received = json_encode($row, JSON_THROW_ON_ERROR);
+                self::assertStringNotContainsString('dave', $received);
+                self::assertStringNotContainsString('d@example.com', $received);
+            }));
+
+        (new AuditLogger($logger, $repo))->logSignup('u-4', 'dave', 'd@example.com');
+    }
+
+    public function testFailedAuthRedactsPlaintextContextIntoRepository(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $repo = $this->createMock(AuditLogRepository::class);
+
+        $repo->expects(self::once())
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
+                self::assertSame('auth_failure', $row['event']);
+                self::assertSame([
+                    'identifier_fp' => AuditLogger::identifierFingerprint('ghost'),
+                    'email_fp'      => AuditLogger::identifierFingerprint('ghost@example.org'),
+                    'device_id'     => 'dev-1',
+                ], $row['context']);
+
+                $received = json_encode($row, JSON_THROW_ON_ERROR);
+                self::assertStringNotContainsString('ghost@example.org', $received);
+                // 'ghost' as a bare plaintext identifier value is gone; only
+                // its 16-hex fingerprint remains.
+                self::assertStringNotContainsString('"ghost"', $received);
+            }));
+
+        (new AuditLogger($logger, $repo))->logFailedAuth('unknown_user', [
+            'identifier' => 'ghost',
+            'email'      => 'ghost@example.org',
+            'device_id'  => 'dev-1',
+        ]);
+    }
+
+    public function testFailedAuthPersistsIpAndUserAgentWhenAvailable(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects(self::once())
+            ->method('warning')
+            ->with('Authentication failure', self::callback(static function ($context): bool {
+                return is_array($context)
+                    && ($context['ip_address'] ?? null) === '1.2.3.4'
+                    && ($context['user_agent'] ?? null) === 'curl/8.5.0';
+            }));
+
+        $repo = $this->createMock(AuditLogRepository::class);
+        $repo->expects(self::once())
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
+                self::assertSame('1.2.3.4', $row['ipAddress']);
+                self::assertSame('curl/8.5.0', $row['userAgent']);
+            }));
+
+        (new AuditLogger($logger, $repo))->logFailedAuth(
+            'rate_limited',
+            ['user_id' => 'u-9'],
+            '1.2.3.4',
+            'curl/8.5.0'
+        );
+    }
+
+    public function testLoginPersistsIpAndUserAgentWhenAvailable(): void
     {
         $logger = $this->createMock(StructuredLogger::class);
         $logger->expects(self::once())
             ->method('info')
-            ->with('User signup', [
-                'event'    => 'signup',
-                'user_id'  => 'u-4',
-                'username' => 'dave',
-                'email'    => 'd@example.com',
+            ->with('User login attempt', [
+                'event'      => 'login',
+                'user_id'    => 'u-1',
+                'device_id'  => 'dev',
+                'success'    => true,
+                'reason'     => null,
+                'ip_address' => '9.9.9.9',
+                'user_agent' => 'Firefox/145',
             ]);
 
-        (new AuditLogger($logger))->logSignup('u-4', 'dave', 'd@example.com');
+        $repo = $this->createMock(AuditLogRepository::class);
+        $repo->expects(self::once())
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
+                self::assertSame('9.9.9.9', $row['ipAddress']);
+                self::assertSame('Firefox/145', $row['userAgent']);
+            }));
+
+        (new AuditLogger($logger, $repo))->logLogin('u-1', 'dev', true, null, '9.9.9.9', 'Firefox/145');
+    }
+
+    public function testClientFactsAreNotPersistedWhenAbsentOrEmpty(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects(self::exactly(2))
+            ->method('info')
+            ->willReturnCallback(static function (string $message, array $context = []): void {
+                self::assertArrayNotHasKey('ip_address', $context);
+                self::assertArrayNotHasKey('user_agent', $context);
+            });
+
+        $repo = $this->createMock(AuditLogRepository::class);
+        $repo->expects(self::exactly(2))
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
+                // Explicit null — not a missing key, not an empty string:
+                // '' must normalize to null before reaching the repository.
+                self::assertArrayHasKey('ipAddress', $row);
+                self::assertArrayHasKey('userAgent', $row);
+                self::assertNull($row['ipAddress'], 'empty-string/absent IP must normalize to null');
+                self::assertNull($row['userAgent'], 'empty-string/absent UA must normalize to null');
+            }));
+
+        // Omitted entirely…
+        (new AuditLogger($logger, $repo))->logLogin('u-1', 'dev', true);
+        // …and present-but-empty (controllers hand '' when the socket has no peer).
+        (new AuditLogger($logger, $repo))->logSignup('u-4', 'dave', 'd@example.com', '', '');
     }
 }

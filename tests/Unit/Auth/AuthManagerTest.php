@@ -162,7 +162,9 @@ final class AuthManagerTest extends TestCase
             'password_hash' => 'secret'
         ]);
 
-        $audit->expects(self::once())->method('logSignup')->with('u-new', 'alice', 'a@example.com');
+        // S-hub-once-08: register() now forwards the client IP to the audit
+        // row; this call site used the '' default (no peer known).
+        $audit->expects(self::once())->method('logSignup')->with('u-new', 'alice', 'a@example.com', '');
 
         $dispatcher = $this->createMock(EventDispatcherInterface::class);
         $dispatcher->expects(self::once())
@@ -222,7 +224,7 @@ final class AuthManagerTest extends TestCase
         $repo->method('findById')->willReturn(['id' => 'u-1', 'username' => 'alice', 'password_hash' => $hash]);
         $repo->method('verifyPassword')->with('u-1', 'correct-pw')->willReturn(true);
 
-        $audit->expects(self::once())->method('logLogin')->with('u-1', 'device-7', true, null);
+        $audit->expects(self::once())->method('logLogin')->with('u-1', 'device-7', true, null, '1.2.3.4');
 
         $dispatcher = $this->createMock(EventDispatcherInterface::class);
         $dispatcher->expects(self::once())
@@ -261,7 +263,7 @@ final class AuthManagerTest extends TestCase
         $repo->method('findByUsername')->willReturn(['id' => 'u-1', 'username' => 'alice']);
         $repo->method('verifyPassword')->willReturn(false);
 
-        $audit->expects(self::once())->method('logLogin')->with('u-1', 'device-1', false, 'bad_password');
+        $audit->expects(self::once())->method('logLogin')->with('u-1', 'device-1', false, 'bad_password', '10.0.0.6');
 
         $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
 
@@ -275,7 +277,13 @@ final class AuthManagerTest extends TestCase
         $repo->method('findByUsername')->willReturn(null);
         $repo->method('findByEmail')->willReturn(null);
 
-        $audit->expects(self::once())->method('logFailedAuth')->with('unknown_user', self::anything());
+        // S-hub-once-08 pin: the tried identifier reaches the audit layer only
+        // as its truncated-SHA-256 fingerprint, and the client IP rides along.
+        $audit->expects(self::once())->method('logFailedAuth')->with(
+            'unknown_user',
+            ['identifier_fp' => AuditLogger::identifierFingerprint('ghost'), 'device_id' => 'device-1'],
+            '10.0.0.7',
+        );
 
         $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
 
