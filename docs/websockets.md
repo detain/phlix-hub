@@ -54,8 +54,18 @@ observed held for MINUTES; `0` disables) one WARN line carries `reason: "handsha
 the `listener`, `remote_ip` and the byte counts, and the socket is closed. No WS
 close frame is emitted — a pre-`101` close frame would be HTTP garbage on the
 wire (the L-4 two-phase law), so the plain transport close is the contract.
-`:8805` federation shares the same deadline and knob (listener label `federation-ws :8805`). A completed upgrade cancels the
-deadline permanently; healthy clients never observe this path.
+`:8805` federation shares the same deadline and knob (listener label `federation-ws :8805`). On `:8803`, `:8804` and `:8805`
+a completed upgrade cancels the deadline permanently; healthy clients never observe this path.
+
+**First-message deadline (`:8802` only, S-tunnel-12 / tunnel-011).** On `:8802` the upgrade does not end the guard: the
+port's protocol law makes the JSON `HELLO` frame the first post-upgrade message, so the same one-shot machinery re-arms
+on the same knob with `reason: "first_message_timeout"` — an upgraded socket that never sends its first frame gets one
+WARN and a plain transport close, exactly as above (`0` disables both windows together; the first `onMessage` frame
+cancels it whatever the payload turns out to be, so a malformed HELLO is not punished twice). Upgraded-then-silent
+sockets used to hold a hub-wide connection slot forever: `IdleReaper` scans tunnels, not bare connections, the
+`relay_connect` limiter caps rate not count, and the WS transport adds no ping/pong liveness. `:8803`/`:8804` are immune
+by design — their authorization completes synchronously at upgrade, so an upgraded socket there is already an
+authenticated tunnel.
 
 ---
 
@@ -179,7 +189,11 @@ against it, so the shape documented here is the shape executed.
 
 A connection that establishes transport but never reaches step 1 (no HTTP
 upgrade at all) is closed at the pre-upgrade deadline above — one WARN with
-`reason: "handshake_timeout"`, then a plain transport close.
+`reason: "handshake_timeout"`, then a plain transport close. Likewise, a
+connection that upgrades but never reaches step 2 (no `HELLO` frame at all)
+is closed at the first-message deadline re-armed on the same knob — one WARN
+with `reason: "first_message_timeout"`, same plain-close contract
+(S-tunnel-12; see the pre-upgrade section for the full window law).
 
 ### Rate limiting and close codes
 
