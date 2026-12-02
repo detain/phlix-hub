@@ -150,6 +150,11 @@ class DnsAliasManager
     /**
      * Get the allocated subdomain for a server.
      *
+     * The `LIMIT 1` is belt-and-braces: since migration
+     * 059_servers_subdomain_unique, `servers.subdomain` carries UNIQUE KEY
+     * uk_servers_subdomain, so a non-NULL label can never exist on more than
+     * one row — there is no second row for the clause to silently skip.
+     *
      * @param string $serverId Server UUID.
      *
      * @return string|null Subdomain label or null if not allocated.
@@ -175,6 +180,12 @@ class DnsAliasManager
 
     /**
      * Resolve a subdomain to its server ID.
+     *
+     * Under migration 059_servers_subdomain_unique the equality predicate on
+     * `subdomain` matches at most one row by DB constraint, so the reverse
+     * lookup is deterministic. LIMIT 1 is retained only as a defensive shape;
+     * the check-then-act TOCTOU in ensureUnique now fails loud (1062) at the
+     * UPDATE rather than silently creating an ambiguous second claim.
      *
      * @param string $subdomain Subdomain label.
      *
@@ -311,6 +322,12 @@ class DnsAliasManager
 
     /**
      * Check if a subdomain already exists in the database.
+     *
+     * A check-then-act probe (ensureUnique): two racing allocations could both
+     * see "free" here. That is no longer a silent corruption — since migration
+     * 059 the loser's UPDATE in allocateSubdomain fails loud with 1062 on
+     * uk_servers_subdomain before any DNS record is written, and the row keeps
+     * its NULL subdomain, so the retry reallocates cleanly.
      *
      * @param string $subdomain Subdomain label.
      *

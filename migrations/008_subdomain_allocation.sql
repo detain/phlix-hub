@@ -6,6 +6,16 @@
 -- Background: Each server gets a unique subdomain (e.g. abc12345.phlix.media)
 -- when it enrolls. The hub operator configures wildcard DNS for *.phlix.media.
 -- TLS certificates are provisioned via Let's Encrypt ACME DNS-01 challenge.
+--
+-- NOTE (phlix-hub-tunnel-031, restated by migration 059): "unique" was only
+-- ever an application-level promise here. The index this file adds,
+-- ix_servers_subdomain, is a PLAIN (non-unique) index — it accelerates the
+-- equality lookups but cannot reject a second row claiming the same label.
+-- Since 059_servers_subdomain_unique the uniqueness the background text above
+-- describes is DB-enforced by UNIQUE KEY uk_servers_subdomain, which replaces
+-- (and subsumes) this plain index. Whole-line comments like this one are
+-- stripped before checksumming (MigrationRunner), so this note is a
+-- documentation-only edit: it does not re-apply this file on existing DBs.
 
 -- Idempotency is provided by the MigrationRunner tracking table; plain
 -- `ADD COLUMN` / `ADD INDEX` keep the SQL portable across MySQL 8 and

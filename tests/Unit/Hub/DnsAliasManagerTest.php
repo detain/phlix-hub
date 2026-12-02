@@ -263,6 +263,68 @@ class DnsAliasManagerTest extends TestCase
         ], $sqlSequence);
     }
 
+    // --- phlix-hub-tunnel-031: DB-enforced uniqueness (migration 059) -------
+
+    public function testUnderTheUniqueLawLookupsKeepTheirBeltAndBracesLimitOne(): void
+    {
+        $src = file_get_contents(__DIR__ . '/../../../src/Hub/DnsAliasManager.php');
+        $this->assertNotFalse($src);
+
+        // The constraint makes single-row lookups a database guarantee, but
+        // the queries stay defensively LIMIT 1 — the law they cite lives in
+        // migration 059, pinned via the docblock anchor.
+        $this->assertSame(2, substr_count($src, "'SELECT id FROM servers WHERE subdomain = :subdomain LIMIT 1'"));
+        $this->assertStringContainsString(
+            "'SELECT subdomain FROM servers WHERE id = :id AND subdomain IS NOT NULL LIMIT 1'",
+            $src
+        );
+        $this->assertSame(2, substr_count($src, '059_servers_subdomain_unique'));
+    }
+
+    public function testCollisionAtTheConstraintPropagatesLoudlyBeforeAnyDnsWrite(): void
+    {
+        // A racing allocation that wins the constraint first turns this row's
+        // UPDATE into error 1062 naming uk_servers_subdomain. The UPDATE sits
+        // OUTSIDE the DNS-failure revert block, so the failure surfaces with
+        // no revert statement issued (the DB never wrote) and — critically —
+        // no DNS record ever created for a label the database refused.
+        $serverId = 'server-uniq-race';
+
+        /** @var list<string> $sqlSequence */
+        $sqlSequence = [];
+        $this->db->method('query')
+            ->willReturnCallback(function (string $sql) use (&$sqlSequence): array {
+                $sqlSequence[] = $sql;
+                if (str_starts_with($sql, 'UPDATE servers SET subdomain = :subdomain')) {
+                    throw new \RuntimeException(
+                        'SQLSTATE[23000]: Integrity constraint violation: 1062 '
+                        . "Duplicate entry 'abc12345' for key 'servers.uk_servers_subdomain'"
+                    );
+                }
+                return [];
+            });
+
+        $dns = $this->createMock(StaticZoneManager::class);
+        $dns->expects($this->never())->method('addRecord');
+        $dns->expects($this->never())->method('updateSoa');
+
+        $manager = new DnsAliasManager($this->db, $dns, $this->certManager, $this->logger);
+
+        try {
+            $manager->allocateSubdomain($serverId);
+            $this->fail('a constraint collision must surface to the caller, never silently retry');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('1062', $e->getMessage());
+            $this->assertStringContainsString('uk_servers_subdomain', $e->getMessage());
+        }
+
+        $this->assertSame([
+            'SELECT subdomain FROM servers WHERE id = :id AND subdomain IS NOT NULL LIMIT 1',
+            'SELECT id FROM servers WHERE subdomain = :subdomain LIMIT 1',
+            'UPDATE servers SET subdomain = :subdomain WHERE id = :id',
+        ], $sqlSequence);
+    }
+
     private function recursiveDelete(string $dir): void
     {
         if (!is_dir($dir)) {
