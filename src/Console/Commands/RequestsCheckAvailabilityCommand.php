@@ -58,7 +58,10 @@ use function sprintf;
  *
  * @package Phlix\Hub\Console\Commands
  */
-#[AsCommand(name: 'requests:check-availability', description: 'Promote approved requests whose titles the arr backends report as imported')]
+#[AsCommand(
+    name: 'requests:check-availability',
+    description: 'Promote approved requests whose titles the arr backends report as imported',
+)]
 final class RequestsCheckAvailabilityCommand extends Command
 {
     use JsonOutput;
