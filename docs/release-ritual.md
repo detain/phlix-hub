@@ -39,8 +39,17 @@ the release tag from a trunk read without ever installing trunk.
      declared convention; the date is RELEASE DAY — verbatim-history law forbids
      projected dates: entries never get rewritten, only the new heading is cut,
      and a fresh empty `[Unreleased]` stays on top);
-   - CHANGELOG structure check: `grep '^## ' CHANGELOG.md` heads stay one-
-     `[Unreleased]`-on-top with newest released heading first.
+   - CHANGELOG structure check: `grep '^## ' CHANGELOG.md` — the LIVE heads at
+     the top of the file show one `[Unreleased]`-on-top with newest released
+     heading first. The grep will ALSO list a recorded mid-history duplicate
+     `## [Unreleased]` (the 0.4.0-era one, sitting between the `## [0.4.0]` and
+     `## [0.2.0]` headings): it carries its own 2026-11-10 Disambiguation
+     blockquote declaring it a stale duplicate of the live head whose content
+     stands verbatim, and `tests/Unit/VersionLockstepGuardTest.php` tolerates it
+     (its docblock names the "stray second `[Unreleased]`"). That duplicate is
+     NOT a release blocker and must NOT be deleted or re-headed — rewriting
+     recorded history violates the CHANGELOG's declared law (its header:
+     deviations already in the history are "recorded, not rewritten").
 3. **Gate the commit**: full CI at the exact release-commit SHA — all twelve
    `ci.yml` jobs AND the `docker.yml` chain (`docker-boot-gate` boots the image,
    `docker-build` publishes the per-sha tag). A release is a commit that BOOTED.
@@ -102,3 +111,10 @@ not exist; `git checkout <tag>` fails before the reset). Consequences:
 reusing it is an owner call and Compute-tags refuses it (ref ≠ tree VERSION). The
 untagged `0.2.0`/`0.4.0`/`0.5.0` eras are not retro-tagged; the first cut of this
 ritual starts the series forward from the release commit's own trio.
+
+The stray mid-history `## [Unreleased]` heading (the 0.4.0-era one between
+`## [0.4.0]` and `## [0.2.0]`) is likewise recorded-and-protected: its 2026-11-10
+Disambiguation blockquote names it a stale duplicate of the live head whose
+content stands verbatim, and the trio guard tolerates it. Step 2's structure
+check in §2 scopes to the live heads at the top of the file — a release commit
+neither deletes nor re-headers the duplicate.
