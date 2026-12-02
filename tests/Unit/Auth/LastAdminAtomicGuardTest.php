@@ -24,7 +24,9 @@ use Workerman\MySQL\Connection;
  * set-admin demote, HTTP delete) must converge on
  * {@see UserRepository::mutateRemovingAdmin()} and issue, in order:
  * BEGIN → SELECT … FOR UPDATE (the locked admin-set read) → the guard →
- * the WRITE → COMMIT — with refusal rolling back and writing nothing.
+ * [REVOKE — delete arms only, the OAuth credential teardown of
+ * S-hub-identity-03] → the WRITE → COMMIT — with refusal rolling back and
+ * writing nothing (no revoke either).
  *
  * The recorder below models a real InnoDB transaction: the lock read sees
  * only COMMITTED state, staged writes become visible solely on COMMIT, and
@@ -47,6 +49,8 @@ final class LastAdminAtomicGuardTest extends TestCase
     private const SQL_LOCK = 'SELECT id FROM users WHERE is_admin = 1 FOR UPDATE';
     private const SQL_SET_ADMIN = 'UPDATE users SET is_admin = :flag WHERE id = :id';
     private const SQL_DELETE = 'DELETE FROM users WHERE id = :id';
+    private const SQL_REVOKE_USER = 'UPDATE oauth_tokens SET revoked_at = NOW()'
+        . ' WHERE user_id = :user_id AND revoked_at IS NULL';
     private const SQL_COUNT = 'SELECT COUNT(*) AS c FROM users WHERE is_admin = 1';
     private const SQL_FIND_BY_ID = 'SELECT id, username, email, password_hash, display_name, is_admin'
         . ', created_at, updated_at FROM users WHERE id = :id';
@@ -103,8 +107,10 @@ final class LastAdminAtomicGuardTest extends TestCase
 
         self::assertSame(Command::SUCCESS, $exit);
         // The advisory gate 1 is read-only; the authoritative guard is the
-        // BEGIN → LOCK → WRITE → COMMIT the delete itself now runs under.
-        self::assertSame(['BEGIN', 'LOCK', 'WRITE', 'COMMIT'], $this->events);
+        // BEGIN → LOCK → REVOKE → WRITE → COMMIT the delete itself now runs
+        // under: the user's OAuth grants go dark inside the same
+        // transaction, ordered before the row dies (S-hub-identity-03).
+        self::assertSame(['BEGIN', 'LOCK', 'REVOKE', 'WRITE', 'COMMIT'], $this->events);
         self::assertArrayNotHasKey('carol', $this->committed);
     }
 
@@ -138,7 +144,9 @@ final class LastAdminAtomicGuardTest extends TestCase
         $res = $this->controller($audit)->delete($this->httpRequest('actor'), ['id' => 'u-3']);
 
         self::assertSame(200, $res->statusCode);
-        self::assertSame(['BEGIN', 'LOCK', 'WRITE', 'COMMIT'], $this->events);
+        // Same teardown transaction as the CLI arm — every delete surface
+        // revokes before it removes (S-hub-identity-03).
+        self::assertSame(['BEGIN', 'LOCK', 'REVOKE', 'WRITE', 'COMMIT'], $this->events);
         self::assertArrayNotHasKey('carol', $this->committed);
     }
 
@@ -324,7 +332,7 @@ final class LastAdminAtomicGuardTest extends TestCase
 
             return true;
         });
-        $db->method('query')->willReturnCallback(function (string $sql, mixed $params = null): array|bool {
+        $db->method('query')->willReturnCallback(function (string $sql, mixed $params = null): array|bool|int {
             return $this->recordQuery($sql, $params);
         });
 
@@ -333,9 +341,9 @@ final class LastAdminAtomicGuardTest extends TestCase
 
     /**
      * @param mixed $params
-     * @return array<array<string, mixed>>|bool
+     * @return array<array<string, mixed>>|bool|int
      */
-    private function recordQuery(string $sql, mixed $params): array|bool
+    private function recordQuery(string $sql, mixed $params): array|bool|int
     {
         if ($sql === self::SQL_LOCK) {
             // A locking read sees the latest COMMITTED set — never another
@@ -385,6 +393,22 @@ final class LastAdminAtomicGuardTest extends TestCase
             });
 
             return true;
+        }
+
+        if ($sql === self::SQL_REVOKE_USER) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for OAuth revoke');
+            }
+            self::paramString($params, 'user_id');
+            // This recorder's store models `users` only — no oauth_tokens
+            // rows exist here, so the honest affected-row count is 0. The
+            // EVENT is what this suite pins: the revoke rides the delete's
+            // transaction and orders before the user DELETE. The revoke's
+            // effect on real grants is asserted, row-by-row, in
+            // UserDeletionCredentialTeardownTest.
+            $this->events[] = 'REVOKE';
+
+            return 0;
         }
 
         if ($sql === self::SQL_COUNT) {

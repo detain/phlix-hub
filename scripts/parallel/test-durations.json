@@ -30,6 +30,7 @@
         "tests/Unit/Auth/RateLimitExceptionTest.php": 0.003,
         "tests/Unit/Auth/RefreshTokenRevocationServiceTest.php": 0.004,
         "tests/Unit/Auth/TokenSessionFamilyTest.php": 0.12,
+        "tests/Unit/Auth/UserDeletionCredentialTeardownTest.php": 0.01,
         "tests/Unit/Auth/UserRepositoryTest.php": 4.057,
         "tests/Unit/Bootstrap/StopTimeoutBudgetTest.php": 0.001,
         "tests/Unit/Bootstrap/WorkermanLogRotationPinTest.php": 0.03,

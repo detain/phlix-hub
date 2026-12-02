@@ -410,6 +410,39 @@ final class OAuthTokenService
     }
 
     /**
+     * Revoke every live token a user ever granted, across every client — the
+     * "user is gone" cut-off (S-hub-identity-03).
+     *
+     * This is the single statement that must ride the same transaction as the
+     * user DELETE: identity-003's finding was that deleting an account left
+     * third-party OAuth grants live until their TTL — a deleted identity kept
+     * rotating refresh tokens for thirty days. The predicate constrains the
+     * leading column of 045's `(user_id, client_id)` composite, so (unlike
+     * {@see self::revokeForClient()}'s pre-062 problem) the direct `UPDATE` IS
+     * the index range scan — the same ride {@see self::revokeForUserClient()}
+     * documents. Revoking rather than deleting keeps the 1-day `revoked_at`
+     * grace {@see revokedLineageFor()} needs for rotation-reuse detection.
+     *
+     * @param string $userId Hub user whose grants are cut off.
+     *
+     * @return int Rows revoked.
+     */
+    public function revokeForUser(string $userId): int
+    {
+        if ($userId === '') {
+            return 0;
+        }
+
+        /** @var mixed $result */
+        $result = $this->db->query(
+            'UPDATE oauth_tokens SET revoked_at = NOW() WHERE user_id = :user_id AND revoked_at IS NULL',
+            ['user_id' => $userId],
+        );
+
+        return is_numeric($result) ? (int) $result : 0;
+    }
+
+    /**
      * Revoke every live token issued to one client — used when a client is
      * decommissioned or compromised.
      *

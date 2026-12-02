@@ -13,6 +13,7 @@ namespace Phlix\Hub\Auth;
 
 use InvalidArgumentException;
 use Phlix\Hub\Common\Support\Ids;
+use Phlix\Hub\OAuth\OAuthTokenService;
 use Throwable;
 use Workerman\MySQL\Connection;
 
@@ -39,6 +40,14 @@ class UserRepository
     public function __construct(private readonly Connection $db)
     {
     }
+
+    /**
+     * Lazily built over the SAME connection as the user rows, so a
+     * credential revoke issued through it joins the transaction the caller
+     * already has open (S-hub-identity-03). Never constructed for readers
+     * and non-deleting writers — repositories that never delete cost zero.
+     */
+    private ?OAuthTokenService $oauthTokenService = null;
 
     /**
      * Fetch a user row by primary key.
@@ -295,6 +304,13 @@ class UserRepository
 
     /**
      * Permanently delete a user row by primary key.
+     *
+     * Plain primitive — it removes the row and nothing else. Every
+     * deletion surface must route through
+     * {@see self::deleteGuardingLastAdmin()}, which wraps this statement
+     * with the last-admin lock and the credential teardown
+     * (S-hub-identity-03); calling this one directly leaves a deleted
+     * user's OAuth grants live.
      */
     public function delete(string $id): void
     {
@@ -422,17 +438,47 @@ class UserRepository
 
     /**
      * Guarded counterpart of {@see self::delete()} (S-hub-identity-07):
-     * the DELETE runs inside the same BEGIN → LOCK(admins) → guard →
-     * WRITE → COMMIT protocol, so deleting the last admin — or racing a
-     * concurrent demote against the same admin set — is impossible.
+     * the credential teardown and the DELETE run inside the same
+     * BEGIN → LOCK(admins) → guard → REVOKE → WRITE → COMMIT protocol, so
+     * deleting the last admin — or racing a concurrent demote against the
+     * same admin set — is impossible, and no user ever dies with its
+     * third-party grants still live (S-hub-identity-03). Refusal by the
+     * guard writes nothing, including no revoke; a failing persist rolls
+     * the revoke back with the DELETE.
      *
      * @return bool false when the delete was refused (last admin).
      */
     public function deleteGuardingLastAdmin(string $id): bool
     {
         return $this->mutateRemovingAdmin($id, function () use ($id): void {
+            // Revoke first, delete second — one transaction makes the order
+            // immaterial to atomicity, but the order is what the recorder
+            // tests pin as the shape of the teardown: credentials go dark
+            // before the identity that minted them disappears.
+            $this->revokeOAuthGrants($id);
             $this->delete($id);
         });
+    }
+
+    /**
+     * Revoke every live OAuth grant the user issued (S-hub-identity-03).
+     *
+     * MUST run on the transaction the caller has open: the whole point of
+     * this leg is that a user row and its third-party credentials cannot be
+     * observed in a half-deleted state by any other connection, and a
+     * rollback must discard the revoke exactly as it discards the DELETE.
+     *
+     * This is the single seam the follow-up step widens with the MCP PAT and
+     * session-family legs (S-hub-identity-03b); callers outside a
+     * transaction must open one first rather than call it raw.
+     */
+    private function revokeOAuthGrants(string $userId): void
+    {
+        if ($this->oauthTokenService === null) {
+            $this->oauthTokenService = new OAuthTokenService($this->db);
+        }
+
+        $this->oauthTokenService->revokeForUser($userId);
     }
 
     /**
