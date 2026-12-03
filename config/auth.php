@@ -19,6 +19,18 @@ require_once __DIR__ . '/../src/Common/Env/EnvConfig.php';
  *                    but production deployments MUST set this.
  *
  * Optional env:
+ *   HUB_JWT_SECRETS      — kid → secret map enabling ZERO-DOWNTIME HS256
+ *                          rotation (S-hub-identity-20): comma-or-space
+ *                          separated `kid:secret` entries (the secret may
+ *                          contain further colons; each secret must clear
+ *                          the same ≥32-byte floor as HUB_JWT_SECRET).
+ *                          HUB_JWT_SECRET stays the CURRENT signing secret,
+ *                          and its map entry is the kid stamped on minted
+ *                          tokens; old kids verify until removed from the
+ *                          map — retire a key only after the refresh-TTL
+ *                          horizon has passed for every pre-rotation grant.
+ *                          Unset/empty keeps single-secret operation,
+ *                          byte-identical to the pre-rotation shape.
  *   HUB_JWT_ACCESS_TTL   — access token TTL in seconds (default 3600).
  *   HUB_JWT_REFRESH_TTL  — refresh token TTL in seconds (default 604800).
  *   HUB_SIGNUPS_ENABLED  — "false"/"0"/"no"/"off" closes self-service
@@ -66,12 +78,52 @@ $signupsEnabled = !in_array(
     true,
 );
 
+/*
+ * HUB_JWT_SECRETS grammar (S-hub-identity-20): `kid:secret` entries,
+ * separated by commas and/or whitespace; each entry splits on its FIRST
+ * colon, so a secret may itself contain colons. A malformed entry throws at
+ * config LOAD — an operator mid-rotation gets a loud refusal, never a
+ * silently-partial map (a dropped old kid revokes live credentials exactly
+ * like a retired one, so guessing is unsafe). The ≥32-byte secret floor and
+ * placeholder refusals stay the provider's/JwtHandler's boundary check
+ * (single grammar for every HS256 secret, legacy or keyed).
+ */
+$jwtSecretsRaw = EnvConfig::nullableText('HUB_JWT_SECRETS');
+$jwtKeyedSecrets = [];
+if ($jwtSecretsRaw !== null) {
+    $jwtEntries = preg_split('/[,\s]+/', trim($jwtSecretsRaw), -1, PREG_SPLIT_NO_EMPTY);
+    if ($jwtEntries === false) {
+        // Engine-level split failure must not degrade into a silently-empty
+        // map — the whole point of the grammar check is loud refusal.
+        throw new InvalidArgumentException('HUB_JWT_SECRETS could not be parsed (S-hub-identity-20).');
+    }
+    foreach ($jwtEntries as $entry) {
+        $colon = strpos($entry, ':');
+        $kid = $colon === false ? '' : substr($entry, 0, $colon);
+        $secret = $colon === false ? '' : substr($entry, $colon + 1);
+        if ($kid === '' || $secret === '') {
+            throw new InvalidArgumentException(
+                'HUB_JWT_SECRETS entry "' . $entry . '" is malformed; expected kid:secret (S-hub-identity-20).'
+            );
+        }
+        $jwtKeyedSecrets[$kid] = $secret;
+    }
+}
+
 return [
     // nullableText: unset/empty → null (the provider's dev-fallback gate
     // reads the absence); an explicit HUB_JWT_SECRET=0 now arrives verbatim
     // and is refused by resolveSecret()'s ≥32-byte gate — the same refusal
     // path null takes, but the config no longer pretends it is unset.
     'secret'      => EnvConfig::nullableText('HUB_JWT_SECRET'),
+    // kid → secret verification map for zero-downtime rotation
+    // (S-hub-identity-20; see the header above for the HUB_JWT_SECRETS
+    // grammar). Empty array = legacy single-secret operation.
+    // Load-bearing: AuthServicesProvider::resolveKeyedSecrets() reads this
+    // key verbatim after its own env limb — a rename here silently disables
+    // config-file-delivered rotation maps (the file grammar above still
+    // applies when the env var is set).
+    'secrets'     => $jwtKeyedSecrets,
     'issuer'      => 'phlix-hub',
     'audience'    => 'hub',
     // integer(): the `?:` arms here swallowed explicit 0 TTLs into the

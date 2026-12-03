@@ -14,9 +14,11 @@ namespace Phlix\Hub\Auth;
 use InvalidArgumentException;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Jwt\JwtHeader;
 use Phlix\Shared\Auth\JwtClaims;
 use Phlix\Shared\Auth\SessionFamily;
 use Phlix\Shared\Security\Jwt;
+use Phlix\Shared\Security\JwtException;
 use Throwable;
 
 /**
@@ -33,7 +35,12 @@ use Throwable;
  *    cross-repo DTO from `phlix-shared` v0.2.0.
  *
  * Symmetric HMAC-SHA256 signing only — no support for RS256/ES256
- * (a potential future hardening task).
+ * (a potential future hardening task). Zero-downtime secret rotation is
+ * available via the kid → secret map constructor parameter
+ * (S-hub-identity-20): tokens mint under the CURRENT secret, stamped with
+ * its kid once one is configured, and verify under the key their header
+ * names — so an old secret can be retired after the refresh-TTL horizon
+ * instead of executing every credential at rotation time.
  *
  * @package Phlix\Hub\Auth
  */
@@ -104,9 +111,31 @@ final class JwtHandler
     private bool $ttlFallbackAnnounced = false;
 
     /**
+     * kid → secret verification map for the HS256 auth family
+     * (S-hub-identity-20, finding phlix-hub-identity-025). Empty (the
+     * default) means legacy single-secret operation: no kid is stamped at
+     * mint, and verification is exactly one `Jwt::verify()` with
+     * {@see self::$secretKey} — byte-identical to the pre-rotation shape.
+     *
+     * @var array<string, string>
+     */
+    private array $keyedSecrets;
+
+    /**
+     * kid stamped into the header of minted tokens while non-null (and the
+     * entry of {@see self::$keyedSecrets} whose secret is
+     * {@see self::$secretKey}). Null while no map is configured, or during
+     * the transitional state where the map holds only not-yet-current
+     * secrets — then minting stays kid-less exactly as before.
+     */
+    private ?string $currentKid;
+
+    /**
      * Build a JwtHandler.
      *
-     * @param string $secretKey  HMAC secret (≥32 bytes for HS256).
+     * @param string $secretKey  HMAC secret (≥32 bytes for HS256). Signing
+     *                           always uses this value; it is the CURRENT
+     *                           secret.
      * @param string $issuer     Issuer claim. Defaults to "phlix-hub".
      * @param string $audience   Audience claim. Defaults to "hub".
      * @param int    $accessTtl  Access TTL seconds (default 3600 = 1h). Used as
@@ -116,8 +145,25 @@ final class JwtHandler
      *                           fallback semantics as `$accessTtl`.
      * @param (callable(string, int): int)|null $ttlResolver Optional effective-TTL
      *                           resolver; see {@see self::$ttlResolver}.
+     * @param array<string, string> $keyedSecrets Optional kid → secret map
+     *                           enabling zero-downtime HS256 rotation:
+     *                           kid-bearing tokens verify only under their
+     *                           own kid's entry (unknown kid → refused), and
+     *                           kid-less tokens try the current secret first
+     *                           then the remaining entries, so tokens minted
+     *                           before rotation (and before kid stamping)
+     *                           survive until their key is RETIRED — removed
+     *                           from the map — after the refresh-TTL horizon.
+     *                           Every entry passes the same ≥32-byte floor as
+     *                           `$secretKey`, enforced at the boundary.
+     * @param string|null $currentKid kid to stamp on minted tokens. Must be a
+     *                           key of `$keyedSecrets` whose secret equals
+     *                           `$secretKey` (the fail-fast invariant that
+     *                           stamped tokens always verify). Null is the
+     *                           legacy/transitional default: no stamping.
      *
-     * @throws InvalidArgumentException When the secret is too short.
+     * @throws InvalidArgumentException When a secret is too short, a map
+     *         entry is malformed, or `$currentKid` contradicts the map.
      */
     public function __construct(
         string $secretKey,
@@ -126,6 +172,8 @@ final class JwtHandler
         int $accessTtl = 3600,
         int $refreshTtl = 604800,
         ?callable $ttlResolver = null,
+        array $keyedSecrets = [],
+        ?string $currentKid = null,
     ) {
         if (strlen($secretKey) < 32) {
             throw new InvalidArgumentException('JWT secret must be at least 32 bytes for HS256.');
@@ -138,6 +186,73 @@ final class JwtHandler
         // Coerced at the boundary to a native \Closure (review hub Major 34
         // tail); the constructor still accepts any callable.
         $this->ttlResolver = $ttlResolver === null ? null : \Closure::fromCallable($ttlResolver);
+        // Parse, don't validate (5 Laws): the map is fully checked HERE, so
+        // encode()/decode() below never re-litigate entry shape.
+        $this->keyedSecrets = self::parseKeyedSecrets($keyedSecrets);
+        $this->currentKid = self::resolveCurrentKid($currentKid, $this->keyedSecrets, $secretKey);
+    }
+
+    /**
+     * Boundary check for the kid → secret map: keys non-empty trimmed
+     * strings, values secrets that clear the same HS256 floor as the
+     * constructor's own. Empty map in → empty map out (legacy mode).
+     *
+     * @param array<array-key, string> $keyedSecrets
+     *
+     * @return array<string, string>
+     *
+     * @throws InvalidArgumentException On any malformed entry.
+     */
+    private static function parseKeyedSecrets(array $keyedSecrets): array
+    {
+        $parsed = [];
+        foreach ($keyedSecrets as $kid => $secret) {
+            // PHP canonicalises digit-only string keys to int; cast back so
+            // kids like "2" survive the round-trip.
+            $kidKey = (string) $kid;
+            if (trim($kidKey) === '') {
+                throw new InvalidArgumentException('JWT keyed secrets must use non-empty string kids.');
+            }
+            if (!is_string($secret) || strlen($secret) < 32) {
+                throw new InvalidArgumentException(sprintf(
+                    'JWT secret for kid "%s" must be at least 32 bytes for HS256.',
+                    $kidKey,
+                ));
+            }
+            $parsed[$kidKey] = $secret;
+        }
+
+        return $parsed;
+    }
+
+    /**
+     * Fail-fast invariant for `$currentKid`: when named it must exist in the
+     * map and its entry must BE the signing secret — otherwise minted tokens
+     * would carry a kid whose key cannot verify the signature they ship with.
+     *
+     * @param array<string, string> $keyedSecrets
+     *
+     * @throws InvalidArgumentException On a contradicted invariant.
+     */
+    private static function resolveCurrentKid(?string $currentKid, array $keyedSecrets, string $secretKey): ?string
+    {
+        if ($currentKid === null) {
+            return null;
+        }
+        if (!isset($keyedSecrets[$currentKid])) {
+            throw new InvalidArgumentException(sprintf(
+                'Current JWT kid "%s" is not a key of the kid → secret map.',
+                $currentKid,
+            ));
+        }
+        if ($keyedSecrets[$currentKid] !== $secretKey) {
+            throw new InvalidArgumentException(sprintf(
+                'Current JWT kid "%s" maps to a different secret than the signing key.',
+                $currentKid,
+            ));
+        }
+
+        return $currentKid;
     }
 
     /**
@@ -448,12 +563,24 @@ final class JwtHandler
      * pair in that key order, serialized exactly as this method did before,
      * so minted tokens are byte-identical to the pre-delegation shape.
      *
+     * kid rotation (S-hub-identity-20): with a current kid resolved the
+     * header gains a `"kid"` member — appended after `typ`, so the legacy
+     * kid-less prefix is untouched and only ADDITIVE — and the signature is
+     * computed over the kid-bearing header. Signing always uses
+     * {@see self::$secretKey}, the current secret; the constructor invariant
+     * guarantees that IS `keyedSecrets[currentKid]` whenever a kid is
+     * stamped, so minted tokens always verify under their own label.
+     *
      * @param array<string, mixed> $payload Already shaped per {@see JwtClaims::toPayload()}.
      *
      * @throws \JsonException When the payload contains non-encodable data.
      */
     private function encode(array $payload): string
     {
+        if ($this->currentKid !== null) {
+            return Jwt::create($payload, $this->secretKey, ['kid' => $this->currentKid]);
+        }
+
         return Jwt::create($payload, $this->secretKey);
     }
 
@@ -469,13 +596,59 @@ final class JwtHandler
      * `Throwable` and maps every rejection to null exactly as before, so the
      * observable validation behavior is unmoved.
      *
+     * kid routing (S-hub-identity-20), active only while a kid → secret map
+     * is configured — the legacy empty-map path stays the single
+     * `Jwt::verify()` call below, unchanged:
+     *
+     *  - kid present in the header: verify ONLY under `keyedSecrets[kid]`;
+     *    a kid that is not (or no longer) in the map is REFUSED outright —
+     *    retired keys stay retired, and a labelled token is never re-tried
+     *    against other keys.
+     *  - kid absent (pre-rotation mint): the current secret first, then the
+     *    remaining map entries in order, so tokens minted before kid
+     *    stamping (or before the rotation) ride out the refresh-TTL horizon;
+     *    once their key is retired from the map they fail closed like any
+     *    bad signature.
+     *
      * @return array<string, mixed> Decoded payload.
      *
      * @throws \Phlix\Shared\Security\JwtException When the token is malformed, the
-     *         header lies about alg/typ, or the signature does not verify.
+     *         header lies about alg/typ, the signature does not verify, or the
+     *         kid is unknown/retired while the map is active.
      */
     private function decode(string $token): array
     {
-        return Jwt::verify($token, $this->secretKey)->payload;
+        if ($this->keyedSecrets === []) {
+            return Jwt::verify($token, $this->secretKey)->payload;
+        }
+
+        $kid = \Phlix\Hub\Jwt\JwtHeader::kid($token);
+        if ($kid !== null) {
+            $secret = $this->keyedSecrets[$kid] ?? null;
+            if ($secret === null) {
+                // Unknown/retired kid: there is no key we would trust for this
+                // label, so the signature cannot be vouched for — fail closed
+                // with the same rejection shape as a bad signature.
+                throw JwtException::signatureMismatch();
+            }
+
+            return Jwt::verify($token, $secret)->payload;
+        }
+
+        // Kid-less legacy shape: current first, then every other live key.
+        // The candidate list always carries at least the signing key, so a
+        // completed loop has necessarily recorded the last verification
+        // failure — rethrow it rather than mask which key was tried.
+        $candidates = array_values(array_unique([$this->secretKey, ...array_values($this->keyedSecrets)]));
+        $last = null;
+        foreach ($candidates as $secret) {
+            try {
+                return Jwt::verify($token, $secret)->payload;
+            } catch (JwtException $e) {
+                $last = $e;
+            }
+        }
+
+        throw $last;
     }
 }

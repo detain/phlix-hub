@@ -40,7 +40,9 @@ use function DI\get;
  *
  * Bindings:
  *  - {@see JwtHandler} → singleton built from `HUB_JWT_SECRET` (env) or
- *    `config('auth.secret')` (file).
+ *    `config('auth.secret')` (file), plus the optional kid → secret rotation
+ *    map from `HUB_JWT_SECRETS` / `config('auth.secrets')`
+ *    (S-hub-identity-20; unset → legacy single-secret mode).
  *  - {@see UserRepository} → autowired from {@see Connection}.
  *  - {@see AuditLogger} → singleton bound to {@see LogChannels::AUDIT} AND to
  *    the {@see AuditLogRepository} registered by {@see HubServicesProvider},
@@ -122,6 +124,14 @@ final class AuthServicesProvider implements ServiceProviderInterface
     {
         $authConfig = self::resolveAuthConfig($appConfig);
         $secret = self::resolveSecret($authConfig);
+        // kid → secret rotation map (S-hub-identity-20, finding
+        // phlix-hub-identity-025). Empty when HUB_JWT_SECRETS / auth.secrets
+        // are unset, which keeps JwtHandler in its legacy single-secret mode
+        // byte-identically. The kid stamped on minted tokens is the map entry
+        // whose secret IS the current signing secret; no matching entry →
+        // kid-less minting (transitional state, documented).
+        $keyedSecrets = self::resolveKeyedSecrets($authConfig);
+        $currentKid = self::currentKidFor($secret, $keyedSecrets);
         // ⚠️ These key names MUST match config/auth.php verbatim. intOr()
         // falls back to its literal when the key is absent, so a rename there
         // does not fail loudly — it just silently ignores HUB_JWT_ACCESS_TTL /
@@ -143,6 +153,8 @@ final class AuthServicesProvider implements ServiceProviderInterface
                 $audience,
                 $accessTtl,
                 $refreshTtl,
+                $keyedSecrets,
+                $currentKid,
             ): JwtHandler {
                 return new JwtHandler(
                     $secret,
@@ -151,6 +163,8 @@ final class AuthServicesProvider implements ServiceProviderInterface
                     $accessTtl,
                     $refreshTtl,
                     self::makeTtlResolver(),
+                    $keyedSecrets,
+                    $currentKid,
                 );
             }),
 
@@ -426,6 +440,143 @@ final class AuthServicesProvider implements ServiceProviderInterface
 
         self::warnDevFallback();
         return bin2hex(random_bytes(32));
+    }
+
+    /**
+     * Pull the kid → secret rotation map (S-hub-identity-20) from env first
+     * (`HUB_JWT_SECRETS`), then the `config/auth.php` 'secrets' twin; empty
+     * when neither is configured, which keeps JwtHandler in its legacy
+     * single-secret mode.
+     *
+     * Entry policy is STRICTER than the current-secret path by design: every
+     * map value goes through {@see self::secretViolation()} with devMode
+     * FALSE — empty, placeholder and < 32-byte values are all fatal here,
+     * because unlike a missing current secret there is no fallback that could
+     * redeem a bad entry (JwtHandler's own ctor would die on it anyway); a
+     * refused kid is named in the message so an operator mid-rotation knows
+     * exactly which line of the map to fix.
+     *
+     * @param array<string, mixed> $authConfig
+     *
+     * @return array<string, string> kid → secret, validated.
+     *
+     * @throws MissingJwtSecretException On a malformed entry or a refused
+     *                                   kid/secret value.
+     */
+    private static function resolveKeyedSecrets(array $authConfig): array
+    {
+        $env = getenv('HUB_JWT_SECRETS');
+        if (is_string($env) && trim($env) !== '') {
+            return self::validateKeyedSecrets(self::parseKeyedSecretsEnv($env));
+        }
+
+        /**
+         * @var mixed $configured
+         * @psalm-suppress MixedAssignment
+         */
+        $configured = $authConfig['secrets'] ?? null;
+        if (!is_array($configured)) {
+            return [];
+        }
+
+        $map = [];
+        foreach ($configured as $kid => $secret) {
+            // Numeric-string kids survive PHP array-key canonicalisation as
+            // ints; hand them to the validator in their string form.
+            $map[(string) $kid] = $secret;
+        }
+
+        return self::validateKeyedSecrets($map);
+    }
+
+    /**
+     * `kid:secret` entries separated by commas and/or whitespace (the SAME
+     * grammar config/auth.php documents at load); each entry splits on its
+     * FIRST colon, so a secret may contain colons. A malformed entry is
+     * fatal — never a silently-partial map.
+     *
+     * @return array<string, mixed> raw (unvalidated) kid → value pairs.
+     *
+     * @throws MissingJwtSecretException On a malformed entry.
+     */
+    private static function parseKeyedSecretsEnv(string $raw): array
+    {
+        $map = [];
+        $entries = preg_split('/[,\s]+/', trim($raw), -1, PREG_SPLIT_NO_EMPTY);
+        if ($entries === false) {
+            // Only an engine-level pattern failure can produce this; refuse
+            // rather than hand back a silently-partial map.
+            throw new MissingJwtSecretException('HUB_JWT_SECRETS could not be parsed (S-hub-identity-20).');
+        }
+        foreach ($entries as $entry) {
+            $colon = strpos($entry, ':');
+            $kid = $colon === false ? '' : substr($entry, 0, $colon);
+            $secret = $colon === false ? '' : substr($entry, $colon + 1);
+            if ($kid === '' || $secret === '') {
+                throw new MissingJwtSecretException(
+                    'HUB_JWT_SECRETS entry "' . $entry . '" is malformed; expected kid:secret (S-hub-identity-20).'
+                );
+            }
+            $map[$kid] = $secret;
+        }
+
+        return $map;
+    }
+
+    /**
+     * Validate a parsed kid → secret map: non-empty string kids, and every
+     * value through the current-secret policy with devMode false (see
+     * {@see self::resolveKeyedSecrets()} for why there is no dev
+     * relaxation for entries).
+     *
+     * @param array<string, mixed> $map
+     *
+     * @return array<string, string> validated kid → secret.
+     *
+     * @throws MissingJwtSecretException naming the first refused kid.
+     */
+    private static function validateKeyedSecrets(array $map): array
+    {
+        $validated = [];
+        foreach ($map as $kid => $secret) {
+            $kid = (string) $kid;
+            if ($kid === '' || trim($kid) === '') {
+                throw new MissingJwtSecretException(
+                    'HUB_JWT_SECRETS contains an entry with an empty kid (S-hub-identity-20).'
+                );
+            }
+            if (!is_string($secret)) {
+                throw new MissingJwtSecretException(
+                    'HUB_JWT_SECRETS kid "' . $kid . '" must map to a string secret (S-hub-identity-20).'
+                );
+            }
+
+            $violation = self::secretViolation($secret, false);
+            if ($violation !== null) {
+                throw new MissingJwtSecretException(
+                    'HUB_JWT_SECRETS kid "' . $kid . '" is refused by the JWT secret policy: ' . $violation
+                );
+            }
+
+            $validated[$kid] = $secret;
+        }
+
+        return $validated;
+    }
+
+    /**
+     * Which kid (if any) stamps minted tokens: the map entry whose secret IS
+     * the current signing secret, by strict value identity. `null` — kid-less
+     * minting — is a legal transitional state (e.g. the map was seeded with
+     * old keys only, before the current secret was labelled), never an error.
+     *
+     * @param array<string, string> $map
+     */
+    private static function currentKidFor(string $secret, array $map): ?string
+    {
+        $kid = array_search($secret, $map, true);
+
+        return $kid === false ? null : (string) $kid;
     }
 
     /**

@@ -166,4 +166,167 @@ final class JwtSecretBootGuardTest extends TestCase
             'the message goes to the console, not into a swallowed log'
         );
     }
+
+    /*
+     * S-hub-identity-20 — the kid → secret rotation map reuses the SAME
+     * guard: every HUB_JWT_SECRETS entry goes through secretViolation with
+     * devMode FALSE (there is no fallback that could redeem a bad entry, so
+     * the dev length relaxation deliberately does NOT apply to map values).
+     * The single-secret matrix above is untouched; these pins only prove
+     * the new map arm cannot smuggle a weak key past the boot wall and
+     * that the current-kid derivation never invents a kid.
+     */
+
+    public function testJwtKidRotationBootGuardRefusesShortMapSecrets(): void
+    {
+        $short = str_repeat('a', AuthServicesProvider::MIN_SECRET_BYTES - 1);
+
+        $caught = $this->captureKeyedSecretsFailure(['secrets' => ['v1' => $short]]);
+
+        self::assertNotNull($caught, 'a < 32-byte map entry must never reach a live JwtHandler');
+        self::assertStringContainsString('kid "v1"', (string) $caught->getMessage());
+        self::assertStringContainsString(
+            (string) AuthServicesProvider::MIN_SECRET_BYTES,
+            (string) $caught->getMessage(),
+            'the refusal carries the same floor message as the single-secret guard',
+        );
+    }
+
+    public function testJwtKidRotationBootGuardRefusesPlaceholderMapSecrets(): void
+    {
+        $caught = $this->captureKeyedSecretsFailure(
+            ['secrets' => ['old' => bin2hex(random_bytes(32)), 'oops' => self::README_PLACEHOLDER]],
+        );
+
+        self::assertNotNull($caught);
+        self::assertStringContainsString('kid "oops"', (string) $caught->getMessage());
+        self::assertStringContainsString('placeholder', strtolower((string) $caught->getMessage()));
+    }
+
+    public function testJwtKidRotationBootGuardRefusesEmptyMapSecrets(): void
+    {
+        $caught = $this->captureKeyedSecretsFailure(['secrets' => ['v1' => '']]);
+
+        self::assertNotNull($caught, 'the empty tier is absolute for map entries too');
+    }
+
+    public function testJwtKidRotationBootGuardAcceptsRealMapSecrets(): void
+    {
+        $s1 = bin2hex(random_bytes(32));
+        $s2 = bin2hex(random_bytes(32));
+
+        $map = $this->invokeResolveKeyedSecrets(['secrets' => ['v1' => $s1, 'v2' => $s2]]);
+
+        self::assertSame(['v1' => $s1, 'v2' => $s2], $map);
+    }
+
+    public function testJwtKidRotationEnvMapParsesAndBeatsTheConfigArm(): void
+    {
+        $s1 = bin2hex(random_bytes(32));
+        $s2 = bin2hex(random_bytes(32));
+        // Colons inside a secret survive the FIRST-colon split; entries
+        // separate on commas and/or whitespace.
+        $raw = 'v1:' . $s1 . ', v2:' . $s2 . ':still-v2';
+
+        $map = $this->invokeResolveKeyedSecretsWithEnv(
+            $raw,
+            ['secrets' => ['ignored' => bin2hex(random_bytes(32))]],
+        );
+
+        self::assertSame(['v1' => $s1, 'v2' => $s2 . ':still-v2'], $map, 'env arm must shadow config');
+    }
+
+    public function testJwtKidRotationEnvMalformedEntryIsFatal(): void
+    {
+        $caught = null;
+        $secret = bin2hex(random_bytes(32));
+        try {
+            $this->invokeResolveKeyedSecretsWithEnv('v1:' . $secret . ', broken-entry');
+        } catch (MissingJwtSecretException $e) {
+            $caught = $e;
+        }
+
+        self::assertNotNull($caught, 'a silently-partial map is the rotation foot-gun; refuse loudly');
+        self::assertStringContainsString('malformed', (string) $caught->getMessage());
+    }
+
+    public function testJwtKidRotationCurrentKidDerivationMatchesByValueIdentity(): void
+    {
+        $current = bin2hex(random_bytes(32));
+        $old = bin2hex(random_bytes(32));
+        $resolve = new ReflectionMethod(AuthServicesProvider::class, 'currentKidFor');
+        $resolve->setAccessible(true);
+
+        self::assertSame(
+            'v2',
+            $resolve->invoke(null, $current, ['v1' => $old, 'v2' => $current]),
+            'the kid stamped on minted tokens is the entry whose secret IS the signing key',
+        );
+        self::assertNull(
+            $resolve->invoke(null, 'an-unlabelled-secret-' . $current, ['v1' => $old]),
+            'no matching entry → kid-less transitional minting, never a fabricated kid',
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $authConfig
+     *
+     * @return array<string, string>
+     */
+    private function invokeResolveKeyedSecrets(array $authConfig): array
+    {
+        $previous = getenv('HUB_JWT_SECRETS');
+        putenv('HUB_JWT_SECRETS');
+        try {
+            $resolve = new ReflectionMethod(AuthServicesProvider::class, 'resolveKeyedSecrets');
+            $resolve->setAccessible(true);
+            /** @var array<string, string> $map */
+            $map = $resolve->invoke(null, $authConfig);
+            return $map;
+        } finally {
+            if ($previous === false) {
+                putenv('HUB_JWT_SECRETS');
+            } else {
+                putenv('HUB_JWT_SECRETS=' . $previous);
+            }
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $authConfig
+     *
+     * @return array<string, string>
+     */
+    private function invokeResolveKeyedSecretsWithEnv(string $raw, array $authConfig = []): array
+    {
+        $previous = getenv('HUB_JWT_SECRETS');
+        putenv('HUB_JWT_SECRETS=' . $raw);
+        try {
+            $resolve = new ReflectionMethod(AuthServicesProvider::class, 'resolveKeyedSecrets');
+            $resolve->setAccessible(true);
+            /** @var array<string, string> $map */
+            $map = $resolve->invoke(null, $authConfig);
+            return $map;
+        } finally {
+            if ($previous === false) {
+                putenv('HUB_JWT_SECRETS');
+            } else {
+                putenv('HUB_JWT_SECRETS=' . $previous);
+            }
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $authConfig
+     */
+    private function captureKeyedSecretsFailure(array $authConfig): ?MissingJwtSecretException
+    {
+        try {
+            $this->invokeResolveKeyedSecrets($authConfig);
+        } catch (MissingJwtSecretException $e) {
+            return $e;
+        }
+
+        return null;
+    }
 }
