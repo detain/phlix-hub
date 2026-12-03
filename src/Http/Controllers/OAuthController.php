@@ -39,6 +39,7 @@ use function in_array;
 use function str_contains;
 use function str_starts_with;
 use function substr;
+use function urldecode;
 
 /**
  * The hub's OAuth 2.0 Authorization Server endpoints (S92).
@@ -846,6 +847,15 @@ final class OAuthController
     /**
      * Decode an `Authorization: Basic` header into client credentials.
      *
+     * RFC 6749 §2.3.1: the `client_id:client_secret` pair is percent-encoded
+     * per Appendix B.3 (the `application/x-www-form-urlencoded` rules) before
+     * base64, so BOTH parts must be url-decoded before lookup and
+     * verification. Without the decode, a client whose id or secret contains
+     * `:` or `%` (arriving as `%3A`/`%25`) can never authenticate. Every
+     * secret `oauth:client:register` mints is lowercase hex, which contains no
+     * escape characters — url-decode is the identity there, so the raw path
+     * stays byte-unchanged.
+     *
      * @param Request $request Token request.
      *
      * @return array{id?: string, secret?: string} Empty when the header is
@@ -878,7 +888,7 @@ final class OAuthController
             return [];
         }
 
-        return ['id' => $parts[0], 'secret' => $parts[1]];
+        return ['id' => urldecode($parts[0]), 'secret' => urldecode($parts[1])];
     }
 
     /**
