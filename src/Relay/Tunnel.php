@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Relay;
 
 use Phlix\Hub\Common\Support\Ids;
+use Phlix\Hub\Common\Time\MonotonicClock;
 use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Hub\Hub\RelaySessionManager;
 use Phlix\Hub\Jwt\JwtHeader;
@@ -32,9 +33,7 @@ use function count;
 use function is_array;
 use function is_string;
 use function json_encode;
-use function microtime;
 use function strlen;
-use function time;
 
 /**
  * Represents a bidirectional WebSocket tunnel between the hub and a server.
@@ -116,8 +115,8 @@ final class Tunnel implements TunnelInterface
         $this->clientConnections = new SplObjectStorage();
         $this->channelClients = [];
         $this->nextChannelId = 0;
-        $this->openedAt = time();
-        $this->lastFrameAt = time();
+        $this->openedAt = (int) MonotonicClock::now();
+        $this->lastFrameAt = (int) MonotonicClock::now();
         $this->seq = 0;
         $this->status = self::STATUS_PENDING;
     }
@@ -150,12 +149,16 @@ final class Tunnel implements TunnelInterface
     private int $nextChannelId;
 
     /**
-     * @var int Timestamp when the tunnel was opened.
+     * @var int Tunnel-open time in monotonic epoch-anchored seconds
+     *          ({@see MonotonicClock}): wall-clock-comparable but never steps.
      */
     public readonly int $openedAt;
 
     /**
-     * @var int Timestamp of the last frame received from the server.
+     * @var int Last server-frame time in monotonic epoch-anchored seconds
+     *          ({@see MonotonicClock}) — staleness checks and this stamp share
+     *          one clock, so an NTP step can neither early-kill nor live-extend
+     *          a tunnel.
      */
     public int $lastFrameAt;
 
@@ -384,7 +387,7 @@ final class Tunnel implements TunnelInterface
         }
 
         // Active tunnel — decode binary frames
-        $this->lastFrameAt = time();
+        $this->lastFrameAt = (int) MonotonicClock::now();
 
         // Use FrameDecoder to decode binary frames from the server
         if (!isset($this->serverDecoder)) {
@@ -529,7 +532,7 @@ final class Tunnel implements TunnelInterface
 
         // Transition to active
         $this->status = self::STATUS_ACTIVE;
-        $this->lastFrameAt = time();
+        $this->lastFrameAt = (int) MonotonicClock::now();
 
         $this->logger->info('Relay: tunnel activated', [
             'server_id' => $this->serverId,
@@ -551,7 +554,7 @@ final class Tunnel implements TunnelInterface
      */
     private function handleBinaryFrame(RelayFrame $frame): void
     {
-        $this->lastFrameAt = time();
+        $this->lastFrameAt = (int) MonotonicClock::now();
 
         match ($frame->type) {
             RelayFrameType::DATA => $this->sendToClient($frame->channelId(), $frame),
@@ -647,7 +650,7 @@ final class Tunnel implements TunnelInterface
      */
     private function onHeartbeat(RelayFrame $frame): void
     {
-        $this->lastFrameAt = time();
+        $this->lastFrameAt = (int) MonotonicClock::now();
 
         // Touch last_frame_at in the session manager (no bytes delta for heartbeats)
         if ($this->relaySessionId !== null) {
@@ -1278,7 +1281,8 @@ final class Tunnel implements TunnelInterface
      * real time).
      *
      * @param ClientConnection $client The throttled client to drain.
-     * @param float|null       $now    Injectable clock (seconds); null = real time.
+     * @param float|null       $now    Injectable clock (seconds); null = the
+     *                                 shared monotonic clock.
      *
      * @return void
      */
@@ -1286,7 +1290,7 @@ final class Tunnel implements TunnelInterface
     {
         $channelId = $client->channelId;
         $bucket = $client->throttleBucket;
-        $now ??= microtime(true);
+        $now ??= MonotonicClock::now();
 
         while (($this->pendingClientFrames[$channelId] ?? []) !== []) {
             if ($bucket !== null && !$bucket->canSpend($now)) {
@@ -2231,7 +2235,7 @@ final class Tunnel implements TunnelInterface
      */
     public function isStale(int $staleThresholdSeconds = 90): bool
     {
-        return (time() - $this->lastFrameAt) > $staleThresholdSeconds;
+        return (MonotonicClock::now() - $this->lastFrameAt) > $staleThresholdSeconds;
     }
 
     /**

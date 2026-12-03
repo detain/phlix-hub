@@ -2732,6 +2732,79 @@ final class RelayProxyManagerTest extends TestCase
     }
 
     /**
+     * S-tunnel-13 negative-TTFB regression pin: if the first response frame is
+     * decoded BEFORE the clock reaches the request's `sent_at` stamp, the raw
+     * (now - sent_at) sample is negative — the wall-clock default made that
+     * reachable via an NTP step between seed and first byte. The max() clamp in
+     * onResponseFrame makes the histogram immune to the whole clock-regression
+     * class; this pin forces the pathological ordering directly by future-
+     * dating `sent_at`, so removing the clamp (or a steppable default clock)
+     * reddens here instead of poisoning the migration-036 ">5s" alerting.
+     */
+    public function testTimeToFirstByteIsNeverNegative(): void
+    {
+        $sent = [];
+        $tunnel = $this->activeTunnel('srv-1', $this->capturingServerWs($sent));
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+
+        $registry = new MetricsRegistry(10);
+        $manager  = $this->meteredManager($tunnelManager, $registry);
+
+        $manager->onRequest([
+            'request_id' => 'req-1',
+            'reply_event' => 'reply.1',
+            'server_id' => 'srv-1',
+            'method' => 'GET',
+            'path' => '/api/v1/libraries',
+            'query' => '',
+            'headers' => [],
+            'body_b64' => '',
+        ]);
+        $requestId = self::lastSentFrame($sent)->seq;
+
+        // Pathological ordering: `sent_at` sits 1000 seconds in the FUTURE of
+        // every later clock reading — an unclamped first-byte sample would be
+        // a large negative value.
+        $p = new ReflectionProperty(RelayProxyManager::class, 'pending');
+        $p->setAccessible(true);
+        /** @var array<int|string, array<string, mixed>> $pending */
+        $pending = $p->getValue($manager);
+        foreach ($pending as $key => $entry) {
+            $entry['sent_at'] = microtime(true) + 1000.0;
+            $pending[$key] = $entry;
+        }
+        $p->setValue($manager, $pending);
+
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $requestId,
+            RelayHttpResponseCodec::encodeHead(new RelayHttpResponseHead(200, [], 3)),
+        ), 'srv-1');
+
+        // Exactly one observation, and it is the CLAMPED zero: a negative
+        // elapsed matches no bucket bound and would land in the index -1
+        // overflow bucket instead, so these three assertions together prove
+        // the recorded sample is >= 0.0 (and, from the 10ms bucket, == 0.0).
+        $this->assertSame(1, $this->relayLatencyObservationCount($registry));
+        $this->assertSame(0, $this->relayLatencyOverflowCount($registry));
+
+        $hp = new ReflectionProperty(MetricsRegistry::class, 'relayLatencyHistogram');
+        $hp->setAccessible(true);
+        /** @var array<int, array<int, int>> $hist */
+        $hist = $hp->getValue($registry);
+        $tenMsBucket = 0;
+        foreach ($hist as $bucket) {
+            $tenMsBucket += $bucket[10] ?? 0;
+        }
+        $this->assertSame(
+            1,
+            $tenMsBucket,
+            'a future-dated sent_at must clamp the TTFB sample to 0.0, never go negative',
+        );
+    }
+
+    /**
      * Backdate every in-flight request's `sent_at` so a subsequent END would, if
      * the (removed) total-latency recording were still present, produce a
      * multi-second observation. Used to prove the streaming path records no

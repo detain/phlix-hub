@@ -11,7 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Relay;
 
-use function microtime;
+use Phlix\Hub\Common\Time\MonotonicClock;
+
 use function min;
 
 /**
@@ -25,9 +26,13 @@ use function min;
  * keeps the enforcement logic reusable across the WS relay path (S42) and the
  * HTTP-over-relay proxy path (S43) without either owning bucket internals.
  *
- * The clock is injectable on every method (defaulting to {@see microtime()}) so
- * the rate/refill behaviour is deterministically unit-testable without a running
- * event loop.
+ * The clock is injectable on every method, defaulting to
+ * {@see \Phlix\Hub\Common\Time\MonotonicClock::now()} — an epoch-domain clock
+ * that advances ONLY monotonically (S-tunnel-13). The name is now honest: a
+ * wall-clock default let an NTP step silently FREEZE refills (refill() treats
+ * $now <= $updatedAt as no elapsed time) or GIFT a burst; the monotonic
+ * default cannot step, and the injectable clock keeps rate/refill behaviour
+ * deterministically unit-testable without a running event loop.
  *
  * Cardinal-rule note: this holds only per-STREAM state and is owned by a single
  * connection object (never a `static`/`global`), so it introduces no
@@ -74,7 +79,7 @@ final class TokenBucket
      *                                  stream may burst up to this many bytes
      *                                  immediately, then settle to the rate.
      * @param float|null $now           Injectable start time (seconds). Null uses
-     *                                  {@see microtime()}; tests pass an explicit
+     *                                  the monotonic clock; tests pass an explicit
      *                                  base for determinism.
      */
     public function __construct(
@@ -83,7 +88,7 @@ final class TokenBucket
         ?float $now = null,
     ) {
         $this->tokens = $capacity;
-        $this->updatedAt = $now ?? microtime(true);
+        $this->updatedAt = $now ?? MonotonicClock::now();
     }
 
     /**
@@ -101,7 +106,7 @@ final class TokenBucket
      *
      * @param int        $throttleBps Sustained cap in BITS/sec; `0` = Unlimited.
      * @param float|null $now         Injectable start clock (seconds); null uses
-     *                                {@see microtime()}. Tests pass a base for
+     *                                the monotonic clock. Tests pass a base for
      *                                deterministic pacing assertions.
      *
      * @return self|null A bucket for a finite cap, or null for Unlimited.
@@ -140,13 +145,13 @@ final class TokenBucket
     /**
      * Current token balance after refilling for elapsed time (diagnostics/tests).
      *
-     * @param float|null $now Injectable clock; null uses {@see microtime()}.
+     * @param float|null $now Injectable clock; null uses the monotonic clock.
      *
      * @return float Token balance in bytes (may be negative).
      */
     public function tokens(?float $now = null): float
     {
-        $this->refill($now ?? microtime(true));
+        $this->refill($now ?? MonotonicClock::now());
 
         return $this->tokens;
     }
@@ -160,13 +165,13 @@ final class TokenBucket
      * negative and subsequent frames wait the debt off — so an oversized frame
      * can never deadlock the stream.
      *
-     * @param float|null $now Injectable clock; null uses {@see microtime()}.
+     * @param float|null $now Injectable clock; null uses the monotonic clock.
      *
      * @return bool True when a frame may be released now.
      */
     public function canSpend(?float $now = null): bool
     {
-        $this->refill($now ?? microtime(true));
+        $this->refill($now ?? MonotonicClock::now());
 
         return $this->tokens > 0.0;
     }
@@ -188,7 +193,9 @@ final class TokenBucket
     /**
      * Add tokens for the time elapsed since the last refill, capped at capacity.
      * No-op when the clock has not advanced (or ran backwards) so refills are
-     * always monotonic.
+     * always monotonic. The production default clock cannot step backward; the
+     * no-op arm still bounds injected virtual clocks (tests) so a decreasing
+     * injected reading can never gift tokens.
      *
      * @param float $now Current monotonic timestamp in seconds.
      *

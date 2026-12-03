@@ -13,6 +13,7 @@ namespace Phlix\Hub\Relay;
 
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Common\Time\MonotonicClock;
 use Throwable;
 use Workerman\Connection\TcpConnection;
 use Workerman\Timer;
@@ -20,7 +21,6 @@ use Workerman\Timer;
 use function count;
 use function error_log;
 use function is_numeric;
-use function microtime;
 use function round;
 use function spl_object_id;
 use function sprintf;
@@ -301,7 +301,7 @@ final class InboundHandshakeGuard
         string $reason,
     ): void {
         $connectionId = spl_object_id($connection);
-        $armedAt = microtime(true);
+        $armedAt = MonotonicClock::now();
 
         /** @var int $timerId */
         $timerId = 0;
@@ -351,7 +351,8 @@ final class InboundHandshakeGuard
      * @param string        $listener   Surface label (log context).
      * @param string        $reason     'handshake_timeout' or
      *                                  'first_message_timeout' (log context).
-     * @param float         $armedAt    Microtime at arm (elapsed in log context).
+     * @param float         $armedAt    Monotonic-clock seconds at arm (elapsed
+     *                                  in log context).
      * @param int           $timerId    This callback's own timer id (by-ref
      *                                  from {@see self::arm()}).
      */
@@ -399,7 +400,7 @@ final class InboundHandshakeGuard
                         'listener' => $listener,
                         'remote_ip' => $connection->getRemoteIp(),
                         'timeout_seconds' => $timeoutSeconds,
-                        'elapsed_seconds' => round(microtime(true) - $armedAt, 3),
+                        'elapsed_seconds' => round(MonotonicClock::now() - $armedAt, 3),
                         // Transport counters (F-3 fingerprint idiom), never payload.
                         'bytes_read' => $connection->bytesRead,
                         'bytes_written' => $connection->bytesWritten,

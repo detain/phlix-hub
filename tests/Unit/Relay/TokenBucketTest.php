@@ -6,6 +6,7 @@ namespace Phlix\Hub\Tests\Unit\Relay;
 
 use Phlix\Hub\Relay\TokenBucket;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
  * Unit tests for {@see TokenBucket} — the reusable byte-rate limiter behind the
@@ -176,5 +177,64 @@ final class TokenBucketTest extends TestCase
         $this->assertSame($expected->ratePerSecond(), $bucket->ratePerSecond());
         $this->assertSame($expected->capacity(), $bucket->capacity());
         $this->assertSame($expected->tokens(0.0), $bucket->tokens(0.0));
+    }
+
+    /**
+     * S-tunnel-13: the DEFAULT clock is MonotonicClock — epoch-anchored, so
+     * buckets constructed without an injected base (ClientConnection,
+     * fromThrottleBps) keep updatedAt values comparable with every epoch-domain
+     * clock fed into canSpend/tokens (a raw since-boot reading would sit
+     * permanently BELOW ~1.7e9 and stall refills forever — the sink
+     * monotonicEpochClock lesson restated as a pin).
+     */
+    public function testDefaultClockIsEpochAnchored(): void
+    {
+        $bucket = new TokenBucket(1000.0, 1000.0);
+
+        $p = new ReflectionProperty(TokenBucket::class, 'updatedAt');
+        $p->setAccessible(true);
+
+        $updatedAt = $p->getValue($bucket);
+        $this->assertIsFloat($updatedAt);
+        $this->assertGreaterThan(
+            1_000_000_000.0,
+            $updatedAt,
+            'the default clock must be epoch-domain, not raw since-boot',
+        );
+    }
+
+    /**
+     * S-tunnel-13: default-clock reads never step backward. An empty bucket
+     * refilled through two no-arg tokens() calls must advance its internal
+     * clock monotonically — the old wall-clock default let an NTP step freeze
+     * this exact progression (refill() no-ops while $now <= $updatedAt).
+     */
+    public function testDefaultClockNeverStepsBackward(): void
+    {
+        $bucket = new TokenBucket(1000.0, 1000.0);
+        $bucket->spend(2000.0); // deep debt: refill progress becomes observable
+
+        $p = new ReflectionProperty(TokenBucket::class, 'updatedAt');
+        $p->setAccessible(true);
+        $first = $p->getValue($bucket);
+        $this->assertIsFloat($first);
+
+        $bucket->tokens();
+        $second = $p->getValue($bucket);
+        $this->assertIsFloat($second);
+        $bucket->tokens();
+        $third = $p->getValue($bucket);
+        $this->assertIsFloat($third);
+
+        // Non-decreasing, not strictly increasing: consecutive hrtime() reads
+        // can land on the same tick. The strict guarantee that each forward
+        // advance refills lives in the injected-clock tests above.
+        $this->assertGreaterThanOrEqual($first, $second);
+        $this->assertGreaterThanOrEqual($second, $third);
+
+        // And the refill never moves the (deeply negative) balance backward —
+        // the property the wall-clock default lost on an NTP step-freeze.
+        $balanceAfter = $bucket->tokens();
+        $this->assertGreaterThanOrEqual($balanceAfter, $bucket->tokens());
     }
 }

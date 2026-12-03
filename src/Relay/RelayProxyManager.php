@@ -13,6 +13,7 @@ namespace Phlix\Hub\Relay;
 
 use Channel\Client as ChannelClient;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\Time\MonotonicClock;
 use Phlix\Hub\Http\Response;
 use Phlix\Hub\Stats\Metrics\MetricsCollector;
 use Phlix\Shared\Relay\RelayFrame;
@@ -30,9 +31,7 @@ use function base64_decode;
 use function is_array;
 use function is_numeric;
 use function is_string;
-use function microtime;
 use function strlen;
-use function time;
 
 /**
  * Relay-ws-worker side of the cross-process HTTP proxy.
@@ -407,7 +406,7 @@ final class RelayProxyManager
         // whole body. Absent/false → the historical buffered behaviour.
         $stream = ($data['stream'] ?? null) === true;
 
-        $now = microtime(true);
+        $now = MonotonicClock::now();
         $this->pending[$requestId] = [
             'reply_event' => $replyEvent,
             'request_id' => $clientRequestId,
@@ -631,11 +630,15 @@ final class RelayProxyManager
 
         // Any decoded response frame (HEAD/BODY/END) proves the stream is still
         // alive, so refresh the inactivity clock the sweep reads. This is on the
-        // per-frame hot path — use the coarse second-granularity time() rather
-        // than a high-resolution microtime() syscall: the inactivity timeouts
-        // are 30-60s and the sweep runs every 2s, so sub-second precision buys
-        // nothing. Cost is one integer assignment per frame (never per byte).
-        $this->pending[$requestId]['lastActivityAt'] = (float) time();
+        // per-frame hot path — the shared MonotonicClock reads a nanosecond
+        // counter register, cheaper than any wall-clock query; the inactivity
+        // timeouts are 30-60s and the sweep runs every 2s, so sub-second
+        // precision buys nothing beyond what the clock gives for free.
+        // S-tunnel-13: seeds, refreshes and the sweep now read ONE clock, so
+        // the mixed-clock class — where a step skewed sweep ages against these
+        // stamps and killed live streams early (or kept stale ones alive) —
+        // cannot recur. Cost is one float assignment per frame (never per byte).
+        $this->pending[$requestId]['lastActivityAt'] = MonotonicClock::now();
 
         $streaming = $this->pending[$requestId]['stream'];
 
@@ -650,7 +653,13 @@ final class RelayProxyManager
         // on every normal playback and fire spurious latency alerts.
         if (!$this->pending[$requestId]['first_byte_recorded']) {
             $this->pending[$requestId]['first_byte_recorded'] = true;
-            $firstByteMs = (microtime(true) - $this->pending[$requestId]['sent_at']) * 1000.0;
+            // max() clamp is a law, not decoration: samples feed the
+            // migration-036 relay-latency histogram, and a negative TTFB there
+            // is a clock regression. MonotonicClock cannot step behind a stamp
+            // it produced; if a future refactor re-introduces a steppable
+            // clock, the clamp holds and
+            // RelayProxyManagerTest::testTimeToFirstByteIsNeverNegative pins it.
+            $firstByteMs = max(0.0, (MonotonicClock::now() - $this->pending[$requestId]['sent_at']) * 1000.0);
             $this->metrics?->recordRelayLatency($firstByteMs);
         }
 
@@ -970,7 +979,7 @@ final class RelayProxyManager
             return;
         }
 
-        $now = microtime(true);
+        $now = MonotonicClock::now();
         // Iterate over a snapshot of keys so that if failServer() modifies
         // $this->pending mid-sweep, we process all entries that existed when
         // the sweep started (failServer's modifications won't cause keys to be
