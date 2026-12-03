@@ -22,11 +22,13 @@ use Phlix\Hub\Http\Response;
 use Phlix\Hub\Http\Router;
 use Phlix\Hub\SyncPlay\PendingCommandPusherInterface;
 use Phlix\Hub\Tests\Support\Alexa\AlexaCertificateFixture;
+use Phlix\Hub\Tests\Support\Alexa\AsyncRecordingCertChainFetcher;
 use Phlix\Hub\Tests\Support\Alexa\RecordingAlexaRejectionAuditor;
 use Phlix\Hub\Tests\Support\Alexa\RecordingCertChainFetcher;
 use Phlix\Hub\Tests\Unit\Http\RouteRegistration\RouteRegistrationContainer;
 use Phlix\Hub\Tests\Unit\Http\RouteRegistration\RouteRegistrationTestCase;
 use ReflectionClass;
+use ReflectionProperty;
 use RuntimeException;
 
 use function gmdate;
@@ -651,5 +653,362 @@ final class AlexaSignatureRateLimitAndAuditTest extends RouteRegistrationTestCas
 
         /** @var array<string, mixed> $decoded */
         return $decoded;
+    }
+
+    // ==================================================================
+    // 4. The async leg: cold-cache deferral replaces blocking https [S-hub-edge-20]
+    // ==================================================================
+
+    /**
+     * Build a middleware around an ASYNC-capable fetcher double.
+     *
+     * The limiter budget is deliberately huge (mirroring
+     * {@see self::composedRouterWithARealSkillController()}): every 429 below
+     * is then provably the DEFERRAL frame and never the limiter's — the two
+     * share one response frame by design, and only the fetcher call-log tells
+     * them apart. `cacheJitterSeconds` defaults to 0 so cache-window
+     * assertions stay deterministic; the shipped default gets its own range pin.
+     *
+     * @param list<string> $caBundlePaths
+     */
+    private function asyncGate(
+        AsyncRecordingCertChainFetcher $fetcher,
+        ?RecordingAlexaRejectionAuditor $auditor = null,
+        array $caBundlePaths = [],
+        int $cacheTtlSeconds = 3600,
+        int $cacheJitterSeconds = 0,
+    ): AlexaSignatureMiddleware {
+        return new AlexaSignatureMiddleware(
+            $fetcher,
+            new StructuredLogger('alexa-async-test', []),
+            new RateLimiter(60, 100000, 1000),
+            $auditor ?? new RecordingAlexaRejectionAuditor(),
+            $caBundlePaths,
+            $cacheTtlSeconds,
+            null,
+            false,
+            $cacheJitterSeconds,
+        );
+    }
+
+    /**
+     * Read a private middleware property (cache / pending state) — the same
+     * reflection discipline the wiring test uses, never a widened surface.
+     *
+     * @return mixed
+     */
+    private function middlewareState(AlexaSignatureMiddleware $middleware, string $property): mixed
+    {
+        return (new ReflectionProperty($middleware, $property))->getValue($middleware);
+    }
+
+    /**
+     * The headline acceptance pin: with an async-capable fetcher a cold-cache
+     * challenge DEFERS — with the retry frame the S91 work already shipped —
+     * and the sync fetch leg is provably never touched.
+     */
+    public function testAColdAsyncCacheDefersWithTheAlreadyShippedRetryFrame(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $auditor = new RecordingAlexaRejectionAuditor();
+        $fetcher = new AsyncRecordingCertChainFetcher($fixture->chain('valid'), defer: true);
+        $gate    = $this->asyncGate($fetcher, $auditor, $fixture->trustedCaBundle());
+
+        $body     = $this->body();
+        $response = $gate($this->signed($body, $fixture->sign($body)));
+
+        self::assertNotNull($response, 'a cold-cache challenge answers immediately — with a deferral');
+        self::assertSame(429, $response->statusCode);
+
+        $retryAfter = (int) $response->headers['Retry-After'];
+        self::assertGreaterThanOrEqual(6, $retryAfter, 'the 5 s transport bound plus margin');
+        self::assertLessThanOrEqual(8, $retryAfter, 'the jitter spread stays bounded');
+        self::assertSame(
+            ['error' => 'Too Many Requests', 'code' => 'rate_limited'],
+            $this->decode($response),
+            'the deferral reuses the limiter frame verbatim — no new wire literal',
+        );
+
+        self::assertSame(
+            [],
+            $auditor->codes(),
+            'a deferral is NOT a rejection — nothing is audited, nothing is scored',
+        );
+    }
+
+    /**
+     * The other half of the headline: the fetch that was started went out on
+     * the transport, and the BLOCKING leg recorded nothing at all. A pinned
+     * monkey-seam: `calls === []` is the direct disk-level proof that no
+     * synchronous https call happened on the request path.
+     */
+    public function testTheColdAsyncChallengeStartsOnlyTheAsyncLeg(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $fetcher = new AsyncRecordingCertChainFetcher($fixture->chain('valid'), defer: true);
+        $gate    = $this->asyncGate($fetcher, caBundlePaths: $fixture->trustedCaBundle());
+
+        $body = $this->body();
+        self::assertNotNull($gate($this->signed($body, $fixture->sign($body))));
+
+        self::assertSame(
+            [AlexaSignatureRateLimitAndAuditTest::VALID_URL],
+            $fetcher->started,
+            'the chain fetch was started on the async transport',
+        );
+        self::assertSame(
+            [],
+            $fetcher->calls,
+            'the BLOCKING leg recorded nothing: no synchronous https call on the request path',
+        );
+    }
+
+    /**
+     * Collapse: while one fetch is in flight for a URL, further challenges must
+     * not start further fetches for it.
+     */
+    public function testAnInFlightAsyncFetchCollapsesSecondChallenges(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $fetcher = new AsyncRecordingCertChainFetcher($fixture->chain('valid'), defer: true);
+        $gate    = $this->asyncGate($fetcher, caBundlePaths: $fixture->trustedCaBundle());
+
+        $first  = $this->body();
+        $second = $this->body();
+
+        $response = $gate($this->signed($first, $fixture->sign($first)));
+        self::assertNotNull($response);
+        self::assertSame(429, $response->statusCode);
+
+        $response = $gate($this->signed($second, $fixture->sign($second)));
+        self::assertNotNull($response);
+        self::assertSame(429, $response->statusCode);
+
+        self::assertSame(1, $fetcher->startCount(), 'one URL in flight starts exactly one fetch');
+        self::assertSame([], $fetcher->calls, 'the blocking leg stayed untouched throughout');
+    }
+
+    /**
+     * When the event loop delivers the chain, verification (the REAL fixture
+     * crypto: validity window, echo-api SAN, trusted-root anchor) runs in the
+     * completion, the cache holds it, and the next challenge is served with
+     * ZERO new fetches.
+     */
+    public function testAFiredAsyncSuccessPopulatesTheCacheAndServesTheNextChallenge(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $fetcher = new AsyncRecordingCertChainFetcher($fixture->chain('valid'), defer: true);
+        $gate    = $this->asyncGate($fetcher, caBundlePaths: $fixture->trustedCaBundle());
+
+        $first  = $this->body();
+        $second = $this->body();
+
+        self::assertSame(429, self::statusOf($gate($this->signed($first, $fixture->sign($first)))));
+
+        $fetcher->fire(0, $fixture->chain('valid'));
+
+        self::assertNull(
+            $gate($this->signed($second, $fixture->sign($second))),
+            'the settled cache serves the next challenge end-to-end',
+        );
+        self::assertSame(1, $fetcher->startCount(), 'the served challenge started no fetch');
+        self::assertSame([], $fetcher->calls);
+    }
+
+    /**
+     * Acceptance: failures-not-cached, preserved on the async leg. A completion
+     * that delivers NOTHING caches nothing and frees the slot: the next
+     * challenge starts a FRESH fetch.
+     */
+    public function testAFiredAsyncFailureIsNotCachedAndTheNextChallengeRefetches(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $fetcher = new AsyncRecordingCertChainFetcher($fixture->chain('valid'), defer: true);
+        $gate    = $this->asyncGate($fetcher, caBundlePaths: $fixture->trustedCaBundle());
+
+        $first  = $this->body();
+        $second = $this->body();
+
+        self::assertSame(429, self::statusOf($gate($this->signed($first, $fixture->sign($first)))));
+
+        $fetcher->fire(0, null);
+
+        self::assertSame(
+            [],
+            $this->middlewareState($gate, 'verifiedChains'),
+            'a failed fetch caches NOTHING — an S3 outage cannot pin a rejection',
+        );
+        self::assertSame(
+            [],
+            $this->middlewareState($gate, 'pendingFetches'),
+            'the failed fetch freed its in-flight slot',
+        );
+
+        self::assertSame(
+            429,
+            self::statusOf($gate($this->signed($second, $fixture->sign($second)))),
+            'the next challenge defers behind a fresh fetch',
+        );
+        self::assertSame(2, $fetcher->startCount());
+    }
+
+    /**
+     * The inline-completion shape (the interface's documented test seam) keeps
+     * the EXACT sync-leg semantics: a null body settles the same request as the
+     * same 400 verdict, not a deferral — and, like the sync leg, the failure is
+     * not cached.
+     */
+    public function testAnInlineNullCompletionSettlesAsTheSameFetchFailureVerdict(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $fetcher = new AsyncRecordingCertChainFetcher(null, defer: false);
+        $gate    = $this->asyncGate($fetcher, caBundlePaths: $fixture->trustedCaBundle());
+
+        $body     = $this->body();
+        $response = $gate($this->signed($body, $fixture->sign($body)));
+
+        self::assertNotNull($response);
+        self::assertSame(400, $response->statusCode);
+        self::assertSame(
+            ['error' => 'ALEXA_CERT_FETCH_FAILED', 'code' => 'alexa.cert_fetch_failed'],
+            $this->decode($response),
+            'the async leg mints no new wire literal — same rejection frame as the sync leg',
+        );
+        self::assertSame(1, $fetcher->startCount());
+        self::assertSame([], $fetcher->calls);
+
+        $body2 = $this->body();
+        self::assertNotNull($gate($this->signed($body2, $fixture->sign($body2))));
+        self::assertSame(2, $fetcher->startCount(), 'the failure was not cached — a fresh fetch ran');
+    }
+
+    /**
+     * A fetcher that breaks its exactly-once contract by THROWING must fail
+     * closed through the __invoke catch — and must NOT strand the URL behind a
+     * stale pending slot (permanent silent deferral would be worse than the
+     * blocking call this step replaced).
+     */
+    public function testAThrowingAsyncFetcherFailsClosedWithoutStrandingThePendingSlot(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $fetcher = new AsyncRecordingCertChainFetcher($fixture->chain('valid'), defer: true);
+        $fetcher->throwOnStart = new RuntimeException('the transport is on fire');
+        $gate    = $this->asyncGate($fetcher, caBundlePaths: $fixture->trustedCaBundle());
+
+        $body     = $this->body();
+        $response = $gate($this->signed($body, $fixture->sign($body)));
+
+        self::assertNotNull($response);
+        self::assertSame(400, $response->statusCode);
+        self::assertSame(
+            ['error' => 'ALEXA_VERIFICATION_ERROR', 'code' => 'alexa.verification_error'],
+            $this->decode($response),
+        );
+        self::assertSame(
+            [],
+            $this->middlewareState($gate, 'pendingFetches'),
+            'the contract break cleared the pending slot — the URL is never stranded',
+        );
+
+        $body2 = $this->body();
+        self::assertSame(
+            400,
+            self::statusOf($gate($this->signed($body2, $fixture->sign($body2)))),
+            'the next challenge attempts the fetch again',
+        );
+    }
+
+    /**
+     * The in-flight cap: challenges may vary the cert URL freely (it is
+     * attacker-chosen), so unbounded pending fetches would be a socket pile-up
+     * on the loop. CACHE_CAPACITY in flight is the ceiling; past it, a cold URL
+     * defers WITHOUT starting a fetch.
+     */
+    public function testTheInFlightCapRefusesToPileUpFetchesForVaryingUrls(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $fetcher = new AsyncRecordingCertChainFetcher($fixture->chain('valid'), defer: true);
+        $gate    = $this->asyncGate($fetcher, caBundlePaths: $fixture->trustedCaBundle());
+
+        $urls = [];
+        for ($i = 1; $i <= AlexaSignatureMiddleware::CACHE_CAPACITY + 1; $i++) {
+            $urls[] = 'https://s3.amazonaws.com/echo.api/echo-api-cert-' . $i . '.pem';
+        }
+
+        /** @var list<string> $firedBodies */
+        $firedBodies = [];
+        foreach ($urls as $index => $url) {
+            $body    = $this->body();
+            $request = $this->signed($body, $fixture->sign($body));
+            $request->headers['SIGNATURECERTCHAINURL'] = $url;
+
+            $response = $gate($request);
+            self::assertNotNull($response, "cold url #$index must answer, never wait");
+            self::assertSame(429, $response->statusCode);
+            $firedBodies[] = $body;
+        }
+
+        self::assertSame(
+            array_slice($urls, 0, AlexaSignatureMiddleware::CACHE_CAPACITY),
+            $fetcher->started,
+            'the cap starts exactly CACHE_CAPACITY fetches and refuses the ninth',
+        );
+        self::assertSame([], $fetcher->calls, 'not one fetch left the blocking leg');
+    }
+
+    /**
+     * The jitter seam, bounded. With the shipped TTL and 60 s of jitter, a
+     * stored chain's window sits in [TTL-60, TTL] seconds: refresh instants
+     * spread across workers so a shared chain does not expire everywhere at
+     * once — and the AT-MOST-TTL trust ceiling holds exactly.
+     */
+    public function testTheJitteredCacheWindowStaysWithinTheTtlCeiling(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $fetcher = new AsyncRecordingCertChainFetcher($fixture->chain('valid'), defer: false);
+        $gate    = $this->asyncGate(
+            $fetcher,
+            caBundlePaths: $fixture->trustedCaBundle(),
+            cacheJitterSeconds: 60,
+        );
+
+        $body = $this->body();
+        self::assertNull($gate($this->signed($body, $fixture->sign($body))), 'inline completion serves at once');
+
+        $chains = $this->middlewareState($gate, 'verifiedChains');
+        self::assertIsArray($chains);
+        self::assertArrayHasKey(AlexaSignatureRateLimitAndAuditTest::VALID_URL, $chains);
+
+        $entry      = $chains[AlexaSignatureRateLimitAndAuditTest::VALID_URL] ?? null;
+        self::assertIsArray($entry, 'the fetched chain must be cached under its URL');
+        $validUntil = $entry['validUntil'] ?? null;
+        self::assertIsInt($validUntil);
+
+        $now        = time();
+        self::assertLessThanOrEqual($now + 3600, $validUntil, 'jitter NEVER extends trust past the TTL');
+        self::assertGreaterThanOrEqual($now + 3540, $validUntil, 'the spread is bounded to the jitter window');
+    }
+
+    /**
+     * The honest disclosure of the instanceof fork: a SYNC-only fetcher — every
+     * pre-existing double in the suite — keeps the old semantics byte-for-byte,
+     * settling inline on the bounded sync leg. Production wiring goes async via
+     * {@see \Phlix\Hub\Alexa\CurlCertChainFetcher}; nothing else changes shape.
+     */
+    public function testASyncOnlyFetcherStillSettlesInlineOnTheBoundedSyncLeg(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $fetcher = new RecordingCertChainFetcher($fixture->chain('valid'));
+        $gate    = new AlexaSignatureMiddleware(
+            $fetcher,
+            new StructuredLogger('alexa-async-test', []),
+            new RateLimiter(60, 100000, 1000),
+            new RecordingAlexaRejectionAuditor(),
+            $fixture->trustedCaBundle(),
+        );
+
+        $body = $this->body();
+        self::assertNull($gate($this->signed($body, $fixture->sign($body))));
+        self::assertSame([self::VALID_URL], $fetcher->calls, 'the sync leg ran exactly once');
     }
 }
