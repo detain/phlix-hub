@@ -5,12 +5,16 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Mcp;
 
 use Phlix\Hub\Mcp\McpScopes;
+use Phlix\Hub\Mcp\McpTokenLimitExceededException;
 use Phlix\Hub\Mcp\McpTokenService;
 use PHPUnit\Framework\TestCase;
 use Workerman\MySQL\Connection;
 use PHPUnit\Framework\Attributes\DataProvider;
 
+use function array_slice;
 use function hash;
+use function preg_match;
+use function sprintf;
 use function str_contains;
 use function strlen;
 use function time;
@@ -28,9 +32,18 @@ final class McpTokenServiceTest extends TestCase
 
         /** @var array<string, mixed> $captured */
         $captured = [];
-        $db->expects(self::once())
+        // S-hub-identity-04: mint now probes the standing-token count before
+        // the INSERT, so the double sees two queries. Only the INSERT leg's
+        // params may be captured; the count arm reports a roomy ceiling.
+        $db->expects(self::exactly(2))
             ->method('query')
             ->willReturnCallback(function (string $sql, array $params) use (&$captured): array {
+                if (!str_contains($sql, 'INSERT INTO mcp_tokens')) {
+                    self::assertStringContainsString('COUNT(*) AS cnt', $sql);
+
+                    return [['cnt' => 0]];
+                }
+
                 self::assertStringContainsString('INSERT INTO mcp_tokens', $sql);
                 $captured = $params;
 
@@ -349,5 +362,157 @@ final class McpTokenServiceTest extends TestCase
         $service = new McpTokenService($db);
         $service->touch('');
         $service->touch('row-1');
+    }
+
+    /**
+     * S-hub-identity-04, law parity with TokenSessionRepository's
+     * MAX_LISTED_SESSIONS page: an account seeded past the cap lists the
+     * bounded NEWEST page, never the whole history. The fake below HONOURS
+     * the SQL's LIMIT, so stripping the LIMIT from the service returns all
+     * 201 rows and reddens this test — the cap is under test, not narrated.
+     */
+    public function testMcpTokenBoundsSeededAccountListsTheCappedNewestPage(): void
+    {
+        self::assertSame(200, McpTokenService::MAX_LISTED_TOKENS, 'parity pin: the page cap is the session-picker cap');
+
+        $now = time();
+        /** @var list<array<string, mixed>> $seeded */
+        $seeded = [];
+        for ($i = 0; $i < 201; $i++) {
+            $seeded[] = [
+                'id' => sprintf('row-%03d', $i),
+                'name' => 'token',
+                'scopes' => '',
+                'created_ts' => $now - $i,
+                'expires_ts' => $now + 1000,
+                'last_used_ts' => null,
+                'revoked_at' => null,
+            ];
+        }
+
+        /** @var string $lastSql */
+        $lastSql = '';
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param list<array<string, mixed>> $seeded */
+            static function (string $sql, array $params) use ($seeded, &$lastSql): array {
+                $lastSql = $sql;
+                /** @var array<int, string> $cap */
+                if (preg_match('/LIMIT (\d+)$/', $sql, $cap) === 1) {
+                    return array_slice($seeded, 0, (int) $cap[1]);
+                }
+
+                return $seeded;
+            },
+        );
+
+        $rows = (new McpTokenService($db))->listForUser('user-1');
+
+        self::assertStringEndsWith(' LIMIT ' . McpTokenService::MAX_LISTED_TOKENS, $lastSql);
+        self::assertCount(200, $rows, '201 seeded rows must come back as the 200-row page.');
+        self::assertSame('row-000', $rows[0]['id'], 'the page is newest-first.');
+        self::assertSame('row-199', $rows[199]['id'], 'the dropped tail is the OLDEST history row.');
+    }
+
+    /**
+     * Minting a 21st standing token is refused and writes nothing (the
+     * refusal, not an eviction, is the finding's cure). The message names
+     * the ceiling AND the remedy (Minor 59's clarity law carries into
+     * exception prose even though only the human frame reaches the wire).
+     */
+    public function testMcpTokenBoundsMintRefusesAtTheActiveTokenCeiling(): void
+    {
+        /** @var list<string> $seen */
+        $seen = [];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param mixed $params */
+            static function (string $sql, $params = null) use (&$seen): array {
+                $seen[] = $sql;
+
+                return [['cnt' => McpTokenService::MAX_ACTIVE_TOKENS_PER_USER]];
+            },
+        );
+
+        try {
+            (new McpTokenService($db))->mint('user-1', 'one too many', McpScopes::all());
+            self::fail('mint at the standing-token ceiling must refuse');
+        } catch (McpTokenLimitExceededException $failure) {
+            self::assertStringContainsString('20 active tokens', $failure->getMessage());
+            self::assertStringContainsString('revoking one frees a slot', $failure->getMessage());
+        }
+
+        self::assertSame(1, count($seen), 'the refusal is checked BEFORE any write.');
+        self::assertStringContainsString('COUNT(*) AS cnt', $seen[0]);
+        self::assertStringContainsString('user_id = :user_id', $seen[0]);
+        self::assertStringContainsString('revoked_at IS NULL', $seen[0]);
+        self::assertStringContainsString('expires_at > NOW()', $seen[0]);
+        foreach ($seen as $sql) {
+            self::assertStringNotContainsString('INSERT INTO mcp_tokens', $sql);
+        }
+    }
+
+    /**
+     * Dark rows (revoked or expired) never occupy a slot: the count probe is
+     * exactly the standing condition validate() enforces, so a user who
+     * revokes 19 of 20 tokens can mint again immediately.
+     */
+    public function testMcpTokenBoundsCeilingCountsOnlyStandingRows(): void
+    {
+        $sql = '';
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param mixed $params */
+            static function (string $query, $params = null) use (&$sql): array {
+                if (str_contains($query, 'COUNT(*)')) {
+                    $sql = $query;
+                }
+
+                return [];
+            },
+        );
+
+        (new McpTokenService($db))->mint('user-1', 'ok', McpScopes::all());
+
+        self::assertStringContainsString('revoked_at IS NULL', $sql);
+        self::assertStringContainsString('expires_at > NOW()', $sql);
+        // A malformed read-back is 0 (fail-open on an abuse bound, never on
+        // an auth law): the mint above proceeded despite the [] count arm.
+        self::assertStringNotContainsString('revoked_at =', $sql);
+    }
+
+    /**
+     * Some drivers hand COUNT(*) back as a numeric string; the ceiling must
+     * still bind, and one-below must still mint.
+     */
+    public function testMcpTokenBoundsCeilingHonoursAStringTypedCount(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $db->method('query')
+            ->willReturn([['cnt' => (string) McpTokenService::MAX_ACTIVE_TOKENS_PER_USER]]);
+
+        $this->expectException(McpTokenLimitExceededException::class);
+        (new McpTokenService($db))->mint('user-1', 'x', McpScopes::all());
+    }
+
+    public function testMcpTokenBoundsOneBelowTheCeilingStillMints(): void
+    {
+        /** @var list<string> $seen */
+        $seen = [];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param mixed $params */
+            static function (string $sql, $params = null) use (&$seen): array {
+                $seen[] = $sql;
+
+                return [['cnt' => McpTokenService::MAX_ACTIVE_TOKENS_PER_USER - 1]];
+            },
+        );
+
+        $minted = (new McpTokenService($db))->mint('user-1', 'last slot', McpScopes::all());
+
+        self::assertStringStartsWith(McpTokenService::TOKEN_PREFIX, $minted['token']);
+        self::assertSame(2, count($seen), 'count probe first, then the INSERT.');
+        self::assertStringContainsString('INSERT INTO mcp_tokens', $seen[1]);
     }
 }

@@ -14,9 +14,11 @@ namespace Phlix\Hub\Http\Controllers;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Http\ControllerErrorFrames;
 use Phlix\Hub\Http\ControllerRequests;
+use Phlix\Hub\Http\QuotaFrames;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
 use Phlix\Hub\Mcp\McpScopes;
+use Phlix\Hub\Mcp\McpTokenLimitExceededException;
 use Phlix\Hub\Mcp\McpTokenService;
 
 use function array_filter;
@@ -117,6 +119,14 @@ final class McpTokenController
      * is asserted in `McpTokenControllerTest` by a succeeding control request
      * beside the omitting one.
      *
+     * A mint is refused with the registered `quota.exceeded` 409 frame (once
+     * the caller holds {@see McpTokenService::MAX_ACTIVE_TOKENS_PER_USER}
+     * standing tokens) discriminated `quota_kind: mcp_tokens`,
+     * `quota_reset: on_release` — revoking one token frees a slot. The
+     * service's typed exception is caught HERE, locally: the central dispatch
+     * flattens unknown throwables to a 500 with a constant body, which is the
+     * wrong answer for a ceiling the user can lift themselves.
+     *
      * @param Request               $request The inbound HTTP request.
      * @param array<string, string> $params  Unused.
      */
@@ -142,7 +152,21 @@ final class McpTokenController
             ]);
         }
 
-        $minted = $this->tokens->mint($userId, $name, $scopes);
+        try {
+            $minted = $this->tokens->mint($userId, $name, $scopes);
+        } catch (McpTokenLimitExceededException) {
+            // One registered code, additive discriminators (M-HUB-35 law): the
+            // frozen error-code registry gains nothing from this refusal. The
+            // legacy `message` mirror rides with it exactly as the claim and
+            // share emitters do — the family frames rotate together by law.
+            return (new Response())->error(
+                409,
+                'quota.exceeded',
+                QuotaFrames::MCP_TOKENS_TEXT,
+                ['message' => QuotaFrames::MCP_TOKENS_TEXT]
+                    + QuotaFrames::discriminator(QuotaFrames::KIND_MCP_TOKENS, QuotaFrames::RESET_ON_RELEASE),
+            );
+        }
 
         $this->audit->logAdminAction($userId, 'mcp_token.mint', $minted['id'], [
             'scopes' => $minted['scopes'],

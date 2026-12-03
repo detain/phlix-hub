@@ -90,6 +90,35 @@ final class McpTokenService
      */
     private const int PRUNE_BATCH_SIZE = 1000;
 
+    /**
+     * Listing page ceiling for {@see self::listForUser()}.
+     *
+     * Law parity with TokenSessionRepository::MAX_LISTED_SESSIONS (D1a): an
+     * unbounded list is an unbounded response body and an unbounded array in
+     * every caller. The page is capped and newest-first, so what truncation
+     * drops is the OLDEST history — the least-attended rows. Capping the page
+     * costs no capability: revokeForUser() and revokeAllForUser() key on the
+     * user or on a token id the caller already holds and never consult the
+     * list, so a token past the page tail is still revocable.
+     */
+    public const int MAX_LISTED_TOKENS = 200;
+
+    /**
+     * Standing-token ceiling per user for {@see self::mint()}.
+     *
+     * Number parity with ClientRelayTokenService::MAX_ACTIVE_TOKENS_PER_SCOPE
+     * (M-HUB-22); the MCP surface is per-user rather than per-scope, so the
+     * scope here is the user. Unlike the relay family — which RETIRES the
+     * oldest overflow after a successful insert — MCP minting REFUSES at the
+     * ceiling. A long-lived PAT is pasted into someone's agent config; a
+     * silent eviction would kill a running agent with a dead credential and
+     * no explanation. Refusal keeps the choice with the user: revoke a token
+     * you no longer use, then mint. ACTIVE means unrevoked and unexpired —
+     * rows the auth path could never authenticate again (revoked, or past
+     * expires_at) never occupy a slot.
+     */
+    public const int MAX_ACTIVE_TOKENS_PER_USER = 20;
+
     /** @var Connection Async MySQL connection used for all queries. */
     private Connection $db;
 
@@ -128,6 +157,12 @@ final class McpTokenService
      * responsible for having authenticated `$userId` first; this method trusts
      * its argument, exactly as `ClientRelayTokenService::mint()` does.
      *
+     * The mint is refused once the user already holds
+     * {@see self::MAX_ACTIVE_TOKENS_PER_USER} standing tokens — see the const
+     * docblock for why this surface refuses rather than evicts. ACTIVE means
+     * unrevoked and unexpired (`revoked_at IS NULL AND expires_at > NOW()`):
+     * rows the auth path could never authenticate again do not occupy a slot.
+     *
      * @param string       $userId Hub user UUID the token authenticates as.
      * @param string       $name   Operator-supplied label for the token list.
      * @param list<string> $scopes Requested scopes; unknown values are dropped.
@@ -135,10 +170,23 @@ final class McpTokenService
      * @return array{id: string, token: string, expires_at: int, scopes: list<string>}
      *         The row id, the plaintext token, its absolute Unix expiry, and
      *         the scopes actually granted (after {@see McpScopes} filtering).
+     *
+     * @throws McpTokenLimitExceededException when the user's standing-token
+     *         ceiling is already reached and no row was written.
      */
     public function mint(string $userId, string $name, array $scopes): array
     {
         $granted = McpScopes::parse(McpScopes::toStorage($scopes));
+
+        $standing = $this->countActiveForUser($userId);
+        if ($standing >= self::MAX_ACTIVE_TOKENS_PER_USER) {
+            throw new McpTokenLimitExceededException(
+                'MCP token mint refused: this user already holds '
+                    . self::MAX_ACTIVE_TOKENS_PER_USER . ' active tokens'
+                    . ' (revoking one frees a slot)',
+            );
+        }
+
         $token = self::TOKEN_PREFIX . Ids::token();
         $id = Ids::uuidV4();
         $expiresAt = time() + $this->ttlSeconds;
@@ -162,6 +210,40 @@ final class McpTokenService
             'expires_at' => $expiresAt,
             'scopes' => $granted,
         ];
+    }
+
+    /**
+     * How many ACTIVE tokens a user currently holds.
+     *
+     * The predicate is exactly the standing condition {@see validate()}
+     * enforces (unrevoked, unexpired) so the ceiling counts the rows that can
+     * still authenticate — dark rows never occupy a slot and the sweeper
+     * removes them. A malformed read-back is treated as zero: this is an
+     * abuse-bound ceiling on a fully-authenticated self-service surface, not
+     * an authentication law, so a driver-shape quirk must not deny a user
+     * their own mint.
+     *
+     * @param string $userId Hub user UUID to count standing tokens for.
+     */
+    private function countActiveForUser(string $userId): int
+    {
+        /** @var mixed $rows */
+        $rows = $this->db->query(
+            'SELECT COUNT(*) AS cnt FROM mcp_tokens'
+                . ' WHERE user_id = :user_id'
+                . ' AND revoked_at IS NULL'
+                . ' AND expires_at > NOW()',
+            ['user_id' => $userId],
+        );
+
+        if (!is_array($rows) || !isset($rows[0]) || !is_array($rows[0])) {
+            return 0;
+        }
+
+        /** @var mixed $count */
+        $count = $rows[0]['cnt'] ?? null;
+
+        return is_numeric($count) ? (int) $count : 0;
     }
 
     /**
@@ -248,6 +330,9 @@ final class McpTokenService
      * Returns metadata ONLY — never `token_hash`, and there is no column that
      * could return the plaintext. Revoked and expired rows are included so the
      * owner can see the history; each row carries the flags to render that.
+     * The page is capped at {@see self::MAX_LISTED_TOKENS} newest rows; a row
+     * past the tail is still revocable, because revocation keys on the id and
+     * never consults this list.
      *
      * @param string $userId Hub user UUID whose tokens to list.
      *
@@ -272,7 +357,8 @@ final class McpTokenService
                 . ' UNIX_TIMESTAMP(last_used_at) AS last_used_ts,'
                 . ' revoked_at'
                 . ' FROM mcp_tokens WHERE user_id = :user_id'
-                . ' ORDER BY created_at DESC',
+                . ' ORDER BY created_at DESC'
+                . ' LIMIT ' . self::MAX_LISTED_TOKENS,
             ['user_id' => $userId],
         );
 

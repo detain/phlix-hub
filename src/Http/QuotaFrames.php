@@ -24,7 +24,7 @@ namespace Phlix\Hub\Http;
  * The cure is additive body keys on every quota frame:
  *
  *  - `quota_kind`:  which cap answered — `server_count`, `collaborators`,
- *    `bandwidth`, `requests`.
+ *    `bandwidth`, `requests`, `mcp_tokens`.
  *  - `quota_reset`: the cap's reset semantics — `on_release` (nothing decays
  *    on a timer; the refusal flips when a slot is freed) or `period` (the
  *    calendar window rolls; the frame already carries the instant in
@@ -58,6 +58,14 @@ final class QuotaFrames
      * code — the frozen error-code registry is untouched, same law as above.
      */
     public const KIND_REQUESTS = 'requests';
+
+    /**
+     * Per-user standing MCP PAT ceiling (POST /api/v1/me/mcp-tokens,
+     * S-hub-identity-04). Additive discriminator value on the
+     * ALREADY-registered `quota.exceeded` code — the frozen error-code
+     * registry is untouched, same law as above.
+     */
+    public const KIND_MCP_TOKENS = 'mcp_tokens';
 
     /** The refusal clears when a slot is released — there is no epoch. */
     public const RESET_ON_RELEASE = 'on_release';
@@ -103,6 +111,17 @@ final class QuotaFrames
      * still without a terminal period (M58).
      */
     public const REQUESTS_TEXT = 'You have too many pending requests — an admin approval or rejection frees a slot';
+
+    /**
+     * Human copy of the per-user standing-MCP-token ceiling refusal
+     * (S-hub-identity-04). The reader owns the cap (their tokens, their
+     * mint), so it speaks second person; the remedy clause names the
+     * release, because unlike the relay family this ceiling REFUSES rather
+     * than evicting — a silent eviction would kill a running agent holding
+     * an older PAT, so the user chooses which credential frees a slot.
+     * No terminal period (M58).
+     */
+    public const MCP_TOKENS_TEXT = 'You have reached your limit of active MCP tokens — revoking one frees a slot';
 
     private function __construct()
     {

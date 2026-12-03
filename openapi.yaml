@@ -2801,7 +2801,9 @@ paths:
       description: |-
         Metadata only — the plaintext of a token is unrecoverable, because only its SHA-256 hash was
         stored at mint time. Revoked and expired rows are included so the owner can see the history;
-        each carries `revoked` / `expired` flags.
+        each carries `revoked` / `expired` flags. The page is bounded to the 200 newest rows — older
+        history is not returned — but revocation is unaffected: `DELETE /api/v1/me/mcp-tokens/{id}`
+        accepts any id the owner holds, listed or not.
       x-phlix-middleware: [AuthMiddleware]
       security:
         - bearerAuth: []
@@ -2835,6 +2837,12 @@ paths:
         opinion does not receive the write capability. Asking for `mcp:playback:control` explicitly
         still grants it. A list containing no recognised scope is a 400 rather than a token that
         authenticates but authorises nothing.
+
+        A user may hold at most 20 ACTIVE tokens — unrevoked and unexpired. Minting past that
+        ceiling is refused with a 409 `quota.exceeded` discriminated `quota_kind: mcp_tokens`,
+        `quota_reset: on_release`: revoked and expired rows never occupy a slot, and revoking one
+        frees it. The refusal evicts nothing on purpose — a 90-day PAT lives in an agent config,
+        and silently retiring the oldest would kill a running agent without explanation.
       x-phlix-middleware: [AuthMiddleware]
       security:
         - bearerAuth: []
@@ -2859,6 +2867,15 @@ paths:
                 $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: |-
+            The caller already holds 20 active MCP tokens. The frame is the registered
+            `quota.exceeded` code with the additive discriminators `quota_kind: mcp_tokens` and
+            `quota_reset: on_release` — revoking one of the caller's own tokens frees a slot.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/mcp-tokens/{id}":

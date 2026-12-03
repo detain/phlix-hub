@@ -6,6 +6,7 @@ namespace Phlix\Hub\Tests\Unit\Http\Controllers;
 
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Http\Controllers\McpTokenController;
+use Phlix\Hub\Http\QuotaFrames;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
 use Phlix\Hub\Mcp\McpScopes;
@@ -366,6 +367,55 @@ final class McpTokenControllerTest extends TestCase
 
         self::assertSame(200, $response->statusCode);
         self::assertTrue(self::body($response)['revoked']);
+    }
+
+    /**
+     * S-hub-identity-04: a caller at the standing-token ceiling gets the
+     * registered quota frame, not a 500.
+     *
+     * The service is the REAL one over the doubled connection, so the probe,
+     * the refusal and the controller mapping all run on the path a caller's
+     * 21st mint takes. The central dispatch flattens any uncaught exception
+     * into a constant 'Internal Server Error' body that names no ceiling and
+     * no remedy; the local catch in create() is what turns the refusal into
+     * an actionable explanation, and this pins that the wire stays honest.
+     */
+    public function testMcpTokenBoundsCeilingMintsTheQuotaFrameNotAFiveHundred(): void
+    {
+        /** @var list<string> $seen */
+        $seen = [];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param array<string, mixed> $params */
+            static function (string $sql, array $params = []) use (&$seen): array {
+                $seen[] = $sql;
+
+                return [['cnt' => McpTokenService::MAX_ACTIVE_TOKENS_PER_USER]];
+            },
+        );
+
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->expects(self::never())->method('logAdminAction');
+
+        $controller = new McpTokenController(new McpTokenService($db), $audit, false);
+        $response = $controller->create($this->request(['name' => 'one too many']));
+
+        self::assertSame(409, $response->statusCode);
+        $body = self::body($response);
+        self::assertSame('quota.exceeded', $body['code'] ?? null);
+        self::assertSame(QuotaFrames::MCP_TOKENS_TEXT, $body['error'] ?? null);
+        // The legacy `message` mirror rides every quota.exceeded frame —
+        // QuotaExceededWireTest pins the same pair on the claim/share arms.
+        self::assertSame(QuotaFrames::MCP_TOKENS_TEXT, $body['message'] ?? null);
+        // The wire VALUES are literals here: renaming an SSOT constant must not
+        // silently re-point what a client parses.
+        self::assertSame('mcp_tokens', $body['quota_kind'] ?? null);
+        self::assertSame('on_release', $body['quota_reset'] ?? null);
+
+        self::assertCount(1, $seen, 'the ceiling is checked before anything is written.');
+        foreach ($seen as $sql) {
+            self::assertStringNotContainsString('INSERT INTO mcp_tokens', $sql);
+        }
     }
 
     // ------------------------------------------------------------------
