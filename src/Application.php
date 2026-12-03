@@ -2499,6 +2499,115 @@ final class Application
     }
 
     /**
+     * S-hub-edge-39 (phlix-hub-edge-050): boot the four independent broker
+     * integrations of an HTTP worker, each behind its OWN guard.
+     *
+     * Previously one broad try/catch wrapped all four legs, so a throw in
+     * the first (broker connect) silently skipped the other three AND every
+     * failure was reported under the single token 'HTTP worker channel init
+     * failed' — an operator could not tell which subsystem died. Now each
+     * leg attempts independently and logs its own distinct token.
+     *
+     * The $connect/$subscribe seams exist for the boot-isolation harness
+     * (tests/Unit/ApplicationWorkerStartIsolationTest.php): production passes
+     * nothing and gets the real ChannelClient calls; tests inject fakes that
+     * throw on demand, because the vendor broker only fails synchronously
+     * outside a workerman event loop.
+     *
+     * @param string                                  $channelHost    broker host
+     * @param int                                     $channelPort    broker port
+     * @param ContainerInterface                      $proxyContainer worker-side service container
+     * @param (callable(string, int): void)|null      $connect        seam overriding ChannelClient::connect
+     * @param (callable(string, callable): void)|null $subscribe      seam overriding ChannelClient::on
+     */
+    private static function bootHttpWorkerChannels(
+        string $channelHost,
+        int $channelPort,
+        ContainerInterface $proxyContainer,
+        ?callable $connect = null,
+        ?callable $subscribe = null,
+    ): void {
+        $connect ??= static function (string $host, int $port): void {
+            ChannelClient::connect($host, $port);
+        };
+        $subscribe ??= static function (string $event, callable $handler): void {
+            // The vendor Channel\Client::on() docblock types its callback
+            // as the legacy `callback` pseudo-type, which Psalm resolves
+            // to an (undefined) Channel\callback class that neither an
+            // array nor a Closure can satisfy. The runtime only does
+            // is_callable(), so a first-class callable is correct here.
+            /** @psalm-suppress InvalidArgument */
+            ChannelClient::on($event, $handler);
+        };
+
+        try {
+            $connect($channelHost, $channelPort);
+        } catch (Throwable $e) {
+            // A dead broker must not kill the resident HTTP worker; the
+            // three subscription legs below still attempt (degraded: their
+            // publishes simply never reach a listener).
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'Relay proxy: HTTP worker channel broker connect failed',
+                ['error' => $e->getMessage()],
+            );
+        }
+
+        try {
+            /** @var mixed $bridge */
+            $bridge = $proxyContainer->get(RelayProxyBridge::class);
+            if ($bridge instanceof RelayProxyBridge) {
+                $subscribe($bridge->replyEvent(), $bridge->onReply(...));
+            }
+        } catch (Throwable $e) {
+            // Degraded state for THIS leg only: "no pending command can be
+            // delivered", which the skill already speaks honestly as "you
+            // have no Phlix app open".
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'Relay proxy: HTTP worker relay-proxy bridge subscription failed',
+                ['error' => $e->getMessage()],
+            );
+        }
+
+        try {
+            // S93: the same broker also carries Alexa's "start this title in
+            // an app you already have open" push to the :8804 SyncPlay
+            // worker. Subscribe the SINGLETON pusher's unique reply event so
+            // the delivered COUNT gets back to the waiting coroutine — a
+            // second instance here would subscribe to an event nobody
+            // publishes on and every push would time out to 0 delivered.
+            /** @var mixed $pendingCommands */
+            $pendingCommands = $proxyContainer->get(PendingCommandPusherInterface::class);
+            if ($pendingCommands instanceof ChannelPendingCommandPusher) {
+                $subscribe($pendingCommands->replyEvent(), $pendingCommands->onReply(...));
+            }
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'Relay proxy: HTTP worker pending-command pusher subscription failed',
+                ['error' => $e->getMessage()],
+            );
+        }
+
+        try {
+            // Federation cross-process master push: the same broker carries
+            // share-offer/revocation/peer-close INTENTS to the :8805 worker
+            // that owns the leaf sockets. Subscribe the SINGLETON bridge's
+            // unique reply event so the delivered bool reaches the waiting
+            // coroutine — a second instance would answer to an event nobody
+            // publishes on and every command would time out to false.
+            /** @var mixed $federationPush */
+            $federationPush = $proxyContainer->get(FederationPushBridge::class);
+            if ($federationPush instanceof FederationPushBridge) {
+                $subscribe($federationPush->replyEvent(), $federationPush->onReply(...));
+            }
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'Relay proxy: HTTP worker federation push subscription failed',
+                ['error' => $e->getMessage()],
+            );
+        }
+    }
+
+    /**
      * Boot a Workerman HTTP worker that dispatches each request through
      * the router.
      */
@@ -2609,54 +2718,12 @@ final class Application
             // escape so the child dies loudly (crash-loop is the designed fail
             // mode for an undelivered SIGSEGV mitigation).
             CoroutineHooks::apply($bootConfig);
-            try {
-                ChannelClient::connect($channelHost, $channelPort);
-                /** @var mixed $bridge */
-                $bridge = $proxyContainer->get(RelayProxyBridge::class);
-                if ($bridge instanceof RelayProxyBridge) {
-                    // The vendor Channel\Client::on() docblock types its callback
-                    // as the legacy `callback` pseudo-type, which Psalm resolves
-                    // to an (undefined) Channel\callback class that neither an
-                    // array nor a Closure can satisfy. The runtime only does
-                    // is_callable(), so a first-class callable is correct here.
-                    /** @psalm-suppress InvalidArgument */
-                    ChannelClient::on($bridge->replyEvent(), $bridge->onReply(...));
-                }
-
-                // S93: the same broker also carries Alexa's "start this title in
-                // an app you already have open" push to the :8804 SyncPlay
-                // worker. Subscribe the SINGLETON pusher's unique reply event so
-                // the delivered COUNT gets back to the waiting coroutine — a
-                // second instance here would subscribe to an event nobody
-                // publishes on and every push would time out to 0 delivered.
-                /** @var mixed $pendingCommands */
-                $pendingCommands = $proxyContainer->get(PendingCommandPusherInterface::class);
-                if ($pendingCommands instanceof ChannelPendingCommandPusher) {
-                    /** @psalm-suppress InvalidArgument */
-                    ChannelClient::on($pendingCommands->replyEvent(), $pendingCommands->onReply(...));
-                }
-
-                // Federation cross-process master push: the same broker carries
-                // share-offer/revocation/peer-close INTENTS to the :8805 worker
-                // that owns the leaf sockets. Subscribe the SINGLETON bridge's
-                // unique reply event so the delivered bool reaches the waiting
-                // coroutine — a second instance would answer to an event nobody
-                // publishes on and every command would time out to false.
-                /** @var mixed $federationPush */
-                $federationPush = $proxyContainer->get(FederationPushBridge::class);
-                if ($federationPush instanceof FederationPushBridge) {
-                    /** @psalm-suppress InvalidArgument */
-                    ChannelClient::on($federationPush->replyEvent(), $federationPush->onReply(...));
-                }
-            } catch (Throwable $e) {
-                // Never let a container-resolution or broker failure kill a
-                // resident HTTP worker: log and carry on. The degraded state is
-                // "no pending command can be delivered", which the skill already
-                // speaks honestly as "you have no Phlix app open".
-                LoggerFactory::get(LogChannels::RELAY)->error('Relay proxy: HTTP worker channel init failed', [
-                    'error' => $e->getMessage(),
-                ]);
-            }
+            // S-hub-edge-39 (phlix-hub-edge-050): the four broker legs used to
+            // share ONE broad catch, so a throw in any of them skipped the
+            // rest AND every failure reported under the same token. They now
+            // boot independently through the guarded seam, each failure
+            // logging its OWN distinct token.
+            self::bootHttpWorkerChannels($channelHost, $channelPort, $proxyContainer);
 
             // Resolve this worker's metrics collector + arm its flush timer.
             // Guarded so a metrics failure never breaks the HTTP worker.

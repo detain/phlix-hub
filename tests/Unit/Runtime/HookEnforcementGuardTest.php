@@ -44,9 +44,9 @@
  *      exactly 1 wrap in HubServicesProvider.php (federation :8805) — a new
  *      worker type added without delivery reddens a number, not a code review;
  *   5. the two applies are the FIRST statement of their closures — ahead of
- *      every best-effort `try` (the maintenance warning and the HTTP
- *      channel-join try both sit behind them), so a HookDeliveryException
- *      always escapes to kill the child loudly;
+ *      every best-effort `try` (the maintenance warning, the HTTP
+ *      broker-boot seam call and its metrics try all sit behind them), so a
+ *      HookDeliveryException always escapes to kill the child loudly;
  *   6. the survival token is code-resident here and absent from every
  *      production carrier.
  *
@@ -274,10 +274,13 @@ final class HookEnforcementGuardTest extends TestCase
     {
         $app = self::code(self::APPLICATION);
 
-        // HTTP worker: apply precedes the channel-join try body.
+        // HTTP worker: apply precedes the broker-boot seam call the closure
+        // performs (S-hub-edge-39 moved the connect/subscribe work behind
+        // that per-leg guarded seam — the first-statement law now pins the
+        // CALL SITE, not the inline connect text that used to be the body).
         $assign = strpos($app, '$worker->onWorkerStart = static function');
         $apply = strpos($app, 'CoroutineHooks::apply($bootConfig);');
-        $firstBody = strpos($app, 'ChannelClient::connect');
+        $firstBody = strpos($app, 'self::bootHttpWorkerChannels');
         self::assertNotFalse($assign);
         self::assertNotFalse($apply);
         self::assertNotFalse($firstBody);
@@ -294,7 +297,7 @@ final class HookEnforcementGuardTest extends TestCase
         self::assertNotFalse($httpTry, 'the HTTP worker closure must contain its best-effort try');
         self::assertLessThan($httpTry, $apply, 'the HTTP apply must sit OUTSIDE (before) the try that '
             . 'swallows — enforcement failure must escape to Workerman, not idle the worker');
-        self::assertLessThan($firstBody, $httpTry, 'sanity: the guarded connect body follows the try open');
+        self::assertLessThan($httpTry, $firstBody, 'sanity: the broker-boot seam call sits between the apply and the metrics try');
 
         // Maintenance worker: apply precedes the 'failed to start' warning
         // catch by a bounded gap — the delivery throw must sit OUTSIDE the
