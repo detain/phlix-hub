@@ -78,6 +78,7 @@ use Phlix\Hub\Http\Controllers\AdminUpdatesController;
 use Phlix\Hub\Version;
 use Phlix\Hub\Common\Container\ServiceProviderInterface;
 use Phlix\Hub\Common\Database\ConnectionPool;
+use Phlix\Hub\Common\RateLimit\DbRateLimiter;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
 use Phlix\Hub\Common\RateLimit\RateLimitProfiles;
 use Phlix\Hub\Common\Logger\LogChannels;
@@ -2175,6 +2176,39 @@ final class HubServicesProvider implements ServiceProviderInterface
         } catch (\Throwable $e) {
             $logger->error(
                 'Maintenance: failed to start federation-session reaper timer',
+                ['error' => $e->getMessage()],
+            );
+        }
+
+        // Login-rate-limit expired-row sweep (S-hub-edge-14): reclaim stale
+        // login_rate_limit rows OFF the auth hot path. The sweep DELETE is
+        // table-wide, so this one timer reclaims the rows of every DB-backed
+        // surface sharing the table (login/MCP/signup); the LOGIN profile
+        // instance is only the door in. Same S312 law as every arm above: the
+        // tick is guarded INSIDE the callback (runGuardedSweep), and the outer
+        // try/catch only guards the arming.
+        try {
+            /** @var mixed $loginLimiter */
+            $loginLimiter = $container->get(RateLimitProfiles::LOGIN);
+            if ($loginLimiter instanceof DbRateLimiter) {
+                $onSweep = $reporter('rate_limit_sweep');
+                Timer::add(
+                    DbRateLimiter::DEFAULT_SWEEP_INTERVAL_SECONDS,
+                    static function () use ($loginLimiter, $onSweep, $logger): void {
+                        self::runGuardedSweep(
+                            'login-rate-limit expired-row',
+                            static function () use ($loginLimiter): void {
+                                $loginLimiter->sweepExpired();
+                            },
+                            $onSweep,
+                            $logger,
+                        );
+                    },
+                );
+            }
+        } catch (\Throwable $e) {
+            $logger->error(
+                'Maintenance: failed to start login-rate-limit sweep timer',
                 ['error' => $e->getMessage()],
             );
         }

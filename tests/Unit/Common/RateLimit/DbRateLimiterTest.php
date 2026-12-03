@@ -159,7 +159,15 @@ final class DbRateLimiterTest extends TestCase
         self::assertFalse($limiter->peek('k')->limited);
     }
 
-    public function testHitUpsertsAndRunsBoundedSweep(): void
+    /**
+     * S-hub-edge-14 law: the request path pays for state, never for
+     * reclamation. A hit() records exactly two statements — the atomic upsert
+     * and the read-back — and issues NO DELETE of any kind. The bounded
+     * expired-row sweep moved to the maintenance worker's tick
+     * ({@see \Phlix\Hub\Common\Container\Providers\HubServicesProvider::startDbMaintenanceTimers()});
+     * a reintroduced inline sweep reddens this census.
+     */
+    public function testHitUpsertsAndReadsBackWithoutSweeping(): void
     {
         $now = 1_000;
         $limiter = new DbRateLimiter($this->makeFakeDb(), 900, 5, static fn (): int => $now);
@@ -172,25 +180,64 @@ final class DbRateLimiterTest extends TestCase
         );
         self::assertNotEmpty($upsert, 'hit() must upsert the counter atomically.');
 
-        $sweep = array_filter(
+        $deletes = array_filter(
             $this->log,
             static fn (array $e): bool => str_contains($e['sql'], 'DELETE')
-                && str_contains($e['sql'], 'reset_at')
-                && str_contains($e['sql'], 'LIMIT')
         );
-        self::assertNotEmpty($sweep, 'hit() must run a bounded LIMITed sweep of expired rows.');
+        self::assertCount(0, $deletes, 'hit() must never sweep on the auth hot path (S-hub-edge-14).');
+
+        self::assertCount(
+            2,
+            $this->log,
+            'hit() is exactly upsert + read-back; no third statement on the request path.'
+        );
+    }
+
+    /**
+     * The tick-driven sweep (S-hub-edge-14): reclaims expired rows and keeps
+     * live ones. Drives the fake table directly — a row survives in
+     * `$this->table` only if the DELETE logic did not remove it.
+     */
+    public function testSweepExpiredReclaimsStaleRowsAndKeepsLiveOnes(): void
+    {
+        $clock = 1_000;
+        $limiter = new DbRateLimiter($this->makeFakeDb(), 100, 5, static function () use (&$clock): int {
+            return $clock;
+        });
+
+        $limiter->hit('stale'); // window resets at 1_100
+        $clock = 3_000;
+        $limiter->hit('live');  // window resets at 3_100
+
+        self::assertSame(['stale', 'live'], array_keys($this->table), 'Both rows exist pre-sweep.');
+
+        $limiter->sweepExpired();
+
+        self::assertArrayNotHasKey('stale', $this->table, 'Expired row must be reclaimed by the tick sweep.');
+        self::assertArrayHasKey('live', $this->table, 'The sweep must never touch a live row (reset_at > now).');
+        self::assertSame(1, $limiter->peek('live')->count, 'Live bucket survives intact.');
+    }
+
+    /**
+     * The tick default is a pinned number shared with the maintenance wiring —
+     * a silent drift there changes reclaim latency unnoticed.
+     */
+    public function testDefaultSweepIntervalIsPinnedToSixtySeconds(): void
+    {
+        self::assertSame(60, DbRateLimiter::DEFAULT_SWEEP_INTERVAL_SECONDS);
     }
 
     /**
      * Regression guard for the phlix-server 1064 bug: under emulated prepares a
      * string-bound LIMIT renders `LIMIT '100'` → MySQL 1064. The sweep MUST bind
      * both numeric params as ints. A future `(string)` cast turns this red.
+     * (S-hub-edge-14: the sweep is now the tick's — invoked directly here.)
      */
     public function testSweepBindsNumericParamsAsInt(): void
     {
         $now = 1_000;
         $limiter = new DbRateLimiter($this->makeFakeDb(), 900, 5, static fn (): int => $now);
-        $limiter->hit('k');
+        $limiter->sweepExpired();
 
         $sweep = null;
         foreach ($this->log as $entry) {
@@ -204,6 +251,7 @@ final class DbRateLimiterTest extends TestCase
         self::assertArrayHasKey('threshold', $sweep);
         self::assertIsInt($sweep['batch'], 'LIMIT must be an int (PARAM_STR would quote it → 1064).');
         self::assertIsInt($sweep['threshold'], 'reset_at threshold must be an int (INT UNSIGNED column).');
+        self::assertSame($now, $sweep['threshold'], 'The tick sweep reads the clock itself.');
     }
 
     /**
@@ -219,6 +267,7 @@ final class DbRateLimiterTest extends TestCase
         $limiter->hit('k');
         $limiter->peek('k');
         $limiter->reset('k');
+        $limiter->sweepExpired(); // the tick path must obey the same param law
 
         self::assertNotEmpty($this->log);
         foreach ($this->log as $entry) {

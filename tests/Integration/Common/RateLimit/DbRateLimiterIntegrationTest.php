@@ -218,10 +218,12 @@ final class DbRateLimiterIntegrationTest extends RealDatabaseTestCase
     }
 
     /**
-     * The bounded sweep inside `hit()` reclaims expired rows for OTHER keys
-     * (bounding table growth) while never touching the live row it just wrote.
+     * S-hub-edge-14 law: `hit()` no longer sweeps. Expired rows SURVIVE a hit
+     * (reclamation moved to the maintenance worker's tick), so no login/signup
+     * attempt pays for a DELETE. The reclamation half of the old behaviour
+     * proof lives in {@see testSweepExpiredReclaimsStaleRowsButKeepsLiveRow}.
      */
-    public function testHitSweepsExpiredRowsButKeepsLiveRow(): void
+    public function testHitDoesNotSweepExpiredRows(): void
     {
         $now = 7_000_000;
 
@@ -238,10 +240,38 @@ final class DbRateLimiterIntegrationTest extends RealDatabaseTestCase
         $limiter = new DbRateLimiter($this->db, 900, 5, static fn (): int => $now);
         $limiter->hit('live');
 
-        self::assertSame(0, $this->rowCount('stale-a'), 'hit() swept the expired rows.');
+        self::assertSame(1, $this->rowCount('stale-a'), 'hit() must not sweep on the request path.');
+        self::assertSame(1, $this->rowCount('stale-b'));
+        self::assertSame(1, $this->rowCount('stale-c'));
+        self::assertSame(1, $this->readAttempts('live'), 'The live row is still written.');
+        self::assertSame(4, $this->totalRows(), 'The request path left the stale rows alone.');
+    }
+
+    /**
+     * The tick-driven reclamation (S-hub-edge-14) that `hit()` used to do
+     * inline: sweeps expired rows, never touches the live one — on real InnoDB
+     * with the real bounded `DELETE … LIMIT`.
+     */
+    public function testSweepExpiredReclaimsStaleRowsButKeepsLiveRow(): void
+    {
+        $now = 7_000_000;
+
+        foreach (['stale-a', 'stale-b', 'stale-c'] as $stale) {
+            $this->db->query(
+                'INSERT INTO ' . self::TABLE . ' (rate_key, attempts, reset_at) '
+                . 'VALUES (:key, 9, :past)',
+                ['key' => $stale, 'past' => $now - 1],
+            );
+        }
+
+        $limiter = new DbRateLimiter($this->db, 900, 5, static fn (): int => $now);
+        $limiter->hit('live');
+        $limiter->sweepExpired();
+
+        self::assertSame(0, $this->rowCount('stale-a'), 'The tick sweep reclaimed the expired rows.');
         self::assertSame(0, $this->rowCount('stale-b'));
         self::assertSame(0, $this->rowCount('stale-c'));
-        self::assertSame(1, $this->readAttempts('live'), 'The freshly written live row survived the sweep.');
+        self::assertSame(1, $this->readAttempts('live'), 'The live row survived the sweep (reset_at > now).');
         self::assertSame(1, $this->totalRows(), 'Only the live row remains after the sweep.');
     }
 

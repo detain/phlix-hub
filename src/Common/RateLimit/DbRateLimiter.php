@@ -66,16 +66,27 @@ use Workerman\MySQL\Connection;
  * ## Table bound
  *
  * The table holds one row per distinct key (not per attempt), but expired rows
- * for keys that never return accumulate, so {@see hit()} runs a bounded
- * `DELETE … WHERE reset_at <= :threshold LIMIT :batch` sweep to keep it from
- * growing without bound — mirroring phlix-server's store.
+ * for keys that never return accumulate, so a bounded
+ * `DELETE … WHERE reset_at <= :threshold LIMIT :batch` sweep keeps it from
+ * growing without bound. The sweep is TICK-DRIVEN (S-hub-edge-14): it runs in
+ * {@see sweepExpired()} from the maintenance worker's timer, NEVER on the auth
+ * hot path — mirroring the in-repo IdleReaper/ServerReaper exemplars rather
+ * than phlix-server's request-path sweep.
  *
  * @package Phlix\Hub\Common\RateLimit
  */
 final class DbRateLimiter implements RateLimiterInterface
 {
-    /** Expired rows removed per {@see hit()} sweep batch (bounds the table). */
+    /** Expired rows removed per {@see sweepExpired()} sweep batch (bounds the table). */
     private const int CLEANUP_BATCH_SIZE = 100;
+
+    /**
+     * Tick interval (seconds) of the maintenance-worker sweep that reclaims
+     * expired rows (S-hub-edge-14). The sweep left the auth hot path at this
+     * step; the tick default is pinned here so the wiring and the tests agree
+     * on one number.
+     */
+    public const int DEFAULT_SWEEP_INTERVAL_SECONDS = 60;
 
     /** Validated window length in seconds (>= 1). */
     private readonly int $windowSeconds;
@@ -139,12 +150,8 @@ final class DbRateLimiter implements RateLimiterInterface
 
         $row = $this->fetchBucket($key);
 
-        // Bounded reclamation of stale rows (post-write, low-frequency failure
-        // path). Never touches the row we just wrote (its reset_at > now).
-        $this->sweepExpired($now);
-
         if ($row === null) {
-            // Raced with a concurrent reset()/sweep — report our own single hit.
+            // Raced with a concurrent reset()/tick sweep — report our own single hit.
             return $this->stateFrom(1, $reset);
         }
 
@@ -212,15 +219,22 @@ final class DbRateLimiter implements RateLimiterInterface
     }
 
     /**
-     * Bounded sweep of expired rows. The `LIMIT` is a native int so emulated
-     * prepares don't quote it (see class docblock).
+     * Bounded sweep of expired rows (S-hub-edge-14).
+     *
+     * Runs on the maintenance worker's tick
+     * ({@see \Phlix\Hub\Common\Container\Providers\HubServicesProvider::startDbMaintenanceTimers()}),
+     * NEVER on the auth hot path: a login attempt no longer pays for
+     * reclamation. The sweep is table-wide, so the one timer reclaims the rows
+     * of every surface that shares the table. The `LIMIT` is a native int so
+     * emulated prepares don't quote it (see class docblock), and a live row is
+     * never touched (its reset_at > now).
      */
-    private function sweepExpired(int $now): void
+    public function sweepExpired(): void
     {
         $this->db->query(
             'DELETE FROM login_rate_limit WHERE reset_at <= :threshold LIMIT :batch',
             [
-                'threshold' => $now,
+                'threshold' => ($this->clock)(),
                 'batch'     => self::CLEANUP_BATCH_SIZE,
             ],
         );

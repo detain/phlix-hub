@@ -7,6 +7,7 @@ namespace Phlix\Hub\Tests\Unit\Common\Container\Providers;
 use Phlix\Hub\Common\Container\Providers\HubServicesProvider;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\RateLimit\RateLimitProfiles;
 use Phlix\Hub\Federation\FederationSessionManager;
 use Phlix\Hub\Health\MaintenanceHeartbeat;
 use Phlix\Hub\Hub\Updates\CoreUpdateCheckWorker;
@@ -100,7 +101,7 @@ final class HubServicesProviderTest extends TestCase
      * fork's tunnel registry is empty, so the in-memory reaper/heartbeat that
      * scan it belong on the relay worker only.
      *
-     * @return list<class-string>
+     * @return list<string>
      */
     private function expectedDbServices(): array
     {
@@ -115,6 +116,12 @@ final class HubServicesProviderTest extends TestCase
             IdleReaper::class,
             ServerReaper::class,
             FederationSessionManager::class,
+            // S-hub-edge-14: the login-rate-limit expired-row sweep resolved by
+            // CONTAINER ID (the three DbRateLimiter profiles share one table, so
+            // this one door-in reclaims every surface's rows). The guard's
+            // instanceof check keeps a wrong-type resolution hermetic here, so
+            // no real Timer::add is ever reached.
+            RateLimitProfiles::LOGIN,
             // S75: the core update check polls a remote VERSION marker and
             // writes hub_settings rows — DB + outbound HTTP, no tunnel
             // registry — so it belongs on this count=1 worker.
