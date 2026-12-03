@@ -54,6 +54,12 @@ use Workerman\MySQL\Connection;
  * their original stamp, another user's rows are never touched, and an empty
  * user id issues no query at all.
  *
+ * S-tunnel-25 extends the seam: the delete primitive now also hard-purges
+ * the user's client_relay_tokens / relay_user_quotas /
+ * federation_admin_delegations rows inside the same transaction, and this
+ * recorder models those three stores so the ordering and the rollback
+ * atomicity of the purge legs are pinned the same way the revoke legs are.
+ *
  * @package Phlix\Hub\Tests\Unit\Auth
  */
 final class UserDeletionCredentialTeardownTest extends TestCase
@@ -93,6 +99,11 @@ final class UserDeletionCredentialTeardownTest extends TestCase
     private const SQL_SESSION_REVOKE = "UPDATE auth_token_sessions SET status = 'revoked', revoke_reason = :reason,"
         . " revoked_at = NOW() WHERE user_id = :user_id AND status = 'active'";
 
+    // --- relay-identity SQL (verbatim src/Auth/UserRepository.php, S-tunnel-25) --
+    private const SQL_RELAY_PURGE = 'DELETE FROM client_relay_tokens WHERE user_id = :user_id';
+    private const SQL_QUOTA_PURGE = 'DELETE FROM relay_user_quotas WHERE user_id = :user_id';
+    private const SQL_DELEGATION_PURGE = 'DELETE FROM federation_admin_delegations WHERE user_id = :user_id';
+
     /** Marker `revoked_at` on a pre-revoked seed — must survive untouched. */
     private const PRE_REVOKED_AT = 123;
 
@@ -108,7 +119,16 @@ final class UserDeletionCredentialTeardownTest extends TestCase
     /** @var array<string, array<string, mixed>> auth_token_sessions rows, keyed by session id */
     private array $sessions = [];
 
-    /** @var list<string> transaction-protocol events (BEGIN/LOCK/REVOKE/MCP_REVOKE/FAMILY_REVOKE/WRITE/COMMIT/ROLLBACK) */
+    /** @var array<string, array<string, mixed>> client_relay_tokens rows, keyed by row id */
+    private array $relayTokens = [];
+
+    /** @var array<string, array<string, mixed>> relay_user_quotas rows, keyed by row id */
+    private array $quotas = [];
+
+    /** @var array<string, array<string, mixed>> federation_admin_delegations rows, keyed by row id */
+    private array $delegations = [];
+
+    /** @var list<string> transaction-protocol events (BEGIN/LOCK/REVOKE/MCP_REVOKE/FAMILY_REVOKE/RELAY_PURGE/QUOTA_PURGE/DELEGATION_PURGE/WRITE/COMMIT/ROLLBACK) */
     private array $events = [];
 
     /** @var list<callable(): void> writes staged inside the open transaction */
@@ -125,6 +145,8 @@ final class UserDeletionCredentialTeardownTest extends TestCase
 
     private int $mcpSeq = 0;
 
+    private int $relaySeq = 0;
+
     private Connection $db;
 
     protected function setUp(): void
@@ -133,6 +155,9 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         $this->tokens = [];
         $this->mcpTokens = [];
         $this->sessions = [];
+        $this->relayTokens = [];
+        $this->quotas = [];
+        $this->delegations = [];
         $this->events = [];
         $this->pending = [];
         $this->inTx = false;
@@ -140,6 +165,7 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         $this->queryCount = 0;
         $this->tokenSeq = 0;
         $this->mcpSeq = 0;
+        $this->relaySeq = 0;
         $this->db = $this->makeRecorder();
     }
 
@@ -174,11 +200,14 @@ final class UserDeletionCredentialTeardownTest extends TestCase
 
     /**
      * THE acceptance test: the CLI delete orders BEGIN → LOCK → REVOKE →
-     * MCP_REVOKE → FAMILY_REVOKE → WRITE → COMMIT and, afterwards, every
+     * MCP_REVOKE → FAMILY_REVOKE → RELAY_PURGE → QUOTA_PURGE →
+     * DELEGATION_PURGE → WRITE → COMMIT and, afterwards, every
      * credential of the deleted user is dark — access validation and the
      * 30-day rotation chain refuse, the 90-day MCP personal access token
-     * refuses, and the whole login family reads revoked — while another
-     * user's grant, token, and family on the same stores stay live (surgical).
+     * refuses, the whole login family reads revoked, and the user's three
+     * relay-identity tables hold ZERO rows for her (S-tunnel-25) — while
+     * another user's grant, token, family, tokens, quotas and delegations
+     * on the same stores stay live (surgical).
      */
     public function testDeleteViaCommandRevokesEveryGrantBeforeRemovingUser(): void
     {
@@ -194,6 +223,14 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         $this->seedSession('s-carol-1', 'u-3');
         $this->seedSession('s-carol-2', 'u-3');
         $this->seedSession('s-dave-1', 'u-9');
+        $this->seedRelayToken('u-3');
+        $this->seedRelayToken('u-3');
+        $this->seedRelayToken('u-9');
+        $this->seedQuota('u-3');
+        $this->seedQuota('u-3');
+        $this->seedQuota('u-9');
+        $this->seedDelegation('u-3');
+        $this->seedDelegation('u-9');
 
         $service = new OAuthTokenService($this->db);
         $mcp = new McpTokenService($this->db);
@@ -204,18 +241,25 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         self::assertNotNull($mcp->validate($carolPat));
         self::assertNotNull($mcp->validate($davePat));
         self::assertSame('active', $this->sessions['s-carol-1']['status']);
+        // Controls for the S-tunnel-25 legs: the relay stores really carry
+        // the seeded rows before the delete (the purge assertions below are
+        // not vacuous against an empty store).
+        self::assertCount(2, $this->relayRowsOf('u-3'));
+        self::assertCount(2, $this->quotaRowsOf('u-3'));
+        self::assertCount(1, $this->delegationRowsOf('u-3'));
 
         $tester = $this->deleteTester();
         $exit = $tester->execute(['user' => 'carol', '--force' => true]);
 
         self::assertSame(Command::SUCCESS, $exit);
         self::assertSame('Deleted user "carol" (u-3).', trim($tester->getDisplay()));
-        // The three REVOKE legs order strictly before the WRITE (the user
+        // The six teardown legs order strictly before the WRITE (the user
         // DELETE), each after the OAuth leg: dropping one, or reordering it
         // after the row dies, reddens this exact-match (and that leg's
         // post-delete refusals below).
         self::assertSame(
-            ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE', 'WRITE', 'COMMIT'],
+            ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE',
+                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'WRITE', 'COMMIT'],
             $this->events
         );
 
@@ -248,6 +292,18 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         );
         self::assertNotNull($mcp->validate($davePat));
         self::assertSame('active', $this->sessions['s-dave-1']['status']);
+        // S-tunnel-25 acceptance: the deleted user leaves ZERO rows in the
+        // three relay-identity tables — hard deletes, staged at COMMIT with
+        // the rest of the teardown. A purge leg that dropped its user_id
+        // predicate, or that stamped revoked_at instead of deleting, would
+        // leave rows here (the store keeps no tombstones to hide behind).
+        self::assertSame([], $this->relayRowsOf('u-3'), 'deleted user must leave no relay tokens');
+        self::assertSame([], $this->quotaRowsOf('u-3'), 'deleted user must leave no quota rows');
+        self::assertSame([], $this->delegationRowsOf('u-3'), 'deleted user must leave no delegations');
+        // Surgical across the new legs too: dave's rows in every store live on.
+        self::assertCount(1, $this->relayRowsOf('u-9'));
+        self::assertCount(1, $this->quotaRowsOf('u-9'));
+        self::assertCount(1, $this->delegationRowsOf('u-9'));
     }
 
     /**
@@ -264,6 +320,9 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         [$access, $refresh] = $this->seedGrant('u-3', 'client-1');
         [$carolPat, ] = $this->seedMcpToken('u-3');
         $this->seedSession('s-carol-1', 'u-3');
+        $this->seedRelayToken('u-3');
+        $this->seedQuota('u-3');
+        $this->seedDelegation('u-3');
 
         $mcp = new McpTokenService($this->db);
         self::assertNotNull($mcp->validate($carolPat));
@@ -276,7 +335,8 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         self::assertSame(Command::FAILURE, $exit);
         self::assertSame('User deletion failed: db down', trim($tester->getDisplay()));
         self::assertSame(
-            ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE', 'WRITE', 'ROLLBACK'],
+            ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE',
+                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'WRITE', 'ROLLBACK'],
             $this->events
         );
 
@@ -288,6 +348,13 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         self::assertNotNull($mcp->validate($carolPat));
         self::assertSame('active', $this->sessions['s-carol-1']['status']);
         self::assertNull($this->sessions['s-carol-1']['revoked_at']);
+        // The staged relay purges roll back with everything else (S-tunnel-25):
+        // a half-deleted state where the user row lives but her live tunnel
+        // token was already swept is exactly the inconsistency this pin holds
+        // shut.
+        self::assertCount(1, $this->relayRowsOf('u-3'));
+        self::assertCount(1, $this->quotaRowsOf('u-3'));
+        self::assertCount(1, $this->delegationRowsOf('u-3'));
     }
 
     /**
@@ -573,6 +640,90 @@ final class UserDeletionCredentialTeardownTest extends TestCase
     }
 
     /**
+     * Seed one client_relay_tokens row for a user (S-tunnel-25). The fake
+     * only needs the ownership column the purge predicate reads plus a
+     * distinguishing id — token_hash/expires_at are validated by the real
+     * service in its own suite, not here.
+     */
+    private function seedRelayToken(string $userId): string
+    {
+        $id = 'crt-' . ++$this->relaySeq;
+        $this->relayTokens[$id] = [
+            'id' => $id,
+            'user_id' => $userId,
+            'token_hash' => hash('sha256', $id),
+        ];
+
+        return $id;
+    }
+
+    /** Seed one relay_user_quotas accounting row for a user. */
+    private function seedQuota(string $userId): string
+    {
+        $id = 'ruq-' . ++$this->relaySeq;
+        $this->quotas[$id] = [
+            'id' => $id,
+            'user_id' => $userId,
+            'period_start' => '2026-11-01 00:00:00',
+        ];
+
+        return $id;
+    }
+
+    /** Seed one federation_admin_delegations row for a user. */
+    private function seedDelegation(string $userId): string
+    {
+        $id = 'fad-' . ++$this->relaySeq;
+        $this->delegations[$id] = [
+            'id' => $id,
+            'user_id' => $userId,
+            'peer_id' => 'peer-1',
+        ];
+
+        return $id;
+    }
+
+    /**
+     * @return list<string> ids of every client_relay_tokens row a user owns
+     */
+    private function relayRowsOf(string $userId): array
+    {
+        return $this->ownedRows($this->relayTokens, $userId);
+    }
+
+    /**
+     * @return list<string> ids of every relay_user_quotas row a user owns
+     */
+    private function quotaRowsOf(string $userId): array
+    {
+        return $this->ownedRows($this->quotas, $userId);
+    }
+
+    /**
+     * @return list<string> ids of every federation_admin_delegations row a user owns
+     */
+    private function delegationRowsOf(string $userId): array
+    {
+        return $this->ownedRows($this->delegations, $userId);
+    }
+
+    /**
+     * @param array<string, array<string, mixed>> $store
+     * @return list<string>
+     */
+    private function ownedRows(array $store, string $userId): array
+    {
+        $ids = [];
+        foreach ($store as $id => $row) {
+            if (self::rowString($row, 'user_id') === $userId) {
+                $ids[] = (string) $id;
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
      * The `JOIN users u ON u.id = m.user_id` predicate of the MCP liveness
      * arm: only rows referencing a COMMITTED user join. Staged deletes are
      * invisible until COMMIT, matching InnoDB read semantics the fake
@@ -788,6 +939,75 @@ final class UserDeletionCredentialTeardownTest extends TestCase
                     $row['revoke_reason'] = $reason;
                     $row['revoked_at'] = $now;
                     $this->sessions[$id] = $row;
+                }
+            });
+
+            return count($affected);
+        }
+
+        // --- client_relay_tokens table (S-tunnel-25) ----------------------
+        if ($sql === self::SQL_RELAY_PURGE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for relay token purge');
+            }
+            $userId = self::paramString($params, 'user_id');
+            $this->events[] = 'RELAY_PURGE';
+            // Unlike the revoke legs, a PURGE sweeps every row the user owns
+            // — live, expired, revoked, all of them. The affected set is the
+            // whole user span, staged exactly like the other in-txn legs.
+            $affected = [];
+            foreach ($this->relayTokens as $id => $row) {
+                if (self::rowString($row, 'user_id') === $userId) {
+                    $affected[] = $id;
+                }
+            }
+            $this->applyWrite(function () use ($affected): void {
+                foreach ($affected as $id) {
+                    unset($this->relayTokens[$id]);
+                }
+            });
+
+            return count($affected);
+        }
+
+        // --- relay_user_quotas table (S-tunnel-25) ------------------------
+        if ($sql === self::SQL_QUOTA_PURGE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for relay quota purge');
+            }
+            $userId = self::paramString($params, 'user_id');
+            $this->events[] = 'QUOTA_PURGE';
+            $affected = [];
+            foreach ($this->quotas as $id => $row) {
+                if (self::rowString($row, 'user_id') === $userId) {
+                    $affected[] = $id;
+                }
+            }
+            $this->applyWrite(function () use ($affected): void {
+                foreach ($affected as $id) {
+                    unset($this->quotas[$id]);
+                }
+            });
+
+            return count($affected);
+        }
+
+        // --- federation_admin_delegations table (S-tunnel-25) -------------
+        if ($sql === self::SQL_DELEGATION_PURGE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for delegation purge');
+            }
+            $userId = self::paramString($params, 'user_id');
+            $this->events[] = 'DELEGATION_PURGE';
+            $affected = [];
+            foreach ($this->delegations as $id => $row) {
+                if (self::rowString($row, 'user_id') === $userId) {
+                    $affected[] = $id;
+                }
+            }
+            $this->applyWrite(function () use ($affected): void {
+                foreach ($affected as $id) {
+                    unset($this->delegations[$id]);
                 }
             });
 

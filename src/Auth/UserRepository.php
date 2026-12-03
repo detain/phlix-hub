@@ -310,18 +310,58 @@ class UserRepository
     }
 
     /**
-     * Permanently delete a user row by primary key.
+     * Permanently delete a user row by primary key, plus the user's
+     * relay-identity rows.
      *
-     * Plain primitive — it removes the row and nothing else. Every
-     * deletion surface must route through
-     * {@see self::deleteGuardingLastAdmin()}, which wraps this statement
-     * with the last-admin lock and the credential teardown
+     * Primitive — but no longer plain: the user's rows in the three
+     * relay-identity tables (client_relay_tokens 032, relay_user_quotas
+     * 035, federation_admin_delegations 028) are purged first, so a
+     * deleted user can never leave a live hashed bearer token behind
+     * (S-tunnel-25, review phlix-hub-tunnel-008). All four statements
+     * run in the caller's transaction, so a rollback restores the
+     * children exactly as it restores the parent; migration
+     * 063_relay_identity_fk.sql adds the ON DELETE CASCADE foreign keys
+     * that make this purge the database's own floor for paths that
+     * bypass this class.
+     *
+     * It still does not revoke OAuth/MCP grants or token sessions —
+     * every deletion surface must route through
+     * {@see self::deleteGuardingLastAdmin()}, which wraps these
+     * statements with the last-admin lock and the credential teardown
      * (S-hub-identity-03); calling this one directly leaves a deleted
      * user's OAuth grants live.
      */
     public function delete(string $id): void
     {
+        $this->purgeRelayIdentitiesFor($id);
         $this->db->query('DELETE FROM users WHERE id = :id', ['id' => $id]);
+    }
+
+    /**
+     * Hard-purge every relay-identity row owned by a user.
+     *
+     * DELETE, not a revoked_at stamp: the rows are forensic residue of
+     * an account that no longer exists, validate() resolves identity
+     * from the token row alone, and the service's own prune sweep
+     * deletes rather than stamps (mirrors 063's cascade semantics — the
+     * FK would remove these same rows row-for-row on the parent
+     * delete). Runs inside the caller-open transaction, like the rest
+     * of the teardown seam.
+     */
+    private function purgeRelayIdentitiesFor(string $userId): void
+    {
+        $this->db->query(
+            'DELETE FROM client_relay_tokens WHERE user_id = :user_id',
+            ['user_id' => $userId],
+        );
+        $this->db->query(
+            'DELETE FROM relay_user_quotas WHERE user_id = :user_id',
+            ['user_id' => $userId],
+        );
+        $this->db->query(
+            'DELETE FROM federation_admin_delegations WHERE user_id = :user_id',
+            ['user_id' => $userId],
+        );
     }
 
     /**

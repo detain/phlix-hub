@@ -24,9 +24,12 @@ use Workerman\MySQL\Connection;
  * set-admin demote, HTTP delete) must converge on
  * {@see UserRepository::mutateRemovingAdmin()} and issue, in order:
  * BEGIN → SELECT … FOR UPDATE (the locked admin-set read) → the guard →
- * [REVOKE → MCP_REVOKE → FAMILY_REVOKE — delete arms only, the three-leg
- * credential teardown of S-hub-identity-03/03b: OAuth grants, MCP PATs,
- * and login session families] → the WRITE → COMMIT — with refusal rolling
+ * [REVOKE → MCP_REVOKE → FAMILY_REVOKE → RELAY_PURGE → QUOTA_PURGE →
+ * DELEGATION_PURGE — delete arms only, the six-leg
+ * credential teardown of S-hub-identity-03/03b (OAuth grants, MCP PATs,
+ * login session families) extended by the S-tunnel-25 relay-identity
+ * purges (client_relay_tokens, relay_user_quotas,
+ * federation_admin_delegations)] → the WRITE → COMMIT — with refusal rolling
  * back and writing nothing (no revoke either).
  *
  * The recorder below models a real InnoDB transaction: the lock read sees
@@ -59,6 +62,11 @@ final class LastAdminAtomicGuardTest extends TestCase
     private const SQL_SESSION_REVOKE =
         "UPDATE auth_token_sessions SET status = 'revoked', revoke_reason = :reason, revoked_at = NOW()"
         . " WHERE user_id = :user_id AND status = 'active'";
+    // S-tunnel-25: the three relay-identity purge legs emitted by
+    // UserRepository::delete(), verbatim — same exact-equality tripwire law.
+    private const SQL_RELAY_PURGE = 'DELETE FROM client_relay_tokens WHERE user_id = :user_id';
+    private const SQL_QUOTA_PURGE = 'DELETE FROM relay_user_quotas WHERE user_id = :user_id';
+    private const SQL_DELEGATION_PURGE = 'DELETE FROM federation_admin_delegations WHERE user_id = :user_id';
     private const SQL_COUNT = 'SELECT COUNT(*) AS c FROM users WHERE is_admin = 1';
     private const SQL_FIND_BY_ID = 'SELECT id, username, email, password_hash, display_name, is_admin'
         . ', created_at, updated_at FROM users WHERE id = :id';
@@ -118,7 +126,11 @@ final class LastAdminAtomicGuardTest extends TestCase
         // BEGIN → LOCK → REVOKE×3 → WRITE → COMMIT the delete itself now
         // runs under: all three credential legs go dark inside the same
         // transaction, ordered before the row dies (S-hub-identity-03/03b).
-        self::assertSame(['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE', 'WRITE', 'COMMIT'], $this->events);
+        self::assertSame(
+            ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE',
+                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'WRITE', 'COMMIT'],
+            $this->events
+        );
         self::assertArrayNotHasKey('carol', $this->committed);
     }
 
@@ -155,7 +167,11 @@ final class LastAdminAtomicGuardTest extends TestCase
         // Same teardown transaction as the CLI arm — every delete surface
         // revokes all three credential families before it removes
         // (S-hub-identity-03/03b).
-        self::assertSame(['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE', 'WRITE', 'COMMIT'], $this->events);
+        self::assertSame(
+            ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE',
+                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'WRITE', 'COMMIT'],
+            $this->events
+        );
         self::assertArrayNotHasKey('carol', $this->committed);
     }
 
@@ -440,6 +456,39 @@ final class LastAdminAtomicGuardTest extends TestCase
             self::paramString($params, 'user_id');
             self::paramString($params, 'reason');
             $this->events[] = 'FAMILY_REVOKE';
+
+            return 0;
+        }
+
+        if ($sql === self::SQL_RELAY_PURGE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for relay token purge');
+            }
+            self::paramString($params, 'user_id');
+            // Same users-only honesty as the revoke arms above: the EVENT
+            // and its order is this suite's law; the effects live row-by-row
+            // in UserDeletionCredentialTeardownTest (S-tunnel-25).
+            $this->events[] = 'RELAY_PURGE';
+
+            return 0;
+        }
+
+        if ($sql === self::SQL_QUOTA_PURGE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for relay quota purge');
+            }
+            self::paramString($params, 'user_id');
+            $this->events[] = 'QUOTA_PURGE';
+
+            return 0;
+        }
+
+        if ($sql === self::SQL_DELEGATION_PURGE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for delegation purge');
+            }
+            self::paramString($params, 'user_id');
+            $this->events[] = 'DELEGATION_PURGE';
 
             return 0;
         }

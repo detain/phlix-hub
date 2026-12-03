@@ -472,4 +472,84 @@ final class ClientRelayTokenServiceTest extends TestCase
         self::assertStringContainsString('INSERT INTO client_relay_tokens', $statements[0]);
         self::assertStringContainsString('SELECT id FROM client_relay_tokens', $statements[1]);
     }
+
+    /**
+     * S-tunnel-25 (phlix-hub-tunnel-008): user deletion HARD-PURGES relay
+     * tokens — it does not stamp revoked_at. UserRepository::delete() emits
+     * exactly 'DELETE FROM client_relay_tokens WHERE user_id = :user_id';
+     * this pin binds that literal to its store-level consequence: the
+     * deleted user's rows are gone entirely (zero survivors, no revoked
+     * residue to re-qualify), the deleted user's token stops validating,
+     * and every other user's token still validates untouched. Any
+     * 'UPDATE ... SET revoked_at' surfacing from the delete contract fails
+     * the pin.
+     */
+    public function testUserDeletionPurgesRelayTokensRatherThanStampingThem(): void
+    {
+        $purgeSql = 'DELETE FROM client_relay_tokens WHERE user_id = :user_id';
+
+        // Cross-bind to the repository's wire contract so the two cannot
+        // silently drift apart.
+        $source = (string) file_get_contents(__DIR__ . '/../../../src/Auth/UserRepository.php');
+        self::assertStringContainsString($purgeSql, $source);
+
+        $db = $this->createMock(Connection::class);
+        /** @var array<string, array{user_id: string, server_id: string, token_hash: string}> $rows */
+        $rows = [];
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $params) use (&$rows, $purgeSql) {
+                if (str_contains($sql, 'INSERT INTO client_relay_tokens')) {
+                    $rows[(string) $params['id']] = [
+                        'user_id' => (string) $params['user_id'],
+                        'server_id' => (string) $params['server_id'],
+                        'token_hash' => (string) $params['token_hash'],
+                    ];
+                    return [];
+                }
+                if (str_contains($sql, 'SELECT id FROM client_relay_tokens')) {
+                    return [];
+                }
+                if (str_contains($sql, 'SELECT user_id, server_id FROM client_relay_tokens')) {
+                    foreach ($rows as $row) {
+                        if ($row['token_hash'] === (string) $params['token_hash']) {
+                            return [['user_id' => $row['user_id'], 'server_id' => $row['server_id']]];
+                        }
+                    }
+                    return [];
+                }
+                if (str_contains($sql, 'UPDATE client_relay_tokens')) {
+                    $this->fail('user deletion must purge relay rows, not stamp revoked_at');
+                }
+                if ($sql === $purgeSql) {
+                    $purged = 0;
+                    foreach ($rows as $id => $row) {
+                        if ($row['user_id'] === (string) $params['user_id']) {
+                            unset($rows[$id]);
+                            ++$purged;
+                        }
+                    }
+                    return $purged;
+                }
+                $this->fail('unexpected SQL in relay-purge contract: ' . $sql);
+            },
+        );
+
+        $service = new ClientRelayTokenService($db);
+        $gone = $service->mint('user-1', 'srv-1');
+        $kept = $service->mint('user-2', 'srv-1');
+        self::assertNotNull($service->validate($gone['token']));
+        self::assertNotNull($service->validate($kept['token']));
+
+        self::assertSame(1, $db->query($purgeSql, ['user_id' => 'user-1']));
+
+        self::assertNull($service->validate($gone['token']));
+        self::assertSame(
+            ['user_id' => 'user-2', 'server_id' => 'srv-1'],
+            $service->validate($kept['token'])
+        );
+        self::assertSame([], array_values(array_filter(
+            $rows,
+            static fn (array $row): bool => $row['user_id'] === 'user-1'
+        )));
+    }
 }

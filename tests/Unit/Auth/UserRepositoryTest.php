@@ -555,13 +555,46 @@ final class UserRepositoryTest extends TestCase
 
     public function testDeleteEmitsNamedPlaceholderDelete(): void
     {
+        // S-tunnel-25: the delete primitive is now a four-statement purge
+        // seam — the user's three relay-identity tables go first, the
+        // users row last, every statement a named-placeholder DELETE.
+        $statements = [];
+        $params = [];
         $db = $this->createMock(Connection::class);
-        $db->expects(self::once())
+        $db->expects(self::exactly(4))
             ->method('query')
-            ->with('DELETE FROM users WHERE id = :id', ['id' => 'u-9']);
+            ->willReturnCallback(
+                /** @param array<string,mixed> $bound */
+                static function (string $sql, array $bound) use (&$statements, &$params): array {
+                    $statements[] = $sql;
+                    $params[] = $bound;
+
+                    return [];
+                },
+            );
 
         $repo = new UserRepository($db);
         $repo->delete('u-9');
+
+        self::assertSame(
+            [
+                'DELETE FROM client_relay_tokens WHERE user_id = :user_id',
+                'DELETE FROM relay_user_quotas WHERE user_id = :user_id',
+                'DELETE FROM federation_admin_delegations WHERE user_id = :user_id',
+                'DELETE FROM users WHERE id = :id',
+            ],
+            $statements,
+            'children must be purged before the parent, in the named order',
+        );
+        self::assertSame(
+            [
+                ['user_id' => 'u-9'],
+                ['user_id' => 'u-9'],
+                ['user_id' => 'u-9'],
+                ['id' => 'u-9'],
+            ],
+            $params,
+        );
     }
 
     public function testCountAdminsExtractsScalar(): void
