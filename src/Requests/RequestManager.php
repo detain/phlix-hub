@@ -703,6 +703,10 @@ class RequestManager
 
         /** @var array<int, true> $imported */
         $imported = [];
+        // The vendor docblock promises array<int, array<string, mixed>>, but
+        // the payload is unvalidated upstream JSON — re-annotate to mixed
+        // elements so the is_array guard below stays load-bearing posture.
+        /** @var array<int, mixed> $movies */
         foreach ($movies as $movie) {
             if (!is_array($movie)) {
                 continue;
@@ -745,6 +749,9 @@ class RequestManager
 
         /** @var array<int, true> $imported */
         $imported = [];
+        // Same honesty note as the Radarr loop above: unvalidated upstream
+        // payload, so mixed elements keep the is_array guard load-bearing.
+        /** @var array<int, mixed> $series */
         foreach ($series as $show) {
             if (!is_array($show)) {
                 continue;

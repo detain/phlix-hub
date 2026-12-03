@@ -23,6 +23,7 @@ final class RequestManagerTest extends TestCase
     private RequestManager $manager;
     /** @var Connection&\PHPUnit\Framework\MockObject\MockObject */
     private Connection $db;
+    /** @var StructuredLogger&\PHPUnit\Framework\MockObject\MockObject */
     private StructuredLogger $logger;
 
     protected function setUp(): void
@@ -706,7 +707,8 @@ final class RequestManagerTest extends TestCase
                     return 1;
                 }
                 if (str_contains($sql, 'FROM requests WHERE id')) {
-                    $id = is_array($params) ? (string) ($params['id'] ?? '') : '';
+                    $raw = is_array($params) ? ($params['id'] ?? null) : null;
+                    $id = is_scalar($raw) ? (string) $raw : '';
                     return isset($byId[$id]) ? [$byId[$id]] : [];
                 }
                 return [];
