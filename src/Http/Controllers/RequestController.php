@@ -150,7 +150,7 @@ final class RequestController
             $episode,
         );
 
-        $this->notification->notifySubmitted($userId, $titleRaw, (string) ($result['id'] ?? ''));
+        $this->notification->notifySubmitted($userId, $titleRaw, $result['id'] ?? '');
 
         return (new Response())->status(201)->json([
             'request' => $result,
