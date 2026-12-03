@@ -71,7 +71,9 @@ final class DeregisterHandlerRealDbTest extends RealDatabaseTestCase
         $logger = new StructuredLogger('test', $loggerConfig);
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
-        $handler = new DeregisterHandler($this->db, $jwtService, $logger);
+        // The real-socket sever leg belongs to the broker-marker guard;
+        // integration must never touch it.
+        $handler = new DeregisterHandler($this->db, $jwtService, $logger, null, self::noOpSeverer());
 
         $token = $jwtService->createEnrollmentJwt($serverId);
 
@@ -142,5 +144,14 @@ final class DeregisterHandlerRealDbTest extends RealDatabaseTestCase
         $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
 
         return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
+    }
+
+    /** No-op severer for tests that must never touch the channel broker. */
+    private static function noOpSeverer(): \Closure
+    {
+        $severer = static function (string $serverId): void {
+        };
+
+        return $severer;
     }
 }

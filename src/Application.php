@@ -2529,6 +2529,10 @@ final class Application
     ): void {
         $connect ??= static function (string $host, int $port): void {
             ChannelClient::connect($host, $port);
+            // Record the successful broker join so guarded cross-process
+            // publishers (DeregisterHandler tunnel-sever leg) know a real
+            // connection exists in this process.
+            RelayProxyProtocol::noteBrokerConnected();
         };
         $subscribe ??= static function (string $event, callable $handler): void {
             // The vendor Channel\Client::on() docblock types its callback

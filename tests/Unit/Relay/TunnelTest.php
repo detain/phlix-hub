@@ -665,7 +665,7 @@ class TunnelTest extends TestCase
             ->expects($this->once())
             ->method('registerServer')
             ->with('server-123', $this->anything())
-            ->willThrowException(new \InvalidArgumentException('SERVER_NOT_FOUND'));
+            ->willThrowException(new \InvalidArgumentException(RelaySessionManager::ROW_GONE_SENTINEL));
 
         $this->serverWs
             ->expects($this->never())

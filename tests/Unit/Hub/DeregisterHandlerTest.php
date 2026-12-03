@@ -9,6 +9,7 @@ use Phlix\Hub\Hub\DeregisterHandler;
 use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Hub\Hub\RelaySessionManager;
+use Phlix\Hub\Relay\RelayProxyProtocol;
 use PHPUnit\Framework\TestCase;
 use Workerman\MySQL\Connection;
 
@@ -24,6 +25,11 @@ final class DeregisterHandlerTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        // House discipline (S-tunnel-19 r1 Major-1): deterministic marker
+        // start state; the guard-skip test resets locally when it needs the
+        // unconnected branch.
+        RelayProxyProtocol::resetForTests();
+        RelayProxyProtocol::noteBrokerConnected();
         $this->tmpDir = sys_get_temp_dir() . '/phlix-hub-deregister-test-' . uniqid();
         mkdir($this->tmpDir, 0700, true);
     }
@@ -31,6 +37,8 @@ final class DeregisterHandlerTest extends TestCase
     protected function tearDown(): void
     {
         parent::tearDown();
+        // Never leak the broker marker into unrelated tests (random order).
+        RelayProxyProtocol::resetForTests();
         $files = glob($this->tmpDir . '/*');
         self::assertIsArray($files);
         foreach ($files as $file) {
@@ -64,7 +72,9 @@ final class DeregisterHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
         $logger = $this->createMock(StructuredLogger::class);
-        $handler = new DeregisterHandler($db, $jwtService, $logger);
+        // r1 Major-1 discipline: never let the DEFAULT severer touch real
+        // sockets in-process — inject a no-op publish.
+        $handler = new DeregisterHandler($db, $jwtService, $logger, null, self::noOpSeverer());
 
         $token = $jwtService->createEnrollmentJwt($serverId);
         $handler->handle($serverId, $token);
@@ -82,7 +92,9 @@ final class DeregisterHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
         $logger = $this->createMock(StructuredLogger::class);
-        $handler = new DeregisterHandler($db, $jwtService, $logger);
+        // r1 Major-1 discipline: never let the DEFAULT severer touch real
+        // sockets in-process — inject a no-op publish.
+        $handler = new DeregisterHandler($db, $jwtService, $logger, null, self::noOpSeverer());
 
         $token = $jwtService->createEnrollmentJwt($serverId);
         $this->expectException(\InvalidArgumentException::class);
@@ -96,7 +108,9 @@ final class DeregisterHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
         $logger = $this->createMock(StructuredLogger::class);
-        $handler = new DeregisterHandler($db, $jwtService, $logger);
+        // r1 Major-1 discipline: never let the DEFAULT severer touch real
+        // sockets in-process — inject a no-op publish.
+        $handler = new DeregisterHandler($db, $jwtService, $logger, null, self::noOpSeverer());
 
         $this->expectException(\InvalidArgumentException::class);
         $handler->handle('server-bad', 'bad-token');
@@ -110,7 +124,9 @@ final class DeregisterHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
         $logger = $this->createMock(StructuredLogger::class);
-        $handler = new DeregisterHandler($db, $jwtService, $logger);
+        // r1 Major-1 discipline: never let the DEFAULT severer touch real
+        // sockets in-process — inject a no-op publish.
+        $handler = new DeregisterHandler($db, $jwtService, $logger, null, self::noOpSeverer());
 
         $token = $jwtService->createEnrollmentJwt('unknown-server');
         $this->expectException(\InvalidArgumentException::class);
@@ -220,5 +236,60 @@ final class DeregisterHandlerTest extends TestCase
         $token = $jwtService->createEnrollmentJwt($serverId);
         $handler->handle($serverId, $token);
         self::addToAssertionCount(1);
+    }
+
+    public function testBrokerConnectedMarkerRoundTrip(): void
+    {
+        RelayProxyProtocol::resetForTests();
+        self::assertFalse(RelayProxyProtocol::brokerConnected());
+
+        RelayProxyProtocol::noteBrokerConnected();
+        self::assertTrue(RelayProxyProtocol::brokerConnected());
+
+        RelayProxyProtocol::resetForTests();
+        self::assertFalse(RelayProxyProtocol::brokerConnected());
+    }
+
+    public function testDefaultSevererSkipsPublishWithoutBrokerConnection(): void
+    {
+        // r1 Major-1 cure: with no broker connection recorded for this
+        // process, the default severer must skip the vendor publish (which
+        // outside a Workerman loop degrades to a blocking socket probe) and
+        // warn instead — deregistration itself still succeeds.
+        RelayProxyProtocol::resetForTests();
+
+        $serverId = 'server-guard-skip';
+
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::once())
+            ->method('query')
+            ->with('DELETE FROM servers WHERE id = :id', ['id' => $serverId])
+            ->willReturn(1);
+
+        $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
+        $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
+        $token = $jwtService->createEnrollmentJwt($serverId);
+
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects(self::once())
+            ->method('warning')
+            ->with(
+                self::callback(
+                    static fn (string $message): bool => str_contains($message, 'tunnel-sever publish skipped'),
+                ),
+                self::callback(static fn (array $context): bool => ($context['server_id'] ?? null) === $serverId),
+            );
+
+        $handler = new DeregisterHandler($db, $jwtService, $logger);
+        $handler->handle($serverId, $token);
+    }
+
+    /** No-op severer for tests that must never touch the channel broker. */
+    private static function noOpSeverer(): \Closure
+    {
+        $severer = static function (string $serverId): void {
+        };
+
+        return $severer;
     }
 }

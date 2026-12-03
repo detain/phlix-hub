@@ -32,6 +32,16 @@ use Phlix\Shared\Database\RowMap;
 class RelaySessionManager
 {
     /**
+     * Internal sentinel: the InvalidArgumentException message registerServer()
+     * raises when the servers row is gone (deregistered or never created).
+     * Tunnel::handleHelloFrame() keys its structured HELLO refusal on this
+     * const — change both sites together. NOT a new wire code; the value must
+     * stay 'SERVER_NOT_FOUND' (HTTP controllers map that message to 404
+     * envelopes independently of this class).
+     */
+    public const string ROW_GONE_SENTINEL = 'SERVER_NOT_FOUND';
+
+    /**
      * Default per-user relay throttle in bits/sec (3 Mbps) — the value a user
      * carries until an admin sets one, and the value read back when the user has
      * no row in the durable per-user settings store (S41 stored this on the
@@ -108,7 +118,9 @@ class RelaySessionManager
         );
 
         if (empty($rows)) {
-            throw new InvalidArgumentException('SERVER_NOT_FOUND');
+            // Sentinel consumed via RelaySessionManager::ROW_GONE_SENTINEL
+            // in Tunnel::handleHelloFrame() — change both sites together.
+            throw new InvalidArgumentException(self::ROW_GONE_SENTINEL);
         }
 
         // Wrap UPDATE + INSERT in an explicit transaction so they are atomic.

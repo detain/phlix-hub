@@ -30,6 +30,13 @@ use Workerman\MySQL\Connection;
  * {@see \Phlix\Hub\Relay\TunnelManager::closeTunnel()} for the server, and
  * (belt for broker-down) closes the `relay_sessions` row directly.
  *
+ * The default sever leg is guarded on the process-local broker marker: the
+ * vendor publish outside a Workerman event loop degrades to a blocking
+ * stream_socket_client() probe (S-tunnel-19 r1 Major-1), which would emit
+ * PHP warnings in fail-on-warning suites and write real bytes to any
+ * listener on the configured address. Workers that never joined the broker
+ * log a warning instead; injection remains the test seam.
+ *
  * @package Phlix\Hub\Hub
  */
 class DeregisterHandler
@@ -47,9 +54,11 @@ class DeregisterHandler
      *                                                 relay-session belt close
      *                                                 (null in legacy 3-arg wiring).
      * @param callable|null          $tunnelSeverer  Seam for the sever publish;
-     *                                               defaults to a channel-broker
-     *                                               publish of
-     *                                               {@see RelayProxyProtocol::TUNNEL_CLOSE_EVENT}.
+     *                                               the default publishes
+     *                                               {@see RelayProxyProtocol::TUNNEL_CLOSE_EVENT}
+     *                                               only when this process
+     *                                               holds a broker connection
+     *                                               (see class docblock).
      */
     public function __construct(
         private readonly Connection $db,
@@ -58,7 +67,15 @@ class DeregisterHandler
         private readonly ?RelaySessionManager $sessionManager = null,
         ?callable $tunnelSeverer = null,
     ) {
-        $this->tunnelSeverer = Closure::fromCallable($tunnelSeverer ?? static function (string $serverId): void {
+        $this->tunnelSeverer = Closure::fromCallable($tunnelSeverer ?? function (string $serverId) use ($logger): void {
+            if (!RelayProxyProtocol::brokerConnected()) {
+                $logger->warning(
+                    'Server deregistered but this process holds no broker connection; '
+                    . 'tunnel-sever publish skipped',
+                    ['server_id' => $serverId],
+                );
+                return;
+            }
             ChannelClient::publish(
                 RelayProxyProtocol::TUNNEL_CLOSE_EVENT,
                 ['server_id' => $serverId, 'reason' => 'server_deregistered'],
@@ -128,6 +145,7 @@ class DeregisterHandler
         if ($this->sessionManager !== null) {
             try {
                 $session = $this->sessionManager->getActiveSession($serverId);
+                /** @var mixed $sessionId */
                 $sessionId = is_array($session) ? ($session['id'] ?? null) : null;
                 if (is_string($sessionId) && $sessionId !== '') {
                     $this->sessionManager->closeSession($sessionId, 'server_deregistered');

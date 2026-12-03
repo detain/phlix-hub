@@ -531,7 +531,8 @@ final class Tunnel implements TunnelInterface
         //
         // registerServer() re-validates enrollment liveness against the
         // `servers` table (a SELECT id FROM servers ... LIMIT 1) and throws
-        // InvalidArgumentException('SERVER_NOT_FOUND') when the row is gone —
+        // InvalidArgumentException(RelaySessionManager::ROW_GONE_SENTINEL)
+        // when the row is gone —
         // i.e. the server was deregistered after its enrollment JWT was
         // minted. A valid signature alone must not admit a dead server: catch
         // that specific failure here and reject via the existing close() path
@@ -546,7 +547,7 @@ final class Tunnel implements TunnelInterface
         try {
             $this->relaySessionId = $this->sessionManager->registerServer($this->serverId, $workerNode);
         } catch (InvalidArgumentException $e) {
-            if ($e->getMessage() !== 'SERVER_NOT_FOUND') {
+            if ($e->getMessage() !== RelaySessionManager::ROW_GONE_SENTINEL) {
                 throw $e;
             }
             $this->logger->warning('Relay: HELLO rejected: servers row gone (deregistered), closing tunnel', [

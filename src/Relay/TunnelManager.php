@@ -451,6 +451,7 @@ final class TunnelManager implements TunnelManagerInterface
             return;
         }
 
+        /** @var mixed $reason */
         $reason = $data['reason'] ?? null;
         if (!is_string($reason) || $reason === '') {
             $reason = 'server_deregistered';
