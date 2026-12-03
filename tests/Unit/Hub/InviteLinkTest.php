@@ -272,4 +272,119 @@ final class InviteLinkTest extends TestCase
         self::assertNull($link->libraryId);
         self::assertTrue($link->isForAllLibraries());
     }
+
+    // --- phlix-hub-tunnel-018: the durable revocation surface ---------------
+
+    public function testIsRevokedReflectsTheDurableStamp(): void
+    {
+        $fresh = new InviteLink(
+            id: 'link-1',
+            ownerUserId: 'owner-1',
+            serverId: 'server-1',
+            libraryId: 'lib-1',
+            permission: 'read',
+            maxUses: 5,
+            useCount: 0,
+            expiresAt: null,
+            createdAt: time(),
+            url: 'https://hub.example.com/invite/token123',
+        );
+        self::assertFalse($fresh->isRevoked());
+
+        $revoked = new InviteLink(
+            id: 'link-1',
+            ownerUserId: 'owner-1',
+            serverId: 'server-1',
+            libraryId: 'lib-1',
+            permission: 'read',
+            maxUses: 5,
+            useCount: 0,
+            expiresAt: null,
+            createdAt: time(),
+            url: 'https://hub.example.com/invite/token123',
+            revokedAt: 1700090000,
+        );
+        self::assertTrue($revoked->isRevoked());
+    }
+
+    /** Revocation outranks the counters: uses left, link still unusable. */
+    public function testCanUseReturnsFalseWhenRevoked(): void
+    {
+        $link = new InviteLink(
+            id: 'link-1',
+            ownerUserId: 'owner-1',
+            serverId: 'server-1',
+            libraryId: 'lib-1',
+            permission: 'read',
+            maxUses: 5,
+            useCount: 1,
+            expiresAt: null,
+            createdAt: time(),
+            url: 'https://hub.example.com/invite/token123',
+            revokedAt: time() - 5,
+        );
+
+        self::assertFalse($link->isExpired());
+        self::assertFalse($link->isExhausted());
+        self::assertFalse($link->canUse(), 'a revoked link is dead even with uses left');
+    }
+
+    public function testToPayloadCarriesRevokedAt(): void
+    {
+        $fresh = new InviteLink(
+            id: 'link-1',
+            ownerUserId: 'owner-1',
+            serverId: 'server-1',
+            libraryId: 'lib-1',
+            permission: 'read',
+            maxUses: 1,
+            useCount: 0,
+            expiresAt: null,
+            createdAt: time(),
+            url: 'https://hub.example.com/invite/token123',
+        );
+        self::assertNull($fresh->toPayload()['revoked_at']);
+
+        $revoked = new InviteLink(
+            id: 'link-1',
+            ownerUserId: 'owner-1',
+            serverId: 'server-1',
+            libraryId: 'lib-1',
+            permission: 'read',
+            maxUses: 1,
+            useCount: 0,
+            expiresAt: null,
+            createdAt: time(),
+            url: 'https://hub.example.com/invite/token123',
+            revokedAt: 1700090000,
+        );
+        self::assertSame(1700090000, $revoked->toPayload()['revoked_at']);
+    }
+
+    public function testFromRowParsesRevokedAt(): void
+    {
+        $base = [
+            'id' => 'link-1',
+            'owner_user_id' => 'owner-1',
+            'server_id' => 'server-1',
+            'library_id' => 'lib-1',
+            'permission' => 'read',
+            'max_uses' => 5,
+            'use_count' => 1,
+            'expires_at' => null,
+            'created_at' => 1700000000,
+        ];
+
+        $revoked = InviteLink::fromRow(
+            $base + ['revoked_at' => '1700090000'],
+            'https://hub.example.com/invite/token123',
+        );
+        self::assertSame(1700090000, $revoked->revokedAt, 'numeric-string epochs hydrate like siblings');
+        self::assertTrue($revoked->isRevoked());
+        self::assertFalse($revoked->canUse());
+
+        $never = InviteLink::fromRow($base, 'https://hub.example.com/invite/token123');
+        self::assertNull($never->revokedAt);
+        self::assertFalse($never->isRevoked());
+    }
 }

@@ -142,8 +142,8 @@ class InviteLinkHandler
      *
      * @return LibraryShare The created library share.
      *
-     * @throws InvalidArgumentException When token is malformed (400), expired (410),
-     *                                   exhausted (410), or not found (404).
+     * @throws InvalidArgumentException When token is malformed (400), revoked (410),
+     *                                   expired (410), exhausted (410), or not found (404).
      */
     public function redeemInviteLink(string $token, string $redeemerUserId): LibraryShare
     {
@@ -163,7 +163,8 @@ class InviteLinkHandler
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
             'SELECT id, owner_user_id, server_id, library_id, permission, token_hash, max_uses, '
-            . 'use_count, expires_at, created_at FROM invite_links WHERE token_hash = :token_hash LIMIT 1',
+            . 'use_count, expires_at, created_at, revoked_at FROM invite_links '
+            . 'WHERE token_hash = :token_hash LIMIT 1',
             ['token_hash' => $tokenHash],
         );
 
@@ -181,6 +182,14 @@ class InviteLinkHandler
         $libraryId = RowMap::nullableStr($row, 'library_id');
         $permission = RowMap::str($row, 'permission', 'read');
         $rowExpiresAt = RowMap::nullableIntFromNumeric($row, 'expires_at');
+        $rowRevokedAt = RowMap::nullableIntFromNumeric($row, 'revoked_at');
+
+        // Revocation is the owner's durable fact and gates first (tunnel-018):
+        // a revoked row is dead even while its counters still advertise uses
+        // left — revoked_at outranks the counter arithmetic in every state.
+        if ($rowRevokedAt !== null) {
+            throw new InvalidArgumentException('Invite link has been revoked', 410);
+        }
 
         if ($rowExpiresAt !== null && time() > $rowExpiresAt) {
             throw new InvalidArgumentException('Invite link has expired', 410);
@@ -196,8 +205,9 @@ class InviteLinkHandler
         // redemptions could both pass the read and both increment, redeeming a
         // `max_uses = 1` invite twice. Collapse the decision and the increment
         // into ONE conditional UPDATE that the database evaluates atomically:
-        // the row is incremented if and only if it still has uses left and has
-        // not expired. `use_count < max_uses` compares the columns DB-side (the
+        // the row is incremented if and only if it still has uses left, has
+        // not been revoked and has not expired. `use_count < max_uses` compares
+        // the columns DB-side (the
         // authoritative source), and the expiry predicate is re-checked in the
         // WHERE so an invite that expires between the SELECT and the UPDATE is
         // not claimed. Exactly one of N concurrent redemptions will see one
@@ -210,6 +220,7 @@ class InviteLinkHandler
             'UPDATE invite_links
                 SET use_count = use_count + 1
              WHERE token_hash = :token_hash
+               AND revoked_at IS NULL
                AND use_count < max_uses
                AND (expires_at IS NULL OR expires_at > :now)',
             ['token_hash' => $tokenHash, 'now' => time()],
@@ -218,7 +229,8 @@ class InviteLinkHandler
 
         if ($affected !== 1) {
             // Zero affected rows: another redemption already consumed the last
-            // use, or the invite expired/was revoked in the race window. Reject
+            // use, or the invite expired/was revoked in the race window (the
+            // revoked_at predicate makes a mid-window revoke decisive). Reject
             // with the same error an exhausted invite has always returned.
             throw new InvalidArgumentException('Invite link has been exhausted', 410);
         }
@@ -279,7 +291,11 @@ class InviteLinkHandler
      * Best-effort by law: any failure here is logged and swallowed so the
      * caller's original exception — the actual user-facing problem — is what
      * propagates. The `use_count > 0` guard makes the decrement un-underflow-
-     * able even against a concurrent refund of the same row.
+     * able even against a concurrent refund of the same row, and the
+     * `revoked_at IS NULL` guard (tunnel-018) makes the refund incapable of
+     * resurrecting a link the owner revoked while this redemption was in
+     * flight: the old counter-trick revoke (`max_uses = use_count`) was
+     * precisely undone by this decrement landing after the revoke.
      *
      * @param string   $tokenHash sha256 of the invite token (the row key).
      * @param Throwable $failure   The original error, for the log context.
@@ -294,6 +310,7 @@ class InviteLinkHandler
                 'UPDATE invite_links
                     SET use_count = use_count - 1
                  WHERE token_hash = :token_hash
+                   AND revoked_at IS NULL
                    AND use_count > 0',
                 ['token_hash' => $tokenHash],
             );
@@ -327,8 +344,8 @@ class InviteLinkHandler
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
             'SELECT id, owner_user_id, server_id, library_id, permission, token_hash, max_uses, '
-            . 'use_count, expires_at, created_at FROM invite_links WHERE owner_user_id = :owner_id ORDER BY '
-            . 'created_at DESC',
+            . 'use_count, expires_at, created_at, revoked_at FROM invite_links WHERE owner_user_id = :owner_id '
+            . 'ORDER BY created_at DESC',
             ['owner_id' => $ownerId],
         );
 
@@ -340,7 +357,14 @@ class InviteLinkHandler
     }
 
     /**
-     * Revoke an invite link.
+     * Revoke an invite link — durably.
+     *
+     * tunnel-018: the revoke used to be a counter rewrite (`max_uses =
+     * use_count`), which an in-flight redemption's refund silently undid by
+     * decrementing use_count back below the revoked-max. The revoke now
+     * stamps the durable revoked_at fact; COALESCE keeps the FIRST revoke
+     * time across re-revokes, and the burn/refund `revoked_at IS NULL`
+     * predicates make the revocation binding against every interleaving.
      *
      * @param string $ownerId Owner of the invite link.
      * @param string $linkId Invite link UUID to revoke.
@@ -359,8 +383,8 @@ class InviteLinkHandler
         }
 
         $this->db->query(
-            'UPDATE invite_links SET max_uses = use_count WHERE id = :id',
-            ['id' => $linkId],
+            'UPDATE invite_links SET revoked_at = COALESCE(revoked_at, :now) WHERE id = :id',
+            ['id' => $linkId, 'now' => time()],
         );
 
         $this->logger->info('Invite link revoked', [
@@ -379,7 +403,7 @@ class InviteLinkHandler
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
             'SELECT id, owner_user_id, server_id, library_id, permission, token_hash, max_uses, '
-            . 'use_count, expires_at, created_at FROM invite_links WHERE id = :id',
+            . 'use_count, expires_at, created_at, revoked_at FROM invite_links WHERE id = :id',
             ['id' => $linkId],
         );
 
@@ -404,9 +428,30 @@ class InviteLinkHandler
 
     /**
      * Get library name by ID.
+     *
+     * tunnel-030: `server_libraries` is the server's own declared name for
+     * the library and exists before anybody holds a share row, so it is
+     * consulted first. The old single-source read of `library_shares` fell
+     * back to 'Shared Library' on exactly the FIRST-EVER grant for a library
+     * — the share row the redemption is about to create is not there to be
+     * looked up yet. The share-row read stays as the fallback for rows whose
+     * server_libraries entry has since been pruned, and the sentinel last.
      */
     private function getLibraryName(string $serverId, string $libraryId): string
     {
+        /** @var list<array<string, mixed>> $serverRows */
+        $serverRows = $this->db->query(
+            'SELECT library_name FROM server_libraries
+             WHERE server_id = :server_id AND library_id = :library_id
+             LIMIT 1',
+            ['server_id' => $serverId, 'library_id' => $libraryId],
+        );
+
+        $declaredName = RowMap::nullableStr($serverRows[0] ?? [], 'library_name');
+        if ($declaredName !== null && $declaredName !== '') {
+            return $declaredName;
+        }
+
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
             'SELECT library_name FROM library_shares

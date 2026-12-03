@@ -2764,7 +2764,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "410":
-          description: "Invite expired or exhausted (`invite_expired_or_exhausted`)."
+          description: "Invite expired, revoked or exhausted (`invite_expired_or_exhausted`)."
           content:
             application/json:
               schema:
@@ -6640,6 +6640,12 @@ components:
         expires_at:
           type: [integer, "null"]
           description: "Absolute Unix expiry epoch; null for links that never expire."
+        revoked_at:
+          type: [integer, "null"]
+          description: |-
+            Durable revocation epoch: set once by DELETE (COALESCE keeps the first revoke
+            time across re-deletes), null while the link was never revoked. A revoked link
+            never redeems regardless of `use_count`/`max_uses`.
         max_uses:
           type: integer
         permission:

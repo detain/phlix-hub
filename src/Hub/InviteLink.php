@@ -38,6 +38,8 @@ final class InviteLink
      * @param string|null $token           Opaque bearer token in plaintext — present ONLY on
      *                                      the freshly-created link; the DB stores just its
      *                                      sha256, so it is unrecoverable for listed links.
+     * @param int|null    $revokedAt       UNIX timestamp of the durable revoke (tunnel-018),
+     *                                      or null while the link has never been revoked.
      */
     public function __construct(
         public readonly string $id,
@@ -51,6 +53,7 @@ final class InviteLink
         public readonly int $createdAt,
         public readonly ?string $url,
         public readonly ?string $token = null,
+        public readonly ?int $revokedAt = null,
     ) {
     }
 
@@ -74,11 +77,21 @@ final class InviteLink
     }
 
     /**
-     * Returns true when the invite link can still be used (not expired and not exhausted).
+     * Returns true when the invite link has been revoked (tunnel-018: the
+     * durable revoked_at stamp, not a counter coincidence).
+     */
+    public function isRevoked(): bool
+    {
+        return $this->revokedAt !== null;
+    }
+
+    /**
+     * Returns true when the invite link can still be used (not revoked, not
+     * expired and not exhausted).
      */
     public function canUse(): bool
     {
-        return !$this->isExpired() && !$this->isExhausted();
+        return !$this->isRevoked() && !$this->isExpired() && !$this->isExhausted();
     }
 
     /**
@@ -107,6 +120,7 @@ final class InviteLink
             'expires_at' => $this->expiresAt,
             'created_at' => $this->createdAt,
             'url' => $this->url,
+            'revoked_at' => $this->revokedAt,
         ];
 
         // The plaintext token is only ever carried by a freshly-created link;
@@ -151,6 +165,7 @@ final class InviteLink
             expiresAt: $expiresAt,
             createdAt: RowMap::intFromNumeric($row, 'created_at', 0),
             url: $url,
+            revokedAt: RowMap::nullableIntFromNumeric($row, 'revoked_at'),
         );
     }
 }

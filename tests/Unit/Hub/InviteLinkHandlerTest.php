@@ -586,4 +586,268 @@ final class InviteLinkHandlerTest extends TestCase
         self::assertSame('server-9', $captured['serverId'], 'the grant binds the invite row server');
         self::assertSame('', $captured['libraryId'], 'NULL library_id redeems to the all-libraries sentinel');
     }
+
+    // --- phlix-hub-tunnel-018: durable revocation ---------------------------
+
+    /**
+     * The revoke stamps the durable `revoked_at` fact via COALESCE — it no
+     * longer rewrites `max_uses = use_count`, and the counter trick must be
+     * gone from every statement the revoke issues.
+     */
+    public function testRevokeInviteLinkStampsRevokedAtDurableFact(): void
+    {
+        $db = new SingleUseInviteConnection(maxUses: 5, useCount: 2);
+
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects(self::once())->method('info')->with(
+            self::stringContains('Invite link revoked'),
+            self::callback(
+                static fn (array $context): bool => ($context['invite_id'] ?? '') === 'link-1'
+                    && ($context['owner_id'] ?? '') === 'owner-1',
+            ),
+        );
+
+        $handler = new InviteLinkHandler(
+            $db,
+            $this->createMock(LibrarySharingHandler::class),
+            $logger,
+        );
+
+        $handler->revokeInviteLink('owner-1', 'link-1');
+
+        $revokes = array_values(array_filter(
+            $db->calls,
+            static fn (array $call): bool => str_contains($call['sql'], 'SET revoked_at = COALESCE'),
+        ));
+        self::assertCount(1, $revokes, 'the revoke must stamp revoked_at once');
+        self::assertStringContainsString('WHERE id = :id', $revokes[0]['sql']);
+        self::assertSame('link-1', $revokes[0]['params']['id']);
+        self::assertIsNumeric($revokes[0]['params']['now']);
+
+        foreach ($db->calls as $call) {
+            self::assertStringNotContainsString(
+                'max_uses = use_count',
+                $call['sql'],
+                'the counter-trick revoke is retired — revocation is a stamp, not arithmetic',
+            );
+        }
+    }
+
+    /**
+     * A revoked row is dead even while its counters advertise uses left: the
+     * redeem path rejects it up front with the dedicated 410, and no burn
+     * UPDATE is ever issued against it.
+     */
+    public function testRevokedLinkCannotBeRedeemedEvenWithUsesLeft(): void
+    {
+        $db = new SingleUseInviteConnection(maxUses: 5, useCount: 0, revokedAt: 123);
+        $handler = $this->handlerWith($db);
+
+        try {
+            $handler->redeemInviteLink($this->opaqueInviteToken(), 'redeemer-1');
+            self::fail('a revoked link must never redeem');
+        } catch (InvalidArgumentException $e) {
+            self::assertSame(410, $e->getCode());
+            self::assertSame('Invite link has been revoked', $e->getMessage());
+        }
+
+        foreach ($db->calls as $call) {
+            self::assertStringNotContainsString(
+                'use_count = use_count + 1',
+                $call['sql'],
+                'the revoked pre-check must reject before any burn is attempted',
+            );
+        }
+    }
+
+    /** The revocation fact outranks the expiry fact when both are set. */
+    public function testRevokedPrecheckBeatsExpiryPrecheck(): void
+    {
+        $db = new SingleUseInviteConnection(
+            maxUses: 5,
+            useCount: 0,
+            expiresAt: time() - 60,
+            revokedAt: time() - 5,
+        );
+        $handler = $this->handlerWith($db);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionCode(410);
+        $this->expectExceptionMessage('Invite link has been revoked');
+
+        $handler->redeemInviteLink($this->opaqueInviteToken(), 'redeemer-1');
+    }
+
+    /**
+     * ACCEPTANCE (tunnel-018): revoke landing WHILE a redemption is in flight
+     * must leave the link non-redeemable even though the grant step then
+     * fails and runs its refund. The old counter revoke was precisely undone
+     * by that refund (`use_count = use_count - 1` dropping below the revoked
+     * max); the `revoked_at IS NULL` guard on the refund makes resurrection
+     * impossible — and the next redemption sees the durable stamp.
+     */
+    public function testRevokeThenRefundLeavesLinkNonRedeemable(): void
+    {
+        $db = new SingleUseInviteConnection(maxUses: 5, useCount: 0);
+
+        $sharing = $this->createMock(LibrarySharingHandler::class);
+        $sharing->method('shareLibrary')->willReturnCallback(
+            static function (
+                string $ownerId,
+                string $collaboratorEmail,
+                string $serverId,
+                string $libraryId,
+                string $libraryName,
+                string $permission,
+            ) use ($db): LibraryShare {
+                // Model the owner's DELETE /invites/{id} landing between this
+                // redemption's burn and its grant step: the same durable UPDATE
+                // the handler issues (COALESCE makes repeats idempotent, and a
+                // revoked link never reaches this callback again anyway).
+                $db->query(
+                    'UPDATE invite_links SET revoked_at = COALESCE(revoked_at, :now) WHERE id = :id',
+                    ['id' => 'link-1', 'now' => time()],
+                );
+
+                throw new InvalidArgumentException('SERVER_SHARE_CAP_REACHED', 409);
+            },
+        );
+        $handler = new InviteLinkHandler($db, $sharing, $this->createMock(StructuredLogger::class));
+
+        try {
+            $handler->redeemInviteLink($this->opaqueInviteToken(), 'redeemer-1');
+            self::fail('the cap failure must propagate');
+        } catch (InvalidArgumentException $e) {
+            self::assertSame(409, $e->getCode());
+            self::assertSame('SERVER_SHARE_CAP_REACHED', $e->getMessage());
+        }
+
+        self::assertIsInt($db->revokedAt(), 'the mid-flight revoke must have stamped the row');
+        self::assertSame(
+            1,
+            $db->useCount(),
+            'the refund must NOT decrement a revoked row — use_count 1 > 0 is the dead-link evidence',
+        );
+
+        $refunds = array_values(array_filter(
+            $db->calls,
+            static fn (array $call): bool => str_contains($call['sql'], 'use_count - 1'),
+        ));
+        self::assertCount(1, $refunds, 'the refund is attempted once');
+        self::assertStringContainsString(
+            'revoked_at IS NULL',
+            $refunds[0]['sql'],
+            'the refund predicate must carry the revocation guard',
+        );
+
+        // 1 < 5 uses "left" by the counters — and still the link is dead.
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionCode(410);
+        $this->expectExceptionMessage('Invite link has been revoked');
+
+        $handler->redeemInviteLink($this->opaqueInviteToken(), 'redeemer-2');
+    }
+
+    /** The burn UPDATE itself carries the `revoked_at IS NULL` guard. */
+    public function testBurnPredicateCarriesRevokedAtGuard(): void
+    {
+        $db = new SingleUseInviteConnection(maxUses: 1, useCount: 0);
+        $handler = $this->handlerWith($db);
+
+        $handler->redeemInviteLink($this->opaqueInviteToken(), 'redeemer-1');
+
+        $burns = array_values(array_filter(
+            $db->calls,
+            static fn (array $call): bool => str_contains($call['sql'], 'use_count = use_count + 1'),
+        ));
+        self::assertCount(1, $burns);
+        self::assertStringContainsString('AND revoked_at IS NULL', $burns[0]['sql']);
+    }
+
+    // --- phlix-hub-tunnel-030: honest first-grant library name --------------
+
+    /**
+     * The FIRST-ever grant for a library has no `library_shares` row yet —
+     * the redemption is about to create it — so the old single-source read
+     * rendered the 'Shared Library' sentinel. The server's own declared
+     * `server_libraries` name must be consulted first and win.
+     */
+    public function testFirstEverGrantRendersDeclaredServerLibraryName(): void
+    {
+        $db = new SingleUseInviteConnection(maxUses: 1, useCount: 0, serverLibraryName: 'Movies Vault');
+
+        /** @var string|null $capturedName */
+        $capturedName = null;
+        $sharing = $this->createMock(LibrarySharingHandler::class);
+        $sharing->method('shareLibrary')->willReturnCallback(
+            static function (
+                string $ownerId,
+                string $collaboratorEmail,
+                string $serverId,
+                string $libraryId,
+                string $libraryName,
+                string $permission,
+            ) use (&$capturedName): LibraryShare {
+                $capturedName = $libraryName;
+
+                return new LibraryShare(
+                    id: 'share-1',
+                    ownerUserId: $ownerId,
+                    collaboratorUserId: 'collab-1',
+                    serverId: $serverId,
+                    libraryId: $libraryId,
+                    libraryName: $libraryName,
+                    permissionLevel: $permission,
+                    createdAt: time(),
+                );
+            },
+        );
+        $handler = new InviteLinkHandler($db, $sharing, $this->createMock(StructuredLogger::class));
+
+        $handler->redeemInviteLink($this->opaqueInviteToken(), 'redeemer-1');
+
+        self::assertSame('Movies Vault', $capturedName, 'the declared server library name must reach the grant');
+    }
+
+    /**
+     * With no declared `server_libraries` row (the arm answers `[]`), the
+     * share-row fallback read still supplies the name — the widening is
+     * additive, never a replacement.
+     */
+    public function testGrantNameFallsBackToShareRowWhenNothingDeclared(): void
+    {
+        $db = new SingleUseInviteConnection(maxUses: 1, useCount: 0);
+
+        /** @var string|null $capturedName */
+        $capturedName = null;
+        $sharing = $this->createMock(LibrarySharingHandler::class);
+        $sharing->method('shareLibrary')->willReturnCallback(
+            static function (
+                string $ownerId,
+                string $collaboratorEmail,
+                string $serverId,
+                string $libraryId,
+                string $libraryName,
+                string $permission,
+            ) use (&$capturedName): LibraryShare {
+                $capturedName = $libraryName;
+
+                return new LibraryShare(
+                    id: 'share-1',
+                    ownerUserId: $ownerId,
+                    collaboratorUserId: 'collab-1',
+                    serverId: $serverId,
+                    libraryId: $libraryId,
+                    libraryName: $libraryName,
+                    permissionLevel: $permission,
+                    createdAt: time(),
+                );
+            },
+        );
+        $handler = new InviteLinkHandler($db, $sharing, $this->createMock(StructuredLogger::class));
+
+        $handler->redeemInviteLink($this->opaqueInviteToken(), 'redeemer-1');
+
+        self::assertSame('Test Library', $capturedName, 'the share-row fallback stays intact');
+    }
 }
