@@ -187,8 +187,14 @@ final class InviteLinkController
             ]);
         } catch (InvalidArgumentException $e) {
             $code = $e->getCode();
+            // S-hub-edge-22 fix1 (finding phlix-hub-edge-025): a server the
+            // caller does not hold — unknown OR foreign-owned, both answer the
+            // handler's single 403 (InviteLinkHandler:67-68 via
+            // isServerOwnedByUser) — now folds into the uniform byte-identical
+            // 404 law, same as the /me share surfaces and the 57d85c35 folds.
+            // `not_server_owner` stays registered; no wire oracle.
             if ($code === 403) {
-                return ControllerErrorFrames::memberError(403, 'not_server_owner', 'You do not own this server');
+                return ControllerErrorFrames::memberError(404, 'server.not_found', 'That server no longer exists');
             }
             if ($code === 400) {
                 return ControllerErrorFrames::memberError(400, 'invalid_request', $e->getMessage());
@@ -240,15 +246,16 @@ final class InviteLinkController
             return (new Response())->status(204);
         } catch (InvalidArgumentException $e) {
             $code = $e->getCode();
-            if ($code === 404) {
+            // S-hub-edge-22 fix1: a foreign-owned link (handler 404→null vs 403
+            // split, InviteLinkHandler::revokeInviteLink:374-380) answers the ONE
+            // byte-identical 404 frame — no existence oracle (M-HUB-27 law).
+            // `not_link_owner` stays registered; the handler still distinguishes.
+            if ($code === 404 || $code === 403) {
                 return ControllerErrorFrames::memberError(
                     404,
                     'invite_link_not_found',
                     'That invite link no longer exists',
                 );
-            }
-            if ($code === 403) {
-                return ControllerErrorFrames::memberError(403, 'not_link_owner', 'You do not own this invite link');
             }
             return ControllerErrorFrames::memberError(500, 'unknown_error', ControllerErrorFrames::GENERIC_PROBLEM);
         }

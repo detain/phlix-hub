@@ -107,7 +107,11 @@ final class LibraryShareControllerTest extends TestCase
         self::assertSame(404, $response->statusCode);
     }
 
-    public function testCreateShareReturns403WhenNotServerOwner(): void
+    // S-hub-edge-22 fix1 rotation (finding phlix-hub-edge-025): the handler
+    // throws ONE 403 for unknown AND foreign-owned servers, and the controller
+    // now folds it into the uniform byte-identical 404 — no existence oracle.
+    // `not_server_owner` stays registered in the contracts vocabulary.
+    public function testCreateShareReturns404WhenNotServerOwner(): void
     {
         $this->handler->method('shareLibrary')
             ->willThrowException(new InvalidArgumentException('You do not own this server', 403));
@@ -125,7 +129,9 @@ final class LibraryShareControllerTest extends TestCase
 
         $response = $this->controller->createShare($request);
 
-        self::assertSame(403, $response->statusCode);
+        self::assertSame(404, $response->statusCode);
+        self::assertStringContainsString('"code":"server.not_found"', (string) $response->body);
+        self::assertStringNotContainsString('not_server_owner', (string) $response->body);
     }
 
     public function testCreateShareReturns409WhenShareExists(): void
@@ -250,7 +256,10 @@ final class LibraryShareControllerTest extends TestCase
         self::assertSame(404, $response->statusCode);
     }
 
-    public function testDeleteShareReturns403WhenNotOwner(): void
+    // S-hub-edge-22 fix1 rotation: a foreign-owned share now answers the SAME
+    // 404 frame as an unknown share (M-HUB-27 uniform law); the
+    // `not_share_owner` code stays registered but is never emitted on the wire.
+    public function testDeleteShareReturns404WhenNotOwner(): void
     {
         $this->handler->method('revokeShare')
             ->willThrowException(new InvalidArgumentException('You do not own this share', 403));
@@ -262,7 +271,45 @@ final class LibraryShareControllerTest extends TestCase
 
         $response = $this->controller->deleteShare($request, ['id' => 'share-1']);
 
-        self::assertSame(403, $response->statusCode);
+        self::assertSame(404, $response->statusCode);
+        self::assertStringContainsString('"code":"share_not_found"', (string) $response->body);
+        self::assertStringNotContainsString('not_share_owner', (string) $response->body);
+    }
+
+    /**
+     * S-hub-edge-22 fix1 differential pin: the foreign-id DELETE probe is
+     * byte-identical (status + body) to the unknown-id probe — the controller
+     * folds both handler arms (404 unknown / 403 foreign) into one frame, so a
+     * member cannot tell whether a share id exists.
+     */
+    public function testDeleteForeignShareIsByteIdenticalToUnknownShare(): void
+    {
+        $this->handler->method('revokeShare')
+            ->willReturnCallback(
+                static function (string $userId, string $shareId): void {
+                    if ($shareId === 'share-1') {
+                        throw new InvalidArgumentException('You do not own this share', 403);
+                    }
+                    throw new InvalidArgumentException('Share not found', 404);
+                },
+            );
+
+        $unknown = new Request();
+        $unknown->path = '/api/v1/me/shares/nope';
+        $unknown->method = 'DELETE';
+        $unknown->userId = 'user-1';
+
+        $foreign = new Request();
+        $foreign->path = '/api/v1/me/shares/share-1';
+        $foreign->method = 'DELETE';
+        $foreign->userId = 'user-1';
+
+        $unknownResponse = $this->controller->deleteShare($unknown, ['id' => 'nope']);
+        $foreignResponse = $this->controller->deleteShare($foreign, ['id' => 'share-1']);
+
+        self::assertSame(404, $unknownResponse->statusCode);
+        self::assertSame($unknownResponse->statusCode, $foreignResponse->statusCode);
+        self::assertSame((string) $unknownResponse->body, (string) $foreignResponse->body);
     }
 
     public function testUpdateShareReturnsUpdatedShare(): void
@@ -304,5 +351,42 @@ final class LibraryShareControllerTest extends TestCase
         $response = $this->controller->updateShare($request, ['id' => 'share-1']);
 
         self::assertSame(400, $response->statusCode);
+    }
+
+    /**
+     * S-hub-edge-22 fix1 differential pin: the foreign-id PATCH probe is
+     * byte-identical (status + body) to the unknown-id probe — updateShare
+     * folds the handler's 403/404 arms into one `share_not_found` 404 frame.
+     */
+    public function testPatchForeignShareIsByteIdenticalToUnknownShare(): void
+    {
+        $this->handler->method('updateSharePermission')
+            ->willReturnCallback(
+                static function (string $ownerId, string $shareId, string $permission): void {
+                    if ($shareId === 'share-1') {
+                        throw new InvalidArgumentException('You do not own this share', 403);
+                    }
+                    throw new InvalidArgumentException('Share not found', 404);
+                },
+            );
+
+        $unknown = new Request();
+        $unknown->path = '/api/v1/me/shares/nope';
+        $unknown->method = 'PATCH';
+        $unknown->userId = 'user-1';
+        $unknown->body = ['permission' => 'read'];
+
+        $foreign = new Request();
+        $foreign->path = '/api/v1/me/shares/share-1';
+        $foreign->method = 'PATCH';
+        $foreign->userId = 'user-1';
+        $foreign->body = ['permission' => 'read'];
+
+        $unknownResponse = $this->controller->updateShare($unknown, ['id' => 'nope']);
+        $foreignResponse = $this->controller->updateShare($foreign, ['id' => 'share-1']);
+
+        self::assertSame(404, $unknownResponse->statusCode);
+        self::assertSame($unknownResponse->statusCode, $foreignResponse->statusCode);
+        self::assertSame((string) $unknownResponse->body, (string) $foreignResponse->body);
     }
 }

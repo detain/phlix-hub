@@ -1027,7 +1027,8 @@ final class Application
                 },
             );
             // Mint a per-user, server-scoped, revocable client relay token
-            // (Step S2a). Owner-gated: 404 unknown / 403 not-owned. The
+            // (Step S2a). Ownership law: unknown OR not-owned ids answer one
+            // byte-identical 404 (S-hub-edge-22 — no existence oracle). The
             // plaintext token is returned exactly once. Worker enforcement +
             // dropping the `?token=` query path is the S2b follow-up.
             $r->post(

@@ -193,7 +193,11 @@ final class InviteLinkControllerTest extends TestCase
         self::assertNull($decoded['expires_at']);
     }
 
-    public function testCreateInviteLinkReturns403WhenNotServerOwner(): void
+    // S-hub-edge-22 fix1 rotation: InviteLinkHandler:67-68 throws ONE 403 for
+    // unknown AND foreign-owned servers (isServerOwnedByUser is false for both),
+    // and the controller now folds it into the uniform byte-identical 404 — no
+    // existence oracle. `not_server_owner` stays registered, never emitted here.
+    public function testCreateInviteLinkReturns404WhenNotServerOwner(): void
     {
         $this->handler->method('createInviteLink')
             ->willThrowException(new InvalidArgumentException('You do not own this server', 403));
@@ -209,7 +213,9 @@ final class InviteLinkControllerTest extends TestCase
 
         $response = $this->controller->createInviteLink($request);
 
-        self::assertSame(403, $response->statusCode);
+        self::assertSame(404, $response->statusCode);
+        self::assertStringContainsString('"code":"server.not_found"', (string) $response->body);
+        self::assertStringNotContainsString('not_server_owner', (string) $response->body);
     }
 
     public function testListInviteLinksReturns401WhenNotAuthenticated(): void
@@ -305,7 +311,10 @@ final class InviteLinkControllerTest extends TestCase
         self::assertSame(404, $response->statusCode);
     }
 
-    public function testDeleteInviteLinkReturns403WhenNotOwner(): void
+    // S-hub-edge-22 fix1 rotation: a foreign-owned link now answers the SAME
+    // 404 frame as an unknown link (M-HUB-27 uniform law); `not_link_owner`
+    // stays registered in the contracts vocabulary but is never emitted here.
+    public function testDeleteInviteLinkReturns404WhenNotOwner(): void
     {
         $this->handler->method('revokeInviteLink')
             ->willThrowException(new InvalidArgumentException('You do not own this invite link', 403));
@@ -317,7 +326,45 @@ final class InviteLinkControllerTest extends TestCase
 
         $response = $this->controller->deleteInviteLink($request, ['id' => 'link-1']);
 
-        self::assertSame(403, $response->statusCode);
+        self::assertSame(404, $response->statusCode);
+        self::assertStringContainsString('"code":"invite_link_not_found"', (string) $response->body);
+        self::assertStringNotContainsString('not_link_owner', (string) $response->body);
+    }
+
+    /**
+     * S-hub-edge-22 fix1 differential pin: the foreign-id DELETE probe is
+     * byte-identical (status + body) to the unknown-id probe — InviteLinkHandler
+     * still splits 404-null / 403-foreign internally (revokeInviteLink:374-380),
+     * the controller folds both into one `invite_link_not_found` 404 frame.
+     */
+    public function testDeleteForeignInviteLinkIsByteIdenticalToUnknownLink(): void
+    {
+        $this->handler->method('revokeInviteLink')
+            ->willReturnCallback(
+                static function (string $ownerId, string $linkId): void {
+                    if ($linkId === 'link-1') {
+                        throw new InvalidArgumentException('You do not own this invite link', 403);
+                    }
+                    throw new InvalidArgumentException('Invite link not found', 404);
+                },
+            );
+
+        $unknown = new Request();
+        $unknown->path = '/api/v1/me/invite-links/nonexistent';
+        $unknown->method = 'DELETE';
+        $unknown->userId = 'user-1';
+
+        $foreign = new Request();
+        $foreign->path = '/api/v1/me/invite-links/link-1';
+        $foreign->method = 'DELETE';
+        $foreign->userId = 'user-1';
+
+        $unknownResponse = $this->controller->deleteInviteLink($unknown, ['id' => 'nonexistent']);
+        $foreignResponse = $this->controller->deleteInviteLink($foreign, ['id' => 'link-1']);
+
+        self::assertSame(404, $unknownResponse->statusCode);
+        self::assertSame($unknownResponse->statusCode, $foreignResponse->statusCode);
+        self::assertSame((string) $unknownResponse->body, (string) $foreignResponse->body);
     }
 
     public function testRedeemReturns401WhenNotAuthenticated(): void

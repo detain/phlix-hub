@@ -122,8 +122,14 @@ final class LibraryShareController
                     'No user found with that email address',
                 );
             }
+            // S-hub-edge-22 fix1 (finding phlix-hub-edge-025): a server the
+            // caller does not hold — unknown OR foreign-owned, both answer the
+            // handler's single 403 — now folds into the uniform byte-identical
+            // 404 law (ServerProxyController M-HUB-27 precedent, landed for the
+            // other /me object surfaces at 57d85c35). The `not_server_owner`
+            // code stays registered; no 403 existence oracle on the wire.
             if ($code === 403) {
-                return ControllerErrorFrames::memberError(403, 'not_server_owner', 'You do not own this server');
+                return ControllerErrorFrames::memberError(404, 'server.not_found', 'That server no longer exists');
             }
             if ($code === 409) {
                 return ControllerErrorFrames::memberError(
@@ -180,11 +186,12 @@ final class LibraryShareController
             return (new Response())->status(204);
         } catch (InvalidArgumentException $e) {
             $code = $e->getCode();
-            if ($code === 404) {
+            // S-hub-edge-22 fix1: a foreign-owned share (handler 403) and an
+            // unknown share (handler 404) answer ONE byte-identical frame — no
+            // existence oracle (M-HUB-27 law; see createShare). Internally the
+            // handler still distinguishes them; `not_share_owner` stays registered.
+            if ($code === 404 || $code === 403) {
                 return ControllerErrorFrames::memberError(404, 'share_not_found', 'That share no longer exists');
-            }
-            if ($code === 403) {
-                return ControllerErrorFrames::memberError(403, 'not_share_owner', 'You do not own this share');
             }
             return ControllerErrorFrames::memberError(500, 'unknown_error', ControllerErrorFrames::GENERIC_PROBLEM);
         }
@@ -228,11 +235,9 @@ final class LibraryShareController
             return (new Response())->json($updatedShare?->toPayload() ?? []);
         } catch (InvalidArgumentException $e) {
             $code = $e->getCode();
-            if ($code === 404) {
+            // S-hub-edge-22 fix1: same one-frame law as deleteShare (see there).
+            if ($code === 404 || $code === 403) {
                 return ControllerErrorFrames::memberError(404, 'share_not_found', 'That share no longer exists');
-            }
-            if ($code === 403) {
-                return ControllerErrorFrames::memberError(403, 'not_share_owner', 'You do not own this share');
             }
             if ($code === 400) {
                 return ControllerErrorFrames::memberError(400, 'invalid_permission', $e->getMessage());
