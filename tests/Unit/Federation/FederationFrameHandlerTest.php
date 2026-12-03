@@ -189,8 +189,9 @@ final class FederationFrameHandlerTest extends TestCase
      * accepted on re-HELLO. The old gate required 'pending', which the first
      * HELLO consumed forever — every reconnect was rejected permanently.
      *
-     * H-4: acceptance at HELLO now means only "session registered, signed ACK
-     * sent" — shares and the connect-audit are deferred to HELLO_AUTH.
+     * H-4: acceptance at HELLO now means only "signed ACK sent" — shares,
+     * the session row and the connect-audit are deferred to HELLO_AUTH
+     * (S-tunnel-05 made the HELLO leg fully stateless).
      */
     public function testHubHelloAcceptsConnectedPeerReHello(): void
     {
@@ -211,6 +212,8 @@ final class FederationFrameHandlerTest extends TestCase
     {
         $hubRepo = $this->createMock(FederationHubRepository::class);
         $hubRepo->method('getPeerByPublicKey')->willReturn($this->peerRow('suspended'));
+        $hubRepo->expects(self::never())->method('updatePeerStatus');
+        $hubRepo->expects(self::never())->method('setPeerLeafHubId');
         $sessions = $this->createMock(FederationSessionManager::class);
         $sessions->expects(self::never())->method('registerSession');
 
@@ -223,13 +226,15 @@ final class FederationFrameHandlerTest extends TestCase
     /**
      * L-6 regression: HELLO arriving before the connection is registered
      * must reject (no ACK-less orphan) and must NOT register a session.
-     * The old code registered first, looked up the connection second, and
-     * returned null — leaving a live session row with no ack ever sent.
+     * Under S-tunnel-05 the HELLO never registers a session on ANY path —
+     * the row write lives behind the verified AUTH leg — so this guard now
+     * pins the pre-S-tunnel-05 orphan hazard doubly.
      */
     public function testHubHelloRejectsWhenConnectionNotRegistered(): void
     {
         $hubRepo = $this->createMock(FederationHubRepository::class);
         $hubRepo->method('getPeerByPublicKey')->willReturn($this->peerRow('pending'));
+        $hubRepo->expects(self::never())->method('updatePeerStatus');
         $sessions = $this->createMock(FederationSessionManager::class);
         $sessions->expects(self::never())->method('registerSession');
 
@@ -241,24 +246,34 @@ final class FederationFrameHandlerTest extends TestCase
     }
 
     /**
-     * C-1(3) regression: an unbound peer gets its reported hub_id bound to
-     * federation_peers.leaf_hub_id (migration 046) during HELLO.
+     * S-tunnel-05 regression (supersedes the C-1(3) HELLO-binding pin): an
+     * unbound peer's HELLO must persist NOTHING. `hub_hello` is an unsigned
+     * claim — leaf_hub_id binding, the session row and the peer-status write
+     * all wait for the verified `hub_hello_auth` leg (see
+     * testHelloAuthBindsLeafHubIdFromSignedPayloadWhenUnbound).
      */
-    public function testHubHelloBindsLeafHubIdWhenUnbound(): void
+    public function testHubHelloPersistsNothingForUnboundPeer(): void
     {
         $hubRepo = $this->createMock(FederationHubRepository::class);
         $hubRepo->method('getPeerByPublicKey')->willReturn($this->peerRow('pending', ''));
-        $hubRepo->expects(self::once())
-            ->method('setPeerLeafHubId')
-            ->with('peer-1', 'leaf-hub-1');
+        $hubRepo->expects(self::never())->method('setPeerLeafHubId');
+        $hubRepo->expects(self::never())->method('updatePeerStatus');
+
+        $sessions = $this->createMock(FederationSessionManager::class);
+        $sessions->expects(self::never())->method('registerSession');
+
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->expects(self::never())->method('logHubConnect');
+        $audit->expects(self::never())->method('logFailedAuth');
 
         $conn = $this->recordingConnection();
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
 
-        $handler = $this->handler($hubRepo);
+        $handler = $this->handler($hubRepo, $sessions, audit: $audit);
         $result = $handler->handleTextFrame('leaf-hub-1', $this->helloJson(), $conn);
 
-        self::assertNull($result);
+        self::assertNull($result, 'The HELLO still answers with an ACK...');
+        self::assertNotEmpty($this->textFramesOf($conn), '...but the ceremony itself writes no state');
     }
 
     /**
@@ -270,6 +285,7 @@ final class FederationFrameHandlerTest extends TestCase
         $hubRepo = $this->createMock(FederationHubRepository::class);
         $hubRepo->method('getPeerByPublicKey')->willReturn($this->peerRow('pending', 'leaf-hub-1'));
         $hubRepo->expects(self::never())->method('setPeerLeafHubId');
+        $hubRepo->expects(self::never())->method('updatePeerStatus');
         $sessions = $this->createMock(FederationSessionManager::class);
         $sessions->expects(self::never())->method('registerSession');
 
@@ -378,10 +394,13 @@ final class FederationFrameHandlerTest extends TestCase
         $hubRepo = $this->createMock(FederationHubRepository::class);
         $hubRepo->method('getPeerByPublicKey')->willReturn($this->peerRow($status));
         $hubRepo->method('getHubConfig')->willReturn(['id' => 'master-hub-1']);
-        $hubRepo->expects(self::once())->method('updatePeerStatus')->with('peer-1', 'connected');
+        // S-tunnel-05: the HELLO leg writes NOTHING — no peer-status row, no
+        // binding (the harness row is already bound: 'leaf-hub-1').
+        $hubRepo->expects(self::never())->method('updatePeerStatus');
+        $hubRepo->expects(self::never())->method('setPeerLeafHubId');
 
         $sessions = $this->createMock(FederationSessionManager::class);
-        $sessions->method('registerSession')->willReturn('session-uuid-1');
+        $sessions->expects(self::never())->method('registerSession');
         $sessions->expects(self::once())->method('beginHandshake');
 
         $shares = $this->createMock(FederationLibraryShareRepository::class);
@@ -399,7 +418,11 @@ final class FederationFrameHandlerTest extends TestCase
         self::assertNull($result, "HELLO from a '{$status}' peer must be accepted");
 
         $ack = $this->lastAckOf($conn);
-        self::assertSame('session-uuid-1', $ack['session_id']);
+        // S-tunnel-05: session_id is now a pure in-memory ceremony handle
+        // (minted per HELLO), not a federation_sessions row id — pin shape,
+        // not a canned literal.
+        self::assertIsString($ack['session_id'] ?? null);
+        self::assertNotSame('', $ack['session_id'], 'ACK must carry a ceremony session id');
         self::assertSame('master-hub-1', $ack['master_hub_id']);
         self::assertIsString($ack['nonce'] ?? null);
         self::assertNotSame('', $ack['nonce'], 'ACK must carry the fresh handshake nonce');
@@ -410,7 +433,7 @@ final class FederationFrameHandlerTest extends TestCase
         $masterPub = $this->masterKeyManager->getOrCreateKeyPair()['public'];
         self::assertTrue(FederationHandshake::verify(
             FederationHandshake::helloAckCanonical(
-                'session-uuid-1',
+                self::frameStringField($ack, 'session_id'),
                 'master-hub-1',
                 self::frameStringField($ack, 'nonce'),
             ),
@@ -644,8 +667,11 @@ final class FederationFrameHandlerTest extends TestCase
     }
 
     /**
-     * H-4: a HELLO_AUTH signed by a key the peer row does NOT vouch for is
-     * knowledge-only impersonation — refused, audited false, never verified.
+     * H-4 + S-tunnel-05: a HELLO_AUTH signed by a key the peer row does NOT
+     * vouch for is knowledge-only impersonation — refused loudly in the file
+     * log but SILENT on the audit database: the proof never verified, so the
+     * writer is unauthenticated and must not be able to amplify refusals
+     * into DB rows (M-HUB-11 law).
      */
     public function testHelloAuthFromWrongKeyIsRefused(): void
     {
@@ -657,10 +683,8 @@ final class FederationFrameHandlerTest extends TestCase
         $pending = [];
 
         $audit = $this->createMock(AuditLogger::class);
-        $audit->expects(self::once())->method('logHubConnect')
-            ->with('peer-1', 'Test Peer', 'https://peer.example.com', false, 'handshake_proof_failed');
-        $audit->expects(self::once())->method('logFailedAuth')
-            ->with('federation_handshake_handshake_proof_failed', self::anything());
+        $audit->expects(self::never())->method('logHubConnect');
+        $audit->expects(self::never())->method('logFailedAuth');
 
         $conn = $this->recordingConnection();
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
@@ -678,11 +702,18 @@ final class FederationFrameHandlerTest extends TestCase
 
         self::assertSame('HELLO_AUTH verification failed', $result);
         self::assertFalse($this->realConnMgr->isVerified('leaf-hub-1'));
+        self::assertStringContainsString(
+            'handshake_proof_failed',
+            $this->capturedFrameLog(),
+            'The pre-proof refusal must stay loud in the file log',
+        );
     }
 
     /**
-     * H-4: the nonce is single-use — a REPLAYED, otherwise-valid HELLO_AUTH
-     * finds its handshake already burned and is refused.
+     * H-4 + S-tunnel-05: the nonce is single-use — a REPLAYED, otherwise-valid
+     * HELLO_AUTH finds its handshake already burned and is refused. The replay
+     * is a pre-proof refusal: file log only, zero audit-DB rows (the single
+     * connect-audit belongs to the FIRST accepted proof).
      */
     public function testHelloAuthReplayIsRefused(): void
     {
@@ -692,10 +723,15 @@ final class FederationFrameHandlerTest extends TestCase
         /** @var array<string, array{peer_id:string,nonce:string}> $pending */
         $pending = [];
 
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->expects(self::once())->method('logHubConnect')
+            ->with('peer-1', 'Test Peer', 'https://peer.example.com', true);
+        $audit->expects(self::never())->method('logFailedAuth');
+
         $conn = $this->recordingConnection();
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
 
-        $handler = $this->handlerForPeer($peer, $pending);
+        $handler = $this->handlerForPeer($peer, $pending, audit: $audit);
         self::assertNull($handler->handleTextFrame('leaf-hub-1', $this->helloText($peer), $conn));
 
         $ack = $this->lastAckOf($conn);
@@ -714,11 +750,18 @@ final class FederationFrameHandlerTest extends TestCase
         $again = $handler->handleTextFrame($replayRoute, $replayProof, $conn);
         self::assertIsString($again);
         self::assertStringContainsString('no pending handshake', $again);
+        self::assertStringContainsString(
+            'handshake_unknown_or_replayed',
+            $this->capturedFrameLog(),
+            'The replay refusal is recorded in the file log...',
+        );
     }
 
     /**
-     * H-4: a HELLO_AUTH for a session the master never issued (or whose nonce
-     * was abandoned) is refused BEFORE any crypto — nothing to verify against.
+     * H-4 + S-tunnel-05: a HELLO_AUTH for a session the master never issued
+     * (or whose nonce was abandoned) is refused BEFORE any crypto — nothing
+     * to verify against. Pre-proof refusal: loud in the file log, ZERO
+     * audit-DB rows.
      */
     public function testHelloAuthWithUnknownSessionIsRefused(): void
     {
@@ -728,8 +771,8 @@ final class FederationFrameHandlerTest extends TestCase
         $pending = [];
 
         $audit = $this->createMock(AuditLogger::class);
-        $audit->expects(self::once())->method('logHubConnect')
-            ->with('peer-1', 'Test Peer', 'https://peer.example.com', false, 'handshake_unknown_or_replayed');
+        $audit->expects(self::never())->method('logHubConnect');
+        $audit->expects(self::never())->method('logFailedAuth');
 
         $conn = $this->recordingConnection();
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
@@ -746,11 +789,25 @@ final class FederationFrameHandlerTest extends TestCase
         $result = $handler->handleTextFrame('leaf-hub-1', $forged, $conn);
         self::assertIsString($result);
         self::assertStringContainsString('no pending handshake', (string) $result);
+        self::assertStringContainsString(
+            'handshake_unknown_or_replayed',
+            $this->capturedFrameLog(),
+            'The forged-session refusal must be visible to the operator...',
+        );
+        self::assertStringContainsString(
+            'suppressed-pre-proof',
+            $this->capturedFrameLog(),
+            '...and its audit suppression must be explicit in the record',
+        );
     }
 
     /**
-     * H-4: the proof must vouch for the BOUND identity — a valid signature
-     * over a foreign leaf_hub_id is refused.
+     * H-4 + S-tunnel-05: the proof is checked FIRST, and only a VERIFIED
+     * signature may claim an identity — a valid signature over a foreign
+     * leaf_hub_id is refused AFTER the proof, which keeps its audit trail
+     * (the writer authenticated; the claim contradicts the binding). The
+     * refusal must still not run any post-verify persistence: no bind, no
+     * session row, no status flip, no verified stamp.
      */
     public function testHelloAuthIdentityMismatchIsRefused(): void
     {
@@ -763,11 +820,23 @@ final class FederationFrameHandlerTest extends TestCase
         $conn = $this->recordingConnection();
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
 
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerByPublicKey')->willReturn($peer);
+        $hubRepo->method('getPeerById')->willReturn($peer);
+        $hubRepo->method('getHubConfig')->willReturn(['id' => 'master-hub-1']);
+        $hubRepo->expects(self::never())->method('setPeerLeafHubId');
+        $hubRepo->expects(self::never())->method('updatePeerStatus');
+
+        $sessions = $this->sessionWithHandshakeState($pending);
+        $sessions->expects(self::never())->method('registerSession');
+
         $audit = $this->createMock(AuditLogger::class);
         $audit->expects(self::once())->method('logHubConnect')
             ->with('peer-1', 'Test Peer', 'https://peer.example.com', false, 'handshake_identity_mismatch');
+        $audit->expects(self::once())->method('logFailedAuth')
+            ->with('federation_handshake_handshake_identity_mismatch', self::anything());
 
-        $handler = $this->handlerForPeer($peer, $pending, audit: $audit);
+        $handler = $this->handler($hubRepo, $sessions, null, $audit);
         self::assertNull($handler->handleTextFrame('leaf-hub-1', $this->helloText($peer), $conn));
 
         $ack = $this->lastAckOf($conn);
@@ -781,6 +850,127 @@ final class FederationFrameHandlerTest extends TestCase
         self::assertIsString($result);
         self::assertStringContainsString('does not match the bound identity', (string) $result);
         self::assertFalse($this->realConnMgr->isVerified('leaf-hub-1'));
+        self::assertStringContainsString(
+            'handshake_identity_mismatch',
+            $this->capturedFrameLog(),
+            'The post-proof refusal is loud in the file log as well as the audit DB',
+        );
+    }
+
+    /**
+     * S-tunnel-05: the master binds leaf_hub_id from the SIGNED hello_auth
+     * payload once the proof verifies — never from the unsigned HELLO. Leg 1
+     * persists nothing for an unbound row; leg 2's proven claim is what
+     * lands in the database, exactly once.
+     */
+    public function testHelloAuthBindsLeafHubIdFromSignedPayloadWhenUnbound(): void
+    {
+        $leafKp = sodium_crypto_sign_keypair();
+        $peer = $this->ceremonyPeer(sodium_crypto_sign_publickey($leafKp));
+        $peer['leaf_hub_id'] = ''; // unbound row
+
+        /** @var array<string, array{peer_id:string,nonce:string}> $pending */
+        $pending = [];
+
+        /** @var list<array{0:string,1:string}> $bindCalls */
+        $bindCalls = [];
+
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerByPublicKey')->willReturn($peer);
+        $hubRepo->method('getPeerById')->willReturn($peer);
+        $hubRepo->method('getHubConfig')->willReturn(['id' => 'master-hub-1']);
+        $hubRepo->method('updatePeerStatus');
+        $hubRepo->method('setPeerLeafHubId')->willReturnCallback(
+            static function (string $peerId, string $leafHubId) use (&$bindCalls): void {
+                $bindCalls[] = [$peerId, $leafHubId];
+            },
+        );
+
+        $conn = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+
+        $sessions = $this->sessionWithHandshakeState($pending);
+        $handler = $this->handler($hubRepo, $sessions);
+
+        // Leg 1: HELLO CLAIMS the hub id; nothing may persist from it.
+        $hello = json_encode([
+            'type' => 'hub_hello',
+            'public_key' => $peer['public_key'],
+            'hub_id' => 'leaf-hub-1',
+            'hub_name' => 'Leaf',
+        ], JSON_THROW_ON_ERROR);
+        self::assertNull($handler->handleTextFrame('leaf-hub-1', $hello, $conn));
+        self::assertSame([], $bindCalls, 'The unsigned HELLO claim must never reach the database');
+
+        $ack = $this->lastAckOf($conn);
+
+        // Leg 2: the signed proof carries the identity claim — THAT is the bind.
+        $result = $handler->handleTextFrame('leaf-hub-1', $this->helloAuthJson(
+            self::frameStringField($ack, 'session_id'),
+            self::frameStringField($ack, 'nonce'),
+            'leaf-hub-1',
+            sodium_crypto_sign_secretkey($leafKp),
+        ), $conn);
+
+        self::assertNull($result, 'A proven claim from an unbound peer must be accepted');
+        self::assertSame([['peer-1', 'leaf-hub-1']], $bindCalls, 'The proven payload binds exactly once');
+        self::assertTrue($this->realConnMgr->isVerified('leaf-hub-1'));
+    }
+
+    /**
+     * S-tunnel-05 acceptance: session and peer-status rows appear ONLY after
+     * the hello_auth proof verifies. Leg 1 leaves both counters at zero;
+     * leg 2 writes each exactly once.
+     */
+    public function testHelloAuthPersistsSessionAndStatusOnlyAfterVerify(): void
+    {
+        $leafKp = sodium_crypto_sign_keypair();
+        $peer = $this->ceremonyPeer(sodium_crypto_sign_publickey($leafKp));
+
+        /** @var array<string, array{peer_id:string,nonce:string}> $pending */
+        $pending = [];
+
+        $registerCount = 0;
+        $statusCount = 0;
+
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerByPublicKey')->willReturn($peer);
+        $hubRepo->method('getPeerById')->willReturn($peer);
+        $hubRepo->method('getHubConfig')->willReturn(['id' => 'master-hub-1']);
+        $hubRepo->method('updatePeerStatus')->willReturnCallback(
+            static function () use (&$statusCount): void {
+                $statusCount++;
+            },
+        );
+
+        $sessions = $this->sessionWithHandshakeState($pending);
+        $sessions->method('registerSession')->willReturnCallback(
+            static function (string $peerId) use (&$registerCount): string {
+                $registerCount++;
+                return 'sess-' . $peerId;
+            },
+        );
+
+        $conn = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+
+        $handler = $this->handler($hubRepo, $sessions);
+
+        self::assertNull($handler->handleTextFrame('leaf-hub-1', $this->helloText($peer), $conn));
+        self::assertSame(0, $registerCount, 'HELLO alone must not mint a session row');
+        self::assertSame(0, $statusCount, 'HELLO alone must not flip the peer status');
+
+        $ack = $this->lastAckOf($conn);
+        self::assertNull($handler->handleTextFrame('leaf-hub-1', $this->helloAuthJson(
+            self::frameStringField($ack, 'session_id'),
+            self::frameStringField($ack, 'nonce'),
+            'leaf-hub-1',
+            sodium_crypto_sign_secretkey($leafKp),
+        ), $conn));
+
+        self::assertSame(1, $registerCount, 'The session row appears exactly at verification');
+        self::assertSame(1, $statusCount, 'The peer status flips exactly at verification');
+        self::assertTrue($this->realConnMgr->isVerified('leaf-hub-1'));
     }
 
     /**
@@ -866,6 +1056,8 @@ final class FederationFrameHandlerTest extends TestCase
      * it neither burns the pending nonce nor verifies the replacement — and
      * the successor socket must complete its OWN ceremony before any DATA is
      * accepted. The control leg proves the current carrier still verifies.
+     * S-tunnel-05: the carrier check precedes the proof, so this refusal is
+     * PRE-PROOF — file log only, zero audit-DB rows.
      */
     public function testHelloAuthOverStaleConnectionIsRefusedAndCurrentStillMustProve(): void
     {
@@ -928,8 +1120,24 @@ final class FederationFrameHandlerTest extends TestCase
         );
         self::assertSame([], $this->binaryFramesOf($current), 'Nothing may be pushed to the successor');
 
-        // Placed BEFORE the nonce burn: the live ceremony survives the stale frame.
-        self::assertArrayHasKey('sess-peer-1', $pending, 'Stale AUTH must not consume the handshake');
+        // Placed BEFORE the nonce burn: the live ceremony survives the stale
+        // frame. The ceremony handle is now an opaque uuid minted at HELLO
+        // (S-tunnel-05: no session row exists yet), so locate it by peer.
+        self::assertCount(
+            1,
+            array_filter($pending, static fn (array $entry): bool => $entry['peer_id'] === 'peer-1'),
+            'Stale AUTH must not consume the handshake',
+        );
+        self::assertStringContainsString(
+            'handshake_stale_connection',
+            $this->capturedFrameLog(),
+            'The stale-carrier refusal is loud in the file log...',
+        );
+        self::assertStringContainsString(
+            'suppressed-pre-proof',
+            $this->capturedFrameLog(),
+            '...while its audit-DB silence is explicit in the record (S-tunnel-05)',
+        );
 
         // The unverified gate still drops DATA while the successor proves nothing.
         $handler->handleBinaryFrame(
@@ -951,19 +1159,18 @@ final class FederationFrameHandlerTest extends TestCase
 
         self::assertSame(
             [
-                ['success' => false, 'reason' => 'handshake_stale_connection'],
                 ['success' => true, 'reason' => null],
             ],
             $connectAudits,
-            'Exactly the stale refusal then the control success must audit',
+            'Only the control success audits — the stale refusal is pre-proof and DB-silent (S-tunnel-05)',
         );
         self::assertSame(
             [
-                'federation_handshake_handshake_stale_connection',
                 'federation_data_frame_before_verification',
             ],
             $failedAuths,
-            'Stale refusal + pre-verification DATA drop are the only failed-auth audits',
+            'The pre-verification DATA drop is the ONLY failed-auth audit; the pre-proof '
+                . 'stale refusal writes no audit rows',
         );
     }
 
@@ -991,6 +1198,35 @@ final class FederationFrameHandlerTest extends TestCase
         $handler = $this->handler($hubRepo, $sessions);
         $handler->handleBinaryFrame('leaf-hub-1', '', 6); // HEARTBEAT = 0x06
         self::addToAssertionCount(1);
+    }
+
+    /**
+     * S-tunnel-05: with session rows moving behind hello_auth verification,
+     * a heartbeat arriving DURING a fresh ceremony legitimately finds no
+     * live session row — it must be a no-op, never the zombie-close path.
+     * The stale-pending arm (below, M-HUB-11) still bounds the no-op window
+     * at PENDING_HANDSHAKE_TIMEOUT_SECONDS.
+     */
+    public function testHeartbeatDuringFreshCeremonyIsNoOpNotZombieClose(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturn($this->peerRow('pending'));
+
+        $sessions = $this->createMock(FederationSessionManager::class);
+        $sessions->method('isPendingHandshakeStale')->with('peer-1')->willReturn(false);
+        $sessions->method('hasFreshPendingHandshake')->with('peer-1')->willReturn(true);
+        $sessions->expects(self::never())->method('touchHeartbeatByPeerId');
+        $sessions->expects(self::never())->method('abandonHandshakesForPeer');
+
+        $conn = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+
+        $handler = $this->handler($hubRepo, $sessions);
+        $handler->handleBinaryFrame('leaf-hub-1', '', 6); // HEARTBEAT = 0x06
+
+        self::assertTrue($this->realConnMgr->isConnected('leaf-hub-1'), 'Mid-ceremony link must stay mapped');
+        self::assertSame(0, $this->closeCountOf($conn), 'A fresh ceremony must never be reaped as a zombie');
+        self::assertSame([], $this->binaryFramesOf($conn), 'No DISCONNECTED frame may be announced');
     }
 
     /**
@@ -1079,7 +1315,7 @@ final class FederationFrameHandlerTest extends TestCase
         $hubRepo->method('getHubConfig')->willReturn(['id' => 'master-hub-1']);
 
         $sessions = $this->createMock(FederationSessionManager::class);
-        $sessions->method('registerSession')->willReturn('session-uuid-1');
+        $sessions->expects(self::never())->method('registerSession'); // S-tunnel-05: HELLO is stateless
         $sessions->expects(self::once())->method('beginHandshake');
 
         $conn = $this->recordingConnection();

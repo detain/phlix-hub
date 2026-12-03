@@ -180,9 +180,11 @@ class FederationHubRepository
      *   1. `id`         — the row's primary key, minted by the LOCAL hub when
      *                     the peer was added via the admin API.
      *   2. `leaf_hub_id` — the peer's OWN `federation_hubs.id`, learned from
-     *                     the peer itself (`hub_hello`'s `hub_id` on the master,
-     *                     `hub_hello_ack`'s `master_hub_id` on the leaf; see
-     *                     {@see FederationFrameHandler::handleHubHello()} and
+     *                     the peer itself (on the master, the VERIFIED
+     *                     `hub_hello_auth` proof binds it — S-tunnel-05 moved
+     *                     the claim off the unsigned `hub_hello`; on the leaf,
+     *                     `hub_hello_ack`'s `master_hub_id`; see
+     *                     {@see FederationFrameHandler::handleHelloAuth()} and
      *                     {@see FederationPeerManager::handleHelloAck()}).
      *
      * A leaf dials `/relay/federation/{its own federation_hubs.id}`, and the
@@ -349,8 +351,10 @@ class FederationHubRepository
 
     /**
      * Bind a peer to the hub-identity UUID it reports for itself (migration
-     * 046). Called from `hub_hello` handling on the master and from `hub_hello_ack`
-     * handling on the leaf; also the seam for a future pairing API to
+     * 046). Called from post-`hub_hello_auth` verification on the master and
+     * from `hub_hello_ack` handling on the leaf — on BOTH roles only from
+     * the signed leg, never from the unsigned `hub_hello` claim (S-tunnel-05);
+     * also the seam for a future pairing API to
      * pre-bind an identity before the first dial.
      *
      * @param string $peerId    Local peer row UUID.

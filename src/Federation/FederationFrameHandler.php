@@ -15,6 +15,7 @@ use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Relay\FrameEncoder;
 use Phlix\Shared\Relay\RelayFrameType;
@@ -225,11 +226,14 @@ final class FederationFrameHandler
     /**
      * Handle `hub_hello` from a connecting (or reconnecting) leaf hub.
      *
-     * Validates the peer key lookup, cross-checks/binds the reported hub
-     * identity, registers the session, and answers with a SIGNED `hub_hello_ack`
-     * carrying a fresh single-use nonce (H-4). Share pushes and the
-     * connect-audit are deferred to {@see handleHelloAuth()} — the channel
-     * is transport-only until the leaf proves possession of its key.
+     * Validates the peer key lookup, cross-checks the reported hub identity
+     * against the bound one, and answers with a SIGNED `hub_hello_ack`
+     * carrying a fresh single-use nonce (H-4). The HELLO itself is
+     * STATELESS (S-tunnel-05): it persists nothing — no leaf_hub_id binding,
+     * no session row, no peer-status write. The self-declared `hub_id` is a
+     * claim, not a proof; identity binding and all DB presence move to
+     * {@see handleHelloAuth()}, gated on the leaf's Ed25519 proof. Share
+     * pushes and the connect-audit likewise ride the verified leg only.
      *
      * @param string                  $leafHubId Peer hub UUID (from route).
      * @param array<array-key, mixed> $decoded   Decoded JSON payload (JSON-decoded,
@@ -273,9 +277,10 @@ final class FederationFrameHandler
             return 'Invalid peer key';
         }
 
-        // L-6: the leaf's own hub id is mandatory in `hub_hello` — it is the value
-        // the master binds to federation_peers.leaf_hub_id and the anchor of
-        // the whole identity reconciliation (C-1(3)). Checked AFTER the key
+        // L-6: the leaf's own hub id is mandatory in `hub_hello` — it is the
+        // anchor of the identity cross-check (C-1(3)) and the value that WILL
+        // be bound once the leaf's signed proof arrives in `hub_hello_auth`
+        // (S-tunnel-05: HELLO claims, AUTH proves). Checked AFTER the key
         // lookup so an unknown key still fails as 'Invalid peer key'.
         if (!is_string($rawHubId) || $rawHubId === '') {
             return 'Missing hub_id';
@@ -294,37 +299,31 @@ final class FederationFrameHandler
             return 'Peer not registered';
         }
 
-        // Identity cross-check (L-6 / C-1(3)): once bound, the hub_id a peer
-        // reports must never change — a mismatch means key/identity confusion
-        // and the link is refused loudly instead of silently re-binding.
+        // Identity cross-check (L-6 / C-1(3), tightened by S-tunnel-05): once
+        // bound, the hub_id a peer reports must never change — a mismatch means
+        // key/identity confusion and the link is refused loudly. An UNBOUND
+        // peer is no longer bound here: `hub_hello` is an unsigned claim, so
+        // binding waits for the signature-verified leaf_hub_id in
+        // handleHelloAuth() (the master half of H-4's proof-before-claims,
+        // mirroring the leaf-side handleHelloAck() law). A HELLO from an
+        // unbound peer therefore writes nothing at all.
         /** @var string $boundHubId */
         $boundHubId = is_string($peer['leaf_hub_id'] ?? null) ? $peer['leaf_hub_id'] : '';
-        if ($boundHubId !== '') {
-            if ($boundHubId !== $rawHubId) {
-                $this->log()->error('Federation HELLO rejected: hub_id does not match bound identity', [
-                    'peer_id' => $peerId,
-                    'bound_hub_id' => $boundHubId,
-                    'reported_hub_id' => $rawHubId,
-                ]);
-                return 'Peer hub_id mismatch';
-            }
-        } else {
-            $this->hubRepo->setPeerLeafHubId($peerId, $rawHubId);
+        if ($boundHubId !== '' && $boundHubId !== $rawHubId) {
+            $this->log()->error('Federation HELLO rejected: hub_id does not match bound identity', [
+                'peer_id' => $peerId,
+                'bound_hub_id' => $boundHubId,
+                'reported_hub_id' => $rawHubId,
+            ]);
+            return 'Peer hub_id mismatch';
         }
 
-        // L-6: resolve the connection BEFORE registering anything, so a
-        // missing registration can never leave an orphan live session row
-        // behind with no ACK sent.
+        // L-6: resolve the connection BEFORE answering, so a missing
+        // registration can never leave state behind with no ACK sent.
         $conn = $this->connMgr->getConnection($leafHubId);
         if ($conn === null) {
             return 'Connection not registered';
         }
-
-        // Register session and get session ID (retires any stale live row)
-        $sessionId = $this->sessions->registerSession($peerId);
-
-        // Update peer timestamps
-        $this->hubRepo->updatePeerStatus($peerId, 'connected');
 
         // Get master hub ID
         $hubConfig = $this->hubRepo->getHubConfig();
@@ -335,22 +334,28 @@ final class FederationFrameHandler
 
         // H-4: mint a fresh single-use nonce for this ceremony. The leaf
         // signs it back in `hub_hello_auth`; consumeHandshake() retires it, so a
-        // replayed proof can never re-verify. registerSession above already
-        // abandoned any handshake pending for this peer.
+        // replayed proof can never re-verify. The ceremony id is a pure
+        // in-memory handle (S-tunnel-05): no federation_sessions row is
+        // minted until the proof verifies in handleHelloAuth(). beginHandshake
+        // itself prunes any handshake this peer had pending, so a re-HELLO
+        // over a flapped socket can never stack ceremonies.
+        $ceremonyId = Ids::uuidV4();
         $nonce = FederationHandshake::newNonce();
-        $this->sessions->beginHandshake($sessionId, $peerId, $nonce);
+        $this->sessions->beginHandshake($ceremonyId, $peerId, $nonce);
 
         // Send SIGNED `hub_hello_ack` (master's proof of key possession).
         $this->sendHelloAck(
             $conn,
-            $sessionId,
+            $ceremonyId,
             $masterHubId,
             $nonce,
             ['library_shares', 'relay', 'admin_delegation'],
         );
 
-        // Shares/audit wait for the leaf's `hub_hello_auth` proof — until the
-        // channel flips VERIFIED the link is inert (handleDataFrame drops).
+        // Session row, peer-status write, shares and the connect-audit all
+        // wait for the leaf's `hub_hello_auth` proof — until the channel
+        // flips VERIFIED the link is inert (handleDataFrame drops) and the
+        // peer's DB presence is untouched.
         return null;
     }
 
@@ -359,15 +364,18 @@ final class FederationFrameHandler
      *
      * The leaf proves possession of the private key belonging to its
      * REGISTERED public key by signing the canonical
-     * {session_id, nonce, leaf_hub_id} string. The nonce must still be
-     * pending (single-use: a second proof over the same session is refused),
-     * must belong to THIS peer's ceremony, and the claimed identity must
-     * match the bound one. The proof is additionally bound to its CARRIER:
-     * the bytes must arrive on the socket that is still the registered
-     * connection for this hub, so a late AUTH replayed over a superseded
-     * socket can never vouch for its replacement. Success flips the
-     * connection to VERIFIED, pushes pending shares, and audits the connect;
-     * any failure closes the link with an audited refusal.
+     * {session_id, nonce, leaf_hub_id} string. S-tunnel-05 fixes the order
+     * of operations to proof-before-claims: the signature is verified BEFORE
+     * any identity reconciliation, and only proven bytes may bind
+     * federation_peers.leaf_hub_id (an unbound peer adopts the signed
+     * `leaf_hub_id`; an already-bound peer must match it — the refusal fires
+     * on mismatch ONLY when a binding exists). The session row and
+     * peer-status write also move here, gated on verification, so every
+     * pre-proof refusal is silent on the database (file log only — the
+     * M-HUB-11 amplification law, see handleHubHello()). Success flips the
+     * connection to VERIFIED, persists the peer's DB presence, pushes
+     * pending shares, and audits the connect; a POST-proof failure (a real
+     * security event) keeps the audited refusal path.
      *
      * @param string                  $hubId      Peer hub UUID (from route).
      * @param array<array-key, mixed> $decoded    Decoded JSON payload (JSON-decoded,
@@ -426,7 +434,7 @@ final class FederationFrameHandler
         // superseded-guard stays as the last line. Workerman's single-threaded
         // loop makes this check→stamp window atomic within the process.
         if ($conn !== $connection) {
-            $this->refuseHelloAuth($peerId, $peerName, $peerUrl, 'handshake_stale_connection');
+            $this->refuseHelloAuthPreProof($peerId, 'handshake_stale_connection');
             return 'HELLO_AUTH refused: proof arrived on a superseded connection';
         }
 
@@ -434,28 +442,51 @@ final class FederationFrameHandler
         // consumed nonce both land here (replay of a valid proof included).
         $pending = $this->sessions->consumeHandshake($rawSessionId);
         if ($pending === null || $pending['peer_id'] !== $peerId) {
-            $this->refuseHelloAuth($peerId, $peerName, $peerUrl, 'handshake_unknown_or_replayed');
+            $this->refuseHelloAuthPreProof($peerId, 'handshake_unknown_or_replayed');
             return 'HELLO_AUTH refused: no pending handshake for this session';
         }
 
-        // Identity binding: the proof must vouch for the bound hub id.
-        if ($boundHubId === '' || $boundHubId !== $rawLeafHubId) {
-            $this->refuseHelloAuth($peerId, $peerName, $peerUrl, 'handshake_identity_mismatch');
+        // S-tunnel-05 (proof-before-claims, master half of the leaf-side
+        // handleHelloAck() law): verify the signature FIRST. The canonical
+        // string binds {session_id, nonce, leaf_hub_id}, so a passing verify
+        // means the peer's REGISTERED key vouched for exactly this claimed
+        // identity — reconciliation and binding only ever run over proven
+        // bytes. A forged or mis-signed proof is refused pre-proof: loud in
+        // the file log, silent on the audit database.
+        $canonical = FederationHandshake::helloAuthCanonical($rawSessionId, $pending['nonce'], $rawLeafHubId);
+        if (!FederationHandshake::verify($canonical, $rawSignature, $peerPublicKey)) {
+            $this->refuseHelloAuthPreProof($peerId, 'handshake_proof_failed');
+            return 'HELLO_AUTH verification failed';
+        }
+
+        // Identity reconciliation over PROVEN bytes: an already-bound peer
+        // must speak its bound id — a mismatch after a valid signature is a
+        // real security event and keeps the full audited refusal. An unbound
+        // peer is bound FROM the signed payload below.
+        if ($boundHubId !== '' && $boundHubId !== $rawLeafHubId) {
+            $this->refuseHelloAuthPostProof($peerId, $peerName, $peerUrl, 'handshake_identity_mismatch');
             return 'HELLO_AUTH refused: leaf_hub_id does not match the bound identity';
         }
 
-        $canonical = FederationHandshake::helloAuthCanonical($rawSessionId, $pending['nonce'], $rawLeafHubId);
-        if (!FederationHandshake::verify($canonical, $rawSignature, $peerPublicKey)) {
-            $this->refuseHelloAuth($peerId, $peerName, $peerUrl, 'handshake_proof_failed');
-            return 'HELLO_AUTH verification failed';
+        if ($boundHubId === '') {
+            // The binding S-tunnel-05 retired from `hub_hello` lands here:
+            // the leaf's hub id is persisted only once its private key has
+            // vouched for the value.
+            $this->hubRepo->setPeerLeafHubId($peerId, $rawLeafHubId);
         }
 
         if (!$this->connMgr->markVerified($hubId, $conn)) {
             // Socket was replaced mid-ceremony; this proof vouches for a dead
             // connection and must not mark the successor verified.
-            $this->refuseHelloAuth($peerId, $peerName, $peerUrl, 'handshake_connection_superseded');
+            $this->refuseHelloAuthPostProof($peerId, $peerName, $peerUrl, 'handshake_connection_superseded');
             return 'HELLO_AUTH refused: connection superseded during handshake';
         }
+
+        // S-tunnel-05: the peer's database presence BEGINS here. Session row
+        // and peer-status write run only after the proof verified — until
+        // this point the ceremony has touched no table (M-HUB-11 law).
+        $this->sessions->registerSession($peerId);
+        $this->hubRepo->updatePeerStatus($peerId, 'connected');
 
         $this->log()->info('Federation channel verified', [
             'peer_id' => $peerId,
@@ -476,14 +507,40 @@ final class FederationFrameHandler
     }
 
     /**
-     * One loud, audited refusal path for failed `hub_hello_auth` proofs.
+     * Refusal for a `hub_hello_auth` failure that happens BEFORE the proof
+     * verified (stale carrier, unknown/replayed ceremony, bad signature).
+     *
+     * S-tunnel-05, under the M-HUB-11 law stated in handleHubHello():
+     * pre-auth frames must not write audit rows — an unauthenticated peer
+     * driving a churned socket could amplify these into DB writes. The event
+     * is loud in the file log (the operator's record) and silent everywhere
+     * the peer controls persistence.
+     *
+     * @param string $peerId Local federation_peers.id.
+     * @param string $reason Machine-readable refusal reason.
+     */
+    private function refuseHelloAuthPreProof(string $peerId, string $reason): void
+    {
+        $this->log()->error('Federation HELLO_AUTH refused', [
+            'peer_id' => $peerId,
+            'reason' => $reason,
+            'audit' => 'suppressed-pre-proof',
+        ]);
+    }
+
+    /**
+     * Refusal for a `hub_hello_auth` failure that happens AFTER the proof
+     * verified (identity mismatch over a valid signature, connection
+     * superseded mid-ceremony). The peer has authenticated with its
+     * registered key, so this is a real security event: it keeps the full
+     * audited refusal path.
      *
      * @param string $peerId Local federation_peers.id.
      * @param string $peerName Peer display name.
      * @param string $peerUrl  Peer URL.
      * @param string $reason   Machine-readable refusal reason.
      */
-    private function refuseHelloAuth(string $peerId, string $peerName, string $peerUrl, string $reason): void
+    private function refuseHelloAuthPostProof(string $peerId, string $peerName, string $peerUrl, string $reason): void
     {
         $this->log()->error('Federation HELLO_AUTH refused', [
             'peer_id' => $peerId,
@@ -509,7 +566,11 @@ final class FederationFrameHandler
      * — a leaf heartbeating mid-ceremony past
      * {@see FederationSessionManager::PENDING_HANDSHAKE_TIMEOUT_SECONDS}
      * gets DISCONNECTED{hello_auth_timeout} and re-hellos clean
-     * (minors campaign M-HUB-11).
+     * (minors campaign M-HUB-11). S-tunnel-05 adds the mirror arm: while a
+     * ceremony is FRESH-pending the master has intentionally persisted no
+     * session row yet (post-verify writes), so a heartbeat landing in that
+     * window is a no-op — it must not be misread as a reaped session and
+     * closed with the dishonest `session_expired` reason.
      *
      * @param string $hubId Peer hub UUID (from route param).
      *
@@ -544,6 +605,15 @@ final class FederationFrameHandler
             $this->sessions->abandonHandshakesForPeer($peerId);
             $this->closeZombieLink($conn, 'hello_auth_timeout');
 
+            return;
+        }
+
+        // S-tunnel-05: mid-ceremony (fresh, unexpired handshake pending) the
+        // HELLO leg writes no session row any more, so there is nothing to
+        // touch — and touching nothing is NOT proof of a dead session. Let
+        // the ceremony run its course; the stale arm above bounds it at
+        // PENDING_HANDSHAKE_TIMEOUT_SECONDS.
+        if ($this->sessions->hasFreshPendingHandshake($peerId)) {
             return;
         }
 

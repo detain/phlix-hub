@@ -878,7 +878,12 @@ binary `0x09`/`0x0A`, which are retired wire types):
 1. **`hub_hello`** — leaf → master:
    `{"type":"hub_hello","protocol_version":1,"hub_id":...,"hub_name":...,"public_key":...,"role":"leaf","capabilities":[...]}`.
    The master resolves `hub_id` to a peer row and replies; the leaf's
-   self-declared `public_key` is never trusted as proof.
+   self-declared `public_key` is never trusted as proof. The HELLO leg is
+   STATELESS (S-tunnel-05): the master persists nothing from it — no
+   `leaf_hub_id` binding, no session row, no peer-status write — because an
+   unsigned claim must not mutate identity or presence. A peer already bound
+   to a different `hub_id` is refused (`Peer hub_id mismatch`); the mismatch
+   refusal fires ONLY when a binding exists.
    `protocol_version` is the negotiated wire version (minors campaign M-HUB-11):
    an ABSENT field means a legacy build speaking version 1 and is accepted; a
    present value other than `1` is refused with `protocol_version_mismatch`
@@ -903,6 +908,17 @@ binary `0x09`/`0x0A`, which are retired wire types):
    exact `nonce` from the ack, proving the leaf saw the genuine (signed) ack —
    signed with the **leaf hub's** keypair whose public half is registered on the
    master's peer row. The `nonce` is single-use: a replayed proof is refused.
+   Ordering is proof-before-claims (S-tunnel-05, mirroring the leaf-side ack
+   law): the signature verifies FIRST, and identity reconciliation runs only
+   over proven bytes — an unbound peer adopts the **signed** `leaf_hub_id`
+   (this is where the `hub_hello` binding used to happen), while an
+   already-bound peer must match it. The session row, the peer-status write,
+   and the connect audit are emitted only after verification succeeds; every
+   PRE-proof refusal (stale carrier, unknown/replayed ceremony, bad
+   signature) is loud in the file log and silent on the audit database,
+   per the M-HUB-11 amplification law. Post-proof refusals (identity
+   mismatch over a valid signature, connection superseded mid-ceremony) are
+   real security events and keep the full audited refusal.
    The proof is also bound to its **carrier socket**: a late AUTH delivered
    over a connection the master already superseded is refused as
    `handshake_stale_connection` — before the nonce burn — and can never verify
@@ -911,7 +927,9 @@ binary `0x09`/`0x0A`, which are retired wire types):
    arrival (`consumeHandshake()` reports it absent, so a very late proof is
    refused like a replay), and the master's heartbeat timer closes the half-open
    link with `DISCONNECTED` `{reason: hello_auth_timeout}` so the leaf
-   re-hellos instead of squatting unverified forever.
+   re-hellos instead of squatting unverified forever. While a ceremony is
+   FRESH-pending there is intentionally no session row yet, so a heartbeat in
+   that window is a no-op — never a `session_expired` zombie close.
 
 Both ends derive the canonical strings from the one shared helper,
 `Phlix\Hub\Federation\FederationHandshake`, so the two sides cannot drift.

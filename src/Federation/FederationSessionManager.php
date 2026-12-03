@@ -434,6 +434,34 @@ class FederationSessionManager
     }
 
     /**
+     * Does this peer have a pending handshake still inside the ceremony window?
+     *
+     * The mirror of {@see isPendingHandshakeStale()} (S-tunnel-05): the HELLO
+     * leg no longer persists a session row — that write moved behind the
+     * verified AUTH leg — so a heartbeat landing mid-ceremony has no row to
+     * touch. The heartbeat arm uses this to tell "ceremony in flight" apart
+     * from "session reaped" and let the fresh ceremony run to its timeout
+     * instead of closing the socket with the dishonest session_expired reason.
+     *
+     * @param string   $peerId Local peer row UUID.
+     * @param int|null $now    Clock override for tests (epoch seconds); null = time().
+     *
+     * @return bool True when a pending ceremony for this peer is unexpired.
+     */
+    public function hasFreshPendingHandshake(string $peerId, ?int $now = null): bool
+    {
+        $cutoff = ($now ?? time()) - self::PENDING_HANDSHAKE_TIMEOUT_SECONDS;
+
+        foreach ($this->pendingHandshakes as $state) {
+            if ($state['peer_id'] === $peerId && $state['begun_at'] >= $cutoff) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Drop every pending handshake belonging to a peer (teardown / supersede).
      *
      * @param string $peerId Local peer row UUID.

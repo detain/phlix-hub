@@ -125,11 +125,14 @@ final class FederationHandshakeCeremonyTest extends TestCase
         $pending = [];
         $masterSessions = $this->handshakeBackedSessions($pending);
 
-        // Leg 3 audits the successful connect (true); the deliberate replay in
-        // the negative cross-check audits a refusal (false) — both allowed.
+        // Leg 3 audits the successful connect (true). The deliberate replay in
+        // the negative cross-check is a PRE-PROOF refusal (S-tunnel-05): it is
+        // file-logged but writes ZERO audit-DB rows — an unauthenticated
+        // replay cannot amplify refusals into the database.
         $masterAudit = $this->createMock(AuditLogger::class);
-        $masterAudit->expects(self::exactly(2))->method('logHubConnect')
-            ->with('peer-leaf-1', 'Leaf One', 'https://leaf.example.com', self::logicalOr(true, false));
+        $masterAudit->expects(self::once())->method('logHubConnect')
+            ->with('peer-leaf-1', 'Leaf One', 'https://leaf.example.com', true);
+        $masterAudit->expects(self::never())->method('logFailedAuth');
 
         $masterShares = $this->createMock(FederationLibraryShareRepository::class);
         $masterShares->method('getActiveOutgoingSharesForPeer')->with('peer-leaf-1')->willReturn([]);
@@ -204,7 +207,10 @@ final class FederationHandshakeCeremonyTest extends TestCase
 
         $leafSession = $this->readProtected($peerManager, 'sessionId');
         self::assertIsString($leafSession);
-        self::assertSame('master-sess', $leafSession);
+        // S-tunnel-05: the master's ceremony handle is now an opaque uuid
+        // (no DB row exists behind it yet) — the leaf mirrors whatever the
+        // signed ACK names, so pin shape, not a fixed value.
+        self::assertNotSame('', $leafSession, 'The leaf adopts the ACK ceremony handle');
         self::assertTrue((bool) $this->readProtected($peerManager, 'channelVerified'));
 
         $authJson = $this->lastTextFrame($leafOutbound, 'hub_hello_auth');
