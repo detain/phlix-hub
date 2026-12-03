@@ -2,7 +2,15 @@
 -- Creates the `library_shares` table for per-library sharing between users.
 -- The owner_user_id shares their library_id (on server_id) with collaborator_user_id.
 -- Permission level controls read-only vs readwrite access.
--- Unique constraint prevents duplicate shares per (owner, collaborator, library) tuple.
+-- Unique constraint as originally created: one share per (owner,
+-- collaborator, library) tuple. The bare triple omitted server_id, which made
+-- cross-server grants of the same tuple collide (409 theater) and let a
+-- revoked server-A row be re-homed onto server B on re-grant — audit loss.
+-- Migration 064 widens the enforced tuple to (owner, collaborator, server,
+-- library); the DDL below stays exactly as shipped so fresh installs create
+-- the historical key and 064 expands it on every applied chain afterwards. A
+-- checksum-triggered re-apply of this file is a no-op: the table-creation
+-- statement is IF NOT EXISTS-guarded.
 
 CREATE TABLE IF NOT EXISTS library_shares (
     id                   CHAR(36) NOT NULL,

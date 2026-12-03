@@ -17,6 +17,7 @@ use InvalidArgumentException;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use PDOException;
+use RuntimeException;
 use Throwable;
 use Workerman\MySQL\Connection;
 use Phlix\Shared\Database\RowMap;
@@ -117,13 +118,17 @@ class LibrarySharingHandler
                 ['sid' => $serverId],
             );
 
-            // uk_library_share is a PERMANENT UNIQUE on
-            // (owner_user_id, collaborator_user_id, library_id), and revoke is a
-            // soft-delete. So a revoked row still occupies the tuple: re-sharing
-            // after revoke must UPDATE-reactivate it, never INSERT (which would
-            // hit a duplicate-key 500 forever). Look the tuple up across ALL
-            // states, then branch on the row's revocation.
-            $existingShare = $this->findAnyShareByTuple($ownerId, $collaboratorId, $libraryId);
+            // uk_library_share_server_scoped (migration 064) is a PERMANENT
+            // UNIQUE on (owner_user_id, collaborator_user_id, server_id,
+            // library_id), and revoke is a soft-delete. So a revoked row still
+            // occupies its server-scoped tuple: re-sharing the SAME tuple on
+            // the SAME server after revoke must UPDATE-reactivate it, never
+            // INSERT (which would hit a duplicate-key 500 forever). A grant
+            // aimed at a different server is a different tuple and INSERTs
+            // fresh — it must never re-home another server's audit row. Look
+            // the tuple up across ALL states, then branch on the row's
+            // revocation.
+            $existingShare = $this->findAnyShareByTuple($ownerId, $collaboratorId, $serverId, $libraryId);
             if ($existingShare !== null && !$existingShare->isRevoked()) {
                 throw new InvalidArgumentException('Share already exists', 409);
             }
@@ -180,13 +185,18 @@ class LibrarySharingHandler
                         ],
                     );
                 } catch (PDOException $duplicate) {
-                    // Belt for the ONE window the anchor cannot span: two
-                    // DIFFERENT servers serialise on disjoint anchors, yet
-                    // uk_library_share keys the bare (owner, collaborator,
-                    // library) tuple. Answer that collision as the conflict it
-                    // is — byte-identical to the live-tuple 409 — instead of
-                    // letting a 1062 surface as a 500. Every other SQL error
-                    // rethrows untouched.
+                    // Belt for the window the anchor cannot span on its own:
+                    // since migration 064 the enforced UNIQUE is the
+                    // server-scoped (owner, collaborator, server, library)
+                    // tuple, so the cross-server collision this once mapped
+                    // (a sibling server's row occupying the bare triple) is
+                    // closed at the schema layer. What remains genuinely
+                    // unreachable by the FOR UPDATE anchor is an out-of-band
+                    // writer — a raw-SQL or restore INSERT racing our
+                    // check-then-write window on the SAME server's tuple.
+                    // Answer that 1062 as the conflict it is — byte-identical
+                    // to the live-tuple 409 — instead of letting it surface
+                    // as a 500. Every other SQL error rethrows untouched.
                     //
                     // D-16 (refactor): wire identity first. The old belt
                     // OR-accepted ANY message containing '1062' or 'Duplicate
@@ -658,21 +668,28 @@ class LibrarySharingHandler
     }
 
     /**
-     * Find an existing non-revoked share for the given tuple.
+     * Find the row occupying the server-scoped (owner, collaborator, server,
+     * library) tuple, whichever state (active or revoked) it is in.
      */
-    private function findAnyShareByTuple(string $ownerId, string $collaboratorId, string $libraryId): ?LibraryShare
-    {
+    private function findAnyShareByTuple(
+        string $ownerId,
+        string $collaboratorId,
+        string $serverId,
+        string $libraryId,
+    ): ?LibraryShare {
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
             'SELECT id, owner_user_id, collaborator_user_id, server_id, library_id, library_name, '
              . 'permission_level, granted_by, created_at, expires_at, revoked_at FROM library_shares'
              . "\n             WHERE owner_user_id = :owner_id"
              . "\n               AND collaborator_user_id = :collaborator_id"
+             . "\n               AND server_id = :server_id"
              . "\n               AND library_id = :library_id"
              . "\n             LIMIT 1",
             [
                 'owner_id' => $ownerId,
                 'collaborator_id' => $collaboratorId,
+                'server_id' => $serverId,
                 'library_id' => $libraryId,
             ],
         );
@@ -685,11 +702,15 @@ class LibrarySharingHandler
     }
 
     /**
-     * Re-activate a revoked share row in place (the unique tuple is already
-     * taken; a fresh INSERT would duplicate-key).
+     * Re-activate a revoked share row in place (the server-scoped unique
+     * tuple is already taken; a fresh INSERT would duplicate-key). Only the
+     * row's own server may reactivate it — the UPDATE below deliberately has
+     * no server_id arm, so a re-grant never re-homes another server's audit
+     * row (phlix-hub-tunnel-001).
      *
      * @param LibraryShare $revoked      The revoked row occupying the tuple.
-     * @param string       $serverId     Server UUID (re-granted target).
+     * @param string       $serverId     Server UUID (re-granted target); must
+     *                                   equal the revoked row's server.
      * @param string       $libraryName  Human-readable library name.
      * @param string       $permission   Permission level for the new grant.
      * @param int|null     $expiresAt    Optional expiry UNIX timestamp.
@@ -705,11 +726,21 @@ class LibrarySharingHandler
         string $grantedBy,
         int $now,
     ): LibraryShare {
+        if ($revoked->serverId !== $serverId) {
+            // phlix-hub-tunnel-001: a revoked row is an audit fact of the
+            // server that created it — with the server-scoped UNIQUE (064) a
+            // cross-server re-grant resolves to a different tuple and never
+            // reaches this method on honest data. Landing here is a broken
+            // invariant upstream, not user input: fail loud, never re-home.
+            throw new RuntimeException(
+                'LibrarySharingHandler: reactivateShare called with a server different from the revoked row',
+            );
+        }
+
         /** @var mixed $affected */
         $affected = $this->db->query(
             'UPDATE library_shares
                 SET revoked_at = NULL,
-                    server_id = :server_id,
                     library_name = :library_name,
                     permission_level = :permission_level,
                     granted_by = :granted_by,
@@ -718,7 +749,6 @@ class LibrarySharingHandler
               WHERE id = :id
                 AND revoked_at IS NOT NULL',
             [
-                'server_id' => $serverId,
                 'library_name' => $libraryName,
                 'permission_level' => $permission,
                 'granted_by' => $grantedBy,

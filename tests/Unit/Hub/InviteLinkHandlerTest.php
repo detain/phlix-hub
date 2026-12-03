@@ -538,4 +538,52 @@ final class InviteLinkHandlerTest extends TestCase
 
         self::assertSame([], $db->calls);
     }
+
+    /**
+     * phlix-hub-tunnel-001: an all-libraries invite (library_id NULL on the
+     * invite row) redeems to the '' sentinel bound to the invite's OWN
+     * server — under the server-scoped UNIQUE (migration 064) that sentinel
+     * tuple is per-(owner, collaborator, server), so redeeming on server 9
+     * can never collide with an all-libraries grant on another server. The
+     * invite row's server_id must flow through to the grant unchanged.
+     */
+    public function testRedeemAllLibrariesInviteForwardsServerScopedSentinel(): void
+    {
+        $db = new SingleUseInviteConnection(maxUses: 1, useCount: 0, serverId: 'server-9', libraryId: null);
+
+        /** @var array{serverId: string, libraryId: string}|null $captured */
+        $captured = null;
+        $sharing = $this->createMock(LibrarySharingHandler::class);
+        $sharing->method('shareLibrary')->willReturnCallback(
+            static function (
+                string $ownerId,
+                string $collaboratorEmail,
+                string $serverId,
+                string $libraryId,
+                string $libraryName,
+                string $permission,
+            ) use (&$captured): LibraryShare {
+                $captured = ['serverId' => $serverId, 'libraryId' => $libraryId];
+
+                return new LibraryShare(
+                    id: 'share-1',
+                    ownerUserId: $ownerId,
+                    collaboratorUserId: 'collab-1',
+                    serverId: $serverId,
+                    libraryId: $libraryId,
+                    libraryName: $libraryName,
+                    permissionLevel: $permission,
+                    createdAt: time(),
+                );
+            },
+        );
+        $handler = new InviteLinkHandler($db, $sharing, $this->createMock(StructuredLogger::class));
+
+        $share = $handler->redeemInviteLink($this->opaqueInviteToken(), 'redeemer-1');
+
+        self::assertInstanceOf(LibraryShare::class, $share);
+        self::assertIsArray($captured, 'the redemption must reach the sharing handler');
+        self::assertSame('server-9', $captured['serverId'], 'the grant binds the invite row server');
+        self::assertSame('', $captured['libraryId'], 'NULL library_id redeems to the all-libraries sentinel');
+    }
 }

@@ -823,7 +823,7 @@ Notes:
   run): a user holding exactly the grants above — `SHOW GRANTS` captured, no `DROP` anywhere —
   completed both a standalone `ALTER TABLE … DROP INDEX` (rc 0) and the full fresh-install
   chain (executed on 2026-11-11 when the chain was 37 migrations, 001–051 with gaps; later
-  migrations 052–062 postdate that proof) including 049's composite `MODIFY` + `ADD UNIQUE` + drop of
+  migrations 052–064 postdate that proof) including 049's composite `MODIFY` + `ADD UNIQUE` + drop of
   010's `idx_token_hash`; `SHOW INDEX` confirmed the plain index gone and
   `uk_invite_links_token_hash` in its place. Index drops ride the `ALTER` privilege.
 - If the Hub runs on a **different host** than MySQL, create the user for that host (or `'%'`)

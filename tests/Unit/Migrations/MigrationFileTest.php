@@ -86,6 +86,7 @@ final class MigrationFileTest extends TestCase
             '061_auth_token_sessions_retention.sql',
             '062_oauth_tokens_client_id_index.sql',
             '063_relay_identity_fk.sql',
+        '064_library_shares_server_scoped_uk.sql',
         ];
         $files = array_map('basename', glob(self::MIGRATIONS_DIR . '/*.sql') ?: []);
         sort($files);

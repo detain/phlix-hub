@@ -233,6 +233,11 @@ class InviteLinkHandler
                 throw new InvalidArgumentException('User not found', 404);
             }
 
+            // phlix-hub-tunnel-001: the all-libraries '' sentinel occupies its
+            // OWN server-scoped tuple under uk_library_share_server_scoped
+            // (migration 064) — a server-A all-libraries grant never collides
+            // with server B's, and the invite row's server_id flows through
+            // unchanged so the grant binds to the server the invite named.
             $share = $this->sharingHandler->shareLibrary(
                 ownerId: $ownerId,
                 collaboratorEmail: $redeemerEmail,
