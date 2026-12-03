@@ -38,7 +38,11 @@ final class RouterClassHandlerProbe
     {
         self::$seenIds[] = spl_object_id($this);
 
-        return (new Response())->status(200)->json(['ok' => true]);
+        // The label pins WHICH class answered: a class-string instance cache
+        // keyed by anything other than the class string (S-hub-edge-09 r1
+        // MAJOR-1) would answer a twin-class route with the wrong shared
+        // instance, and only the label exposes that.
+        return (new Response())->status(200)->json(['ok' => true, 'label' => self::class]);
     }
 
     /** Reset the recording state (tests assert exact counts). */

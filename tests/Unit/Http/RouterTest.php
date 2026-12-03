@@ -10,6 +10,7 @@ use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
 use Phlix\Hub\Http\Router;
 use Phlix\Hub\Tests\Support\Http\RouterClassHandlerProbe;
+use Phlix\Hub\Tests\Support\Http\RouterClassHandlerProbeTwin;
 use Phlix\Hub\Tests\Unit\Http\RouteRegistration\RouteManifest;
 use PHPUnit\Framework\TestCase;
 
@@ -655,6 +656,80 @@ final class RouterTest extends TestCase
         $router->dispatch($this->request('GET', '/bad-method'));
     }
 
+    /**
+     * Law pin (S-hub-edge-09 r1 / MAJOR-1): the class-string instance cache is
+     * keyed by the CLASS STRING, never by the method name. Two DIFFERENT handler
+     * classes that share ONE public method name (`handle`) on two routes must
+     * resolve to two distinct instances and each answer with its own class
+     * label. A method-name cache key would hand the second route the first
+     * class's cached instance — the wrong handler — and pass every single-class
+     * test, so this is the arm the mutation matrix had no teeth against.
+     */
+    public function testClassStringHandlerCacheIsKeyedByClassNotMethodName(): void
+    {
+        RouterClassHandlerProbe::reset();
+        RouterClassHandlerProbeTwin::reset();
+
+        $router = new Router();
+        $router->get('/first/{a}', [RouterClassHandlerProbe::class, 'handle']);
+        $router->get('/second/{b}', [RouterClassHandlerProbeTwin::class, 'handle']);
+
+        $hitOne = $router->dispatch($this->request('GET', '/first/one'));
+        $hitTwo = $router->dispatch($this->request('GET', '/second/two'));
+
+        self::assertSame(200, $hitOne->statusCode);
+        self::assertSame(200, $hitTwo->statusCode);
+
+        $bodyOne = json_decode((string) $hitOne->body, true, 512, JSON_THROW_ON_ERROR);
+        $bodyTwo = json_decode((string) $hitTwo->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($bodyOne);
+        self::assertIsArray($bodyTwo);
+        self::assertSame(
+            RouterClassHandlerProbe::class,
+            $bodyOne['label'],
+            'the first route answers from its own class',
+        );
+        self::assertSame(
+            RouterClassHandlerProbeTwin::class,
+            $bodyTwo['label'],
+            'the second route must NOT be served by the first class — a '
+            . 'method-name cache key would collide both on `handle`',
+        );
+
+        self::assertSame(1, RouterClassHandlerProbe::$constructions);
+        self::assertSame(1, RouterClassHandlerProbeTwin::$constructions);
+        self::assertNotSame(
+            RouterClassHandlerProbe::$seenIds[0],
+            RouterClassHandlerProbeTwin::$seenIds[0],
+            'two class-string handlers, even sharing a method name, are two instances',
+        );
+    }
+
+    /**
+     * Law pin (S-hub-edge-09 r1 / MINOR-1): a wildcard registered AFTER a bucket
+     * already exists is APPENDED into that live bucket (indexDispatchPattern's
+     * foreach over existing buckets), so a request whose first segment selects
+     * that bucket still reaches the wildcard. Without the append arm the bucket
+     * is present-but-missing-the-wildcard, dispatchCandidates has no fallback,
+     * and the request 404s where the legacy full-table scan matched.
+     */
+    public function testWildcardRegisteredAfterABucketLandsInThatBucket(): void
+    {
+        $router = new Router();
+        // Literal first: creates bucket `x` (seeded with no wildcards).
+        $router->get('/x/y', static fn (): Response => (new Response())->status(200)->json(['literal' => true]));
+        // Wildcard AFTER the bucket exists — must be appended into bucket `x`.
+        $router->get('/{a}/z', static fn (Request $r, array $p): Response => (new Response())->status(200)->json($p));
+
+        // First segment `x` selects the live bucket; only the appended wildcard
+        // can match `/x/z` there.
+        $hit = $router->dispatch($this->request('GET', '/x/z'));
+        self::assertSame(200, $hit->statusCode, 'late wildcard must reach the already-created bucket');
+        $decoded = json_decode((string) $hit->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertSame('x', $decoded['a']);
+    }
+
     public function testBucketedDispatchMatchesTheLegacyFullTableScanAcrossTheRouteCorpus(): void
     {
         // Characterization pin (acceptance clause: "identical match outcomes
@@ -689,11 +764,18 @@ final class RouterTest extends TestCase
             $this->registerRoute($router, $entry['method'], $entry['path'], $marker($entry['path']));
         }
 
+        // Belt (r1/MINOR-1): a wildcard registered AFTER the whole manifest —
+        // every real bucket already exists — must be appended into each of them;
+        // the `?/late-z` probes below select existing buckets where this route is
+        // the only possible match, so dropping the append arm diverges here too.
+        $this->registerRoute($router, 'GET', '/{lateWildcard}/late-z', $marker('/{lateWildcard}/late-z'));
+
         $table = $router->getRoutes();
 
         $probes = [
             '/', '', '/zz-unknown/1/2', '/HEALTH', '/aXm',
             '/weird%2Bseg/t', '/x/', '/x/a/b/z', '/dup/extra', '/q/r',
+            '/x/late-z', '/api/late-z', '/app/late-z',
         ];
         foreach (RouteManifest::allRoutes() as $entry) {
             $probes[] = $entry['url'];
