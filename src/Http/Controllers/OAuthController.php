@@ -502,7 +502,10 @@ final class OAuthController
      * ({@see OAuthTokenService::refreshReuseWithinGrace()}) is answered as the
      * benign race it most likely is — the JWT ladder's arm (g), S-hub-identity-10 —
      * and a head is re-issued onto the same lineage instead of cutting the
-     * family. Beyond the window, a burned token coming back still triggers the
+     * family, but only while the lineage still holds a live head: a
+     * revocation that came from a deliberate cut never rotates on (the JWT
+     * arm's (d) kill-immunity, enforced by the grace arm's liveness gate).
+     * Beyond the window, a burned token coming back still triggers the
      * OAuth 2.0 Security BCP §4.14.2 lineage revocation unchanged.
      *
      * @param Request     $request Token request.
@@ -596,18 +599,21 @@ final class OAuthController
             return $this->tokenError(400, OAuthError::INVALID_GRANT, 'The refresh token is not valid.');
         }
 
+        $issued = $this->tokens->issue($grant->clientId, $grant->userId, $scopes, $grant->codeId);
+
         if ($withinGrace) {
             // Every grace re-issue is visible in the audit: a legitimate race
             // produces one entry, a client replaying old tokens in a loop
             // produces a trail — which is exactly the fingerprint the beyond-
-            // grace cut is reserved for.
+            // grace cut is reserved for. It rides AFTER the mint it attests —
+            // the oauth.token_issued convention above: a failed issue() must
+            // not leave a success-audit claiming a re-issue that never
+            // happened.
             $this->audit->logAdminAction($grant->userId, 'oauth.token_refresh_race_reissued', $client->clientId, [
                 'grant_type' => self::GRANT_REFRESH_TOKEN,
                 'code_id'    => $grant->codeId,
             ]);
         }
-
-        $issued = $this->tokens->issue($grant->clientId, $grant->userId, $scopes, $grant->codeId);
 
         return $this->secure((new Response())->json($issued, 200));
     }

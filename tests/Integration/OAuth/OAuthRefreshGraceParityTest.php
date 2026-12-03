@@ -44,7 +44,12 @@ use const PHP_URL_QUERY;
  * SessionFamily in v0.56.0) treats a within-window replay as the benign race
  * it usually is — lost response, double tab — and refuses with a lineage cut
  * only beyond the window. Two ladders, two theft policies, one theft. The
- * OAuth arm now reads the same seam.
+ * OAuth arm now reads the same seam — AND the same kill-immunity: the JWT
+ * arm's (d) refuses whenever the family is no longer active, so a kill is
+ * irreversible; the OAuth mirror gates the grace answer on the lineage still
+ * holding a LIVE refresh head, and the kill-immunity test below pins it
+ * dynamically (cut the family, then present its own just-killed head — the
+ * family stays dead rather than rotating on).
  *
  * Like {@see AuthorizationCodeFlowTest}, every property here is a `WHERE`
  * clause property (grace measured against the DB clock by `DATE_SUB(NOW(), ...)`)
@@ -210,6 +215,48 @@ final class OAuthRefreshGraceParityTest extends RealDatabaseTestCase
         );
         self::assertNull($this->tokens->consumeRefresh(self::stringNode($second['refresh_token'])));
         self::assertGreaterThanOrEqual(2, $this->countRevokedRefreshRows());
+    }
+
+    // =====================================================================
+    // Kill-immunity: a cut lineage is not a grace answer (JWT arm (d) twin)
+    // =====================================================================
+
+    public function testTheTheftCutIsKillImmuneTheBeheadedLineageNeverAnswers(): void
+    {
+        $first   = self::json($this->controller->token($this->tokenRequest($this->obtainCode())));
+        $rotated = $this->controller->token($this->refreshRequest(self::stringNode($first['refresh_token'])));
+        $second  = self::json($rotated);
+
+        // The theft signature lands first: the aged burn replays beyond the
+        // window and the cut revokes the WHOLE lineage — the live head, and
+        // its access token, included.
+        $this->ageRefreshRow(self::stringNode($first['refresh_token']), self::GRACE_MIRROR_SECONDS + 1);
+        $cut = $this->controller->token($this->refreshRequest(self::stringNode($first['refresh_token'])));
+        self::assertSame(400, $cut->statusCode);
+        self::assertSame(OAuthError::INVALID_GRANT, self::json($cut)['error']);
+        self::assertSame(0, $this->countLiveRefreshRows(), 'the theft cut left a live head behind');
+
+        // The resurrection vector the liveness gate exists to close: the
+        // just-killed head is itself revoked INSIDE the window, so a
+        // window-only grace read would find it and mint a fresh pair onto
+        // the family the detector had just executed — the one answer the
+        // JWT arm's (d) refuses and this port had silently dropped.
+        $victim = self::stringNode($second['refresh_token']);
+        self::assertNull(
+            $this->tokens->refreshReuseWithinGrace($victim),
+            'the grace arm answered for a lineage the theft cut deliberately killed',
+        );
+
+        // End-to-end on the same dynamic the r1 probe executed: presenting
+        // the victim is the beyond-window refusal path (an idempotent
+        // re-cut), not a 200 with a fresh pair — and the family stays dead
+        // afterwards, no revived chain rotating forward.
+        $resurrect = $this->controller->token($this->refreshRequest($victim));
+        self::assertSame(400, $resurrect->statusCode, 'the theft cut was resurrected by presenting its own victim');
+        self::assertSame(OAuthError::INVALID_GRANT, self::json($resurrect)['error']);
+        self::assertNull($this->tokens->validateAccess(self::stringNode($second['access_token'])));
+        self::assertSame(0, $this->countLiveRefreshRows());
+        self::assertNull($this->tokens->consumeRefresh($victim));
     }
 
     // =====================================================================
@@ -417,6 +464,23 @@ final class OAuthRefreshGraceParityTest extends RealDatabaseTestCase
         /** @var mixed $rows */
         $rows = $this->db->query(
             'SELECT COUNT(*) AS c FROM oauth_tokens WHERE kind = :kind AND revoked_at IS NOT NULL',
+            ['kind' => OAuthTokenService::KIND_REFRESH],
+        );
+
+        return Narrow::castInt(Narrow::rows($rows)[0]['c']);
+    }
+
+    /**
+     * The grace arm's liveness witness: refresh rows still unrevoked and
+     * unexpired (the exact head predicate of the EXISTS in
+     * refreshReuseWithinGrace — a lineage with zero of these is beheaded).
+     */
+    private function countLiveRefreshRows(): int
+    {
+        /** @var mixed $rows */
+        $rows = $this->db->query(
+            'SELECT COUNT(*) AS c FROM oauth_tokens'
+                . ' WHERE kind = :kind AND revoked_at IS NULL AND expires_at > NOW()',
             ['kind' => OAuthTokenService::KIND_REFRESH],
         );
 

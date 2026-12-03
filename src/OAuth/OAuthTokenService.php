@@ -60,7 +60,13 @@ use function time;
  * a lost-response retry or a double-tap, so {@see refreshReuseWithinGrace()}
  * answers with the grant and the controller re-issues a head onto the same
  * lineage; the theft cut only fires BEYOND the window, when a replay is no
- * longer plausibly benign. Rotation itself never passes through the grace arm:
+ * longer plausibly benign. The grace answer is additionally gated on the
+ * lineage still holding a LIVE refresh head — the OAuth shape of the JWT
+ * arm's kill-immunity (arm (d): a family a revocation killed never rotates
+ * on). A normal rotation always leaves its winner live, so every benign race
+ * still answers; a lineage cut revokes the head too, so presenting a cut
+ * victim can never resurrect a family the theft detector already executed.
+ * Rotation itself never passes through the grace arm:
  * the grace read consumes nothing, so the head a race re-issued stays the
  * single live credential and the next legitimate rotation still consumes it.
  *
@@ -291,24 +297,38 @@ final class OAuthTokenService
     /**
      * Read the grant behind a refresh token that was rotated moments ago.
      *
-     * The grace arm of rotation, mirroring the JWT ladder's arm (g) in
+     * The grace arm of rotation, mirroring the JWT ladder's arms (g)+(d) in
      * {@see \Phlix\Hub\Auth\AuthManager} (S-hub-identity-10): a presented
      * token whose revocation lands inside {@see REFRESH_REUSE_GRACE_SECONDS}
-     * is treated as a benign lost-response retry, not theft. The read is
-     * strictly side-effect-free — it consumes nothing and revokes nothing —
-     * so the head the caller re-issues from this grant becomes the one live
-     * credential of the family exactly as a normal rotation would, and the
-     * presented stale token stays dead.
+     * is treated as a benign lost-response retry, not theft — but ONLY while
+     * the lineage still holds a live refresh head. The JWT arm gates its
+     * grace read on arm (d) (a session that is not `active` never rotates
+     * on: a kill is irreversible); there is no session table on this side,
+     * so the equivalent liveness evidence is an unrevoked, unexpired
+     * `kind = refresh` row on the SAME `code_id` lineage. A normal rotation
+     * always leaves its winner live, so every benign race answers; every
+     * deliberate cut (`revokeForCode` — the theft cut and the code-replay
+     * cut) revokes ALL rows, head included, so the grace arm refuses and the
+     * request falls through to the beyond-window theft path rather than
+     * resurrecting the executed family seconds after its own kill.
+     *
+     * The read remains strictly side-effect-free — it consumes nothing and
+     * revokes nothing — so the head the caller re-issues from this grant
+     * becomes the one live credential of the family exactly as a normal
+     * rotation would, and the presented stale token stays dead.
      *
      * Deliberate parity with the JWT arm's grace read: the window is measured
-     * from `revoked_at` with an INCLUSIVE boundary, and the row's own expiry
-     * is NOT consulted here (a row pruned or expired past the window cannot
-     * answer anyway; mint-time expiry is enforced downstream).
+     * from `revoked_at` with an INCLUSIVE boundary, and the PRESENTED row's
+     * own expiry is NOT consulted here (a row pruned or expired past the
+     * window cannot answer anyway; mint-time expiry is enforced downstream).
+     * The live head the gate looks for must be unexpired — a lineage whose
+     * only candidate head died of age is a dead family, not a race.
      *
      * @param string $token Presented plaintext refresh token.
      *
-     * @return OAuthGrant|null The grant behind the just-rotated token, or null
-     *         when it is unknown, never rotated, or rotated beyond the window.
+     * @return OAuthGrant|null The grant behind the just-rotated token, or
+     *         null when it is unknown, never rotated, rotated beyond the
+     *         window, or rotated by a cut that left the lineage no live head.
      */
     public function refreshReuseWithinGrace(string $token): ?OAuthGrant
     {
@@ -325,12 +345,25 @@ final class OAuthTokenService
 
         /** @var mixed $rows */
         $rows = $this->db->query(
-            'SELECT id, kind, client_id, user_id, scopes, code_id FROM oauth_tokens'
-                . ' WHERE token_hash = :token_hash AND kind = :kind'
-                . ' AND revoked_at IS NOT NULL'
-                . ' AND revoked_at >= DATE_SUB(NOW(), INTERVAL ' . $graceSeconds . ' SECOND)'
+            // The presented (stale) row and the live head it needs are the
+            // SAME table, so both sides of the anti-join get an alias; the
+            // head is found on 045's idx_oauth_tokens_code (code_id), the
+            // same ride revokeForCode's family UPDATE takes.
+            'SELECT stale.id, stale.kind, stale.client_id, stale.user_id, stale.scopes, stale.code_id'
+                . ' FROM oauth_tokens stale'
+                . ' WHERE stale.token_hash = :token_hash AND stale.kind = :kind'
+                . ' AND stale.revoked_at IS NOT NULL'
+                . ' AND stale.revoked_at >= DATE_SUB(NOW(), INTERVAL ' . $graceSeconds . ' SECOND)'
+                . ' AND EXISTS ('
+                . 'SELECT 1 FROM oauth_tokens live'
+                . ' WHERE live.code_id = stale.code_id AND live.kind = :live_head_kind'
+                . ' AND live.revoked_at IS NULL AND live.expires_at > NOW())'
                 . ' LIMIT 1',
-            ['token_hash' => hash('sha256', $token), 'kind' => self::KIND_REFRESH],
+            [
+                'token_hash'     => hash('sha256', $token),
+                'kind'           => self::KIND_REFRESH,
+                'live_head_kind' => self::KIND_REFRESH,
+            ],
         );
 
         return self::hydrate($rows);
