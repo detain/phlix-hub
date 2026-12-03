@@ -160,6 +160,31 @@ return [
     // the delete-everything sweep. See ServerReaper::normalizeRetentionDays().
     'audit_retention_days' => $envInt('HUB_AUDIT_RETENTION_DAYS', 365),
 
+    // Days of CLOSED `relay_sessions` history rows the reap tick retains
+    // before the bounded prune (S-hub-edge-29, finding phlix-hub-edge-036).
+    // REAL CONSUMER: Phlix\Hub\Hub\RelaySessionManager::pruneClosedSessions(),
+    // reached from the 'reap_stale_sessions' job of
+    // Phlix\Hub\Relay\IdleReaper::dbMaintenanceJobs() on the count=1
+    // maintenance worker (HubServicesProvider::startDbMaintenanceTimers) —
+    // up to 1000 expired closed rows per ~60 s tick via the two-phase keyed
+    // delete riding migration 057's idx_relay_sessions_closed_at. Rows with
+    // closed_at IS NULL (live sessions) are structurally never touched.
+    // Deliberately an ENV knob, not a `hub_settings` key — same posture as
+    // audit_retention_days above: mass-delete policy stays an operator dial.
+    // OWNER ROW: the WINDOW LENGTH is the owner's deferred call; this ships
+    // the plan's conservative keep-90-days default so the owner's final window
+    // is a config flip, and DELETE-vs-ARCHIVE stays with the owner too (rows
+    // past the window are deleted; an archive dump, if wanted, is an external
+    // job that must run inside the retained horizon). Literal 90 mirrors
+    // RelaySessionManager::DEFAULT_RELAY_SESSION_RETENTION_DAYS (config files
+    // must stay loadable without class autoload).
+    // SAFETY: this seam forwards ANY numeric verbatim (0, -5 included) — the
+    // consumer clamps: RelaySessionManager normalizes the window through the
+    // shared ServerReaper::normalizeRetentionDays() at construction AND before
+    // every prune, falling back to the default with a warning, so a mis-set 0
+    // can never arm the delete-everything sweep.
+    'relay_session_retention_days' => $envInt('HUB_RELAY_SESSION_RETENTION_DAYS', 90),
+
     // Public display domain for subdomain-allocated servers: the server detail
     // page renders `<subdomain>.<domain>`. TRUTH NOTES (S-hub-once-11): the
     // phlix.media ALLOCATION plane derives FQDNs from the frozen constant

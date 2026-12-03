@@ -13,6 +13,7 @@ namespace Phlix\Hub\Hub;
 
 use Phlix\Shared\Database\UpsertSyntax;
 use Phlix\Hub\Common\Support\Ids;
+use Phlix\Hub\ServerReaper;
 use InvalidArgumentException;
 use RuntimeException;
 use Phlix\Hub\Common\Logger\StructuredLogger;
@@ -74,15 +75,31 @@ class RelaySessionManager
         . "' THEN '" . self::CLOSE_REASON_SUPERSEDED . "' ELSE %s END";
 
     /**
-     * Retention window for CLOSED relay-session history rows (tunnel-029): the
-     * owner-policy question migration 057 deferred, defaulted per the plan to
-     * mirror heartbeat retention
-     * ({@see \Phlix\Hub\ServerReaper::DEFAULT_HEARTBEAT_RETENTION_DAYS}) —
-     * 7 days. Closed rows are pruned in bounded batches on every
+     * Retention window for CLOSED relay-session history rows (prune machinery
+     * tunnel-029; window policy S-hub-edge-29, finding phlix-hub-edge-036).
+     *
+     * This is the owner-policy question migration 057 deferred. S-hub-edge-29
+     * re-grounds the shipped default from 7 days (which merely mirrored
+     * heartbeat retention {@see \Phlix\Hub\ServerReaper::DEFAULT_HEARTBEAT_RETENTION_DAYS})
+     * to the plan's conservative keep-90-days: `relay_sessions` rows carry
+     * per-session byte-accounting (bytes_in/bytes_out) that survives a
+     * month+ of billing-audit interest, so one week was the aggressive end of
+     * the spectrum for a DELETE-without-archive sweeper.
+     *
+     * The owner's FINAL window is a config flip, not a code change:
+     * `config/server.php['relay_session_retention_days']` (env
+     * HUB_RELAY_SESSION_RETENTION_DAYS), forwarded verbatim through
+     * HubServicesProvider into the constructor and clamped here via the
+     * shared {@see \Phlix\Hub\ServerReaper::normalizeRetentionDays()} belt
+     * (non-positive/oversized → this default, never a zero-day mass-delete).
+     *
+     * Closed rows are pruned in bounded batches on every
      * {@see reapStaleSessions()} tick; the range scan rides migration 057's
      * `idx_relay_sessions_closed_at` index, which exists for exactly this.
+     * Rows with `closed_at IS NULL` (live sessions) are structurally never
+     * touched by the prune.
      */
-    public const int DEFAULT_RELAY_SESSION_RETENTION_DAYS = 7;
+    public const int DEFAULT_RELAY_SESSION_RETENTION_DAYS = 90;
 
     /**
      * Maximum expired closed rows pruned per {@see reapStaleSessions()} call.
@@ -143,13 +160,41 @@ class RelaySessionManager
     private array $activeStreams = [];
 
     /**
-     * @param Connection       $db     MySQL connection.
-     * @param StructuredLogger $logger Application logger.
+     * Effective retention window (days) for closed relay-session history.
+     *
+     * Normalized ONCE at construction from the forwarded config dial
+     * (S-hub-edge-29): non-positive or oversized raw values fall back to
+     * {@see self::DEFAULT_RELAY_SESSION_RETENTION_DAYS} with a boot-time
+     * warning, mirroring the ServerReaper retention posture exactly.
+     */
+    private readonly int $relaySessionRetentionDays;
+
+    /**
+     * @param Connection       $db                       MySQL connection.
+     * @param StructuredLogger $logger                   Application logger.
+     * @param int              $relaySessionRetentionDays Days of CLOSED relay-session
+     *                                                    history to retain before the
+     *                                                    bounded prune; normalized via
+     *                                                    {@see ServerReaper::normalizeRetentionDays()}
+     *                                                    — non-positive falls back to the default.
      */
     public function __construct(
         private readonly Connection $db,
         private readonly StructuredLogger $logger,
+        int $relaySessionRetentionDays = self::DEFAULT_RELAY_SESSION_RETENTION_DAYS,
     ) {
+        $this->relaySessionRetentionDays = ServerReaper::normalizeRetentionDays(
+            $relaySessionRetentionDays,
+            self::DEFAULT_RELAY_SESSION_RETENTION_DAYS,
+        );
+
+        if ($this->relaySessionRetentionDays !== $relaySessionRetentionDays) {
+            $this->logger->warning('Relay: rejected relay-session retention window, falling back to default', [
+                'provided_days' => $relaySessionRetentionDays,
+                'effective_days' => $this->relaySessionRetentionDays,
+                'reason' => 'retention window must be between 1 and ' . ServerReaper::RETENTION_DAYS_CAP . ' days',
+            ]);
+        }
     }
 
     /**
@@ -310,11 +355,17 @@ class RelaySessionManager
      * it is wrapped in UNIX_TIMESTAMP() for sessions that never sent a frame.
      *
      * The retention prune (tunnel-029) runs every tick after the reap: closed
-     * rows older than `$retentionDays` are deleted in one bounded batch,
+     * rows older than the effective window are deleted in one bounded batch,
      * mirroring the heartbeat pruner's two-phase keyed delete
      * ({@see \Phlix\Hub\ServerReaper::sweepHeartbeats()}). The idle-reaper cadence
      * drains any backlog across successive ticks; open rows (including
      * superseding ones) are never deleted.
+     *
+     * The window resolves (S-hub-edge-29): explicit `$retentionDays` argument
+     * if given, else the constructor-configured `relay_session_retention_days`
+     * (the owner knob), and the raw result is passed through the shared
+     * retention clamp either way, so neither dial path can reach the DELETE
+     * with a non-positive window.
      *
      * S-tunnel-26 r1: the prune tick is GUARDED. A failing prune (e.g. a lost
      * 1213/1205 race against concurrent close stamps updating the secondary
@@ -324,15 +375,17 @@ class RelaySessionManager
      * here. The guard keeps a prune throw from swallowing the already-
      * committed reap count from this method's return and its log line.
      *
-     * @param int $thresholdSeconds Sessions idle longer than this are closed.
-     * @param int $retentionDays    Closed rows older than this many days are pruned.
+     * @param int  $thresholdSeconds Sessions idle longer than this are closed.
+     * @param ?int $retentionDays    Closed rows older than this many days are
+     *                               pruned; null (the wired default) uses the
+     *                               instance-configured window.
      *
      * @return int Number of sessions closed (best-effort; 0 if not obtainable).
      *             The prune count is logged separately, not folded in.
      */
     public function reapStaleSessions(
         int $thresholdSeconds = 180,
-        int $retentionDays = self::DEFAULT_RELAY_SESSION_RETENTION_DAYS,
+        ?int $retentionDays = null,
     ): int {
         /** @var mixed $result */
         $result = $this->db->query(
@@ -352,7 +405,10 @@ class RelaySessionManager
             ]);
         }
 
-        $this->pruneClosedSessionsGuarded($retentionDays);
+        $this->pruneClosedSessionsGuarded(ServerReaper::normalizeRetentionDays(
+            $retentionDays ?? $this->relaySessionRetentionDays,
+            self::DEFAULT_RELAY_SESSION_RETENTION_DAYS,
+        ));
 
         return $closed;
     }

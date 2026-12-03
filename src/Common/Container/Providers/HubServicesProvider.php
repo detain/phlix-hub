@@ -767,8 +767,23 @@ final class HubServicesProvider implements ServiceProviderInterface
 
             RelaySessionManager::class => factory(static function (
                 Connection $db,
-            ): RelaySessionManager {
-                return new RelaySessionManager($db, LoggerFactory::get(LogChannels::RELAY));
+            ) use ($appConfig): RelaySessionManager {
+                // S-hub-edge-29: forward the owner's relay-session retention
+                // window (env HUB_RELAY_SESSION_RETENTION_DAYS, default
+                // keep-90-days). Raw dial on purpose — the consumer clamps:
+                // RelaySessionManager normalizes through the shared
+                // ServerReaper::normalizeRetentionDays() belt, same posture as
+                // audit_retention_days below.
+                /** @var int $relaySessionRetentionDays */
+                $relaySessionRetentionDays = is_int($appConfig['relay_session_retention_days'] ?? null)
+                    ? (int) $appConfig['relay_session_retention_days']
+                    : RelaySessionManager::DEFAULT_RELAY_SESSION_RETENTION_DAYS;
+
+                return new RelaySessionManager(
+                    $db,
+                    LoggerFactory::get(LogChannels::RELAY),
+                    $relaySessionRetentionDays,
+                );
             })->parameter('db', get(Connection::class)),
 
             RelayServerHandler::class => factory(static function (

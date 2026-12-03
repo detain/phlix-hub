@@ -187,7 +187,7 @@ final class RelaySessionManagerTest extends TestCase
         self::assertStringContainsString('NOW() - INTERVAL :retention DAY', $select['sql']);
         self::assertStringContainsString('ORDER BY id', $select['sql']);
         self::assertStringContainsString('LIMIT 1000', $select['sql']);
-        self::assertSame(['retention' => 7], $select['params']);
+        self::assertSame(['retention' => 90], $select['params']);
 
         // Empty batch → no lock-taking DELETE is issued at all.
         self::assertCount(2, $calls);
@@ -253,7 +253,7 @@ final class RelaySessionManagerTest extends TestCase
             ->with(
                 'Relay: relay-session retention prune failed',
                 $this->callback(
-                    static fn (array $context): bool => $context['retention_days'] === 7
+                    static fn (array $context): bool => $context['retention_days'] === 90
                         && $context['error'] === 'Deadlock found when trying to get lock'
                         && $context['exception'] === \RuntimeException::class,
                 ),
@@ -317,7 +317,9 @@ final class RelaySessionManagerTest extends TestCase
         );
 
         // The retention window threads through to the SELECT (30-day override;
-        // the default stays DEFAULT_RELAY_SESSION_RETENTION_DAYS = 7).
+        // the no-argument default is the instance window, which a default-
+        // constructed manager carries as DEFAULT_RELAY_SESSION_RETENTION_DAYS
+        // = 90 — S-hub-edge-29 conservative keep-90 re-ground).
         self::assertSame(['retention' => 30], $calls[1]['params']);
     }
 

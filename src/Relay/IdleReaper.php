@@ -332,7 +332,11 @@ final class IdleReaper
         return [
             // Reap orphaned open relay_sessions DB rows. This keeps the
             // dashboard "active relays" count accurate even for rows that no
-            // longer have a live in-memory tunnel.
+            // longer have a live in-memory tunnel. Also carries the closed-row
+            // retention prune on the manager's instance-configured window
+            // (owner knob: config/server.php['relay_session_retention_days'],
+            // env HUB_RELAY_SESSION_RETENTION_DAYS — S-hub-edge-29; called
+            // with no argument so the wired window is the one in effect).
             'reap_stale_sessions' => function (): void {
                 $this->sessionManager?->reapStaleSessions();
             },
