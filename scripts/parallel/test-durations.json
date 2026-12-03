@@ -1,5 +1,5 @@
 {
-    "generatedFrom": "60124a08 serial junit, pcov (S-tunnel-09: sibling untracked-file key pruned)",
+    "generatedFrom": "60124a08 serial junit, pcov (S-tunnel-09: S-tunnel-03 file landed at 3e1813c7, key restored)",
     "unit": {
         "tests/Common/Database/MigrationRunnerTest.php": 0.03,
         "tests/Health/HealthControllerTest.php": 0.016,
@@ -294,6 +294,7 @@
         "tests/Unit/Mcp/McpToolRegistryTest.php": 0.002,
         "tests/Unit/Mcp/PlaybackControlToolTest.php": 0.019,
         "tests/Unit/Mcp/WorkermanStreamTimersTest.php": 0.001,
+        "tests/Unit/Migrations/InviteLinksRevokedAtMigrationTest.php": 0.001,
         "tests/Unit/Migrations/LibraryIdChar36MigrationTest.php": 0.002,
         "tests/Unit/Migrations/LibrarySharesServerScopedUkMigrationTest.php": 0.001,
         "tests/Unit/Migrations/MigrationFileTest.php": 0.086,
