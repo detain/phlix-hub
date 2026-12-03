@@ -351,6 +351,10 @@ final class RouteManifest
                 'gate' => self::GATE_AUTH_JSON,
             ],
             [
+                'method' => 'PATCH', 'path' => '/api/v1/me/servers/{id}', 'url' => '/api/v1/me/servers/srv-1',
+                'gate' => self::GATE_AUTH_JSON,
+            ],
+            [
                 'method' => 'GET', 'path' => '/api/v1/me/libraries', 'url' => '/api/v1/me/libraries',
                 'gate' => self::GATE_AUTH_JSON,
             ],

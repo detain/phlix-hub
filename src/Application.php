@@ -1004,6 +1004,14 @@ final class Application
                     return $serverManage->deleteServer($req, $typedParams);
                 },
             );
+            $r->patch(
+                '/me/servers/{id}',
+                static function (Request $req, array $params) use ($serverManage): Response {
+                    /** @var array<string, string> $typedParams */
+                    $typedParams = $params;
+                    return $serverManage->renameServer($req, $typedParams);
+                },
+            );
             $r->get(
                 '/me/libraries',
                 static function (Request $req) use ($libraryController): Response {

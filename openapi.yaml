@@ -3340,6 +3340,60 @@ paths:
           $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+    patch:
+      operationId: "patch_api_v1_me_servers_id"
+      tags: ["My Servers"]
+      summary: "Rename one of my servers"
+      description: |-
+        Updates the display name (`serverName`) ONLY. Claim-flow fields
+        (version, jwks, hostname candidates, status) are owned by the
+        claim/heartbeat protocol and are never reachable here. The name law
+        matches the claim request law: non-empty and at most 255 bytes, or
+        the answer is 400 `invalid_payload` with a constant message.
+      x-phlix-middleware: [AuthMiddleware]
+      parameters:
+        - name: "id"
+          in: path
+          required: true
+          description: "Resource id (8-4-4-4-12 hex UUID)."
+          schema:
+            type: string
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: ["serverName"]
+              properties:
+                serverName:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  description: "New display name (non-empty, at most 255 bytes)."
+      responses:
+        "200":
+          description: "Success — updated server."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Server"
+        "400":
+          description: "Name missing, not a string, empty, or over 255 bytes — code invalid_payload."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/NotServerOwner"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
     get:
       operationId: "get_api_v1_me_servers_id"
       tags: ["My Servers"]
@@ -3823,7 +3877,19 @@ paths:
                 type: object
                 additionalProperties: true
         "400":
-          $ref: "#/components/responses/ProtocolRequired"
+          description: |-
+            Every heartbeat 400 carries a machine-readable `code`
+            (finding 063 envelope law): a wrong or missing protocol header
+            answers `hub.protocol_unsupported`; a payload the shared DTO
+            rejects answers the registered `invalid_payload` code with a
+            constant message (the parse detail is logged, never echoed); an
+            oversized `libraries` list (count/field-width caps) answers the
+            same `invalid_payload` envelope before any write or rate-limit
+            bucket is spent.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/EnrollmentRequired"
         "403":

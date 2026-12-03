@@ -48,6 +48,40 @@ final class ServerControllerTest extends TestCase
 
         self::assertSame(400, $response->statusCode);
         self::assertStringContainsString('HUB_PROTOCOL_UNSUPPORTED', $response->body);
+
+        // S-hub-once-15 (finding 063) envelope law: EVERY heartbeat 400 frame
+        // carries the machine-readable 'code' — this arm speaks
+        // hub.protocol_unsupported, not bare prose.
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($response->body, true);
+        self::assertSame('hub.protocol_unsupported', $decoded['code'] ?? null);
+        self::assertIsString($decoded['message'] ?? null);
+    }
+
+    public function testHeartbeatParseFailureFourHundredCarriesCodeEnvelope(): void
+    {
+        // S-hub-once-15 (finding 063) envelope law for the strict-DTO arm: a
+        // payload HeartbeatDto::fromPayload refuses (empty body) must answer
+        // 400 with the registered 'invalid_payload' code and the CONSTANT
+        // wire message — the DTO's operator-detail prose is logged, never
+        // echoed (S-hub-edge-06 posture, pinned as law here).
+        $controller = $this->makeController();
+
+        $request = new Request();
+        $request->method = 'POST';
+        $request->path = '/api/v1/servers/srv-1/heartbeat';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
+        $request->serverId = 'srv-1';
+        $request->body = [];
+
+        $response = $controller->heartbeat($request, ['id' => 'srv-1']);
+
+        self::assertSame(400, $response->statusCode);
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($response->body, true);
+        self::assertSame('Bad Request', $decoded['error'] ?? null);
+        self::assertSame('invalid_payload', $decoded['code'] ?? null);
+        self::assertSame('Heartbeat payload is invalid.', $decoded['message'] ?? null);
     }
 
     public function testHeartbeatReturns403OnServerIdMismatch(): void
