@@ -342,10 +342,12 @@ final class FederationWorkerRateLimitTest extends TestCase
      * N/(N+1) transition and the dispatch-order law: under budget frames
      * REACH the controller (invalid JSON → the controller's own
      * 'Invalid JSON payload' close), the first over-budget frame gets 1013
-     * and dispatch never runs. Keyed per REMOTE peer hub id, not per socket:
-     * a peer reconnecting cannot reset the window by swapping connections
-     * within the bucket window (a second socket for the same hub hits the
-     * shared bucket).
+     * and dispatch never runs. S-tunnel-07 (phlix-hub-tunnel-041) keying:
+     * pre-verification frames charge the socket's trusted client IP, not per
+     * socket and NOT the claimed hub id — three sockets from one client IP
+     * share one bucket (a reconnecting attacker cannot reset the window by
+     * swapping connections), and the claimed-id identity bucket only opens
+     * for the socket that carries the H-4 verified stamp (pinned below).
      */
     public function testFrameBudgetRefusesOverBudgetPeerBeforeDispatch(): void
     {
@@ -383,11 +385,12 @@ final class FederationWorkerRateLimitTest extends TestCase
         $worker->onMessage($second, $invalidText);
         self::assertSame(['Missing frame type'], $this->closePayloads($second));
 
-        // Third frame from the SAME hub identity — different socket, same
-        // bucket (the per-hub, not per-socket, law) — trips the budget: one
-        // warning + real close 1013, controller dispatch never ran (a
-        // reached-controller close payload would read 'Invalid JSON
-        // payload', never the raw frame).
+        // Third frame from the SAME client IP — different socket, same
+        // pre-verification bucket (the per-IP, not per-socket, law) — trips
+        // the budget: one warning + real close 1013, controller dispatch
+        // never ran (a reached-controller close payload would read 'Invalid
+        // JSON payload', never the raw frame). The warning still names the
+        // CLAIMED hub id — the observable identity of the session attacked.
         $logger = $this->injectRelayLogger();
         $logger->expects(self::once())
             ->method('warning')
@@ -412,8 +415,10 @@ final class FederationWorkerRateLimitTest extends TestCase
     }
 
     /**
-     * Budgets are PER PEER: exhausting hub B's bucket must not throttle hub
-     * A's traffic. One recorder proves distinct keys end-to-end.
+     * Budgets are PER PEER: exhausting client B's bucket must not throttle
+     * client A's traffic. Pre-verification the peer identity the master can
+     * trust is the resolved client IP (S-tunnel-07), so one recorder proves
+     * distinct IP keys end-to-end.
      */
     public function testFrameBudgetIsPerPeerNotGlobal(): void
     {
@@ -439,9 +444,208 @@ final class FederationWorkerRateLimitTest extends TestCase
         $worker->onMessage($b, '[1,2]');
 
         self::assertSame(
-            ['federation_frame:hub-a', 'federation_frame:hub-b'],
+            ['federation_frame_ip:198.51.100.10', 'federation_frame_ip:198.51.100.11'],
             $recorder->hits,
-            'frame keys must be the remote peer hub ids, one bucket each',
+            'pre-verification frame keys must be the resolved client IPs, one bucket each',
+        );
+    }
+
+    /**
+     * S-tunnel-07 (phlix-hub-tunnel-041), the core victim-protection law:
+     * pre-verification frames from a socket CLAIMING a hub id must charge the
+     * socket's own resolved-IP bucket, never the claimed id's identity
+     * bucket. A flood against a victim's id therefore burns the FLOODER's
+     * headroom; the victim leaf's 120/60s budget stays whole.
+     */
+    public function testPreVerificationFramesChargeAttackerIpNeverClaimedIdentity(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturnCallback(
+            fn (string $id): array => ['id' => $id]
+        );
+
+        $recorder = new RecordingMountLimiter();
+        // Default controller(): its FederationConnectionManager is private to
+        // the controller stack and NOT a container entry — the worker cannot
+        // see any verified stamp, which is exactly the pre-verification view.
+        $worker = $this->worker([
+            FederationHubRepository::class => $hubRepo,
+            RateLimitProfiles::FEDERATION_FRAME => $recorder,
+        ]);
+
+        $attacker = $this->connection('198.51.100.20');
+        $worker->onWebSocketConnect($attacker, $this->upgradeRequest());
+        $attacker->context = $this->established();
+        $worker->onMessage($attacker, '[1,2]');
+
+        self::assertSame(
+            ['federation_frame_ip:198.51.100.20'],
+            $recorder->hits,
+            'the socket pays its own IP bucket; the claimed id is untouched',
+        );
+        self::assertNotContains(
+            'federation_frame:' . self::HUB_ID,
+            $recorder->hits,
+            'pre-verification frames must NEVER charge the claimed identity bucket',
+        );
+    }
+
+    /**
+     * S-tunnel-07, identity half of the law: once the registering socket
+     * itself carries the H-4 verified stamp, frames charge the claimed-id
+     * identity bucket (the real per-peer budget) instead of the IP bucket.
+     */
+    public function testVerifiedSocketChargesIdentityBucketNotIpBucket(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturnCallback(
+            fn (string $id): array => ['id' => $id]
+        );
+
+        $connMgr = new FederationConnectionManager();
+        $recorder = new RecordingMountLimiter();
+        $worker = $this->worker([
+            FederationRelayController::class => $this->controller($connMgr),
+            // The SAME registry instance the controller registers into —
+            // mirrors the PHP-DI singleton shared across the worker stack.
+            FederationConnectionManager::class => $connMgr,
+            FederationHubRepository::class => $hubRepo,
+            RateLimitProfiles::FEDERATION_FRAME => $recorder,
+        ]);
+
+        $leaf = $this->connection('198.51.100.21');
+        $worker->onWebSocketConnect($leaf, $this->upgradeRequest());
+        // Ceremony shortcut: the H-4 stamp the real hello-auth path lays via
+        // markVerified once the proof verifies, on the registered socket.
+        self::assertTrue($connMgr->markVerified(self::HUB_ID, $leaf));
+
+        $leaf->context = $this->established();
+        $worker->onMessage($leaf, '[1,2]');
+
+        self::assertSame(
+            ['federation_frame:' . self::HUB_ID],
+            $recorder->hits,
+            'the verified socket pays the identity bucket, not the IP bucket',
+        );
+    }
+
+    /**
+     * S-tunnel-07, superseded-socket law: a second socket claiming a
+     * VERIFIED hub id is refused registration by the controller
+     * ('verified_incumbent_present') but still lands in the worker maps
+     * before dispatch; its frames can only ever charge its OWN IP bucket —
+     * the incumbent's identity bucket is out of a stranger's reach.
+     */
+    public function testSupersededSocketFallsBackToItsIpBucket(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturnCallback(
+            fn (string $id): array => ['id' => $id]
+        );
+
+        $connMgr = new FederationConnectionManager();
+        $recorder = new RecordingMountLimiter();
+        $worker = $this->worker([
+            FederationRelayController::class => $this->controller($connMgr),
+            FederationConnectionManager::class => $connMgr,
+            FederationHubRepository::class => $hubRepo,
+            RateLimitProfiles::FEDERATION_FRAME => $recorder,
+        ]);
+
+        $incumbent = $this->connection('198.51.100.22');
+        $worker->onWebSocketConnect($incumbent, $this->upgradeRequest());
+        self::assertTrue($connMgr->markVerified(self::HUB_ID, $incumbent));
+        $incumbent->context = $this->established();
+        $worker->onMessage($incumbent, '[1,2]');
+
+        $stranger = $this->connection('198.51.100.23');
+        $worker->onWebSocketConnect($stranger, $this->upgradeRequest());
+        self::assertSame(
+            ['verified_incumbent_present'],
+            $this->closePayloads($stranger),
+            'the controller must still refuse the stranger registration',
+        );
+        $stranger->context = $this->established();
+        $worker->onMessage($stranger, '[1,2]');
+
+        self::assertSame(
+            ['federation_frame:' . self::HUB_ID, 'federation_frame_ip:198.51.100.23'],
+            $recorder->hits,
+            'incumbent identity bucket then stranger IP bucket — never a second identity charge',
+        );
+    }
+
+    /**
+     * S-tunnel-07 fail-open edge: a known-hub socket that can be attributed
+     * NEITHER way (no registry visible AND no stored client IP) dispatches
+     * UNCHARGED — the frame reaches the controller, no hit is recorded.
+     */
+    public function testUnattributableSocketDispatchesUncharged(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturnCallback(
+            fn (string $id): array => ['id' => $id]
+        );
+
+        $recorder = new RecordingMountLimiter();
+        $worker = $this->worker([
+            FederationHubRepository::class => $hubRepo,
+            RateLimitProfiles::FEDERATION_FRAME => $recorder,
+        ]);
+
+        $orphan = $this->connection('198.51.100.24');
+        $worker->onWebSocketConnect($orphan, $this->upgradeRequest());
+
+        // Simulate the unattributable state: the per-socket IP map loses the
+        // entry (e.g. a worker restart replaying only hub ids) while the
+        // registry was never wired into this worker's container.
+        $ips = new ReflectionProperty(FederationWorker::class, 'connClientIps');
+        $ips->setValue(null, []);
+
+        $orphan->context = $this->established();
+        $worker->onMessage($orphan, '[1,2]');
+
+        self::assertSame([], $recorder->hits, 'unattributable frames must not charge any bucket');
+        self::assertSame(
+            ['Missing frame type'],
+            $this->closePayloads($orphan),
+            'the frame must still dispatch (fail-open to the controller)',
+        );
+    }
+
+    /**
+     * S-tunnel-07 same-value law: the ONE resolve performed at connect time
+     * feeds both the connect bucket and the pre-verification frame bucket —
+     * an X-Forwarded-For from a TRUSTED (loopback) peer must surface in both
+     * keys identically, so an attacker cannot dodge one gate by rotating the
+     * header the other gate saw.
+     */
+    public function testConnectAndFrameBucketsShareTheResolvedIp(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturnCallback(
+            fn (string $id): array => ['id' => $id]
+        );
+
+        $recorder = new RecordingMountLimiter();
+        $worker = $this->worker([
+            FederationHubRepository::class => $hubRepo,
+            RateLimitProfiles::FEDERATION_CONNECT => $recorder,
+            RateLimitProfiles::FEDERATION_FRAME => $recorder,
+        ]);
+
+        $proxied = $this->connection('127.0.0.1');
+        $worker->onWebSocketConnect(
+            $proxied,
+            $this->upgradeRequest(null, ['x-forwarded-for' => '203.0.113.77']),
+        );
+        $proxied->context = $this->established();
+        $worker->onMessage($proxied, '[1,2]');
+
+        self::assertSame(
+            ['federation_connect:203.0.113.77', 'federation_frame_ip:203.0.113.77'],
+            $recorder->hits,
+            'both gates must charge the same proxy-resolved client IP',
         );
     }
 
@@ -631,11 +835,13 @@ final class FederationWorkerRateLimitTest extends TestCase
      * observable "dispatch reached the controller" marker. The frame-handler
      * stack mirrors FederationFrameHandlerTest's venue exactly.
      */
-    private function controller(): FederationRelayController
+    private function controller(?FederationConnectionManager $connMgr = null): FederationRelayController
     {
-        $connMgr = new FederationConnectionManager();
+        $connMgr ??= new FederationConnectionManager();
         $keyDir = $this->tmpDir . '/keys';
-        mkdir($keyDir, 0700, true);
+        if (!is_dir($keyDir)) {
+            mkdir($keyDir, 0700, true);
+        }
 
         $handler = new FederationFrameHandler(
             $this->createMock(FederationHubRepository::class),

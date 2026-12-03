@@ -1765,7 +1765,9 @@ class FederationPeerManager
             return;
         }
 
-        // Detect text vs binary frame by checking for valid JSON UTF-8
+        // Text-vs-binary candidate by first byte (S-tunnel-07): shaped text
+        // always arrives pre-parsed above; this arm only classifies the
+        // binary-head survivors, where the sniff is exact.
         if ($this->isTextFrame($data)) {
             $this->handleTextFrame($data);
         } else {
@@ -1784,7 +1786,10 @@ class FederationPeerManager
      * per-peer budget as the lever to sever a healthy verified link
      * (DoS amplification). Shape is settled without touching the stateful
      * FrameDecoder buffer, so the validate-first reorder moves no expensive
-     * work ahead of a gate.
+     * work ahead of a gate. S-tunnel-07 (phlix-hub-tunnel-013) deliberately
+     * KEPT this order: the finding's attacker-side cost was the classification
+     * PARSE, and the fix bounds that to one depth-4 parse instead of moving
+     * the charge ahead of validation (which would hand back the R2 lever).
      *
      * Everything the fan-out reaches is live DB work on the count=1 :8805
      * loop — `handleHelloAck` reads and writes the peer/session stores, the
@@ -1830,7 +1835,11 @@ class FederationPeerManager
      * attempt dispatch — JSON (depth parity) decoding to an array carrying
      * a string `type`. An array with an UNKNOWN type is well-formed:
      * forward-compatibility means dispatchability is not shape, and the
-     * budget treats it like every other real frame.
+     * budget treats it like every other real frame. Since S-tunnel-07
+     * (phlix-hub-tunnel-013) the classifier feeding this leg is a byte
+     * sniff, so this depth-4 parse is the ONLY parse an inbound payload
+     * ever pays — garbage starting with a delimiter costs one BOUNDED parse
+     * and is refused free here.
      *
      * Binary leg: the envelope head law the classifier itself states —
      * big-endian sequence head byte `0x00`, minimum 7-byte header. The
@@ -2947,18 +2956,28 @@ class FederationPeerManager
     }
 
     /**
-     * Determine whether an incoming frame payload is a text (JSON) frame.
+     * Classify an incoming frame payload as a text (JSON) CANDIDATE.
      *
-     * Text frames are valid UTF-8 JSON objects/arrays (the handshake
-     * messages are all JSON objects). The assoc flag is load-bearing:
-     * `json_decode(..., false)` hands back a stdClass for every object and
-     * an array-or-scalar acceptance test then silently misroutes EVERY
-     * hub_hello_ack to the binary decoder — the real-TLS E2E
-     * (FederationMasterTlsDialTest) is what surfaced that.
+     * S-tunnel-07 (phlix-hub-tunnel-013): this is a BYTE SNIFF, not a parse.
+     * Text frames carry `json_encode` output, which never starts with
+     * whitespace, so a text payload's first byte is always `{` or `[`; the
+     * binary envelope head is `0x00` (big-endian sequence), which can never
+     * collide with a delimiter. The classifier used to run a FULL
+     * `Json::decodeInbound()` (default 512-level depth) on every arriving
+     * payload purely to answer this yes/no — hostile garbage frames forced
+     * an uncosted deep parse (bounded by nothing the budget gates), and
+     * legitimate frames were then parsed a SECOND time at depth 4 by the
+     * shape gate.
+     *
+     * The sniff is a CANDIDATE decision only: the single depth-4 parse in
+     * {@see self::isProtocolShapedFrame()} stays the authority on whether a
+     * candidate is protocol-shaped and chargeable. A payload starting `{`
+     * or `[` that fails that parse is unshaped — the same fate the old
+     * deep-classifier gave non-JSON junk, at 1/128th the depth bound.
      *
      * @param string $data Raw frame payload.
      *
-     * @return bool True for text/JSON frames, false for binary.
+     * @return bool True for text/JSON candidates, false for everything else.
      */
     private function isTextFrame(string $data): bool
     {
@@ -2966,20 +2985,6 @@ class FederationPeerManager
             return false;
         }
 
-        $firstByte = ord($data[0]);
-
-        // Binary frames start with 0x00 (big-endian seq number) and are at least 7 bytes
-        if ($firstByte === 0x00 && strlen($data) >= 7) {
-            return false;
-        }
-
-        // Otherwise check if it's a valid UTF-8 JSON object/array
-        try {
-            /** @var mixed $decoded */
-            $decoded = Json::decodeInbound($data);
-            return is_array($decoded);
-        } catch (Throwable) {
-            return false;
-        }
+        return $data[0] === '{' || $data[0] === '[';
     }
 }

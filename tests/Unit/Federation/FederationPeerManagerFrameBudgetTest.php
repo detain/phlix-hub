@@ -443,6 +443,137 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
     }
 
     /**
+     * S-tunnel-07 (phlix-hub-tunnel-013) SOURCE LAW: text classification is
+     * a pure byte sniff — the classifier must never parse, and no
+     * default-depth (512) Json::decodeInbound call may survive anywhere in
+     * FederationPeerManager. Pre-cure, isTextFrame() ran the unbounded parse
+     * to classify, so hostile junk forced the deepest parse the decoder
+     * allows for the CHEAPEST possible outcome (a free drop), and legit
+     * frames paid two parses. The bound is structural here: the isTextFrame
+     * body contains no decode call at all, and every remaining
+     * Json::decodeInbound site in the file passes an explicit depth.
+     */
+    public function testClassificationSourceLawNoParseNoDefaultDepth(): void
+    {
+        $method = new ReflectionMethod(FederationPeerManager::class, 'isTextFrame');
+        $file = (string) file_get_contents((string) $method->getFileName());
+        self::assertNotFalse($file);
+
+        $classifier = implode("\n", array_slice(
+            explode("\n", $file),
+            $method->getStartLine() - 1,
+            $method->getEndLine() - $method->getStartLine() + 1,
+        ));
+        self::assertStringNotContainsString(
+            'decodeInbound',
+            $classifier,
+            'the classifier must be parse-free (byte sniff only)',
+        );
+
+        // Every decode site is depth-bounded: no `Json::decodeInbound($data)`
+        // single-argument call shape survives in the file.
+        self::assertSame(
+            0,
+            preg_match('/Json::decodeInbound\(\s*\$data\s*\)/', $file),
+            'no default-depth inbound parse may remain in FederationPeerManager',
+        );
+    }
+
+    /**
+     * S-tunnel-07 classification table: the sniff names TEXT CANDIDATES; the
+     * shape gate's depth-4 parse remains the authority. A brace-headed
+     * syntax corpse is a candidate (and then refused free at the gate);
+     * whitespace-prefixed JSON is no longer text (disclosed delta — every
+     * estate producer emits json_encode output, which never leads with
+     * whitespace); the 0x00 binary envelope head cannot collide with a
+     * brace.
+     */
+    public function testTextCandidateClassificationTable(): void
+    {
+        $manager = $this->peerManager();
+        $sniff = new ReflectionMethod($manager, 'isTextFrame');
+        $sniff->setAccessible(true);
+
+        $candidates = ['{"type":"hub_hello_ack"}', '[1,2]', '{', '{not json'];
+        foreach ($candidates as $frame) {
+            self::assertTrue($sniff->invoke($manager, $frame), "candidate: $frame");
+        }
+
+        $nonText = [
+            '',                                  // empty is never text
+            ' {"type":"hub_hello_ack"}',         // leading whitespace — disclosed delta
+            'ping',                              // bare prose was never text
+            "\x00\x00\x00\x00\x00\x00\x00",      // binary envelope head (7 bytes)
+        ];
+        foreach ($nonText as $frame) {
+            self::assertFalse($sniff->invoke($manager, $frame), 'not text: ' . addcslashes($frame, "\x00"));
+        }
+    }
+
+    /**
+     * S-tunnel-07: valid JSON nested BEYOND depth 4 is refused by the single
+     * bounded gate parse — the frame dies FREE (no hit, no ladder, link
+     * intact, log silent) exactly like the malformed burst, but the attacker
+     * now pays one depth-4 parse instead of the unbounded default-depth
+     * parse the old classifier ran before the gate ever saw it.
+     */
+    public function testDeepNestedJunkCostsOneBoundedParseAndDropsFree(): void
+    {
+        $this->forceWorkermanRuntime();
+
+        $limiter = $this->recordingLimiter();
+        $manager = $this->peerManager();
+        $manager->setReceiveFrameLimiter($limiter);
+        $this->setMasterPeerId($manager, 'peer-deep');
+        $connection = new AsyncTcpConnection('ws://127.0.0.1:1');
+        $this->setMasterConnection($manager, $connection);
+
+        // Valid JSON at every depth the OLD default (512) accepted, past the
+        // gate's depth 4 — old code: classify-parsed it (expensive), gate
+        // parse threw, free drop. New code: zero-parse classify, one bounded
+        // gate parse that dies early, same free drop.
+        $manager->handleInboundLeafFrame(
+            '{"type":"hub_hello_ack","p":' . str_repeat('[', 40) . str_repeat(']', 40) . '}',
+        );
+
+        self::assertSame([], $limiter->hits, 'depth-refused junk is a free drop, budget intact');
+        self::assertSame([], $this->armedTimers(), 'the free drop must not arm a reconnect ladder');
+        self::assertSame(
+            $connection,
+            $this->readProp($manager, 'masterConnection'),
+            'the live link must survive the depth refusal',
+        );
+        self::assertSame('', (string) file_get_contents($this->logFile), 'free drops log nothing (anti-amp)');
+    }
+
+    /**
+     * S-tunnel-07 disclosed delta: a whitespace-prefixed shaped frame is no
+     * longer classified text, so it free-drops at the seam instead of
+     * paying a hit and dispatching pre-cure. No estate producer emits
+     * leading whitespace (json_encode cannot); a peer that DID send one is
+     * refused silently and its link is untouched — the safe direction of
+     * the delta is pinned here.
+     */
+    public function testWhitespacePrefixedFrameNowDropsFree(): void
+    {
+        $this->forceWorkermanRuntime();
+
+        $limiter = $this->recordingLimiter();
+        $manager = $this->peerManager();
+        $manager->setReceiveFrameLimiter($limiter);
+        $this->setMasterPeerId($manager, 'peer-ws');
+        $connection = new AsyncTcpConnection('ws://127.0.0.1:1');
+        $this->setMasterConnection($manager, $connection);
+
+        $manager->handleInboundLeafFrame(' {"type":"hub_hello_ack"}');
+
+        self::assertSame([], $limiter->hits, 'the reclassified frame never reaches the charge leg');
+        self::assertSame([], $this->armedTimers());
+        self::assertSame($connection, $this->readProp($manager, 'masterConnection'));
+        self::assertSame('', (string) file_get_contents($this->logFile));
+    }
+
+    /**
      * The charge side of the same law: WELL-FORMED means protocol-shape
      * (text array with a string type), not "reaches a match arm" — an
      * unknown type is a forward-compatible, dispatch-attempting frame and

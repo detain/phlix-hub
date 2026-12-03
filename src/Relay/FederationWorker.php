@@ -18,6 +18,7 @@ use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
 use Phlix\Hub\Common\RateLimit\RateLimitProfiles;
 use Phlix\Hub\Common\Support\ProcessLocalTopology;
+use Phlix\Hub\Federation\FederationConnectionManager;
 use Phlix\Hub\Federation\FederationHubRepository;
 use Phlix\Hub\Federation\FederationPeerManager;
 use Phlix\Hub\Federation\FederationPushDispatcher;
@@ -63,14 +64,26 @@ use function trim;
  *   3. Validate the hub_id is a known peer in federation_peers.
  *      On failure, close with reason `unknown_hub`.
  *   4. On success, delegate to {@see FederationRelayController::onConnect()}.
- *   5. Subsequent text/binary frames are frame-budgeted per REMOTE peer hub
- *      id ({@see RateLimitProfiles::FEDERATION_FRAME}, hit before dispatch)
- *      and then dispatched to {@see FederationRelayController::onMessage()};
+ *   5. Subsequent text/binary frames are frame-budgeted BEFORE dispatch
+ *      ({@see RateLimitProfiles::FEDERATION_FRAME}). S-tunnel-07
+ *      (phlix-hub-tunnel-041) split the keyspace: the socket the H-4
+ *      ceremony VERIFIED for a hub id pays on its identity bucket
+ *      `federation_frame:<hub_id>`; every other (pre-verification) socket
+ *      pays on the ATTACKER's trusted client IP bucket
+ *      `federation_frame_ip:<ip>` — the hub id in the path is
+ *      attacker-chosen, and keying the pre-verification window on it used
+ *      to let a hostile flood burn the VICTIM leaf's own 120/60s budget
+ *      with refused-but-charged frames. A connection whose client IP could
+ *      not be resolved dispatches UNCHARGED (fail-open, unchanged posture).
+ *      Accepted frames dispatch to {@see FederationRelayController::onMessage()};
  *      close events go to {@see FederationRelayController::onClose()}.
  *   6. The frame limiter instance is also installed into the
  *      {@see FederationPeerManager} at {@see self::onWorkerStart()} so the
  *      leaf-side outbound link in THIS process shares it (both roles, one
- *      budget per remote peer — keys never collide across roles).
+ *      budget per remote peer — the leaf leg keys the master's configured
+ *      peer id under `federation_frame:`, the master legs key verified
+ *      identity or attacker IP under `federation_frame_ip:`, and the three
+ *      keyspaces never collide).
  *
  * Exception-barrier boundary (S312/M-HUB-03, extended by HUB-S31/HUB-56):
  * the contain-per-dispatch barrier is attested here at :8805 —
@@ -116,6 +129,17 @@ final class FederationWorker
     private static array $connHubIds = [];
 
     /**
+     * Map of connection ID => TRUSTED client IP captured at WS-connect time
+     * (S-tunnel-07, phlix-hub-tunnel-041): the pre-verification frame bucket
+     * is keyed on this attacker-side value, never on the victim's claimed
+     * hub id. Absent for a connection whose IP resolution failed — such
+     * frames dispatch UNCHARGED (fail-open law of every limiter seam here).
+     *
+     * @var array<int, string>
+     */
+    private static array $connClientIps = [];
+
+    /**
      * Inbound-connect limiter (master role), lazily resolved; null = the
      * container could not provide one → connect limiting fails OPEN
      * (unlimited), the deliberate trade-off of both sibling workers: a
@@ -142,6 +166,14 @@ final class FederationWorker
      * resolveController() is the precedent for the silent shape).
      */
     private ?FederationSessionManager $sessionManager = null;
+
+    /**
+     * S-tunnel-07: federation connection registry (identity stamp source),
+     * lazily resolved fail-QUIET — an absent registry simply means no socket
+     * is provably verified, so frames fall to the IP-keyed (or uncharged)
+     * pre-verification path. sessionManager() is the shape precedent.
+     */
+    private ?FederationConnectionManager $connectionManager = null;
 
     /**
      * @param ContainerInterface $container   PSR-11 container for resolving services.
@@ -554,26 +586,17 @@ final class FederationWorker
         // once per minute, so CGNAT neighbours pair freely while the loop is
         // starved. Over budget: one warning + close 1013, NO dispatch, NO DB
         // read. Limiter failure fails OPEN (unlimited) by sibling law — R2
-        // makes that claim TRUE for both failure arms: resolution is caught in
-        // resolveConnectLimiter(), and a SUPPLIED limiter whose hit() (or the
-        // trusted-proxy resolve feeding it) throws is contained right here,
-        // named on the log, and the connect falls through to validation.
-        $limiter = $this->connectLimiter();
-        if ($limiter !== null) {
-            $state = null;
-            // A non-null $state below implies the resolve+hit pair ran to
-            // completion, so $clientIp is always assigned when it is read in
-            // the limited branch; this initialisation exists for psalm's flow
-            // analysis (PossiblyUndefinedVariable across the catch boundary).
-            $clientIp = '';
-            try {
-                $this->trustedProxyResolver ??= new TrustedProxyResolver();
-                $clientIp = $this->trustedProxyResolver->resolve(
-                    $connection->getRemoteIp(),
-                    self::upgradeHeader($request, 'x-forwarded-for'),
-                    self::upgradeHeader($request, 'x-real-ip'),
-                );
+        // makes that claim TRUE for both failure arms: a resolver throw is
+        // named by resolveClientIp() (S-tunnel-07 hoisted the resolve so the
+        // SAME value keys the connect bucket AND the pre-verification frame
+        // bucket below), and a SUPPLIED limiter whose hit() throws is
+        // contained right here, named on the log, and the connect falls
+        // through to validation.
+        $clientIp = $this->resolveClientIp($connection, $request, $hubId);
 
+        $limiter = $this->connectLimiter();
+        if ($limiter !== null && $clientIp !== null) {
+            try {
                 $state = $limiter->hit('federation_connect:' . $clientIp);
             } catch (Throwable $e) {
                 $logger->error('Federation: connect limiter threw — failing open (unlimited)', [
@@ -620,12 +643,19 @@ final class FederationWorker
         }
 
         self::$connHubIds[$connId] = $hubId;
+        if ($clientIp !== null) {
+            // S-tunnel-07 (phlix-hub-tunnel-041): the same trusted-IP value
+            // that keyed the connect bucket above also keys the socket's
+            // pre-verification frame bucket until the H-4 identity stamp.
+            self::$connClientIps[$connId] = $clientIp;
+        }
 
         try {
             $controller = $this->resolveController();
             if ($controller === null) {
                 WebSocketCloseFrame::reject($connection, self::CLOSE_INTERNAL);
                 unset(self::$connHubIds[$connId]);
+                unset(self::$connClientIps[$connId]);
                 return;
             }
 
@@ -636,6 +666,7 @@ final class FederationWorker
                 'error' => $e->getMessage(),
             ]);
             unset(self::$connHubIds[$connId]);
+            unset(self::$connClientIps[$connId]);
             WebSocketCloseFrame::reject($connection, self::CLOSE_INTERNAL);
         }
     }
@@ -656,16 +687,23 @@ final class FederationWorker
         // + audit row per FRAME (leg 1: log/audit amp from any socket that
         // reached validation) and post-verification offers fan out to
         // unbounded inline INSERTs per `shares[]` element (leg 3) — one hit
-        // per payload, keyed on the REMOTE peer hub id registered at
-        // connect time, bounds both before they reach the handler. Frames on
-        // connections absent from the map (connect refused/error'd) keep the
-        // unchanged pass-through: the controller owns that lifecycle and
-        // bounds them itself. 120/60s is heartbeat-dominated headroom
-        // (4/min/link legit); over budget: one warning + close 1013, the
-        // leaf's ladder re-dials. Fails OPEN (unlimited) when unresolvable —
-        // and, R2-symmetric with the connect gate above, when the supplied
-        // limiter's hit() THROWS: contained with one named error line, the
-        // frame still dispatches, the resident worker stays alive.
+        // per payload bounds both before they reach the handler. S-tunnel-07
+        // (phlix-hub-tunnel-041) fixed WHOSE bucket a hit charges: the hit
+        // key comes from frameBucketKey() — the claimed hub id's identity
+        // bucket only once the registering socket itself carries the H-4
+        // verified stamp, otherwise the ATTACKER's trusted client IP, so
+        // pre-verification floods can never burn a victim leaf's 120/60s
+        // budget through a claimed id; an unresolvable IP leaves the frame
+        // UNCHARGED (fail-open, dispatch proceeds). Frames on connections
+        // absent from the map (connect refused/error'd) keep the unchanged
+        // pass-through: the controller owns that lifecycle and bounds them
+        // itself. 120/60s is heartbeat-dominated headroom (4/min/link legit);
+        // over budget: one warning + close 1013 (logged against the CLAIMED
+        // id — the observable identity), the leaf's ladder re-dials. Fails
+        // OPEN (unlimited) when unresolvable — and, R2-symmetric with the
+        // connect gate above, when the supplied limiter's hit() THROWS:
+        // contained with one named error line, the frame still dispatches,
+        // the resident worker stays alive.
         $hubId = self::$connHubIds[spl_object_id($connection)] ?? null;
         if ($hubId !== null) {
             // S-tunnel-27: byte accounting at the master-side funnel, before
@@ -675,30 +713,37 @@ final class FederationWorker
 
             $limiter = $this->frameLimiter();
             if ($limiter !== null) {
-                try {
-                    $state = $limiter->hit('federation_frame:' . $hubId);
-                } catch (Throwable $e) {
-                    LoggerFactory::get(LogChannels::RELAY)->error(
-                        'Federation: frame limiter threw — failing open (unlimited)',
-                        [
-                            'hub_id' => $hubId,
-                            'error'  => $e->getMessage(),
-                        ],
-                    );
-                    $state = null;
-                }
+                // S-tunnel-07 (phlix-hub-tunnel-041): identity-keyed only
+                // post-verification; pre-verification sockets charge their
+                // own resolved IP bucket. A null key (no verified stamp AND
+                // no resolved IP) dispatches UNCHARGED.
+                $bucketKey = $this->frameBucketKey($connection, $hubId);
+                if ($bucketKey !== null) {
+                    try {
+                        $state = $limiter->hit($bucketKey);
+                    } catch (Throwable $e) {
+                        LoggerFactory::get(LogChannels::RELAY)->error(
+                            'Federation: frame limiter threw — failing open (unlimited)',
+                            [
+                                'hub_id' => $hubId,
+                                'error'  => $e->getMessage(),
+                            ],
+                        );
+                        $state = null;
+                    }
 
-                if ($state !== null && $state->limited) {
-                    LoggerFactory::get(LogChannels::RELAY)->warning(
-                        'Federation: inbound frame budget exceeded for peer',
-                        [
-                            'hub_id'   => $hubId,
-                            'reset_at' => $state->resetAt,
-                        ],
-                    );
-                    WebSocketCloseFrame::reject($connection, self::CLOSE_TRY_AGAIN_LATER);
+                    if ($state !== null && $state->limited) {
+                        LoggerFactory::get(LogChannels::RELAY)->warning(
+                            'Federation: inbound frame budget exceeded for peer',
+                            [
+                                'hub_id'   => $hubId,
+                                'reset_at' => $state->resetAt,
+                            ],
+                        );
+                        WebSocketCloseFrame::reject($connection, self::CLOSE_TRY_AGAIN_LATER);
 
-                    return;
+                        return;
+                    }
                 }
             }
         }
@@ -747,6 +792,7 @@ final class FederationWorker
         $connId = spl_object_id($connection);
         $hubId = self::$connHubIds[$connId] ?? null;
         unset(self::$connHubIds[$connId]);
+        unset(self::$connClientIps[$connId]);
 
         $controller = $this->resolveController();
         if ($controller === null) {
@@ -953,6 +999,93 @@ final class FederationWorker
     }
 
     /**
+     * Resolve the TRUSTED client IP for one inbound connect exactly once
+     * (S-tunnel-07, phlix-hub-tunnel-041): the same value feeds the connect
+     * bucket and the pre-verification frame bucket, so a thrower cannot be
+     * charged differently on the two gates. A resolver throw is named on the
+     * log and yields null — the connect then falls open UNLIMITED (R2 arm of
+     * the M-HUB-14 law), the socket simply carries no pre-verification frame
+     * key until it earns the identity stamp.
+     */
+    private function resolveClientIp(TcpConnection $connection, WorkermanRequest $request, string $hubId): ?string
+    {
+        try {
+            $this->trustedProxyResolver ??= new TrustedProxyResolver();
+
+            return $this->trustedProxyResolver->resolve(
+                $connection->getRemoteIp(),
+                self::upgradeHeader($request, 'x-forwarded-for'),
+                self::upgradeHeader($request, 'x-real-ip'),
+            );
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'Federation: client IP resolution threw — failing open (unlimited)',
+                [
+                    'hub_id' => $hubId,
+                    'error'  => $e->getMessage(),
+                ],
+            );
+
+            return null;
+        }
+    }
+
+    /**
+     * Resolve the federation connection registry once, defensively
+     * (S-tunnel-07). Null when the container does not wire it or errors.
+     */
+    private function connectionManager(): ?FederationConnectionManager
+    {
+        return $this->connectionManager ??= $this->resolveConnectionManager();
+    }
+
+    private function resolveConnectionManager(): ?FederationConnectionManager
+    {
+        try {
+            /** @var mixed $manager */
+            $manager = $this->container->get(FederationConnectionManager::class);
+        } catch (Throwable) {
+            return null;
+        }
+
+        return $manager instanceof FederationConnectionManager ? $manager : null;
+    }
+
+    /**
+     * Which rate-limit bucket one inbound frame charges (S-tunnel-07,
+     * phlix-hub-tunnel-041).
+     *
+     * The claimed hub id's identity bucket ({@see RateLimitProfiles::FEDERATION_FRAME}
+     * key `federation_frame:<hub_id>`) is reserved for the socket that ACTUALLY
+     * carries the H-4 verified stamp for that id: the registered connection is
+     * this connection AND {@see FederationConnectionManager::isVerified()}
+     * holds. Before that stamp (or on a socket the registry no longer knows),
+     * the frame pays the socket's own resolved-IP bucket
+     * `federation_frame_ip:<ip>` — an attacker forging a victim's hub id can
+     * only burn his own IP's headroom, never the victim leaf's 120/60s
+     * budget. A socket with neither an identity stamp nor a resolved IP
+     * returns null: the frame dispatches UNCHARGED (fail-open; a process that
+     * cannot attribute the byte cannot bill for it). The two keyspaces are
+     * disjoint (`federation_frame:` vs `federation_frame_ip:` prefixes), so
+     * an id and an IP can never share state.
+     */
+    private function frameBucketKey(TcpConnection $connection, string $hubId): ?string
+    {
+        $manager = $this->connectionManager();
+        if (
+            $manager !== null
+            && $manager->getConnection($hubId) === $connection
+            && $manager->isVerified($hubId)
+        ) {
+            return 'federation_frame:' . $hubId;
+        }
+
+        $ip = self::$connClientIps[spl_object_id($connection)] ?? '';
+
+        return $ip === '' ? null : 'federation_frame_ip:' . $ip;
+    }
+
+    /**
      * Attribute one inbound :8805 frame's real wire bytes to its hub's live
      * session row (S-tunnel-27, phlix-hub-tunnel-032/045). Frames before the
      * handshake registers a session (and anything without a live row) simply
@@ -974,7 +1107,7 @@ final class FederationWorker
     }
 
     /**
-     * Clear static connection map.
+     * Clear static connection maps.
      *
      * Intended for test isolation only.
      *
@@ -983,5 +1116,6 @@ final class FederationWorker
     public static function reset(): void
     {
         self::$connHubIds = [];
+        self::$connClientIps = [];
     }
 }
