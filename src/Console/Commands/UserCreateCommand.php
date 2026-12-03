@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Console\Commands;
 
+use Phlix\Hub\Auth\AuthManager;
+use Phlix\Hub\Auth\PasswordHasher;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Console\Commands\Concerns\JsonOutput;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -26,8 +28,6 @@ use Throwable;
 
 use function filter_var;
 use function is_string;
-use function preg_match;
-use function strlen;
 use function trim;
 
 use const FILTER_VALIDATE_EMAIL;
@@ -35,12 +35,20 @@ use const FILTER_VALIDATE_EMAIL;
 /**
  * `user:create {username} --email= --password= [--display-name=] [--json]` — add an account.
  *
- * Applies the same field rules the hub's public registration path enforces
- * (username 3–50 chars, letters/digits/underscore only; a valid email; a
- * non-empty password) before delegating to {@see UserRepository::create()},
- * which Argon2ID-hashes the supplied plain password. A username collision or a
- * duplicate email is refused as `Command::INVALID` rather than surfacing as a
- * database UNIQUE violation.
+ * Applies the hub's public registration field contract through the very same
+ * code the web signup runs: the shared username predicate
+ * {@see AuthManager::usernameContractFailure()} (3–50 characters; letters,
+ * digits, underscore only) and the shared password length policy seam
+ * {@see PasswordHasher::lengthPolicyFailure()} (8..4096 characters, refusals
+ * printed byte-identical to the register-path messages), plus the same
+ * FILTER_VALIDATE_EMAIL email check. A username collision or a duplicate
+ * email is refused as `Command::INVALID` rather than surfacing as a database
+ * UNIQUE violation.
+ *
+ * An explicitly empty password keeps the CLI's dedicated "a password is
+ * required" help message (it names the three ways to supply one) and never
+ * reaches the length seam; any other out-of-bounds secret is refused with
+ * the registration-path message verbatim.
  *
  * The `display_name` key is ALWAYS passed to the repository (as `?string`) so
  * the array literal matches `create()`'s declared shape even when the operator
@@ -114,8 +122,9 @@ final class UserCreateCommand extends Command
         $displayNameOption = self::stringOption($input, 'display-name');
         $displayName = $displayNameOption !== '' ? $displayNameOption : null;
 
-        // Mirror the registration field rules exactly, in the same order, so
-        // `--json` consumers get identical validation semantics over CLI.
+        // Apply the registration field contract — literally the same
+        // predicates the web signup calls, in the same order — so `--json`
+        // consumers get identical validation semantics over CLI.
         $invalid = $this->validate($input, $output, $username, $email, $password);
         if ($invalid !== null) {
             return $invalid;
@@ -228,16 +237,9 @@ final class UserCreateCommand extends Command
         string $email,
         string $password,
     ): ?int {
-        if (strlen($username) < 3 || strlen($username) > 50) {
-            return $this->fail($input, $output, 'Username must be 3-50 characters.', Command::INVALID);
-        }
-        if (preg_match('/^[a-zA-Z0-9_]+$/', $username) !== 1) {
-            return $this->fail(
-                $input,
-                $output,
-                'Username must be alphanumeric with underscores only.',
-                Command::INVALID,
-            );
+        $usernameFailure = AuthManager::usernameContractFailure($username);
+        if ($usernameFailure !== null) {
+            return $this->fail($input, $output, $usernameFailure . '.', Command::INVALID);
         }
         if (filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
             return $this->fail($input, $output, 'Invalid email format.', Command::INVALID);
@@ -249,6 +251,13 @@ final class UserCreateCommand extends Command
                 'A password is required (--password, the interactive prompt, or one stdin line).',
                 Command::INVALID,
             );
+        }
+        $passwordFailure = PasswordHasher::lengthPolicyFailure($password);
+        if ($passwordFailure !== null) {
+            // Printed byte-identical to the register path's refusal — one
+            // seam, one message (the period suffix the username lines use
+            // would break that identity).
+            return $this->fail($input, $output, $passwordFailure, Command::INVALID);
         }
 
         return null;

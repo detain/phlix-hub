@@ -17,6 +17,13 @@
  * register — the scan works on PHP tokens, where those are
  * T_CONSTANT_ENCAPSED_STRING / T_COMMENT / T_DOC_COMMENT, not the bare
  * function-call token shape.
+ *
+ * S-hub-identity-08 (findings phlix-hub-identity-006 / phlix-hub-identity-031)
+ * extends this file's remit to the OTHER half of the same SSOT law: the
+ * password length bounds live as constants next to the primitives in
+ * PasswordHasher, and register() answers refusals in the seam's exact bytes
+ * — so the CLI (UserCreateCommand parity tests) and the web signup cannot
+ * drift into two different password contracts.
  */
 
 declare(strict_types=1);
@@ -24,6 +31,14 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Auth;
 
 use FilesystemIterator;
+use InvalidArgumentException;
+use Phlix\Hub\Auth\AuthManager;
+use Phlix\Hub\Auth\JwtHandler;
+use Phlix\Hub\Auth\PasswordHasher;
+use Phlix\Hub\Auth\UserRepository;
+use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\RateLimit\RateLimiter;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -156,5 +171,90 @@ final class PasswordHasherMintSiteCensusTest extends TestCase
             'PasswordHasher is exactly three primitive calls (hash/verify/needsRehash); a '
                 . 'different count means the class shape drifted away from the estate contract.'
         );
+    }
+
+    /**
+     * Unit-shaped AuthManager for the seam-equality probes below: invalid
+     * field refusals happen BEFORE the limiter and any hashing, so bare
+     * mocks suffice (mirrors the AuthManagerTest harness).
+     */
+    private function registrationManager(): AuthManager
+    {
+        $repository = $this->createMock(UserRepository::class);
+        $repository->method('usernameExists')->willReturn(false);
+        $repository->method('emailExists')->willReturn(false);
+
+        return new AuthManager(
+            $repository,
+            new JwtHandler('an-extra-long-test-secret-with-32-bytes-min'),
+            $this->createMock(AuditLogger::class),
+            $this->createMock(StructuredLogger::class),
+            new RateLimiter(windowSeconds: 900, maxAttempts: 5, cap: 1000),
+        );
+    }
+
+    /**
+     * S-hub-identity-08: the password bounds live as constants beside the
+     * primitives, register() throws the seam's exact bytes, and the CLI
+     * (UserCreateCommandTest parity pins) prints the same seam — so both
+     * account-creating paths answer out-of-bounds secrets identically.
+     */
+    public function testCliRegistrationFieldParityBoundsLiveInOneSeam(): void
+    {
+        $this->assertSame(8, PasswordHasher::MIN_PASSWORD_LENGTH);
+        $this->assertSame(4096, PasswordHasher::MAX_PASSWORD_LENGTH);
+
+        $this->assertSame(
+            'Password must be at least 8 characters',
+            PasswordHasher::lengthPolicyFailure('short7'),
+        );
+        $this->assertSame(
+            'Password must be at most 4096 characters',
+            PasswordHasher::lengthPolicyFailure(str_repeat('a', 4097)),
+        );
+        $this->assertNull(PasswordHasher::lengthPolicyFailure('abcdefgh'));
+
+        $manager = $this->registrationManager();
+
+        // register() is byte-equal to the seam, not merely similar: this is
+        // the half of the parity the CLI pins cannot see.
+        $tooShort = null;
+        try {
+            $manager->register('bob', 'bob@example.com', 'short');
+        } catch (InvalidArgumentException $e) {
+            $tooShort = $e->getMessage();
+        }
+        $this->assertSame(PasswordHasher::lengthPolicyFailure('short'), $tooShort);
+
+        $tooLong = null;
+        $oversized = str_repeat('a', 4097);
+        try {
+            $manager->register('bob', 'bob@example.com', $oversized);
+        } catch (InvalidArgumentException $e) {
+            $tooLong = $e->getMessage();
+        }
+        $this->assertSame(PasswordHasher::lengthPolicyFailure($oversized), $tooLong);
+
+        // Field order stays username → email → password: a valid underscore
+        // name with an out-of-bounds secret still reports the password seam.
+        $ordering = null;
+        try {
+            $manager->register('bob_1', 'bob@example.com', 'short');
+        } catch (InvalidArgumentException $e) {
+            $ordering = $e->getMessage();
+        }
+        $this->assertSame(PasswordHasher::lengthPolicyFailure('short'), $ordering);
+
+        // The shared username predicate (S-hub-identity-031): 'first.last'
+        // — once web-creatable and CLI-refused — is now refused by register()
+        // itself with the CLI's historical charset words (no trailing period;
+        // that decoration belongs to the console renderer).
+        $dotted = null;
+        try {
+            $manager->register('first.last', 'fl@example.com', 'secret123');
+        } catch (InvalidArgumentException $e) {
+            $dotted = $e->getMessage();
+        }
+        $this->assertSame('Username must be alphanumeric with underscores only', $dotted);
     }
 }

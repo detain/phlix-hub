@@ -43,14 +43,11 @@ use Workerman\MySQL\Connection;
  */
 class AuthManager
 {
-    /**
-     * Ceiling on accepted password length. Argon2id memory-cost is per-call,
-     * so an unbounded password on the anonymous register path is a cheap DoS
-     * amplifier; the DB column is VARCHAR(255) for the HASH and any human-
-     * memorable secret fits far below this. Rejected pre-hash, pre-limiter-
-     * success, with a plain validation error.
-     */
-    private const int MAX_PASSWORD_LENGTH = 4096;
+    /** @var int Floor of the shared username contract ({@see usernameContractFailure()}). */
+    public const USERNAME_MIN_LENGTH = 3;
+
+    /** @var int Ceiling of the shared username contract ({@see usernameContractFailure()}). */
+    public const USERNAME_MAX_LENGTH = 50;
 
     /**
      * Width of the refresh-replay grace window (seconds) — the server's CP-005
@@ -423,8 +420,9 @@ class AuthManager
         if ($this->registrationsAreClosed()) {
             throw new SignupsDisabledException('Registration is disabled on this hub');
         }
-        if (strlen($username) < 3 || strlen($username) > 50) {
-            throw new InvalidArgumentException('Username must be 3-50 characters');
+        $usernameFailure = self::usernameContractFailure($username);
+        if ($usernameFailure !== null) {
+            throw new InvalidArgumentException($usernameFailure);
         }
         if (filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
             throw new InvalidArgumentException('Invalid email format');
@@ -689,10 +687,10 @@ class AuthManager
 
     /**
      * The single password-strength policy for every secret this hub persists:
-     * 8..{@see MAX_PASSWORD_LENGTH} characters. Shared verbatim between
-     * {@see register()} and {@see changePassword()} so the two paths can
-     * never drift apart and an account's own password ceiling differs from
-     * the ceiling it signed up under.
+     * 8..4096 characters, resolved through the {@see PasswordHasher}
+     * length-policy seam so the {@see register()} / {@see changePassword()} /
+     * admin-reset paths and the `user:create` CLI all read ONE set of bounds
+     * and emit ONE set of messages.
      *
      * Messages are the exact historical register() strings — byte-stable
      * wire text for the 400 `validation_failed` frame.
@@ -701,12 +699,29 @@ class AuthManager
      */
     private static function assertPasswordPolicy(string $password): void
     {
-        if (strlen($password) < 8) {
-            throw new InvalidArgumentException('Password must be at least 8 characters');
+        $failure = PasswordHasher::lengthPolicyFailure($password);
+        if ($failure !== null) {
+            throw new InvalidArgumentException($failure);
         }
-        if (strlen($password) > self::MAX_PASSWORD_LENGTH) {
-            throw new InvalidArgumentException('Password must be at most 4096 characters');
+    }
+
+    /**
+     * The one username field contract every account-creating surface applies:
+     * 3..50 characters of letters, digits and underscore. Enforced verbatim
+     * by {@see register()} and by the `user:create` CLI (S-hub-identity-031:
+     * the CLI used to check a charset the web path never did, while its
+     * docblock claimed parity — one predicate now, no drift).
+     */
+    public static function usernameContractFailure(string $username): ?string
+    {
+        if (strlen($username) < self::USERNAME_MIN_LENGTH || strlen($username) > self::USERNAME_MAX_LENGTH) {
+            return 'Username must be ' . self::USERNAME_MIN_LENGTH . '-' . self::USERNAME_MAX_LENGTH . ' characters';
         }
+        if (preg_match('/^[a-zA-Z0-9_]+$/', $username) !== 1) {
+            return 'Username must be alphanumeric with underscores only';
+        }
+
+        return null;
     }
 
     /**

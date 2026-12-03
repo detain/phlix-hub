@@ -235,4 +235,87 @@ final class UserCreateCommandTest extends TestCase
         self::assertSame(Command::FAILURE, $exitCode);
         self::assertStringContainsString('User creation failed: db down', trim($tester->getDisplay()));
     }
+
+    /**
+     * S-hub-identity-08 (finding phlix-hub-identity-006): out-of-bounds
+     * passwords must be refused with the register() seam message printed
+     * byte-identical — same words, same lack of trailing period — through
+     * {@see PasswordHasher::lengthPolicyFailure()}, never a CLI-local copy.
+     */
+    public function testCliRegistrationFieldParityRefusesTooShortPasswordWithRegisterMessage(): void
+    {
+        $repository = $this->createMock(UserRepository::class);
+        $repository->expects(self::never())->method('create');
+
+        $tester = $this->tester($repository);
+        $exitCode = $tester->execute(
+            ['username' => 'bob', '--email' => 'bob@example.com', '--password' => 'short'],
+            ['decorated' => false],
+        );
+
+        self::assertSame(Command::INVALID, $exitCode);
+        self::assertSame("Password must be at least 8 characters\n", $tester->getDisplay());
+    }
+
+    public function testCliRegistrationFieldParityRefusesOversizedPasswordWithRegisterMessage(): void
+    {
+        $repository = $this->createMock(UserRepository::class);
+        $repository->expects(self::never())->method('create');
+
+        $tester = $this->tester($repository);
+        $exitCode = $tester->execute(
+            ['username' => 'bob', '--email' => 'bob@example.com', '--password' => str_repeat('a', 4097)],
+            ['decorated' => false],
+        );
+
+        self::assertSame(Command::INVALID, $exitCode);
+        self::assertSame("Password must be at most 4096 characters\n", $tester->getDisplay());
+    }
+
+    /**
+     * Both bounds are INCLUSIVE on the accept side: an 8-char and a 4096-char
+     * password sail past the seam untouched (the refusal tests above pin the
+     * fail side; these pin that the comparison is < / > and never <= / >=).
+     */
+    public function testCliRegistrationFieldParityAcceptsBoundaryLengthPasswords(): void
+    {
+        $repository = $this->createMock(UserRepository::class);
+        $repository->method('usernameExists')->willReturn(false);
+        $repository->method('emailExists')->willReturn(false);
+        $repository->expects(self::exactly(2))->method('create')->willReturn('new-id');
+
+        foreach (['abcdefgh', str_repeat('a', 4096)] as $password) {
+            $tester = $this->tester($repository);
+            self::assertSame(
+                Command::SUCCESS,
+                $tester->execute([
+                    'username' => 'bob',
+                    '--email' => 'bob@example.com',
+                    '--password' => $password,
+                ]),
+                'Boundary-length passwords must reach the repository, not the refusal seam.',
+            );
+        }
+    }
+
+    /**
+     * S-hub-identity-08 (finding phlix-hub-identity-031): the username field
+     * runs through the ONE shared predicate — {@see AuthManager::usernameContractFailure()}
+     * — so the dotted name register() accepts is refused here with the same
+     * words (CLI's byte-matrix adds the trailing period the prose lines carry).
+     */
+    public function testCliRegistrationFieldParitySharedUsernameContractRefusesDottedName(): void
+    {
+        $repository = $this->createMock(UserRepository::class);
+        $repository->expects(self::never())->method('create');
+
+        $tester = $this->tester($repository);
+        $exitCode = $tester->execute(
+            ['username' => 'first.last', '--email' => 'fl@example.com', '--password' => 'secret123'],
+            ['decorated' => false],
+        );
+
+        self::assertSame(Command::INVALID, $exitCode);
+        self::assertSame("Username must be alphanumeric with underscores only.\n", $tester->getDisplay());
+    }
 }

@@ -77,9 +77,47 @@ final class PasswordHasher
         'threads' => 1,
     ];
 
+    /**
+     * Floor of the one password-length policy every secret this hub persists
+     * must satisfy (S-hub-identity-08). The single source of truth shared by
+     * {@see AuthManager}'s register/change/reset path and the `user:create`
+     * CLI, so the two paths can no longer drift apart.
+     */
+    public const MIN_PASSWORD_LENGTH = 8;
+
+    /**
+     * Ceiling of the shared password-length policy. Argon2id memory-cost is
+     * per-call, so an unbounded password on the anonymous register path is a
+     * cheap DoS amplifier; the DB column is VARCHAR(255) for the HASH and any
+     * human-memorable secret fits far below this. Rejected pre-hash, with a
+     * plain validation error.
+     */
+    public const MAX_PASSWORD_LENGTH = 4096;
+
     /** Pure static surface — this class is not instantiable. */
     private function __construct()
     {
+    }
+
+    /**
+     * The shared field-bound policy seam: returns the canonical refusal
+     * message for a plaintext secret outside
+     * {@see MIN_PASSWORD_LENGTH}..{@see MAX_PASSWORD_LENGTH}, or null when it
+     * is within bounds. The message text is interpolated from the constants
+     * and is byte-stable wire text for the 400 `validation_failed` frame —
+     * {@see AuthManager::register()} throws it verbatim and the `user:create`
+     * CLI prints it verbatim, which is what keeps the two paths on one seam.
+     */
+    public static function lengthPolicyFailure(string $password): ?string
+    {
+        if (strlen($password) < self::MIN_PASSWORD_LENGTH) {
+            return 'Password must be at least ' . self::MIN_PASSWORD_LENGTH . ' characters';
+        }
+        if (strlen($password) > self::MAX_PASSWORD_LENGTH) {
+            return 'Password must be at most ' . self::MAX_PASSWORD_LENGTH . ' characters';
+        }
+
+        return null;
     }
 
     /**
