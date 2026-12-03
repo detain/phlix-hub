@@ -32,7 +32,7 @@ class SubdomainControllerTest extends TestCase
         $zoneManager = new StaticZoneManager('/tmp/zones');
         $certManager = $this->createMock(TlsCertificateManager::class);
         $logger = new StructuredLogger('test', []);
-        $dnsManager = new DnsAliasManager($db, $zoneManager, $certManager, $logger);
+        $dnsManager = new DnsAliasManager($db, $zoneManager, $logger);
 
         $jwtService = $this->createMock(EnrollmentJwtService::class);
 
@@ -50,7 +50,7 @@ class SubdomainControllerTest extends TestCase
         $zoneManager = new StaticZoneManager('/tmp/zones');
         $certManager = $this->createMock(TlsCertificateManager::class);
         $logger = new StructuredLogger('test', []);
-        $dnsManager = new DnsAliasManager($db, $zoneManager, $certManager, $logger);
+        $dnsManager = new DnsAliasManager($db, $zoneManager, $logger);
 
         $jwtService = $this->createMock(EnrollmentJwtService::class);
 
@@ -68,7 +68,7 @@ class SubdomainControllerTest extends TestCase
         $zoneManager = new StaticZoneManager('/tmp/zones');
         $certManager = $this->createMock(TlsCertificateManager::class);
         $logger = new StructuredLogger('test', []);
-        $dnsManager = new DnsAliasManager($db, $zoneManager, $certManager, $logger);
+        $dnsManager = new DnsAliasManager($db, $zoneManager, $logger);
 
         $jwtService = $this->createMock(EnrollmentJwtService::class);
 
@@ -86,7 +86,7 @@ class SubdomainControllerTest extends TestCase
         $zoneManager = new StaticZoneManager('/tmp/zones');
         $certManager = $this->createMock(TlsCertificateManager::class);
         $logger = new StructuredLogger('test', []);
-        $dnsManager = new DnsAliasManager($db, $zoneManager, $certManager, $logger);
+        $dnsManager = new DnsAliasManager($db, $zoneManager, $logger);
 
         $jwtService = $this->createMock(EnrollmentJwtService::class);
 
@@ -94,55 +94,6 @@ class SubdomainControllerTest extends TestCase
 
         $request = $this->createRequest('DELETE', [], "Bearer valid-token");
         $response = $controller->revoke($request, []);
-
-        $this->assertSame(400, $response->statusCode);
-    }
-
-    /**
-     * The explicit cert-refresh path must surface ACME-not-
-     * implemented as HTTP 501 with a stable error code and a docs
-     * link, NOT as a generic 500. A regression to the silent-stub
-     * behaviour would either return 204 (success) or 500 (mystery) —
-     * both fail this assertion.
-     */
-    public function testRefreshCertificateReturns501WhenAcmeNotImplemented(): void
-    {
-        $dnsManager = $this->createMock(DnsAliasManager::class);
-        $dnsManager->method('refreshCertificate')->willThrowException(new \RuntimeException(
-            'ACME certificate provisioning is not implemented in this build. '
-            . 'Provision certs out-of-band — see '
-            . 'https://detain.github.io/phlix-docs/hub-admin/tls.',
-        ));
-
-        $certManager = $this->createMock(TlsCertificateManager::class);
-        $jwtService = $this->createMock(EnrollmentJwtService::class);
-
-        $controller = new SubdomainController($dnsManager, $certManager, $jwtService);
-
-        $request = $this->createRequest('POST', [], null);
-        $response = $controller->refreshCertificate($request, ['id' => 'server-123']);
-
-        $this->assertSame(501, $response->statusCode);
-        $this->assertSame(
-            '<https://detain.github.io/phlix-docs/hub-admin/tls>; rel="help"',
-            $response->headers['Link'] ?? '',
-        );
-        $responseBody = (string) $response->body;
-        $this->assertStringContainsString('NOT_IMPLEMENTED', $responseBody);
-        $this->assertStringContainsString('tls.acme_not_implemented', $responseBody);
-        $this->assertStringContainsString('phlix-docs/hub-admin/tls', $responseBody);
-    }
-
-    public function testRefreshCertificateReturns400WithoutServerId(): void
-    {
-        $dnsManager = $this->createMock(DnsAliasManager::class);
-        $certManager = $this->createMock(TlsCertificateManager::class);
-        $jwtService = $this->createMock(EnrollmentJwtService::class);
-
-        $controller = new SubdomainController($dnsManager, $certManager, $jwtService);
-
-        $request = $this->createRequest('POST', [], null);
-        $response = $controller->refreshCertificate($request, []);
 
         $this->assertSame(400, $response->statusCode);
     }

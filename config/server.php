@@ -160,10 +160,37 @@ return [
     // the delete-everything sweep. See ServerReaper::normalizeRetentionDays().
     'audit_retention_days' => $envInt('HUB_AUDIT_RETENTION_DAYS', 365),
 
-    // Public domain used to build relay URLs for subdomain-allocated servers.
-    // Each enrolled server gets `<subdomain>.<public_domain>` (see migration
-    // 008 and `Phlix\Hub\Hub\DnsAliasManager`).
+    // Public display domain for subdomain-allocated servers: the server detail
+    // page renders `<subdomain>.<domain>`. TRUTH NOTES (S-hub-once-11): the
+    // phlix.media ALLOCATION plane derives FQDNs from the frozen constant
+    // Phlix\Hub\Hub\DnsAliasManager::DOMAIN, NOT from this key; the relay-URL
+    // builder this key once fed was removed by the subdomain adjudication.
+    // The live consumer (ServerDetailController) reads the same env var
+    // directly via getenv; this entry documents the knob and keeps it in the
+    // config surface (the deny-list name `server.public_domain` in
+    // HubSettingsRepository refers to it). Posture: docs/phlix-media-subdomains.md.
     'public_domain' => $envStr('HUB_PUBLIC_DOMAIN', 'phlix.media'),
+
+    // Directory holding the manually-maintained static DNS zone files.
+    // REAL CONSUMER: Phlix\Hub\Hub\StaticZoneManager, wired by
+    // HubServicesProvider; DnsAliasManager writes placeholder `0.0.0.0` A
+    // records into its zones during subdomain allocation. The hub itself does
+    // NOT serve subdomain traffic — publishing the zone is an operator action.
+    'dns_zone_dir' => $envStr('HUB_DNS_ZONE_DIR', '/home/phlix/data/dns/zones'),
+
+    // Directory holding operator-installed TLS certificates, one subdirectory
+    // per subdomain (`{sub}.phlix.media/fullchain.pem` + `privkey.pem`).
+    // REAL CONSUMER: Phlix\Hub\Hub\TlsCertificateManager read-side only
+    // (tls_status on the server detail page + tls paths in allocation
+    // responses). The hub never generates certificates — ACME provisioning
+    // was removed by the subdomain adjudication (S-hub-once-11).
+    'tls_certs_dir' => $envStr('HUB_TLS_CERTS_DIR', '/home/phlix/data/tls'),
+
+    // DNS provider driver name for the allocation plane. REAL CONSUMER:
+    // Phlix\Hub\Hub\DnsAliasManager ($providerType) — only 'static' (the
+    // StaticZoneManager placeholder-record path) exists; the value rides in
+    // allocation log context.
+    'dns_provider' => $envStr('HUB_DNS_PROVIDER', 'static'),
 
     // Public base URL (scheme + host) the hub advertises to enrolled servers
     // for heartbeats and JWKS fetches. See $hubBaseUrl derivation above.

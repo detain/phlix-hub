@@ -142,7 +142,6 @@ final class ControllerRequestsTest extends TestCase
             'ServerDetail::getServerDetail' => [ServerDetailController::class, 'getServerDetail'],
             'ServerList::listServers' => [ServerListController::class, 'listServers'],
             'ServerManage::deleteServer' => [ServerManageController::class, 'deleteServer'],
-            'ServerManage::accessInfo' => [ServerManageController::class, 'accessInfo'],
             'ServerProxy::proxy (error()-form)' => [ServerProxyController::class, 'proxy'],
             'UserPassword::changePassword' => [UserPasswordController::class, 'changePassword'],
             'UserQuota::viewOwnBandwidth (builder family)' => [UserQuotaController::class, 'viewOwnBandwidth'],

@@ -3378,42 +3378,6 @@ paths:
           $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/TooManyRequests"
-  "/api/v1/me/servers/{id}/access-info":
-    get:
-      operationId: "get_api_v1_me_servers_id_access_info"
-      tags: ["My Servers"]
-      summary: "Server access info"
-      description: |-
-        How to reach the server: direct LAN/WAN addresses, the allocated subdomain, and whether the
-        relay tunnel is up.
-      x-phlix-middleware: [AuthMiddleware]
-      parameters:
-        - name: "id"
-          in: path
-          required: true
-          description: "Resource id (8-4-4-4-12 hex UUID)."
-          schema:
-            type: string
-      security:
-        - bearerAuth: []
-      responses:
-        "200":
-          description: |-
-            Access frame `{server_id, direct_url, relay_url, relay_active}`. `relay_active` is the
-            live-tunnel presence signal (M-HUB-33), not an inference from heartbeats.
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/NotServerOwner"
-        "404":
-          $ref: "#/components/responses/NotFound"
-        "429":
-          $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/servers/{id}/relay-token":
     post:
       operationId: "post_api_v1_me_servers_id_relay_token"

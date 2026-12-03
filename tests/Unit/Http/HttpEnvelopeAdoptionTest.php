@@ -378,11 +378,13 @@ final class HttpEnvelopeAdoptionTest extends TestCase
             // RequestController/UserQuotaController/AdminUpdatesController requireAdmin (x3)
             [403, 'admin_required', 'Forbidden',
                 '{"error":"Forbidden","code":"admin_required"}', 3],
-            // ServerManageController x2, ClientRelayTokenController, ServerDetailController (x4)
+            // ServerManageController x1, ClientRelayTokenController, ServerDetailController — 3 each;
+            // S-hub-once-11 ground-truth (grep): accessInfo() deletion removed one bare-frame site per
+            // code (this ledger is hand-summed, cannot self-redden — site-set proof stands).
             [404, 'server.not_found', 'Not Found',
-                '{"error":"Not Found","code":"server.not_found"}', 4],
+                '{"error":"Not Found","code":"server.not_found"}', 3],
             [403, 'server.not_owned', 'Forbidden',
-                '{"error":"Forbidden","code":"server.not_owned"}', 4],
+                '{"error":"Forbidden","code":"server.not_owned"}', 3],
             [400, 'missing_server_id', 'Bad Request',
                 '{"error":"Bad Request","code":"missing_server_id"}', 1],
             [403, 'not_server_owner', 'Forbidden',
@@ -406,7 +408,7 @@ final class HttpEnvelopeAdoptionTest extends TestCase
             );
             $sites += $count;
         }
-        self::assertSame(29, $sites, 'rest-sweep bare-frame site census moved');
+        self::assertSame(27, $sites, 'rest-sweep bare-frame site census moved');
     }
 
     public function testRestSweepMessageFramesAreByteIdentical(): void

@@ -15,7 +15,8 @@ use PHPUnit\Framework\Attributes\Group;
  *  - the column stays VARCHAR(63) NULL — 059 alters the INDEX, never the
  *    column; NULL remains the shared "not yet allocated" state;
  *  - a UNIQUE index over precisely the subdomain column (uk_servers_subdomain)
- *    is what makes DnsAliasManager::resolve()'s single-row lookup a database
+ *    is what makes DnsAliasManager's allocation-side existence probe
+ *    (subdomainExists()/ensureUnique()) a single-row lookup by database
  *    guarantee rather than planner luck, and turns the check-then-act race in
  *    ensureUnique() into a loud 1062 instead of a silently duplicated public
  *    hostname;

@@ -8,7 +8,6 @@ use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\MockObject\MockObject;
 use Phlix\Hub\Hub\DnsAliasManager;
 use Phlix\Hub\Hub\Dns\StaticZoneManager;
-use Phlix\Hub\Hub\TlsCertificateManager;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Workerman\MySQL\Connection;
 
@@ -17,7 +16,6 @@ class DnsAliasManagerTest extends TestCase
     private string $tmpDir;
     private Connection&MockObject $db;
     private StaticZoneManager $zoneManager;
-    private TlsCertificateManager&MockObject $certManager;
     private StructuredLogger $logger;
     private DnsAliasManager $manager;
 
@@ -29,13 +27,11 @@ class DnsAliasManagerTest extends TestCase
 
         $this->db = $this->createMock(Connection::class);
         $this->zoneManager = new StaticZoneManager($this->tmpDir . '/zones');
-        $this->certManager = $this->createMock(TlsCertificateManager::class);
         $this->logger = new StructuredLogger('test', []);
 
         $this->manager = new DnsAliasManager(
             $this->db,
             $this->zoneManager,
-            $this->certManager,
             $this->logger,
         );
     }
@@ -73,11 +69,9 @@ class DnsAliasManagerTest extends TestCase
                 return [];
             });
 
-        // allocateSubdomain() no longer triggers TLS provisioning;
-        // operators install certs out-of-band (phlix-docs docs/hub-admin/tls.md).
-        // The mock therefore expects no call at all.
-        $this->certManager->expects($this->never())->method('provisionCertificate');
-
+        // TLS provisioning is not part of allocation (and not part of this
+        // build at all since S-hub-once-11): operators install certs
+        // out-of-band, see docs/phlix-media-subdomains.md.
         $subdomain = $this->manager->allocateSubdomain($serverId);
 
         $this->assertSame(8, strlen($subdomain));
@@ -104,69 +98,6 @@ class DnsAliasManagerTest extends TestCase
         $this->assertNull($subdomain);
     }
 
-    public function testResolveReturnsNullForUnknownSubdomain(): void
-    {
-        $subdomain = 'unknown123';
-
-        $this->db->method('query')
-            ->willReturnCallback(function (string $sql, array $params) {
-                if (str_contains($sql, 'SELECT id FROM servers WHERE subdomain')) {
-                    return [];
-                }
-                return [];
-            });
-
-        $resolved = $this->manager->resolve($subdomain);
-
-        $this->assertNull($resolved);
-    }
-
-    /**
-     * In this build TlsCertificateManager::provisionCertificate()
-     * throws RuntimeException (ACME not implemented). Subdomain
-     * allocation must still succeed — and not even call the cert
-     * manager — so DNS works while operators install TLS material
-     * out-of-band; see phlix-docs/docs/hub-admin/tls.md.
-     */
-    public function testAllocateSubdomainDoesNotInvokeCertProvisioning(): void
-    {
-        $serverId = 'server-no-cert-call';
-
-        $this->db->method('query')->willReturn([]);
-        $this->certManager->expects($this->never())->method('provisionCertificate');
-
-        $subdomain = $this->manager->allocateSubdomain($serverId);
-
-        $this->assertSame(8, strlen($subdomain));
-    }
-
-    /**
-     * refreshCertificate(), by contrast, MUST surface the
-     * NotImplemented exception. It is the explicit "provision now"
-     * path; silently swallowing it would re-introduce the silent-stub
-     * lie at a different layer.
-     */
-    public function testRefreshCertificatePropagatesNotImplementedException(): void
-    {
-        $serverId = 'server-refresh';
-
-        $this->db->method('query')->willReturn([
-            ['subdomain' => 'abc12345'],
-        ]);
-
-        $this->certManager->method('provisionCertificate')
-            ->willThrowException(new \RuntimeException(
-                'ACME certificate provisioning is not implemented in this build. '
-                . 'Provision certs out-of-band — see '
-                . 'https://detain.github.io/phlix-docs/hub-admin/tls.',
-            ));
-
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('ACME certificate provisioning is not implemented');
-
-        $this->manager->refreshCertificate($serverId);
-    }
-
     // --- review hub Minor 43: DB-then-DNS drift on provider failure -----------
 
     public function testDnsRecordFailureRevertsTheSubdomainRowAndRethrows(): void
@@ -185,7 +116,7 @@ class DnsAliasManagerTest extends TestCase
         $dns->method('addRecord')->willThrowException(new \RuntimeException('provider down'));
         $dns->expects($this->never())->method('updateSoa');
 
-        $manager = new DnsAliasManager($this->db, $dns, $this->certManager, $this->logger);
+        $manager = new DnsAliasManager($this->db, $dns, $this->logger);
 
         try {
             $manager->allocateSubdomain($serverId);
@@ -225,7 +156,7 @@ class DnsAliasManagerTest extends TestCase
         $dns->expects($this->once())->method('addRecord');
         $dns->method('updateSoa')->willThrowException(new \RuntimeException('soa write failed'));
 
-        $manager = new DnsAliasManager($this->db, $dns, $this->certManager, $this->logger);
+        $manager = new DnsAliasManager($this->db, $dns, $this->logger);
 
         try {
             $manager->allocateSubdomain($serverId);
@@ -276,12 +207,15 @@ class DnsAliasManagerTest extends TestCase
         // The constraint makes single-row lookups a database guarantee, but
         // the queries stay defensively LIMIT 1 — the law they cite lives in
         // migration 059, pinned via the docblock anchor.
-        $this->assertSame(2, substr_count($src, "'SELECT id FROM servers WHERE subdomain = :subdomain LIMIT 1'"));
+        // S-hub-once-11 measured rotation 2->1 for both counts: the host
+        // routing lookup in resolve() was removed with the dead phlix.media
+        // consuming half, leaving one existence-probe site and one anchor.
+        $this->assertSame(1, substr_count($src, "'SELECT id FROM servers WHERE subdomain = :subdomain LIMIT 1'"));
         $this->assertStringContainsString(
             "'SELECT subdomain FROM servers WHERE id = :id AND subdomain IS NOT NULL LIMIT 1'",
             $src
         );
-        $this->assertSame(2, substr_count($src, '059_servers_subdomain_unique'));
+        $this->assertSame(1, substr_count($src, '059_servers_subdomain_unique'));
     }
 
     public function testCollisionAtTheConstraintPropagatesLoudlyBeforeAnyDnsWrite(): void
@@ -311,7 +245,7 @@ class DnsAliasManagerTest extends TestCase
         $dns->expects($this->never())->method('addRecord');
         $dns->expects($this->never())->method('updateSoa');
 
-        $manager = new DnsAliasManager($this->db, $dns, $this->certManager, $this->logger);
+        $manager = new DnsAliasManager($this->db, $dns, $this->logger);
 
         try {
             $manager->allocateSubdomain($serverId);

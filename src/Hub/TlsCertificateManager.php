@@ -11,16 +11,14 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Hub;
 
-use RuntimeException;
-
 /**
- * Manages TLS certificates for server subdomains.
+ * Read-side view onto operator-installed TLS certificates for server subdomains.
  *
- * NOTE: ACME (Let's Encrypt) automated provisioning is NOT implemented
- * in this build. Calling
- * {@see provisionCertificate()} or the underlying ACME challenge will
- * throw a {@see RuntimeException}. Operators must provision certs
- * out-of-band — see phlix-docs/docs/hub-admin/tls.md.
+ * NOTE: This build contains no ACME machinery at all. The provisioning
+ * stub was removed by the phlix.media subdomain adjudication
+ * (S-hub-once-11); certificates are installed out-of-band by the
+ * operator — see phlix-docs/docs/hub-admin/tls.md and
+ * docs/phlix-media-subdomains.md.
  *
  * The read-side helpers ({@see getCertificatePath()},
  * {@see getPrivateKeyPath()}) honestly return null when the on-disk
@@ -35,68 +33,11 @@ class TlsCertificateManager
     private const int RENEW_BEFORE_DAYS = 60;
 
     /**
-     * Stable, machine-grep-able exception message emitted by every
-     * code path that pretends to "provision" a certificate. Tests pin
-     * to this exact string so a future regression to the silent-stub
-     * behaviour fails fast.
-     */
-    public const string NOT_IMPLEMENTED_MESSAGE =
-        'ACME certificate provisioning is not implemented in this build. '
-        . 'Provision certs out-of-band — see '
-        . 'https://detain.github.io/phlix-docs/hub-admin/tls.';
-
-    /**
-     * @param string                                   $certsDir   Directory to store certificates.
-     * @param string                                   $acmeEmail  Email for Let's Encrypt account (unused; reserved).
-     * @param \Phlix\Hub\Common\Logger\StructuredLogger $logger     Application logger.
+     * @param string $certsDir Directory holding operator-installed certificates.
      */
     public function __construct(
         private readonly string $certsDir,
-        private readonly string $acmeEmail,
-        private readonly \Phlix\Hub\Common\Logger\StructuredLogger $logger,
     ) {
-        // $acmeEmail is retained on the constructor signature for forward
-        // compatibility with the eventual ACME implementation; until then
-        // it is only exposed via getAcmeEmail() for diagnostics/logging.
-    }
-
-    /**
-     * Return the configured ACME account email.
-     *
-     * Exposed for operators / diagnostic endpoints that want to show
-     * which contact would be used once ACME is implemented.
-     *
-     * @return string Configured ACME contact email.
-     */
-    public function getAcmeEmail(): string
-    {
-        return $this->acmeEmail;
-    }
-
-    /**
-     * Provision a TLS certificate for a subdomain.
-     *
-     * NOT IMPLEMENTED. This build does not ship automated ACME
-     * provisioning. Operators must install certs out-of-band; see
-     * phlix-docs/docs/hub-admin/tls.md.
-     *
-     * @param string $subdomain Subdomain label (e.g. "abc12345").
-     *
-     * @return bool Never returns — always throws.
-     *
-     * @throws RuntimeException Always, with {@see NOT_IMPLEMENTED_MESSAGE}.
-     *
-     */
-    public function provisionCertificate(string $subdomain): bool
-    {
-        $fqdn = $subdomain . '.phlix.media';
-
-        $this->logger->warning(
-            'TlsCertificateManager::provisionCertificate() called but ACME is not implemented',
-            ['fqdn' => $fqdn],
-        );
-
-        throw new RuntimeException(self::NOT_IMPLEMENTED_MESSAGE);
     }
 
     /**
@@ -281,12 +222,12 @@ class TlsCertificateManager
      * misinterpreted as flags or redirection.
      *
      * NOTE: This method blocks the calling coroutine/worker while waiting
-     * for the child process to complete. In the current build, ACME automated
-     * certificate provisioning is NOT implemented ({@see NOT_IMPLEMENTED_MESSAGE});
-     * operators must provision certs out-of-band. If ACME is enabled in a
-     * future build, this call should be moved to a dedicated maintenance
-     * worker or run inside a Swoole coroutine so it does not stall
-     * request-serving workers (see P1 / findings plan).
+     * for the child process to complete. In the current build it is only
+     * reached from the read-side expiry helpers, which feed one small
+     * `openssl x509` invocation. If it is ever called on a hot path, the
+     * call should be moved to a dedicated maintenance worker or run
+     * inside a Swoole coroutine so it does not stall request-serving
+     * workers.
      *
      * @param list<string> $argv     Argv (argv[0] is the program).
      * @param string|null  $stdin    Optional stdin payload.

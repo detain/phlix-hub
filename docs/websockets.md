@@ -427,9 +427,9 @@ step; nothing moves under this row):
 > an owner-level architecture decision (the options in the M2 banner above),
 > batched into plan review; this containment law is recorded here so the
 > revival step cannot land without it. Documentation only — no code change
-> accompanies this row. (Related: the half-wired status of the
-> wildcard-subdomain allocation plane is recorded under phlix-hub-tunnel-055
-> in the `RelayRouter` / `SubdomainController` class headers.)
+> accompanies this row. (Related: the wildcard-subdomain plane's
+> phlix-hub-tunnel-055 adjudication landed under S-hub-once-11 — the
+> delete/demote posture is recorded in `docs/phlix-media-subdomains.md`.)
 
 ---
 

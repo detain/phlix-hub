@@ -1005,14 +1005,6 @@ final class Application
                 },
             );
             $r->get(
-                '/me/servers/{id}/access-info',
-                static function (Request $req, array $params) use ($serverManage): Response {
-                    /** @var array<string, string> $typedParams */
-                    $typedParams = $params;
-                    return $serverManage->accessInfo($req, $typedParams);
-                },
-            );
-            $r->get(
                 '/me/libraries',
                 static function (Request $req) use ($libraryController): Response {
                     return $libraryController->listForServer($req);

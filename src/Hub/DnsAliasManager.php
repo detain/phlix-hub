@@ -23,7 +23,11 @@ use Workerman\MySQL\Connection;
  *   - Allocate a unique subdomain when a server requests one
  *   - Store subdomain mappings in the database
  *   - Create/remove DNS records via the configured DNS provider
- *   - Provision and manage TLS certificates
+ *
+ * Posture (S-hub-once-11 adjudication): the records this manager writes are
+ * static-zone PLACEHOLDER A records ('0.0.0.0'); the hub does not serve
+ * {sub}.phlix.media traffic and TLS is entirely operator-side. See
+ * docs/phlix-media-subdomains.md.
  *
  * @package Phlix\Hub\Hub
  */
@@ -37,14 +41,12 @@ class DnsAliasManager
     /**
      * @param Connection                                  $db           MySQL connection.
      * @param StaticZoneManager                          $dnsProvider  DNS provider for record management.
-     * @param TlsCertificateManager                      $certManager TLS certificate manager.
      * @param \Phlix\Hub\Common\Logger\StructuredLogger    $logger      Application logger.
      * @param string                                      $providerType DNS provider type.
      */
     public function __construct(
         private readonly Connection $db,
         private readonly StaticZoneManager $dnsProvider,
-        private readonly TlsCertificateManager $certManager,
         private readonly \Phlix\Hub\Common\Logger\StructuredLogger $logger,
         private readonly string $providerType = 'static',
     ) {
@@ -129,14 +131,12 @@ class DnsAliasManager
             throw $dnsFailure;
         }
 
-        // NOTE: TLS provisioning is intentionally NOT triggered here.
-        // In this build TlsCertificateManager::provisionCertificate()
-        // throws RuntimeException (ACME not implemented); operators
-        // install certs out-of-band — see phlix-docs/docs/hub-admin/tls.md.
-        // Allocating the subdomain (DNS record + DB row) must still
-        // succeed independently. Use refreshCertificate() for an
-        // explicit cert-refresh call site that surfaces the
-        // limitation as HTTP 501.
+        // NOTE: TLS is intentionally not touched here. This build has no
+        // certificate provisioning at all (the ACME stub was removed by the
+        // S-hub-once-11 adjudication); operators install certs out-of-band
+        // under the configured certs dir — see phlix-docs/docs/hub-admin/tls.md
+        // and docs/phlix-media-subdomains.md. Allocating the subdomain
+        // (DNS placeholder record + DB row) succeeds independently of TLS.
 
         $this->logger->info('Subdomain allocated', [
             'server_id' => $serverId,
@@ -179,38 +179,6 @@ class DnsAliasManager
     }
 
     /**
-     * Resolve a subdomain to its server ID.
-     *
-     * Under migration 059_servers_subdomain_unique the equality predicate on
-     * `subdomain` matches at most one row by DB constraint, so the reverse
-     * lookup is deterministic. LIMIT 1 is retained only as a defensive shape;
-     * the check-then-act TOCTOU in ensureUnique now fails loud (1062) at the
-     * UPDATE rather than silently creating an ambiguous second claim.
-     *
-     * @param string $subdomain Subdomain label.
-     *
-     * @return string|null Server ID or null if subdomain is not allocated.
-     *
-     */
-    public function resolve(string $subdomain): ?string
-    {
-        /** @var list<array<string, mixed>> $rows */
-        $rows = $this->db->query(
-            'SELECT id FROM servers WHERE subdomain = :subdomain LIMIT 1',
-            ['subdomain' => $subdomain],
-        );
-
-        if (empty($rows)) {
-            return null;
-        }
-
-        /** @var string $serverId */
-        $serverId = $rows[0]['id'];
-
-        return $serverId;
-    }
-
-    /**
      * Revoke a server's subdomain.
      *
      * Removes the DNS record and clears the subdomain from the database.
@@ -239,31 +207,6 @@ class DnsAliasManager
             'server_id' => $serverId,
             'subdomain' => $subdomain,
         ]);
-    }
-
-    /**
-     * Refresh the TLS certificate for a subdomain.
-     *
-     * In this build, automated ACME provisioning is not implemented;
-     * {@see TlsCertificateManager::provisionCertificate()} throws
-     * {@see \RuntimeException}. Callers should catch it and surface
-     * a 501 Not Implemented to the client. See phlix-docs/docs/hub-admin/tls.md.
-     *
-     * @param string $serverId Server UUID.
-     *
-     * @return bool True if renewal succeeded.
-     *
-     * @throws \RuntimeException When ACME provisioning is not implemented.
-     *
-     */
-    public function refreshCertificate(string $serverId): bool
-    {
-        $subdomain = $this->getSubdomain($serverId);
-        if ($subdomain === null) {
-            return false;
-        }
-
-        return $this->certManager->provisionCertificate($subdomain);
     }
 
     /**

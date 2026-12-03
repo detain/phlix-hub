@@ -859,11 +859,14 @@ sudo chown -R phlix-hub:phlix-hub /opt/phlix-hub
 ### 4. Environment configuration
 
 The Hub is configured almost entirely through environment variables (see the
-[reference](#configuration-reference)) — with five exceptions that live in the
-merged config files only and have no env seam: `hub_signing_key_path`,
-`dns_zone_dir`, `tls_certs_dir`, `acme_email` and `dns_provider`, read with
-built-in defaults by `HubServicesProvider` and gating the DNS-alias/TLS
-surfaces. Create an env file the service will load:
+[reference](#configuration-reference)) — with one exception that lives in the
+merged config files only and has no env seam: `hub_signing_key_path`. The
+DNS-alias/TLS dials (`dns_zone_dir`, `tls_certs_dir`, `dns_provider`) gained
+env seams (`HUB_DNS_ZONE_DIR`, `HUB_TLS_CERTS_DIR`, `HUB_DNS_PROVIDER`) with
+the phlix.media subdomain adjudication (S-hub-once-11), and `acme_email` is
+gone with the removed provisioning stub. See
+[`docs/phlix-media-subdomains.md`](docs/phlix-media-subdomains.md).
+Create an env file the service will load:
 
 ```bash
 sudo tee /etc/phlix-hub.env >/dev/null <<EOF
@@ -1684,7 +1687,6 @@ owner decision so the next contributor does not rediscover it.
 | `POST` | `/api/v1/server-claims/claim` | User redeems a claim code (protected) |
 | `GET` | `/api/v1/me/servers` | List your servers (protected) |
 | `DELETE` | `/api/v1/me/servers/{id}` | Remove a server (protected) |
-| `GET` | `/api/v1/me/servers/{id}/access-info` | Connection info (protected) |
 | `POST` | `/api/v1/servers/{id}/heartbeat` | Server liveness (enrollment JWT) |
 | `GET` | `/api/v1/servers/{id}/info` | Server metadata (enrollment JWT) |
 | `POST`/`DELETE` | `/api/v1/servers/{id}/subdomain` | Allocate / revoke subdomain (enrollment JWT) |
@@ -1780,13 +1782,16 @@ lanes see the intent behind the shapes, not just the shapes:
   [`docs/websockets.md`](docs/websockets.md) — default the throttled path,
   and fail an individual client channel on per-client budget exhaustion,
   never the shared tunnel (no co-tenant collateral).
-- **Wildcard-subdomain plane is half-wired** (phlix-hub-tunnel-055):
-  subdomain allocation and deletion
-  (`POST`/`DELETE /api/v1/servers/{id}/subdomain`) are LIVE, but nothing
-  consumes the allocation — no Host routing, no automated TLS.
-  Finish-or-remove is an owner decision recorded under S-tunnel-36; the
-  consuming half must not be wired without certs + Host routing +
-  origin-split headers landing together.
+- **Wildcard-subdomain plane: adjudicated (delete/demote)** (phlix-hub-tunnel-055,
+  landed under S-hub-once-11): subdomain allocation and deletion
+  (`POST`/`DELETE /api/v1/servers/{id}/subdomain`) remain LIVE — phlix-server's
+  `SubdomainClient` consumes them — but the hub serves NO `{sub}.phlix.media`
+  traffic: the dead consuming half (Host routing, the ACME refresh path, the
+  access-info endpoint) was removed rather than finished. Full posture and the
+  manual-DNS/certificate operator duties live in
+  [`docs/phlix-media-subdomains.md`](docs/phlix-media-subdomains.md); if the
+  finish branch is ever taken, the consuming half must not be wired without
+  certs + Host routing + origin-split headers landing together.
 - **Fail-open relay accounting** (phlix-hub-tunnel-056): a
   throttle-resolution DB blip mounts a client unthrottled until the next
   mount re-reads, and the buffered proxy legs count framing estimates

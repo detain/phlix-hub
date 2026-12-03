@@ -156,30 +156,6 @@ final class MyServersFlowTest extends RealDatabaseTestCase
         self::assertStringContainsString('server.not_owned', $response->body);
     }
 
-    public function testAccessInfoReturnsDirectUrl(): void
-    {
-        $userResult = $this->auth->register('frank', 'frank@example.com', 'password123');
-        $userId = self::stringNode($userResult['user']['id'] ?? '');
-        self::assertNotEmpty($userId);
-
-        $directUrl = 'https://192.168.1.100:32400';
-        $serverId = $this->insertTestServer(
-            $userId,
-            'Frank Server',
-            '0.12.0',
-            'online',
-            [$directUrl],
-        );
-
-        $request = new Request();
-        $request->userId = $userId;
-
-        $response = $this->serverManageController->accessInfo($request, ['id' => $serverId]);
-        self::assertSame(200, $response->statusCode);
-        self::assertStringContainsString($directUrl, $response->body);
-        self::assertStringContainsString('relay_active', $response->body);
-    }
-
     public function testUnauthenticatedRequestReturns401(): void
     {
         $request = new Request();

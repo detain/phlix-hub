@@ -50,8 +50,6 @@ final class HttpServicesProvider implements ServiceProviderInterface
      */
     public function register(ContainerBuilder $builder, array $appConfig): void
     {
-        $publicDomain = self::stringOr($appConfig, 'public_domain', 'phlix.media');
-
         $builder->addDefinitions([
             // S312 — EXPLICIT, and the explicitness is the point.
             //
@@ -144,8 +142,8 @@ final class HttpServicesProvider implements ServiceProviderInterface
             ServerManageController::class => factory(static function (
                 ServerInfoHandler $serverInfo,
                 Connection $db,
-            ) use ($publicDomain): ServerManageController {
-                return new ServerManageController($serverInfo, $db, $publicDomain);
+            ): ServerManageController {
+                return new ServerManageController($serverInfo, $db);
             }),
 
             // CP-029 (D-1a hub twin): the middleware gains the session-family
@@ -170,18 +168,5 @@ final class HttpServicesProvider implements ServiceProviderInterface
                 return new AdminMiddleware($users, $audit);
             }),
         ]);
-    }
-
-    /**
-     * @param array<string, mixed> $config
-     */
-    private static function stringOr(array $config, string $key, string $default): string
-    {
-        /**
-         * @var mixed $value
-         * @psalm-suppress MixedAssignment
-         */
-        $value = $config[$key] ?? null;
-        return is_string($value) && $value !== '' ? $value : $default;
     }
 }

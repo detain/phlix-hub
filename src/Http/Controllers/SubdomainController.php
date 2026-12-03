@@ -43,24 +43,23 @@ use Phlix\Hub\Jwt\JwtHeader;
  * (contracts reuse-target sanction, hub-side promotion of the named residual);
  * registry coverage for this controller is complete.
  *
- * ## Half-wired plane: finish-or-remove — decision owed
+ * ## Phlix.media subdomain plane: adjudication landed
  *
- * phlix-hub-tunnel-055 (recorded by S-tunnel-36). The routes above are LIVE:
- * allocation and revocation work, enrollment-JWT auth, server-bound tokens,
- * and the DNS alias lands. What does NOT exist is the consuming half: no
- * request path routes `https://{subdomain}.phlix.media` hosts to a relay
- * session (zero production callers of
- * {@see \Phlix\Hub\Hub\RelayRouter::routeBySubdomain()}), automated ACME
- * provisioning is unimplemented (allocate returns empty cert paths
- * honestly), and the mount plane a routed session would feed is
- * declared-unavailable (M2 banner in `docs/websockets.md`). Benign today;
- * the hazard is a future wiring that activates the isolation plane without
- * the missing pieces landing together.
+ * phlix-hub-tunnel-055 recorded this plane as half-wired with a
+ * finish-or-remove decision owed. S-hub-once-11 executed the remove
+ * branch: the consuming half that never worked — RelayRouter host
+ * routing, DnsAliasManager::resolve(), and the ACME refresh path
+ * (including this controller's unrouted refresh-cert handler and its
+ * 501 frame) — has been deleted. What remains is the LIVE allocation
+ * plane: the routes above, enrollment-JWT auth, server-bound tokens,
+ * and the DNS alias landing. It is consumed by phlix-server's
+ * SubdomainClient.
  *
- * DECISION (S-tunnel-36 / phlix-hub-tunnel-055): finish (certs + Host
- * routing + origin-split headers) or remove the dead allocate path — an
- * owner-level choice batched into plan review. Do not leave the plane
- * half-live. Annotation only; behavior here is unchanged by that row.
+ * The hub does not serve {subdomain}.phlix.media traffic and TLS is
+ * operator-side. The full posture, and the law that a future re-finish
+ * must not be half-wired (certs + Host routing + origin-split headers
+ * landing together — see the M2 banner in docs/websockets.md), lives in
+ * docs/phlix-media-subdomains.md.
  *
  * @package Phlix\Hub\Http\Controllers
  */
@@ -82,7 +81,10 @@ final class SubdomainController
      * POST /api/v1/servers/{id}/subdomain — allocate or retrieve a subdomain.
      *
      * If the server already has a subdomain, returns the existing one.
-     * Otherwise, allocates a new subdomain and provisions a TLS certificate.
+     * Otherwise, allocates a new subdomain (DB row + static-zone DNS
+     * placeholder record). No certificate provisioning happens in this
+     * build; the response's tls paths stay empty until an operator
+     * installs cert material.
      *
      * @param Request          $request Workerman HTTP request.
      * @param array<string, string> $params Route params containing 'id' (server UUID).
@@ -178,55 +180,6 @@ final class SubdomainController
             'tls_cert_path' => $certPath ?? '',
             'tls_key_path' => $keyPath ?? '',
         ]);
-    }
-
-    /**
-     * POST /api/v1/servers/{id}/subdomain/refresh-cert — explicit
-     * cert refresh.
-     *
-     * In this build ACME is not implemented, so this method exists
-     * to give callers a documented 501 response with the
-     * `tls.acme_not_implemented` code rather than a generic 500. It
-     * is wired only via direct service-layer calls today; no public
-     * route maps to it yet.
-     *
-     * @param Request               $request Workerman HTTP request.
-     * @param array<string, string> $params  Route params containing 'id'.
-     *
-     * @return Response
-     *
-     */
-    public function refreshCertificate(Request $request, array $params): Response
-    {
-        unset($request);
-        $serverIdFromPath = $params['id'] ?? '';
-
-        if ($serverIdFromPath === '') {
-            return (new Response())->error(400, 'missing_server_id', 'MISSING_SERVER_ID', [
-                'message' => 'Server ID is required.',
-            ]);
-        }
-
-        try {
-            $this->dnsAliasManager->refreshCertificate($serverIdFromPath);
-        } catch (\RuntimeException $e) {
-            // S-hub-edge-06 (edge-023): the only RuntimeException this leg can
-            // raise is TlsCertificateManager::NOT_IMPLEMENTED_MESSAGE — the
-            // constant below carries its first sentence (the frame's `docs`
-            // key covers the out-of-band pointer); the full text is logged.
-            LoggerFactory::get(LogChannels::HTTP)->warning(
-                'Subdomain refresh-cert refused: ' . $e->getMessage(),
-                ['server_id' => $serverIdFromPath],
-            );
-            return (new Response())
-                ->header('Link', '<https://detain.github.io/phlix-docs/hub-admin/tls>; rel="help"')
-                ->error(501, 'tls.acme_not_implemented', 'NOT_IMPLEMENTED', [
-                    'message' => 'ACME certificate provisioning is not implemented in this build.',
-                    'docs' => 'https://detain.github.io/phlix-docs/hub-admin/tls',
-                ]);
-        }
-
-        return (new Response())->status(204);
     }
 
     /**

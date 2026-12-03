@@ -507,7 +507,7 @@ final class ErrorPromotionFramesTest extends TestCase
         ];
 
         $bare = $this->makeSubdomainController($this->createMock(EnrollmentJwtService::class));
-        foreach (['allocate', 'refreshCertificate', 'revoke'] as $action) {
+        foreach (['allocate', 'revoke'] as $action) {
             self::assertGateFrame(
                 400,
                 self::FRAME_MISSING,

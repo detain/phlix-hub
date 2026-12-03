@@ -52,7 +52,6 @@ use Phlix\Hub\Hub\RenewHandler;
 use Phlix\Hub\Hub\HubSettingsRepository;
 use Phlix\Hub\Hub\InviteLinkHandler;
 use Phlix\Hub\Hub\LibrarySharingHandler;
-use Phlix\Hub\Hub\RelayRouter;
 use Phlix\Hub\Hub\RelayServerHandler;
 use Phlix\Hub\Hub\RelaySessionManager;
 use Phlix\Hub\ServerReaper;
@@ -989,34 +988,22 @@ final class HubServicesProvider implements ServiceProviderInterface
 
             TlsCertificateManager::class => factory(static function () use ($appConfig): TlsCertificateManager {
                 $certsDir = self::stringOr($appConfig, 'tls_certs_dir', '/home/phlix/data/tls');
-                $acmeEmail = self::stringOr($appConfig, 'acme_email', 'admin@phlix.media');
-                return new TlsCertificateManager($certsDir, $acmeEmail, LoggerFactory::get(LogChannels::HUB));
+                return new TlsCertificateManager($certsDir);
             }),
 
             DnsAliasManager::class => factory(static function (
                 Connection $db,
                 StaticZoneManager $zoneManager,
-                TlsCertificateManager $certManager,
             ) use ($appConfig): DnsAliasManager {
                 $providerType = self::stringOr($appConfig, 'dns_provider', 'static');
                 return new DnsAliasManager(
                     $db,
                     $zoneManager,
-                    $certManager,
                     LoggerFactory::get(LogChannels::HUB),
                     $providerType,
                 );
             })->parameter('db', get(Connection::class))
-                ->parameter('zoneManager', get(StaticZoneManager::class))
-                ->parameter('certManager', get(TlsCertificateManager::class)),
-
-            RelayRouter::class => factory(static function (
-                DnsAliasManager $dnsAliasManager,
-                RelaySessionManager $sessionManager,
-            ): RelayRouter {
-                return new RelayRouter($dnsAliasManager, $sessionManager);
-            })->parameter('dnsAliasManager', get(DnsAliasManager::class))
-                ->parameter('sessionManager', get(RelaySessionManager::class)),
+                ->parameter('zoneManager', get(StaticZoneManager::class)),
 
             SubdomainController::class => factory(static function (
                 DnsAliasManager $dnsAliasManager,
