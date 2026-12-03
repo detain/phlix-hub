@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Relay;
 
 use InvalidArgumentException;
+use Phlix\Hub\Federation\FederationFrameHandler;
+use Phlix\Hub\Federation\FederationMasterPusher;
+use Phlix\Hub\Federation\FederationPeerManager;
+use Phlix\Hub\Federation\FederationPushDispatcher;
 use Phlix\Hub\Relay\FrameDecoder;
 use Phlix\Hub\Relay\FrameEncoder;
 use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
@@ -305,6 +309,52 @@ class FrameEncoderTest extends TestCase
             }
             $this->assertInstanceOf(InvalidArgumentException::class, $thrown, 'seq ' . $seq . ' must fail loud');
             $this->assertMatchesRegularExpression('/Federation frames must carry a sequence/i', $thrown->getMessage());
+        }
+    }
+
+    public function testEveryFederationSenderSiteRoutesThroughEncodeFederation(): void
+    {
+        // S-tunnel-15 r2 sender-shape law: the federation seq cap is only
+        // universal while every federation sender EMITS THROUGH
+        // encodeFederation() — the encoder-side refusal (above) is inert for
+        // a frame built on the plain encode() path. Source-gate census over
+        // every federation sender file: zero plain encoder->encode( calls,
+        // and the exact guarded-site count. A future seq change at a
+        // converted site still cannot bypass the cap (the runtime encoder
+        // refuses it); a future sender added or migrated back to plain
+        // encode() is convicted HERE, at the sending site, before the
+        // silent-drop trap can ever re-open.
+        $senderFiles = [
+            'FederationPeerManager' => FederationPeerManager::class,
+            'FederationPushDispatcher' => FederationPushDispatcher::class,
+            'FederationMasterPusher' => FederationMasterPusher::class,
+            'FederationFrameHandler' => FederationFrameHandler::class,
+        ];
+        // Guarded-site census (measured at the S-tunnel-15 r2 landing):
+        // PeerManager DATA x3 + HEARTBEAT x2; PushDispatcher x2; MasterPusher x2;
+        // FrameHandler DISCONNECTED (zombie close) + DATA (share push) = 2.
+        $expectedGuardedSites = [
+            'FederationPeerManager' => 5,
+            'FederationPushDispatcher' => 2,
+            'FederationMasterPusher' => 2,
+            'FederationFrameHandler' => 2,
+        ];
+
+        foreach ($senderFiles as $name => $class) {
+            $source = (string) file_get_contents((new ReflectionClass($class))->getFileName());
+
+            // $this->encoder->encode( is the unguarded emission shape; the
+            // guarded ->encodeFederation( is immune to this needle.
+            $this->assertSame(
+                0,
+                preg_match_all('/\$this->encoder->encode\(/', $source),
+                $name . ' must not emit ANY frame through the unguarded encoder->encode()',
+            );
+            $this->assertSame(
+                $expectedGuardedSites[$name],
+                substr_count($source, '$this->encoder->encodeFederation('),
+                $name . ' guarded federation-sender census drifted',
+            );
         }
     }
 }

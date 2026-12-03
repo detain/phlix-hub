@@ -643,7 +643,7 @@ final class FederationFrameHandler
      */
     private function closeZombieLink(ConnectionInterface $conn, string $reason): void
     {
-        $frame = $this->encoder->encode(
+        $frame = $this->encoder->encodeFederation(
             RelayFrameType::DISCONNECTED,
             0,
             json_encode(['reason' => $reason], JSON_THROW_ON_ERROR),
@@ -856,8 +856,10 @@ final class FederationFrameHandler
             ),
         ], JSON_THROW_ON_ERROR);
 
-        // Encode as a binary relay frame using the shared codec
-        $frame = $this->encoder->encode(RelayFrameType::DATA, 0, $sharePayload);
+        // Encode as a binary relay frame through the guarded federation
+        // encoder (S-tunnel-15 r2: same bytes as plain encode for seq 0,
+        // plus the federation head-byte seq law at the sending site).
+        $frame = $this->encoder->encodeFederation(RelayFrameType::DATA, 0, $sharePayload);
         $conn->send($frame);
     }
 

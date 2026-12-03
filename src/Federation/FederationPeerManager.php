@@ -2003,11 +2003,19 @@ class FederationPeerManager
      * honestly bounded: their failure leg (InvalidFrameType) is
      * self-limiting — the first undecodable frame recycles the link.
      * Since S-tunnel-15 (phlix-hub-tunnel-052) the screen can no longer
-     * silently drop a law-abiding frame: every federation sender on this
-     * host builds its frames through {@see FrameEncoder::encodeFederation()},
-     * which refuses a sequence above {@see FrameEncoder::FEDERATION_SEQ_MAX}
-     * (0xFFFFFF — the 2^24 the head byte can carry) loudly at the SENDING
-     * site. The head gate stays strict; the validate-then-charge law is
+     * silently drop a law-abiding frame, and since its r2 fix the sender
+     * law is genuinely UNIVERSAL on this host: every federation sender —
+     * the DATA/HEARTBEAT legs here, in {@see FederationPushDispatcher} and
+     * {@see FederationMasterPusher}, plus the binary DISCONNECTED
+     * (closeZombieLink) and DATA (pushLibrarySharesToLeaf) legs of
+     * {@see FederationFrameHandler} — builds its frames through
+     * {@see FrameEncoder::encodeFederation()}, which refuses a sequence
+     * above {@see FrameEncoder::FEDERATION_SEQ_MAX} (0xFFFFFF — the 2^24
+     * the head byte can carry) loudly at the SENDING site. The census of
+     * those sender sites is pinned by FrameEncoderTest's
+     * every-federation-sender-routes-through-encodeFederation law test:
+     * a new sender must route through encodeFederation() and join the
+     * count. The head gate stays strict; the validate-then-charge law is
      * not relaxed, only its sender-side coupling is now enforced.
      *
      * Vacuous inputs (empty string, non-UTF-8 junk, short bodies, wrong

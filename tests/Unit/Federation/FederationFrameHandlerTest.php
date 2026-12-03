@@ -1691,4 +1691,98 @@ final class FederationFrameHandlerTest extends TestCase
 
         return is_file($file) ? (string) file_get_contents($file) : '';
     }
+
+    /**
+     * S-tunnel-15 r2 (verdict route a): frozen-wire pin for the converted
+     * closeZombieLink sender. The expected bytes are constructed directly
+     * from the frame format (uint32-BE seq, 1-byte type, uint16-BE length,
+     * payload) — NOT via the encoder under test — so they hold identically
+     * for the pre-conversion plain encode(…,0,…) and the post-conversion
+     * encodeFederation(…,0,…): the conversion is provably byte-identical.
+     * Any future seq change at the site fails here, and the guarded route
+     * means an out-of-cap seq can only fail LOUD (FrameEncoder census pin).
+     */
+    public function testZombieCloseDisconnectedFrameMatchesFrozenWireBytes(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturn($this->peerRow('connected'));
+
+        $sessions = $this->createMock(FederationSessionManager::class);
+        $sessions->method('isPendingHandshakeStale')->with('peer-1')->willReturn(true);
+
+        $conn = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+
+        $handler = $this->handler($hubRepo, $sessions);
+        $handler->handleBinaryFrame('leaf-hub-1', '', 6); // HEARTBEAT = 0x06
+
+        $frames = $this->binaryFramesOf($conn);
+        self::assertCount(1, $frames, 'Exactly one binary DISCONNECTED frame expected');
+
+        $json = '{"reason":"hello_auth_timeout"}';
+        self::assertSame(
+            pack('N', 0) . chr(0x07) . pack('n', strlen($json)) . $json,
+            $frames[0],
+            'Zombie-close frame must equal the frozen seq-0 DISCONNECTED wire bytes',
+        );
+    }
+
+    /**
+     * S-tunnel-15 r2 (verdict route a): the same frozen-wire pin for the
+     * second converted sender — pushLibrarySharesToLeaf's binary DATA
+     * {shares:[…]} frame, captured through a full ceremony on real keys.
+     */
+    public function testLibrarySharePushDataFrameMatchesFrozenWireBytes(): void
+    {
+        $leafKp = sodium_crypto_sign_keypair();
+        $peer = $this->ceremonyPeer(sodium_crypto_sign_publickey($leafKp));
+
+        /** @var array<string, array{peer_id:string,nonce:string}> $pending */
+        $pending = [];
+
+        $shares = $this->createMock(FederationLibraryShareRepository::class);
+        $shares->method('getActiveOutgoingSharesForPeer')->willReturn([[
+            'id' => 'share-1',
+            'peer_id' => 'LOCAL-MASTER-ROW-ID',
+            'library_id' => 'lib-1',
+            'library_name' => 'Movies',
+            'permission' => 'read',
+            'status' => 'active',
+        ]]);
+
+        $conn = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+
+        $handler = $this->handlerForPeer($peer, $pending, $shares);
+        self::assertNull($handler->handleTextFrame('leaf-hub-1', $this->helloText($peer), $conn));
+
+        $ack = $this->lastAckOf($conn);
+        $auth = $this->helloAuthJson(
+            self::frameStringField($ack, 'session_id'),
+            self::frameStringField($ack, 'nonce'),
+            'leaf-hub-1',
+            sodium_crypto_sign_secretkey($leafKp),
+        );
+        self::assertNull($handler->handleTextFrame('leaf-hub-1', $auth, $conn));
+
+        $pushed = $this->binaryFramesOf($conn);
+        self::assertCount(1, $pushed, 'Exactly one binary DATA frame expected');
+
+        $payload = json_encode([
+            'shares' => [[
+                'id' => 'share-1',
+                // Wire identity: the master's OWN configured hub id (M-5).
+                'peer_id' => 'master-hub-1',
+                'library_id' => 'lib-1',
+                'library_name' => 'Movies',
+                'permission' => 'read',
+                'status' => 'active',
+            ]],
+        ], JSON_THROW_ON_ERROR);
+        self::assertSame(
+            pack('N', 0) . chr(0x05) . pack('n', strlen($payload)) . $payload,
+            $pushed[0],
+            'Share-push frame must equal the frozen seq-0 DATA wire bytes',
+        );
+    }
 }
