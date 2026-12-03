@@ -84,7 +84,11 @@ final class FederationPushChannelRoundTripTest extends TestCase
         'action',
         'leaf_hub_id',
         'payload',
+        'push_secret',
     ];
+
+    /** The shared process-minted secret both halves of this suite use (S-tunnel-09). */
+    private const TEST_PUSH_SECRET = 'roundtrip-test-process-secret';
 
     private string $tmpDir;
 
@@ -171,7 +175,8 @@ final class FederationPushChannelRoundTripTest extends TestCase
         self::assertSame(
             self::REQUIRED_COMMAND_FIELDS,
             array_keys($published[0]['data']),
-            'the published command must carry exactly the five envelope fields the dispatcher validates',
+            'the published command must carry exactly the envelope fields the dispatcher validates,'
+            . ' in order — including the process-minted push_secret (S-tunnel-09)',
         );
     }
 
@@ -676,6 +681,8 @@ final class FederationPushChannelRoundTripTest extends TestCase
                 }
                 $bridge->onReply($data);
             },
+            null,
+            self::TEST_PUSH_SECRET,
         );
 
         $bridge = new FederationPushBridge(
@@ -684,6 +691,8 @@ final class FederationPushChannelRoundTripTest extends TestCase
                 $published[] = ['event' => $event, 'data' => $data];
                 $dispatcher->onCommand($data);
             },
+            null,
+            self::TEST_PUSH_SECRET,
         );
 
         return $bridge;
@@ -700,6 +709,8 @@ final class FederationPushChannelRoundTripTest extends TestCase
             static function (string $event, array $data) use (&$replies): void {
                 $replies[] = [$event, $data];
             },
+            null,
+            self::TEST_PUSH_SECRET,
         );
     }
 
@@ -714,6 +725,7 @@ final class FederationPushChannelRoundTripTest extends TestCase
             'action' => FederationPushProtocol::ACTION_REVOCATION,
             'leaf_hub_id' => 'leaf-uuid',
             'payload' => '{"share_id":"share-1"}',
+            'push_secret' => self::TEST_PUSH_SECRET,
         ];
     }
 }

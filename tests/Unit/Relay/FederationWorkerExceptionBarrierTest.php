@@ -61,6 +61,9 @@ final class FederationWorkerExceptionBarrierTest extends TestCase
     /** Hub id used by the canonical upgrade path (mirrors the rate-limit harness). */
     private const HUB_ID = 'hub-alpha-uuid';
 
+    /** S-tunnel-09: shared broker secret wired into the dispatcher and its envelopes. */
+    private const TEST_PUSH_SECRET = 'exception-barrier-test-process-secret';
+
     private string $tmpDir = '';
 
     /** @var array<int, \ArrayObject<int, array<array-key, mixed>>> connection id → close calls */
@@ -278,6 +281,9 @@ final class FederationWorkerExceptionBarrierTest extends TestCase
                 $replies[] = [$event, $data];
             },
             $peerManager,
+            // S-tunnel-09: the shared broker secret; without it the envelope
+            // would die at the gate and never reach the throwing owner-seat call.
+            self::TEST_PUSH_SECRET,
         );
 
         $emptyRepo = $this->createMock(FederationHubRepository::class);
@@ -305,6 +311,7 @@ final class FederationWorkerExceptionBarrierTest extends TestCase
             'action'      => FederationPushProtocol::ACTION_LEAF_CONNECT,
             'leaf_hub_id' => '',
             'payload'     => '',
+            'push_secret' => self::TEST_PUSH_SECRET,
         ]);
 
         // No fabricated delivery verdict — the no-reply doctrine of the

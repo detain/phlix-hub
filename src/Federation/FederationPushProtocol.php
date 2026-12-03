@@ -56,6 +56,13 @@ namespace Phlix\Hub\Federation;
  *                   {@see FederationPeerManager}, so wire-encoding AND
  *                   originating-identity authority stay in the process that
  *                   speaks the socket protocol).
+ *  - `push_secret`  the process-minted broker secret
+ *                   ({@see COMMAND_SECRET_FIELD} / {@see COMMAND_SECRET_ENV}):
+ *                   every command must carry the value the master process
+ *                   minted (or adopted from the environment) before fork, and
+ *                   the dispatcher refuses any command without it. The channel
+ *                   broker is a TCP socket on 127.0.0.1 — reachability is not
+ *                   authorship (finding phlix-hub-tunnel-043).
  *
  * Reply (published on the command's `reply_event`):
  *  - `request_id`   echo of the command's id.
@@ -76,6 +83,28 @@ final class FederationPushProtocol
      * `:8805` federation worker subscribes to it.
      */
     public const COMMAND_EVENT = 'phlix.federation.master_push.command';
+
+    /**
+     * Envelope field carrying the process-minted broker secret (finding
+     * phlix-hub-tunnel-043: the `workerman/channel` broker listens on
+     * 127.0.0.1, so ANY same-host process that can reach it could otherwise
+     * inject push commands). The master mints (or adopts, from the environment)
+     * one secret per daemon boot before forking — see
+     * {@see \Phlix\Hub\Relay\FederationWorker::handoffPushSecret()} — and
+     * {@see FederationPushDispatcher::onCommand()} refuses, without a reply,
+     * every command whose `push_secret` is missing, malformed, or not a
+     * hash-equal match. Fail-closed in both directions: a dispatcher with no
+     * expected secret refuses EVERY command, and a publisher with no secret
+     * publishes an empty `push_secret` that such a dispatcher refuses.
+     */
+    public const COMMAND_SECRET_FIELD = 'push_secret';
+
+    /**
+     * Environment variable the secret is handed through to the forked
+     * children (exported via putenv + $_ENV + $_SERVER by the master, and
+     * readable by operators who want to pin a fixed value before boot).
+     */
+    public const COMMAND_SECRET_ENV = 'HUB_FEDERATION_PUSH_SECRET';
 
     /**
      * Push a new outgoing-share offer (payload: `{"shares":[{...}]}`).

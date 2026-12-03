@@ -17,6 +17,8 @@ use Phlix\Hub\Relay\FrameEncoder;
 use Phlix\Shared\Relay\RelayFrameType;
 use Throwable;
 
+use function getenv;
+use function hash_equals;
 use function in_array;
 use function is_array;
 use function is_string;
@@ -57,6 +59,23 @@ use const JSON_THROW_ON_ERROR;
  * absent) leaf channel gets a refusal — logged, and answered honestly with
  * `delivered: false`.
  *
+ * ## Broker access: the process-minted secret
+ *
+ * The verified-channel gate above protects EXISTING links; it never ran on the
+ * command itself, and the broker is a TCP listener on 127.0.0.1 — any same-host
+ * process that could reach it could inject push commands (finding
+ * phlix-hub-tunnel-043; the blast radius was a forced re-push of entitled data,
+ * not forgery, but injection is injection). The envelope now carries a
+ * process-minted secret ({@see FederationPushProtocol::COMMAND_SECRET_FIELD},
+ * minted/handed to children by
+ * {@see \Phlix\Hub\Relay\FederationWorker::handoffPushSecret()}) and it is the
+ * FIRST thing {@see onCommand()} checks, before any other field is parsed. Two
+ * refusals, both silent (no reply — a reply would be an oracle for probing
+ * injectors, per the malformed doctrine): a command whose secret is missing or
+ * mismatched, and ANY command arriving at a dispatcher with no secret to check
+ * against — fail-closed, because the master always mints before any fork, so an
+ * unseeded dispatcher is a mis-booted one.
+ *
  * ## A malformed command produces NO reply at all
  *
  * {@see onCommand()} validates the envelope and, when a field is missing, empty,
@@ -81,36 +100,58 @@ final class FederationPushDispatcher
     private readonly FrameEncoder $encoder;
 
     /**
+     * The process-minted broker secret commands must carry
+     * (S-tunnel-09/phlix-hub-tunnel-043): constructor argument when given,
+     * otherwise the environment value the master exported before forking;
+     * null only when neither exists — a mis-booted process, which then
+     * refuses EVERY command fail-closed.
+     */
+    private readonly ?string $expectedSecret;
+
+    /**
      */
     private \Closure $publisher;
 
     /**
-     * @param StructuredLogger                                    $logger      Relay logger.
-     * @param FederationConnectionManager                         $connMgr     THIS process's manager — the
+     * @param StructuredLogger                                    $logger       Relay logger.
+     * @param FederationConnectionManager                         $connMgr      THIS process's manager — the
      *        one whose registrations the H-4 handshake actually stamped.
-     * @param (callable(string, array<string, mixed>): void)|null $publisher   Channel publisher
+     * @param (callable(string, array<string, mixed>): void)|null $publisher    Channel publisher
      *        (defaults to {@see ChannelClient::publish()}; overridable for tests).
-     * @param FederationPeerManager|null                          $peerManager THIS process's leaf-link
+     * @param FederationPeerManager|null                          $peerManager  THIS process's leaf-link
      *        owner — the container singleton the worker bootstrapped (review hub__asphp: the leaf
      *        commands execute HERE, nowhere else). Null only for legacy hand-built dispatchers;
      *        leaf commands then answer the measured false (no executor).
+     * @param string|null                                         $processSecret Broker secret override
+     *        (tests / hand-built executors); null falls back to the inherited
+     *        environment value ({@see FederationPushProtocol::COMMAND_SECRET_ENV}).
      */
     public function __construct(
         private readonly StructuredLogger $logger,
         private readonly FederationConnectionManager $connMgr,
         ?callable $publisher = null,
         private readonly ?FederationPeerManager $peerManager = null,
+        ?string $processSecret = null,
     ) {
         $this->encoder = new FrameEncoder();
         $this->publisher = \Closure::fromCallable($publisher ?? static function (string $event, array $data): void {
             ChannelClient::publish($event, $data);
         });
+
+        if ($processSecret !== null && $processSecret !== '') {
+            $this->expectedSecret = $processSecret;
+        } else {
+            // Env-first resolution idiom (?: never — an empty string is a
+            // value, and the empty value means "no secret", same as absent).
+            $inherited = getenv(FederationPushProtocol::COMMAND_SECRET_ENV);
+            $this->expectedSecret = is_string($inherited) && $inherited !== '' ? $inherited : null;
+        }
     }
 
     /**
      * Handle one push command published by an HTTP worker.
      *
-     * @param mixed $data The published command payload.
+     * @param mixed $data The published command envelope.
      */
     public function onCommand(mixed $data): void
     {
@@ -121,6 +162,41 @@ final class FederationPushDispatcher
         }
 
         /** @var array<string, mixed> $data */
+
+        // S-tunnel-09 (phlix-hub-tunnel-043): broker access is checked FIRST,
+        // before any other field is parsed or trusted. Both refusals are
+        // silent (no reply): a reply to an unverifiable command would be an
+        // oracle for a probing injector, and a delivery verdict was never
+        // measured anyway — the malformed-command doctrine.
+        if ($this->expectedSecret === null) {
+            // Fail-closed: the master handoff did not run before this child
+            // forked (every legitimate boot mints first — see
+            // FederationWorker::start()). Nothing can be verified here, so
+            // nothing executes; loud because this shape should not exist.
+            $this->logger->error(
+                'Federation push command: refused — this dispatcher has no process secret to '
+                . 'verify against (master mint handoff missing); all commands are being refused',
+            );
+
+            return;
+        }
+
+        /** @var mixed $suppliedSecret */
+        $suppliedSecret = $data[FederationPushProtocol::COMMAND_SECRET_FIELD] ?? null;
+        if (!is_string($suppliedSecret) || !hash_equals($this->expectedSecret, $suppliedSecret)) {
+            // Never log the supplied or expected value — presence is all the
+            // forensics a foreign envelope should provide.
+            $this->logger->warning(
+                'Federation push command: refused — process secret missing or mismatched, '
+                . 'no reply sent',
+                [
+                    'has_secret' => is_string($suppliedSecret) && $suppliedSecret !== '',
+                ],
+            );
+
+            return;
+        }
+
         $requestId = self::field($data, 'request_id');
         $replyEvent = self::field($data, 'reply_event');
         $action = self::field($data, 'action');

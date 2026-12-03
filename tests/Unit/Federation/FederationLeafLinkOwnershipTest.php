@@ -523,6 +523,9 @@ final class FederationLeafLinkOwnershipTest extends TestCase
         $method->invoke($manager, $hubConfig);
     }
 
+    /** S-tunnel-09: shared broker secret wired into BOTH sides of every round trip below. */
+    private const TEST_PUSH_SECRET = 'leaf-ownership-test-process-secret';
+
     /**
      * @param list<array{event: string, data: array<string, mixed>}> $published
      */
@@ -542,6 +545,7 @@ final class FederationLeafLinkOwnershipTest extends TestCase
                 $bridge->onReply($data);
             },
             $manager,
+            self::TEST_PUSH_SECRET,
         );
 
         $bridge = new FederationPushBridge(
@@ -550,6 +554,8 @@ final class FederationLeafLinkOwnershipTest extends TestCase
                 $published[] = ['event' => $event, 'data' => $data];
                 $dispatcher->onCommand($data);
             },
+            null,
+            self::TEST_PUSH_SECRET,
         );
 
         return $bridge;
@@ -569,6 +575,7 @@ final class FederationLeafLinkOwnershipTest extends TestCase
                 $replies[] = [$event, $data];
             },
             $manager,
+            self::TEST_PUSH_SECRET,
         );
     }
 
@@ -583,6 +590,7 @@ final class FederationLeafLinkOwnershipTest extends TestCase
             'action' => $action,
             'leaf_hub_id' => $leafHubId,
             'payload' => $payload,
+            'push_secret' => self::TEST_PUSH_SECRET,
         ];
     }
 

@@ -31,8 +31,13 @@ use Workerman\Connection\TcpConnection;
 use Workerman\Protocols\Http\Request as WorkermanRequest;
 use Workerman\Worker;
 
+use function bin2hex;
 use function count;
+use function getenv;
+use function is_string;
 use function preg_match;
+use function putenv;
+use function random_bytes;
 use function rawurldecode;
 use function spl_object_id;
 use function time;
@@ -103,6 +108,14 @@ final class FederationWorker
      * Default port for federation WS connections (master side).
      */
     public const DEFAULT_PORT = 8805;
+
+    /**
+     * Byte-length of the process-minted broker secret handed to children by
+     * {@see self::handoffPushSecret()} — 32 bytes of entropy rendered as 64
+     * lowercase hex chars (the estate's mint precedent, matching
+     * AuthServicesProvider's resolve-secret shape).
+     */
+    public const PUSH_SECRET_BYTES = 32;
 
     /**
      * WS close code delivered on rate-limit rejection: RFC 6455's application
@@ -314,6 +327,55 @@ final class FederationWorker
     }
 
     /**
+     * Mint — or adopt — the COMMAND_EVENT broker secret and hand it to every
+     * forked child through the environment (S-tunnel-09, phlix-hub-tunnel-043).
+     *
+     * The `workerman/channel` broker is a TCP listener on 127.0.0.1: any
+     * same-host process that can reach it could otherwise inject federation
+     * push commands, because reachability was being treated as authorship.
+     * The fix is a value a foreign process cannot read: the master runs this
+     * BEFORE any worker forks ({@see self::start()}'s first act), and every
+     * child inherits one shared secret through putenv + $_ENV + $_SERVER —
+     * the HTTP workers' {@see \Phlix\Hub\Federation\FederationPushBridge}
+     * stamps it on every published command and the `:8805` child's
+     * {@see \Phlix\Hub\Federation\FederationPushDispatcher} hash-compares it
+     * before executing anything, refusing (no reply, per the malformed-command
+     * doctrine) every envelope that does not carry it.
+     *
+     * An operator-set {@see FederationPushProtocol::COMMAND_SECRET_ENV} wins —
+     * adoption is what lets a separately-deployed admin tool speak the broker
+     * without knowing the mint — but an env value is used verbatim, never
+     * re-minted, and never logged here or anywhere else.
+     *
+     * Idempotent: a second call adopts what the first exported.
+     *
+     * @return string the secret in force for this boot (64 lowercase hex chars
+     *         when freshly minted; the environment's value when adopted)
+     */
+    public static function handoffPushSecret(): string
+    {
+        $envName = FederationPushProtocol::COMMAND_SECRET_ENV;
+
+        $adopted = getenv($envName);
+        if (is_string($adopted) && $adopted !== '') {
+            // Export the adopted value into the superglobals too so every
+            // reader idiom (getenv, $_ENV, $_SERVER) sees ONE value; the
+            // carriers are being aligned to the secret in force, not merged.
+            $_ENV[$envName] = $adopted;
+            $_SERVER[$envName] = $adopted;
+
+            return $adopted;
+        }
+
+        $secret = bin2hex(random_bytes(self::PUSH_SECRET_BYTES));
+        putenv($envName . '=' . $secret);
+        $_ENV[$envName] = $secret;
+        $_SERVER[$envName] = $secret;
+
+        return $secret;
+    }
+
+    /**
      * Start the federation WebSocket worker.
      *
      * @return Worker The configured worker instance.
@@ -326,6 +388,12 @@ final class FederationWorker
      */
     public function start(): Worker
     {
+        // S-tunnel-09: the broker secret handoff happens HERE, on the master,
+        // ahead of the posture checks — a mint is cheap and harmless, while
+        // skipping it in any early-throw path would hand a child a dispatcher
+        // with no secret to verify (fail-closed refusals, dead push path).
+        self::handoffPushSecret();
+
         // M22: bind-time TLS posture, mirroring the :8802 sibling —
         // 'refused' throws before any socket exists, 'advisory' is the
         // historical bind plus the loud announcement it never had. Under

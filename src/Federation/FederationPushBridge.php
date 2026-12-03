@@ -17,6 +17,7 @@ use Throwable;
 use Workerman\Coroutine\Channel;
 
 use function bin2hex;
+use function getenv;
 use function getmypid;
 use function is_array;
 use function is_bool;
@@ -37,6 +38,19 @@ use function random_bytes;
  *
  * Modelled on {@see \Phlix\Hub\SyncPlay\ChannelPendingCommandPusher}, which
  * crosses the identical process boundary for Alexa's pending-command push.
+ *
+ * ## Every command carries the process-minted broker secret
+ *
+ * S-tunnel-09 (phlix-hub-tunnel-043): the broker is a TCP listener on
+ * 127.0.0.1, so reachability is not authorship — any same-host process could
+ * otherwise inject commands. The master mints (or adopts, from the
+ * environment) one secret before forking; this process reads the inherited
+ * value ({@see FederationPushProtocol::COMMAND_SECRET_ENV}) and stamps it on
+ * every published command, where
+ * {@see FederationPushDispatcher::onCommand()} checks it first. A process
+ * that inherited NO secret sends the field empty — and the dispatcher refuses
+ * that command, so {@see dispatch()} honestly times out to false rather than
+ * sending an unverifiable one.
  *
  * ## Every failure returns false, and NOTHING here may throw at the request
  *
@@ -73,19 +87,30 @@ final class FederationPushBridge
     private array $pending = [];
 
     /**
+     * The process-minted broker secret this process inherited (S-tunnel-09);
+     * null when the environment carries none — commands then publish an empty
+     * secret and the dispatcher's fail-closed law refuses them.
+     */
+    private readonly ?string $commandSecret;
+
+    /**
      */
     private \Closure $publisher;
 
     /**
-     * @param StructuredLogger                                    $logger     Relay logger.
-     * @param (callable(string, array<string, mixed>): void)|null $publisher  Channel publisher
+     * @param StructuredLogger                                    $logger        Relay logger.
+     * @param (callable(string, array<string, mixed>): void)|null $publisher     Channel publisher
      *        (defaults to {@see ChannelClient::publish()}; overridable for tests).
-     * @param string|null                                         $replyEvent Reply event override (tests).
+     * @param string|null                                         $replyEvent    Reply event override (tests).
+     * @param string|null                                         $commandSecret Broker-secret override
+     *        (tests); null falls back to the inherited environment value
+     *        ({@see FederationPushProtocol::COMMAND_SECRET_ENV}).
      */
     public function __construct(
         private readonly StructuredLogger $logger,
         ?callable $publisher = null,
         ?string $replyEvent = null,
+        ?string $commandSecret = null,
     ) {
         $this->publisher = \Closure::fromCallable($publisher ?? static function (string $event, array $data): void {
             ChannelClient::publish($event, $data);
@@ -94,6 +119,13 @@ final class FederationPushBridge
         $this->replyEvent = $replyEvent
             ?? ('phlix.federation.push.reply.' . ($pid === false ? 0 : $pid)
                 . '.' . bin2hex(random_bytes(4)));
+
+        if ($commandSecret !== null && $commandSecret !== '') {
+            $this->commandSecret = $commandSecret;
+        } else {
+            $inherited = getenv(FederationPushProtocol::COMMAND_SECRET_ENV);
+            $this->commandSecret = is_string($inherited) && $inherited !== '' ? $inherited : null;
+        }
     }
 
     /**
@@ -136,6 +168,12 @@ final class FederationPushBridge
                     'action' => $action,
                     'leaf_hub_id' => $leafHubId,
                     'payload' => $payload,
+                    // S-tunnel-09 (phlix-hub-tunnel-043): the process-minted
+                    // broker secret the dispatcher checks before anything
+                    // else. '' when this process inherited none — that
+                    // command is refused dispatcher-side, and the honest
+                    // outcome here is the timeout-to-false below.
+                    FederationPushProtocol::COMMAND_SECRET_FIELD => $this->commandSecret ?? '',
                 ]);
             } catch (Throwable $e) {
                 // The broker itself refused the publish (no connection,
