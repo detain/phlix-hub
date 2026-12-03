@@ -9,6 +9,9 @@ use Phlix\Hub\Requests\RequestManager;
 use Phlix\Hub\Requests\RequestNotification;
 use Phlix\Hub\Requests\RequestTransitionResult;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
+use Phlix\Hub\Tests\Support\EmptyProfileArrTransport;
+use Phlix\Hub\Tests\Support\StubArrTransport;
 use Phlix\Shared\Arr\ArrClientFactory;
 use Phlix\Shared\Database\WriteResult;
 use Workerman\MySQL\Connection;
@@ -20,17 +23,23 @@ use Workerman\MySQL\Connection;
  */
 final class RequestManagerTest extends TestCase
 {
+    use DecodedJsonAssertions;
+
     private RequestManager $manager;
     /** @var Connection&\PHPUnit\Framework\MockObject\MockObject */
     private Connection $db;
     /** @var StructuredLogger&\PHPUnit\Framework\MockObject\MockObject */
     private StructuredLogger $logger;
 
+    /** @var list<array{message: string, context: array<string, mixed>}> */
+    private array $warnings = [];
+
     protected function setUp(): void
     {
         parent::setUp();
         $this->db = $this->createMock(Connection::class);
         $this->logger = $this->createMock(StructuredLogger::class);
+        $this->warnings = [];
         $this->manager = new RequestManager($this->db, new ArrClientFactory([]), $this->logger);
     }
 
@@ -508,6 +517,224 @@ final class RequestManagerTest extends TestCase
 
         self::assertSame(RequestTransitionResult::NotPending, $this->manager->approveRequest('test-id'));
         self::assertTrue($claimRan);
+    }
+
+    /**
+     * S-hub-edge-19 (finding phlix-hub-edge-021): the Sonarr approve path had
+     * no live end-to-end pin — StubArrTransport answered only the movie arms
+     * and series requests fell into the '{}' catch-all. This walks a series
+     * row through approveRequest against the REAL shared SonarrClient on the
+     * now-explicit /api/v3/series stub arms: profile probe, series listing,
+     * add POST — in the historical order — and the row lands Applied with no
+     * revert statement behind it.
+     */
+    public function testApproveSeriesRequestDialsTheSonarrStubArmsEndToEnd(): void
+    {
+        $transport = new StubArrTransport();
+        $factory = new ArrClientFactory(
+            ['sonarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+        $manager = new RequestManager($this->db, $factory, $this->capturingLogger());
+
+        /** @var list<string> $executed */
+        $executed = [];
+        $this->db->method('query')
+            ->willReturnCallback(static function (string $sql) use (&$executed) {
+                $executed[] = $sql;
+                if (str_contains($sql, 'FROM requests WHERE id')) {
+                    return [self::row(['id' => 'test-id', 'type' => 'series', 'tmdb_id' => 777, 'status' => 'pending'])];
+                }
+                if (str_contains($sql, 'UPDATE requests SET status = :to')) {
+                    return 1;
+                }
+                return [];
+            });
+
+        self::assertSame(RequestTransitionResult::Applied, $manager->approveRequest('test-id'));
+
+        self::assertSame([
+            'GET http://stub.local/api/v3/qualityprofile',
+            'GET http://stub.local/api/v3/series',
+            'POST http://stub.local/api/v3/series',
+        ], $this->fingerprints($transport->calls), 'Series approval must dial exactly the three Sonarr arms in the historical order.');
+
+        $add = self::decodedBody($transport->calls[2]);
+        self::assertSame(777, $add['tvdbId'], 'The row tmdb_id rides the Sonarr add as tvdbId (current wire shape).');
+        self::assertSame(7, $add['qualityProfileId'], 'The first advertised profile wins on the boot posture.');
+        self::assertSame('/tv', $add['rootFolderPath'], 'An empty series listing falls back to the documented default folder.');
+        self::assertTrue($add['monitored']);
+        self::assertSame('all', self::arrayNode($add['addOptions'])['monitor'] ?? null);
+        self::assertTrue(self::arrayNode($add['addOptions'])['searchForMissingEpisodes'] ?? null);
+
+        self::assertCount(2, $executed, 'A successful add leaves the claim standing: read + claim, no revert.');
+        self::assertStringContainsString('UPDATE requests SET status = :to', $executed[1]);
+        self::assertSame([], $this->warnings, 'The Applied arm must not warn.');
+    }
+
+    /**
+     * S-hub-edge-19: the series mirror of the F6 claim-then-revert law — a
+     * 500 on POST /api/v3/series returns Failed, runs the revert as the LAST
+     * statement, dials the add exactly once, and names the backend in the
+     * one warning it logs.
+     */
+    public function testApproveSeriesRequestClaimsThenRevertsWhenSonarrAddFails(): void
+    {
+        $transport = new StubArrTransport();
+        $transport->failAddSeries = true;
+        $factory = new ArrClientFactory(
+            ['sonarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+        $manager = new RequestManager($this->db, $factory, $this->capturingLogger());
+
+        /** @var list<string> $executed */
+        $executed = [];
+        $this->db->method('query')
+            ->willReturnCallback(static function (string $sql) use (&$executed) {
+                $executed[] = $sql;
+                if (str_contains($sql, 'FROM requests WHERE id')) {
+                    return [self::row(['id' => 'test-id', 'type' => 'series', 'status' => 'pending'])];
+                }
+                if (str_contains($sql, 'UPDATE requests SET status = :to')) {
+                    return 1;
+                }
+                return [];
+            });
+
+        self::assertSame(RequestTransitionResult::Failed, $manager->approveRequest('test-id'));
+
+        self::assertCount(3, $executed);
+        self::assertStringContainsString('FROM requests WHERE id', $executed[0]);
+        self::assertStringContainsString('WHERE id = :id AND status = :from', $executed[1]);
+        self::assertStringContainsString('UPDATE requests SET status = :to', $executed[2], 'The claim must be reverted after the failed add.');
+        self::assertSame([
+            'GET http://stub.local/api/v3/qualityprofile',
+            'GET http://stub.local/api/v3/series',
+            'POST http://stub.local/api/v3/series',
+        ], $this->fingerprints($transport->calls), 'Exactly one add attempt — the arm must not retry.');
+        self::assertSame(
+            [['message' => 'Sonarr addSeries failed', 'context' => ['request_id' => 'test-id', 'error' => 'Sonarr API error: HTTP 500 — boom']]],
+            $this->warnings,
+            'The add failure names the Sonarr backend (client-wrapped HTTP 500) and nothing else.',
+        );
+    }
+
+    /**
+     * S-hub-edge-19 acceptance (profile-guard symmetry): the two null-profile
+     * silent refusals — the movie arm (src/Requests/RequestManager.php:1019)
+     * and its series twin (:1070) — must behave IDENTICALLY when the backend
+     * advertises no quality profiles and none is configured (the
+     * intentionally-absent profile the finding asks to pin): Failed, claim
+     * reverted, the add endpoint never dialed, and NOT ONE warning logged —
+     * "silent" is part of the historical contract the code comments name.
+     */
+    public function testApproveMovieRefusesSilentlyWhenRadarrAdvertisesNoProfiles(): void
+    {
+        $inner = new StubArrTransport();
+        $transport = new EmptyProfileArrTransport($inner);
+        $factory = new ArrClientFactory(
+            ['radarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+        $manager = new RequestManager($this->db, $factory, $this->capturingLogger());
+
+        $this->scriptPendingRow('movie');
+
+        self::assertSame(RequestTransitionResult::Failed, $manager->approveRequest('test-id'));
+        self::assertSame(
+            ['GET http://stub.local/api/v3/qualityprofile'],
+            $this->fingerprints($transport->calls),
+            'An empty profile list stops the approval before the folder probe and the add POST.',
+        );
+        self::assertFalse($inner->addMovieCalled(), 'The movie add must never fire without a profile.');
+        self::assertSame([], $this->warnings, 'The historical refusal is SILENT — no warning names it.');
+    }
+
+    public function testApproveSeriesRefusesSilentlyWhenSonarrAdvertisesNoProfiles(): void
+    {
+        $inner = new StubArrTransport();
+        $transport = new EmptyProfileArrTransport($inner);
+        $factory = new ArrClientFactory(
+            ['sonarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+        $manager = new RequestManager($this->db, $factory, $this->capturingLogger());
+
+        $this->scriptPendingRow('series');
+
+        self::assertSame(RequestTransitionResult::Failed, $manager->approveRequest('test-id'));
+        self::assertSame(
+            ['GET http://stub.local/api/v3/qualityprofile'],
+            $this->fingerprints($transport->calls),
+            'The series arm must stop at the same probe the movie arm stops at (symmetry).',
+        );
+        self::assertFalse($inner->addSeriesCalled(), 'The series add must never fire without a profile.');
+        self::assertSame([], $this->warnings, 'The series twin of the silent refusal stays silent.');
+    }
+
+    /**
+     * DB script shared by the silent-refusal pair: pending row of the given
+     * type, guarded claim and its revert both succeed.
+     */
+    private function scriptPendingRow(string $type): void
+    {
+        $this->db->method('query')
+            ->willReturnCallback(static function (string $sql) use ($type) {
+                if (str_contains($sql, 'FROM requests WHERE id')) {
+                    return [self::row(['id' => 'test-id', 'type' => $type, 'status' => 'pending'])];
+                }
+                if (str_contains($sql, 'UPDATE requests SET status = :to')) {
+                    return 1;
+                }
+                return [];
+            });
+    }
+
+    /**
+     * @param list<array{method: string, url: string, body: string|null}> $calls
+     *
+     * @return list<string>
+     */
+    private function fingerprints(array $calls): array
+    {
+        $fingerprints = [];
+        foreach ($calls as $call) {
+            $fingerprints[] = $call['method'] . ' ' . $call['url'];
+        }
+
+        return $fingerprints;
+    }
+
+    /**
+     * @param array{method: string, url: string, body: string|null} $call
+     *
+     * @return array<string, mixed>
+     */
+    private static function decodedBody(array $call): array
+    {
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode((string) $call['body'], true);
+
+        return $decoded;
+    }
+
+    /**
+     * Captured-logger posture (mirrors RequestManagerArrPreferencesTest):
+     * warnings are recorded, nothing is silently tolerated — the silent-
+     * refusal pins assert the capture stays empty while the add-failure pin
+     * reads the exact warning name.
+     */
+    private function capturingLogger(): StructuredLogger
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->method('warning')->willReturnCallback(
+            function (string $message, array $context = []): void {
+                $this->warnings[] = ['message' => $message, 'context' => $context];
+            },
+        );
+
+        return $logger;
     }
 
     public function testListRequestsByStatusBuildsWhitelistedQueries(): void

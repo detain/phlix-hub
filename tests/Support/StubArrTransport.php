@@ -9,9 +9,12 @@ use Phlix\Shared\Arr\Transport\ArrTransportInterface;
 /**
  * Scripted in-memory *arr transport for unit tests (W5 auto-approve).
  *
- * Answers the three calls {@see \Phlix\Hub\Requests\RequestManager}'s movie
- * approval makes — qualityprofile, movie listing, addMovie — with canned
- * 200s so the approve path is exercised end-to-end without any network I/O.
+ * Answers the calls {@see \Phlix\Hub\Requests\RequestManager}'s movie AND
+ * series approval make — qualityprofile, the library listing, the add POST —
+ * with canned responses so both approve paths are exercised end-to-end
+ * without any network I/O. S-hub-edge-19 added the explicit series arms
+ * (finding phlix-hub-edge-021: before them the Sonarr path fell into the
+ * '{}' catch-all and no series approval had a live transport pin).
  * Every call is recorded for assertions.
  *
  * @package Phlix\Hub\Tests\Support
@@ -22,6 +25,8 @@ final class StubArrTransport implements ArrTransportInterface
     public array $calls = [];
 
     public bool $failAddMovie = false;
+
+    public bool $failAddSeries = false;
 
     /**
      * @param string                       $method HTTP verb.
@@ -51,6 +56,18 @@ final class StubArrTransport implements ArrTransportInterface
             return ['status' => 200, 'body' => '[]'];
         }
 
+        if (str_contains($url, '/api/v3/series') && $method === 'POST') {
+            if ($this->failAddSeries) {
+                return ['status' => 500, 'body' => 'boom'];
+            }
+
+            return ['status' => 201, 'body' => '{"id":42,"title":"Added"}'];
+        }
+
+        if (str_contains($url, '/api/v3/series')) {
+            return ['status' => 200, 'body' => '[]'];
+        }
+
         return ['status' => 200, 'body' => '{}'];
     }
 
@@ -58,6 +75,17 @@ final class StubArrTransport implements ArrTransportInterface
     {
         foreach ($this->calls as $call) {
             if ($call['method'] === 'POST' && str_contains($call['url'], '/api/v3/movie')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function addSeriesCalled(): bool
+    {
+        foreach ($this->calls as $call) {
+            if ($call['method'] === 'POST' && str_contains($call['url'], '/api/v3/series')) {
                 return true;
             }
         }
