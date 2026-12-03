@@ -20,8 +20,9 @@ use ReflectionProperty;
  * HB-4.1 Finding 1 wiring regression guard.
  *
  * The reviewer found the channel-push reply drop H-R8 names
- * ({@see RelayProxyBridge::dropReply()}) was uncounted: the bridge's DI factory
- * constructed it with the logger only, so `relay_reply_drops` never saw the
+ * ({@see RelayProxyBridge::failReplyDelivery()}, formerly `dropReply()`) was
+ * uncounted: the bridge's DI factory constructed it with the logger only, so
+ * `relay_reply_drops` never saw the
  * operationally-critical drop. This asserts the {@see HubServicesProvider}
  * factory now injects the per-worker SHARED {@see MetricsCollector}, and that it
  * is the SAME instance (and registry) the {@see MetricsFlushService} drains — so
@@ -119,7 +120,7 @@ final class RelayProxyBridgeWiringTest extends TestCase
 
         // And it shares the one registry the flush service drains: the flush
         // service is built from get(MetricsCollector::class), so what the bridge
-        // records in dropReply() lands in the very registry that flush() drains.
+        // records in failReplyDelivery() lands in the very registry that flush() drains.
         self::assertInstanceOf(MetricsCollector::class, $bridgeCollector);
         self::assertSame($c->get(MetricsRegistry::class), $bridgeCollector->registry());
         self::assertInstanceOf(MetricsFlushService::class, $c->get(MetricsFlushService::class));

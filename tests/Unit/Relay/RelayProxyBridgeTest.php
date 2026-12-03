@@ -13,6 +13,7 @@ use Phlix\Hub\Stats\Metrics\MetricsRegistry;
 use PHPUnit\Framework\TestCase;
 use Phlix\Hub\Tests\Support\Relay\RecordingResponseSink;
 use Phlix\Hub\Tests\Support\Relay\ThrowingResponseSink;
+use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
 use Workerman\Coroutine\Channel;
@@ -21,7 +22,6 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use function array_filter;
 use function array_key_last;
 use function array_values;
-use function count;
 use function json_decode;
 
 use const JSON_THROW_ON_ERROR;
@@ -274,46 +274,39 @@ final class RelayProxyBridgeTest extends TestCase
     }
 
     /**
-     * Regression for the `close()`-on-cleanup half of the MAJOR finding's fix:
-     * flooding a request's per-request channel far beyond its bounded
-     * capacity — modelling an abandoned/stuck consumer that stops draining
-     * while replies keep arriving — must (a) drop the overflow rather than
-     * queue it without bound, and (b) leave the channel CLOSED once
-     * {@see RelayProxyBridge::stream()} stops consuming it, so any later
-     * arrival fails fast instead of being silently accepted into a channel
-     * nobody will ever read from again.
+     * S-tunnel-10 (tunnel-003): flooding replies far past the bounded stream
+     * channel — a stuck/slow consumer that never drains — must fail the
+     * stream EXPLICITLY instead of silently dropping phases behind a
+     * completed-looking 200. The first overflowing probe fails the whole
+     * delivery (no per-phase fibers, no unbounded backlog), the request is
+     * untracked, the drop is COUNTED on the injected collector, and the
+     * consumer — after draining what was already buffered — sees its sink
+     * ABORTED rather than a tidy end. The channel ends CLOSED so any later
+     * arrival fails fast.
      *
-     * **What this test does NOT prove** (documented precisely per the D3s
-     * re-review's Finding A): under plain PHPUnit CLI, `Worker::$eventLoopClass`
-     * is empty, so `Workerman\Coroutine\Channel` selects its non-blocking
-     * `Memory` driver, whose `push()`/`pop()` never actually block regardless of
-     * the `$timeout` argument — an "unbounded" push and a
-     * `REPLY_PUSH_TIMEOUT_SECONDS`-bounded push behave IDENTICALLY here (both
-     * return `false` instantly on overflow). So this test does not exercise
-     * real timeout-bounded blocking; it exercises the drop-on-overflow and
-     * close-on-cleanup behavior only. The push's actual timeout-bounding is
-     * covered by
-     * {@see self::test_on_reply_bounds_its_push_with_the_documented_timeout_and_drops_on_failure()}
-     * (which asserts the exact timeout argument passed to `push()` directly,
-     * independent of which channel driver Workerman selects) and otherwise
-     * relies on Swoole's documented `Channel::push(mixed, float $timeout)`
-     * semantics in production (see
-     * {@see RelayProxyBridge::REPLY_PUSH_TIMEOUT_SECONDS}). All flooding
-     * happens synchronously inside the publisher callback, i.e. BEFORE
-     * `stream()`'s pop-loop ever runs (there is no real coroutine scheduler in
-     * this process).
+     * Driver caveat (documented posture, unchanged): under plain PHPUnit CLI
+     * Workerman's Channel selects the non-blocking `Memory` driver, whose
+     * push() returns false INSTANTLY on overflow — so the deliverer's bounded
+     * push is pinned on its false-return arm (the explicit-fail branch) here,
+     * not on real time-bounded blocking; production relies on Swoole's
+     * documented push(mixed, float $timeout) semantics. All flooding happens
+     * synchronously inside the publisher callback, i.e. BEFORE `stream()`'s
+     * pop-loop ever runs (there is no real coroutine scheduler in this
+     * process).
      */
-    public function testStreamDropsRepliesBeyondChannelCapacityWithoutHangingAndClosesTheChannel(): void
+    public function testStreamFailsExplicitlyWhenReplyDeliveryOverflows(): void
     {
         /** @var Channel|null $capturedChannel */
         $capturedChannel = null;
         $bridge = null;
+
+        $registry = new MetricsRegistry(10);
         $publisher = function (string $event, array $data) use (&$bridge, &$capturedChannel): void {
             /** @var RelayProxyBridge $bridge */
             $id = $data['request_id'];
 
-            // Capture the channel stream() is about to consume, before flooding
-            // it, so we can inspect its post-stream() state directly.
+            // Capture the channel stream() is about to consume, before
+            // flooding it, so we can inspect its post-stream() state.
             $reflected = new ReflectionProperty(RelayProxyBridge::class, 'pending');
             $reflected->setAccessible(true);
             /** @var array<string, Channel> $pendingMap */
@@ -321,14 +314,19 @@ final class RelayProxyBridgeTest extends TestCase
             $capturedChannel = $pendingMap[$id] ?? null;
 
             $bridge->onReply(['request_id' => $id, 'phase' => 'head', 'status' => 200, 'headers' => []]);
-            // Flood far beyond the channel's bounded capacity, all before
-            // stream() ever starts popping.
-            for ($i = 0; $i < 50; $i++) {
+            // head + 31 bodies fill the 32-slot channel; body #32 finds it
+            // full and (no scheduler in this process) fails the delivery.
+            for ($i = 0; $i < 40; $i++) {
                 $bridge->onReply(['request_id' => $id, 'phase' => 'body', 'body' => 'x']);
             }
             $bridge->onReply(['request_id' => $id, 'phase' => 'end']);
         };
-        $bridge = new RelayProxyBridge($this->createMock(StructuredLogger::class), $publisher);
+        $bridge = new RelayProxyBridge(
+            $this->createMock(StructuredLogger::class),
+            $publisher,
+            null,
+            new MetricsCollector($registry, true),
+        );
 
         $sink = $this->recordingSink();
         // Must return promptly — proves no producer stays blocked on this
@@ -337,60 +335,109 @@ final class RelayProxyBridgeTest extends TestCase
 
         $this->assertNotNull($capturedChannel);
 
-        // Every reply beyond capacity was dropped by the bounded push rather
-        // than queued/hung — far fewer than the 50 pushed actually arrive.
-        $bodyEvents = array_values(array_filter($sink->events, static fn (array $e): bool => $e[0] === 'body'));
-        $this->assertGreaterThan(0, count($bodyEvents));
-        $this->assertLessThan(50, count($bodyEvents));
-
-        // The consumer still terminates cleanly (head, then a bounded run of
-        // bodies, then a terminating end — even though the real 'end' phase
-        // was itself dropped by the overflow, stream()'s own drained-channel
-        // fallback synthesizes the end once no further messages arrive).
+        // The buffered phases still drain: head, then exactly the 31 bodies
+        // the bounded channel accepted — nothing beyond the overflow arrives.
         $this->assertSame('head', $sink->events[0][0]);
-        $this->assertSame('end', $sink->events[array_key_last($sink->events)][0]);
+        $bodyEvents = array_values(array_filter($sink->events, static fn (array $e): bool => $e[0] === 'body'));
+        $this->assertCount(31, $bodyEvents);
 
-        // Finding-1 fix: the channel is closed once stream() stops consuming
-        // it, so any further push fails immediately instead of hanging.
+        // The stream is NOT completed with a tidy end: the consumer learns
+        // the reply failed mid-transfer and ABORTS instead of truncating
+        // silently behind a 200.
+        $this->assertSame(['abort'], $sink->events[array_key_last($sink->events)]);
+        foreach ($sink->events as $event) {
+            $this->assertNotSame('end', $event[0], 'an overflowed stream must never claim completion');
+        }
+
+        // Exactly one reply drop counted for the whole failed delivery.
+        $this->assertSame(1, $this->registryReplyDrops($registry));
+
+        // Full teardown: the consumer's finally cleared every per-request
+        // bookkeeping map (including the explicit-fail marker), and the
+        // closed channel rejects late arrivals.
+        $this->assertBridgeMapsAreEmpty($bridge);
         $this->assertFalse($capturedChannel->push('late-arrival-after-stream-finished'));
     }
 
     /**
-     * Regression for D3s re-review Finding A: directly proves `onReply()`
-     * (a) passes the documented bounded timeout to `Channel::push()`, and
-     * (b) drops and untracks the request when that push fails — independent
-     * of which channel driver Workerman happens to select (unlike
-     * {@see self::testStreamDropsRepliesBeyondChannelCapacityWithoutHangingAndClosesTheChannel()},
-     * which relies on the non-blocking `Memory` driver's overflow behavior).
-     * Uses a hand-rolled `Channel` subclass that overrides `push()` to record
-     * every call and return a controlled result, injected directly into the
-     * bridge's private `$pending` map via reflection — this isolates
-     * `onReply()`'s own logic from `stream()`/`request()`'s channel creation
-     * entirely, so it does not matter whether a real Swoole coroutine scheduler
-     * is actually blocking that call in this process.
+     * S-tunnel-10 (tunnel-035): the publisher call now runs INSIDE the
+     * try/finally, so a broker throw mid-publish leaves ZERO behind — the
+     * pending entry and channel that previously leaked per throw on the
+     * count=1 HTTP workers are torn down by the same finally that guards the
+     * pop. The throw itself still propagates unchanged (the caller writes its
+     * own buffered error).
      */
+    public function testRequestWithThrowingPublisherLeavesNoPendingEntryOrChannel(): void
+    {
+        $bridge = new RelayProxyBridge(
+            $this->createMock(StructuredLogger::class),
+            static function (string $event, array $data): void {
+                throw new RuntimeException('broker-down');
+            },
+        );
+
+        try {
+            $bridge->request('srv-1', 'GET', '/api/v1/libraries', '', [], '', 5.0);
+            $this->fail('Expected the publisher throw to propagate out of request().');
+        } catch (RuntimeException $e) {
+            $this->assertSame('broker-down', $e->getMessage());
+        }
+
+        $this->assertBridgeMapsAreEmpty($bridge);
+    }
+
     /**
-     * Regression for D3s re-review Finding A (updated for HB-1.3):
-     * proves `onReply()` uses a two-phase push strategy so the shared
-     * subscriber never blocks on a slow consumer:
-     *
-     * Phase 1 — non-blocking probe: `push($data, 0.0)`. Returns immediately.
-     *   If true → delivery succeeded, done.
-     *   If false → channel is full (or closed).
-     *
-     * Phase 2a — coroutine context available (cid > 0): spawn a fiber that
-     *   calls `push($data, REPLY_PUSH_TIMEOUT_SECONDS)` and blocks there, so
-     *   the stuck consumer only delays its own fiber, not other requests.
-     *
-     * Phase 2b — no coroutine context (cid <= 0, e.g. pcntl signal handler):
-     *   drop the reply immediately to avoid blocking the signal handler.
-     *
-     * This test exercises Phase 1 + 2b in the PHPUnit environment (plain CLI,
-     * no Swoole event loop → `Coroutine::getCid()` returns -1). The Phase 2a
-     * fiber path requires a live Swoole scheduler and is verified by the
-     * `testOnReplySpawnsFiberWhenChannelFull` test below.
+     * stream() half of the publish-in-try fix: a throwing publisher writes
+     * nothing to the sink (no head yet — the caller's single buffered error
+     * path stays intact) and leaks no bookkeeping.
      */
-    public function testOnReplyUsesNonblockingProbeAndDropsWhenNoCoroutineContext(): void
+    public function testStreamWithThrowingPublisherWritesNothingAndLeavesNoPendingEntry(): void
+    {
+        $bridge = new RelayProxyBridge(
+            $this->createMock(StructuredLogger::class),
+            static function (string $event, array $data): void {
+                throw new RuntimeException('broker-down');
+            },
+        );
+
+        $sink = $this->recordingSink();
+        try {
+            $bridge->stream('srv-1', 'GET', '/hls/job/seg-00007.ts', '', [], '', 5.0, $sink);
+            $this->fail('Expected the publisher throw to propagate out of stream().');
+        } catch (RuntimeException $e) {
+            $this->assertSame('broker-down', $e->getMessage());
+        }
+
+        $this->assertSame([], $sink->events);
+        $this->assertBridgeMapsAreEmpty($bridge);
+    }
+
+    /**
+     * Every per-request bookkeeping map must be empty after a completed or
+     * failed call — no entries stranded past the finally teardown.
+     */
+    private function assertBridgeMapsAreEmpty(RelayProxyBridge $bridge): void
+    {
+        foreach (['pending', 'delivering', 'overflow', 'replyFailed'] as $map) {
+            $property = new ReflectionProperty(RelayProxyBridge::class, $map);
+            $property->setAccessible(true);
+            /** @var array<array-key, mixed> $value */
+            $value = $property->getValue($bridge);
+            $this->assertSame([], $value, "the '{$map}' map must be empty after teardown");
+        }
+    }
+
+    /**
+     * S-tunnel-10 rework of the `onReply()` decision path — no-scheduler arm:
+     * a reply whose non-blocking probe (`push($data, 0.0)`) fails while no
+     * coroutine scheduler exists (`cid <= 0`, e.g. plain PHPUnit CLI or a
+     * signal handler) must fail the delivery EXPLICITLY: the request is
+     * untracked and marked failed, so later frames for the same request stop
+     * being absorbed at all. The old code attempted a fresh fiber/push per
+     * overflowing phase; the new code has exactly one loud failure point
+     * ({@see RelayProxyBridge::failReplyDelivery()}).
+     */
+    public function testOnReplyFailsDeliveryExplicitlyWhenProbeFailsWithoutCoroutineContext(): void
     {
         $fakeChannel = new class (1) extends Channel {
             /** @var list<float> */
@@ -410,31 +457,35 @@ final class RelayProxyBridgeTest extends TestCase
         $pendingProp->setAccessible(true);
         $pendingProp->setValue($bridge, ['req-1' => $fakeChannel]);
 
-        // Channel rejects the non-blocking probe — models a full/closed channel.
-        // In plain PHPUnit (cid = -1) the fiber path is skipped and the reply
-        // is dropped immediately.
+        // Channel rejects the non-blocking probe — models a full/closed
+        // channel. In plain PHPUnit (cid = -1) no deliverer can park, so the
+        // delivery fails explicitly on the spot.
         $fakeChannel->pushResult = false;
         $bridge->onReply(['request_id' => 'req-1', 'phase' => 'body', 'body' => 'x']);
 
-        // Phase 1: the non-blocking probe with timeout 0.0.
+        // The probe is non-blocking: exactly one push attempt, timeout 0.0.
         $this->assertCount(1, $fakeChannel->pushTimeouts);
         $this->assertSame(0.0, $fakeChannel->pushTimeouts[0]);
 
-        // The entry must now be untracked: a second reply for the same id is
-        // dropped BEFORE it ever reaches the channel — no further push call.
+        // The request is untracked and marked failed: a second reply for the
+        // same id must stop BEFORE it ever reaches the channel.
         $bridge->onReply(['request_id' => 'req-1', 'phase' => 'end']);
-        $this->assertCount(1, $fakeChannel->pushTimeouts, 'a dropped request must stop being tracked');
+        $this->assertCount(1, $fakeChannel->pushTimeouts, 'a failed delivery must stop being absorbed');
+
+        $this->assertArrayHasKey('req-1', $this->readBridgeMap($bridge, 'replyFailed'));
+        $this->assertSame([], $pendingProp->getValue($bridge));
     }
 
     /**
-     * H-R8 fix (Finding 1): the operationally-critical channel-push reply drop —
-     * a reply discarded because the client's consumer channel is full/gone (the
-     * H-H6 stall / H-H3 back-pressure failure mode) — must increment
-     * `relay_reply_drops` on the injected {@see MetricsCollector}, not merely log.
-     * Before the fix `RelayProxyBridge` carried no collector and `dropReply()`
-     * only warned, so an operator was blind to exactly the stall H-R8 surfaces.
+     * H-R8 fix (Finding 1), pinned through the S-tunnel-10 rework: the
+     * operationally-critical reply failure — a delivery that cannot reach the
+     * client's consumer channel (the H-H6 stall / H-H3 back-pressure failure
+     * mode) — must increment `relay_reply_drops` on the injected
+     * {@see MetricsCollector}, not merely log. Before the fix
+     * `RelayProxyBridge` carried no collector and the drop path only warned,
+     * so an operator was blind to exactly the stall H-R8 surfaces.
      */
-    public function testDropReplyRecordsAReplyDropOnTheInjectedCollector(): void
+    public function testFailedDeliveryRecordsAReplyDropOnTheInjectedCollector(): void
     {
         $fakeChannel = new class (1) extends Channel {
             public bool $pushResult = false;
@@ -458,9 +509,10 @@ final class RelayProxyBridgeTest extends TestCase
         $pendingProp->setAccessible(true);
         $pendingProp->setValue($bridge, ['req-1' => $fakeChannel]);
 
-        // Channel rejects the non-blocking probe (full/gone); with no coroutine
-        // context (cid = -1 under plain PHPUnit) onReply() takes the drop path →
-        // dropReply() must COUNT this drop, not just log it.
+        // Channel rejects the non-blocking probe (full/gone); with no
+        // coroutine context (cid = -1 under plain PHPUnit) onReply() fails
+        // the delivery — failReplyDelivery() must COUNT this drop, not just
+        // log it.
         $fakeChannel->pushResult = false;
         $bridge->onReply(['request_id' => 'req-1', 'phase' => 'body', 'body' => 'x']);
 
@@ -480,59 +532,118 @@ final class RelayProxyBridgeTest extends TestCase
     }
 
     /**
-     * Proves `onReply()` spawns a dedicated fiber when the channel is full and
-     * a coroutine context is available — so the stuck consumer blocks its own
-     * fiber (which will timeout and get dropped) instead of blocking the shared
-     * `onReply` subscriber and stalling all other requests.
-     *
-     * Uses a fake channel that accepts the non-blocking probe but blocks the
-     * fiber's bounded push, and a fake `Coroutine::getCid` that is overridden
-     * to return a positive value so the fiber path is taken.
+     * S-tunnel-10 (tunnel-003, the fiber-count half): while a request's ONE
+     * deliverer is parked on a bounded push, every further reply phase must
+     * merely ENQUEUE behind it — no probe attempt, no second deliverer. The
+     * bridge never runs more than one deliverer per request at a time (the
+     * `$delivering` token is the pin), which is what bounds the fiber count
+     * that the old per-phase `Coroutine::create` loop drove unbounded.
      */
-    public function testOnReplySpawnsFiberWhenChannelFull(): void
+    public function testOnReplyQueuesBehindTheSingleDelivererWithoutSecondDelivery(): void
     {
-        $fakeChannel = new class (false) extends Channel {
+        $fakeChannel = new class (1) extends Channel {
             /** @var list<float> */
             public array $pushTimeouts = [];
-            /** @var int */
             public int $pushCount = 0;
-            /** @var bool */
-            public bool $pushResult;
-
-            public function __construct(bool $pushResult = false)
-            {
-                $this->pushResult = $pushResult;
-                parent::__construct(1);
-            }
 
             public function push(mixed $data, float $timeout = -1): bool
             {
                 ++$this->pushCount;
                 $this->pushTimeouts[] = $timeout;
-                // Accept the non-blocking probe (first call), block the fiber's
-                // bounded push (second call) by returning false.
-                return $this->pushCount === 1;
+                return false;
             }
         };
 
         $bridge = new RelayProxyBridge($this->createMock(StructuredLogger::class));
 
-        $pendingProp = new ReflectionProperty(RelayProxyBridge::class, 'pending');
-        $pendingProp->setAccessible(true);
-        $pendingProp->setValue($bridge, ['req-1' => $fakeChannel]);
+        $planted = ['request_id' => 'req-1', 'phase' => 'body', 'body' => 'queued-first'];
+        $this->seedRequestMaps($bridge, ['req-1' => $fakeChannel], ['req-1' => true], ['req-1' => [$planted]]);
 
-        // Simulate being inside a coroutine (cid > 0) so the fiber path is
-        // taken. We override Coroutine::getCid via the fake channel's push
-        // call tracking: the first push (non-blocking probe) returns true so
-        // we reach the fiber creation, then the fiber's push returns false
-        // triggering the drop.
-        // Note: in plain PHPUnit the fiber won't actually run (no Swoole loop),
-        // but the code path up to the fiber creation is exercised.
-        $bridge->onReply(['request_id' => 'req-1', 'phase' => 'body', 'body' => 'x']);
+        $bridge->onReply(['request_id' => 'req-1', 'phase' => 'body', 'body' => 'queued-second']);
 
-        // Phase 1: non-blocking probe
-        $this->assertCount(1, $fakeChannel->pushTimeouts);
-        $this->assertSame(0.0, $fakeChannel->pushTimeouts[0]);
+        // The parked deliverer short-circuits the probe: zero push calls.
+        $this->assertSame(0, $fakeChannel->pushCount, 'no second delivery attempt while the deliverer is parked');
+
+        // FIFO order preserved, nothing failed: pin the whole queue structure
+        // (assertSame takes mixed operands — no deep access into the map).
+        $this->assertSame(
+            [
+                $planted,
+                ['request_id' => 'req-1', 'phase' => 'body', 'body' => 'queued-second'],
+            ],
+            $this->readBridgeMap($bridge, 'overflow')['req-1'] ?? null,
+            'the parked deliverer queues the overflowing phase behind the planted one'
+        );
+        $this->assertArrayNotHasKey('req-1', $this->readBridgeMap($bridge, 'replyFailed'));
+    }
+
+    /**
+     * S-tunnel-10: the overflow QUEUE is bounded too — at capacity the next
+     * phase fails the whole delivery explicitly (untrack, mark failed, count
+     * the drop, close the channel) instead of accepting another ~64KB
+     * payload into a backlog that would defeat the channel bound.
+     */
+    public function testOverflowQueueIsBoundedAndFailsTheStreamAtCapacity(): void
+    {
+        $channel  = new Channel(2);
+        $registry = new MetricsRegistry(10);
+        $bridge   = new RelayProxyBridge(
+            $this->createMock(StructuredLogger::class),
+            null,
+            null,
+            new MetricsCollector($registry, true),
+        );
+
+        /** @var list<array<string, mixed>> $full */
+        $full = [];
+        for ($i = 0; $i < 32; $i++) {
+            $full[] = ['request_id' => 'req-1', 'phase' => 'body', 'body' => (string) $i];
+        }
+        $this->seedRequestMaps($bridge, ['req-1' => $channel], ['req-1' => true], ['req-1' => $full]);
+
+        $bridge->onReply(['request_id' => 'req-1', 'phase' => 'body', 'body' => 'one-too-many']);
+
+        $this->assertSame([], $this->readBridgeMap($bridge, 'pending'));
+        $this->assertSame([], $this->readBridgeMap($bridge, 'delivering'));
+        $this->assertSame([], $this->readBridgeMap($bridge, 'overflow'));
+        $this->assertArrayHasKey('req-1', $this->readBridgeMap($bridge, 'replyFailed'));
+        $this->assertSame(1, $this->registryReplyDrops($registry));
+        // Closed channel: further pushes fail fast.
+        $this->assertFalse($channel->push('late'));
+    }
+
+    /**
+     * A request whose delivery already failed must absorb NOTHING further:
+     * late frames are ignored outright, so a stalled consumer cannot make the
+     * bridge retain payloads for a dead stream.
+     */
+    public function testOnReplyStopsAbsorbingFramesAfterExplicitFailure(): void
+    {
+        $fakeChannel = new class (1) extends Channel {
+            public int $pushCount = 0;
+
+            public function push(mixed $data, float $timeout = -1): bool
+            {
+                ++$this->pushCount;
+                return true;
+            }
+        };
+
+        $bridge = new RelayProxyBridge($this->createMock(StructuredLogger::class));
+        $this->seedRequestMaps(
+            $bridge,
+            ['req-1' => $fakeChannel],
+            [],
+            [],
+            ['req-1' => true],
+        );
+
+        $bridge->onReply(['request_id' => 'req-1', 'phase' => 'body', 'body' => 'late']);
+
+        $this->assertSame(0, $fakeChannel->pushCount, 'a failed request must not re-engage the channel');
+        // Pending deliberately stays seeded here: proves the early return —
+        // not the untrack — is what stopped the absorption.
+        $this->assertArrayHasKey('req-1', $this->readBridgeMap($bridge, 'pending'));
     }
 
     /**
@@ -596,5 +707,166 @@ final class RelayProxyBridgeTest extends TestCase
         $this->assertTrue($sink->bodyCalled);
         $this->assertTrue($sink->abortCalled, 'bytes were already written — the sink must be aborted');
         $this->assertFalse($sink->endCalled, 'end() must not run after an abort()');
+    }
+
+    /**
+     * The single deliverer drains its request's overflow queue FIFO into the
+     * consumer channel and retires cleanly, leaving the `$delivering` token
+     * free for any phase that arrives after it.
+     */
+    public function testDelivererDrainsQueuedPhasesInOrderAndRetires(): void
+    {
+        $channel = new Channel(10);
+        $bridge  = new RelayProxyBridge($this->createMock(StructuredLogger::class));
+
+        $this->seedRequestMaps($bridge, ['req-1' => $channel], ['req-1' => true], ['req-1' => [
+            ['request_id' => 'req-1', 'phase' => 'body', 'body' => 'a'],
+            ['request_id' => 'req-1', 'phase' => 'body', 'body' => 'b'],
+        ]]);
+
+        $this->invokeDeliverer($bridge, $channel, 'req-1');
+
+        // Memory driver: both phases are now buffered in the channel, in order
+        // (whole-structure equality — pop() returns mixed by signature).
+        $this->assertSame(
+            ['request_id' => 'req-1', 'phase' => 'body', 'body' => 'a'],
+            $channel->pop()
+        );
+        $this->assertSame(
+            ['request_id' => 'req-1', 'phase' => 'body', 'body' => 'b'],
+            $channel->pop()
+        );
+        $this->assertFalse($channel->pop());
+
+        // Retired: token freed, queue emptied, nothing marked failed, and the
+        // consumer still owns its pending entry.
+        $this->assertSame([], $this->readBridgeMap($bridge, 'delivering'));
+        $this->assertSame([], $this->readBridgeMap($bridge, 'overflow'));
+        $this->assertSame([], $this->readBridgeMap($bridge, 'replyFailed'));
+        $this->assertArrayHasKey('req-1', $this->readBridgeMap($bridge, 'pending'));
+    }
+
+    /**
+     * The deliverer's bounded push failing (timeout arm in production; the
+     * Memory driver's instant false here) must fail the WHOLE stream
+     * explicitly — untrack, mark failed, clear the queue, count the drop —
+     * never the old silent dropReply() that left the consumer truncating
+     * behind a 200.
+     */
+    public function testDelivererPushFailureFailsStreamExplicitly(): void
+    {
+        $fakeChannel = new class (1) extends Channel {
+            /** @var list<float> */
+            public array $pushTimeouts = [];
+
+            public function push(mixed $data, float $timeout = -1): bool
+            {
+                $this->pushTimeouts[] = $timeout;
+                return false;
+            }
+        };
+
+        $registry = new MetricsRegistry(10);
+        $bridge   = new RelayProxyBridge(
+            $this->createMock(StructuredLogger::class),
+            null,
+            null,
+            new MetricsCollector($registry, true),
+        );
+
+        $this->seedRequestMaps(
+            $bridge,
+            ['req-1' => $fakeChannel],
+            ['req-1' => true],
+            ['req-1' => [['request_id' => 'req-1', 'phase' => 'body', 'body' => 'x']]],
+        );
+
+        $this->invokeDeliverer($bridge, $fakeChannel, 'req-1');
+
+        // The deliverer pushed with the DOCUMENTED bounded timeout…
+        $this->assertSame([45.0], $fakeChannel->pushTimeouts);
+        // …and its false return failed the delivery at the single loud point.
+        $this->assertSame([], $this->readBridgeMap($bridge, 'pending'));
+        $this->assertSame([], $this->readBridgeMap($bridge, 'delivering'));
+        $this->assertSame([], $this->readBridgeMap($bridge, 'overflow'));
+        $this->assertArrayHasKey('req-1', $this->readBridgeMap($bridge, 'replyFailed'));
+        $this->assertSame(1, $this->registryReplyDrops($registry));
+    }
+
+    /**
+     * If the consumer already tore down its pending entry (client gone /
+     * timeout), the deliverer must retire WITHOUT touching any other
+     * request's state and without marking anything failed.
+     */
+    public function testDelivererRetiresQuietlyWhenTheConsumerAlreadyLeft(): void
+    {
+        $orphaned  = new Channel(2);
+        $other     = new Channel(2);
+        $bridge    = new RelayProxyBridge($this->createMock(StructuredLogger::class));
+
+        // 'req-1' was already untracked by its consumer; a DIFFERENT request
+        // is live. The deliverer for 'req-1' must not disturb either.
+        $this->seedRequestMaps($bridge, ['other' => $other], ['req-1' => true], ['req-1' => [
+            ['request_id' => 'req-1', 'phase' => 'body', 'body' => 'x'],
+        ]]);
+
+        $this->invokeDeliverer($bridge, $orphaned, 'req-1');
+
+        $this->assertSame([], $this->readBridgeMap($bridge, 'delivering'));
+        $this->assertSame([], $this->readBridgeMap($bridge, 'overflow'));
+        $this->assertSame([], $this->readBridgeMap($bridge, 'replyFailed'));
+        $this->assertArrayHasKey('other', $this->readBridgeMap($bridge, 'pending'));
+        $this->assertFalse($orphaned->pop(), 'nothing was pushed for the abandoned request');
+    }
+
+    /**
+     * Seed the bridge's private per-request bookkeeping maps for the
+     * deliverer-path tests (no Swoole scheduler exists under plain PHPUnit,
+     * so `Coroutine::create` is never reached by unit tests — mirroring the
+     * pre-existing posture; the deliverer BODY is exercised directly via
+     * {@see self::invokeDeliverer()} instead).
+     *
+     * @param array<string, Channel>         $pending
+     * @param array<string, true>            $delivering
+     * @param array<string, list<array<string, mixed>>> $overflow
+     * @param array<string, true>            $replyFailed
+     */
+    private function seedRequestMaps(
+        RelayProxyBridge $bridge,
+        array $pending,
+        array $delivering,
+        array $overflow,
+        array $replyFailed = [],
+    ): void {
+        $maps = [
+            'pending' => $pending,
+            'delivering' => $delivering,
+            'overflow' => $overflow,
+            'replyFailed' => $replyFailed,
+        ];
+        foreach ($maps as $name => $value) {
+            $property = new ReflectionProperty(RelayProxyBridge::class, $name);
+            $property->setAccessible(true);
+            $property->setValue($bridge, $value);
+        }
+    }
+
+    /**
+     * @return array<array-key, mixed>
+     */
+    private function readBridgeMap(RelayProxyBridge $bridge, string $name): array
+    {
+        $property = new ReflectionProperty(RelayProxyBridge::class, $name);
+        $property->setAccessible(true);
+        /** @var array<array-key, mixed> $value */
+        $value = $property->getValue($bridge);
+        return $value;
+    }
+
+    private function invokeDeliverer(RelayProxyBridge $bridge, Channel $channel, string $requestId): void
+    {
+        $method = new ReflectionMethod(RelayProxyBridge::class, 'deliverOverflow');
+        $method->setAccessible(true);
+        $method->invoke($bridge, $channel, $requestId);
     }
 }

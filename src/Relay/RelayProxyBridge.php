@@ -19,8 +19,10 @@ use Swoole\Coroutine;
 use Throwable;
 use Workerman\Coroutine\Channel;
 
+use function array_shift;
 use function base64_encode;
 use function bin2hex;
+use function count;
 use function getmypid;
 use function is_array;
 use function is_int;
@@ -41,6 +43,19 @@ use function random_bytes;
  * a coroutine, so {@see Channel::pop()} suspends only the request's coroutine
  * (never the event loop) and the reply callback's {@see Channel::push()} into a
  * capacity-1 channel returns immediately.
+ *
+ * Reply delivery is BOUNDED and FAILS LOUD. {@see onReply()} never blocks the
+ * shared subscriber: a phase whose non-blocking probe finds the consumer's
+ * channel full is handed to — or appended to the queue of — AT MOST ONE
+ * deliverer fiber per request (a backlog of one fiber per overflowing phase
+ * would pin every queued ~64 KB payload and defeat the channel capacity
+ * bound). The per-request overflow queue itself is bounded
+ * ({@see self::REPLY_OVERFLOW_QUEUE_CAPACITY}); a deliverer push that times
+ * out, a queue that overflows, or the absence of a coroutine scheduler all
+ * FAIL THE STREAM EXPLICITLY ({@see self::failReplyDelivery()}): the request is
+ * untracked and counted, and the consumer surfaces a synthesised 502 (nothing
+ * sent yet) or aborts the connection (bytes already on the wire) instead of
+ * ending the response silently truncated behind a 200.
  *
  * @package Phlix\Hub\Relay
  * @since 0.10.0
@@ -88,14 +103,32 @@ final class RelayProxyBridge
      * PHPUnit CLI has no Swoole event loop running, so `Workerman\Coroutine\Channel`
      * falls back to its non-blocking `Memory` driver, whose `push()` never
      * actually blocks regardless of the value passed here — so no test in this
-     * repo can directly observe a real bounded wait. `RelayProxyBridgeTest`
-     * verifies (a) the exact timeout value is passed to `push()`, and (b) the
-     * drop-and-untrack behavior on a `false` return, both independent of which
-     * driver is in effect; the "does this value actually bound a live block"
-     * claim is verified by this docblock's API-documentation reasoning alone,
-     * not by an executable test.
+     * repo can directly observe a real bounded wait. What the tests DO pin,
+     * independent of which driver is in effect, is the whole `false`-return arm
+     * this timeout feeds: {@see self::deliverOverflow()} passing the bounded
+     * value, and the explicit fail (untrack + count + consumer-visible 502 /
+     * abort) a `false` return triggers. The "does this value actually bound a
+     * live block" claim is verified by this docblock's API-documentation
+     * reasoning alone, not by an executable test.
      */
     private const REPLY_PUSH_TIMEOUT_SECONDS = 45.0;
+
+    /**
+     * Capacity of the per-request BOUNDED OVERFLOW QUEUE that
+     * {@see self::onReply()} appends to while one deliverer fiber
+     * ({@see self::deliverOverflow()}) is already parked on the consumer's
+     * full channel.
+     *
+     * Together with {@see self::STREAM_CHANNEL_CAPACITY} this makes the total
+     * bridge-held bytes for one request hard-bounded at (32 + 32) in-flight
+     * ~64 KB fragments — roughly 4 MB worst-case per stuck stream. Previously
+     * every overflowing phase spawned its own fiber, each retaining a payload
+     * reference with NO upper bound, so the channel capacity never actually
+     * bounded memory the way its docblock claims. An arriving phase that would
+     * exceed this queue capacity fails the stream explicitly
+     * ({@see self::failReplyDelivery()}) rather than growing the backlog.
+     */
+    private const REPLY_OVERFLOW_QUEUE_CAPACITY = 32;
 
     /**
      * Unique-per-process channel event the relay worker publishes this worker's
@@ -112,6 +145,37 @@ final class RelayProxyBridge
      * @var array<string, Channel>
      */
     private array $pending = [];
+
+    /**
+     * Request ids that currently have ONE deliverer fiber parked on a full
+     * consumer channel ({@see self::deliverOverflow()}).
+     *
+     * The presence of an id here is the single-writer token: while set, later
+     * overflowing phases queue onto {@see self::$overflow} instead of spawning
+     * more fibers, which is what keeps fiber count (and the payload references
+     * each suspended push retains) at most one per request.
+     *
+     * @var array<string, true>
+     */
+    private array $delivering = [];
+
+    /**
+     * Phases waiting for the one deliverer fiber of each flagged request, in
+     * arrival order, bounded by {@see self::REPLY_OVERFLOW_QUEUE_CAPACITY}.
+     *
+     * @var array<string, list<array<string, mixed>>>
+     */
+    private array $overflow = [];
+
+    /**
+     * Request ids whose reply delivery has already failed explicitly
+     * ({@see self::failReplyDelivery()}). Set only while the consumer still
+     * owns the request (pending entry present), cleared by the consumer's
+     * `finally` — so it can never grow past the live-request set.
+     *
+     * @var array<string, true>
+     */
+    private array $replyFailed = [];
 
     /**
      */
@@ -178,29 +242,43 @@ final class RelayProxyBridge
     ): ?array {
         $requestId = bin2hex(random_bytes(16));
         $channel = new Channel(1);
+        // Register the pending entry BEFORE publishing: a reply that arrives
+        // during the publish call itself (same-process broker echo, as tests
+        // exercise it) must find this channel rather than be dropped as late.
         $this->pending[$requestId] = $channel;
 
-        ($this->publisher)(RelayProxyProtocol::REQUEST_EVENT, [
-            'request_id' => $requestId,
-            'reply_event' => $this->replyEvent,
-            'server_id' => $serverId,
-            'method' => $method,
-            'path' => $path,
-            'query' => $query,
-            'headers' => $headers,
-            'body_b64' => base64_encode($body),
-            // Forward the caller's per-request ceiling so the relay worker's
-            // completion timer uses the identical bound (playback-read segments
-            // get the wider streaming timeout). Absent/invalid → the relay
-            // worker falls back to its injected default, preserving old behaviour.
-            'timeout' => $timeout,
-        ]);
-
         try {
+            // The publish happens INSIDE the try: a throwing publisher (broker
+            // down) previously left the pending entry and its channel behind on
+            // every failure — a permanent per-throw leak on the count=1 HTTP
+            // workers. The `finally` below is now the single teardown point no
+            // matter where this request dies.
+            ($this->publisher)(RelayProxyProtocol::REQUEST_EVENT, [
+                'request_id' => $requestId,
+                'reply_event' => $this->replyEvent,
+                'server_id' => $serverId,
+                'method' => $method,
+                'path' => $path,
+                'query' => $query,
+                'headers' => $headers,
+                'body_b64' => base64_encode($body),
+                // Forward the caller's per-request ceiling so the relay worker's
+                // completion timer uses the identical bound (playback-read
+                // segments get the wider streaming timeout). Absent/invalid →
+                // the relay worker falls back to its injected default,
+                // preserving old behaviour.
+                'timeout' => $timeout,
+            ]);
+
             /** @var mixed $result */
             $result = $channel->pop($timeout);
         } finally {
-            unset($this->pending[$requestId]);
+            unset(
+                $this->pending[$requestId],
+                $this->delivering[$requestId],
+                $this->overflow[$requestId],
+                $this->replyFailed[$requestId],
+            );
             // Wake/fail any push a late-arriving reply might still be blocked on
             // (see the docblock on {@see self::REPLY_PUSH_TIMEOUT_SECONDS}).
             $channel->close();
@@ -271,22 +349,10 @@ final class RelayProxyBridge
     ): void {
         $requestId = bin2hex(random_bytes(16));
         $channel = new Channel(self::STREAM_CHANNEL_CAPACITY);
+        // Register the pending entry BEFORE publishing (see request()): a
+        // phased reply that arrives during the publish call itself must find
+        // this channel.
         $this->pending[$requestId] = $channel;
-
-        ($this->publisher)(RelayProxyProtocol::REQUEST_EVENT, [
-            'request_id' => $requestId,
-            'reply_event' => $this->replyEvent,
-            'server_id' => $serverId,
-            'method' => $method,
-            'path' => $path,
-            'query' => $query,
-            'headers' => $headers,
-            'body_b64' => base64_encode($body),
-            'timeout' => $timeout,
-            // Ask the relay worker to forward the response as phased frames
-            // rather than one reassembled buffered blob.
-            'stream' => true,
-        ]);
 
         // Doubles as the exception-safety signal for the `catch` below (finding
         // B, D3s re-review): once `$sink->head()` has SUCCEEDED, real bytes
@@ -301,10 +367,50 @@ final class RelayProxyBridge
         // bytes on the wire without having returned successfully.
         $headSent = false;
         try {
+            // The publish happens INSIDE the try (see request()): a throwing
+            // publisher previously left the pending entry and its channel
+            // behind on every failure; the `finally` below is now the single
+            // teardown point no matter where this request dies.
+            ($this->publisher)(RelayProxyProtocol::REQUEST_EVENT, [
+                'request_id' => $requestId,
+                'reply_event' => $this->replyEvent,
+                'server_id' => $serverId,
+                'method' => $method,
+                'path' => $path,
+                'query' => $query,
+                'headers' => $headers,
+                'body_b64' => base64_encode($body),
+                'timeout' => $timeout,
+                // Ask the relay worker to forward the response as phased frames
+                // rather than one reassembled buffered blob.
+                'stream' => true,
+            ]);
+
             while (true) {
                 /** @var mixed $message */
                 $message = $channel->pop($timeout);
                 if (!is_array($message)) {
+                    if (isset($this->replyFailed[$requestId])) {
+                        // Reply DELIVERY for this request failed explicitly
+                        // (bounded overflow queue full, deliverer push timed
+                        // out, or no coroutine scheduler — see
+                        // {@see self::failReplyDelivery()}). The stream must
+                        // NOT end as if it completed: nothing written yet →
+                        // synthesise an explicit 502; bytes already on the wire
+                        // → abort, so the client sees a reset rather than a
+                        // silently truncated body behind a 200.
+                        if (!$headSent) {
+                            $sink->head(502, ['Content-Type' => 'application/json']);
+                            $sink->body(Response::errorBody(
+                                'server.relay_unavailable',
+                                'The relay could not deliver the response within its bounded buffering capacity.',
+                            ));
+                            $sink->end();
+                        } else {
+                            $sink->abort();
+                        }
+                        return;
+                    }
                     // No phase arrived within the wait. If nothing was sent yet,
                     // synthesise a gateway timeout; otherwise close the stream.
                     if (!$headSent) {
@@ -399,7 +505,12 @@ final class RelayProxyBridge
             // `quality_worklog.md` D3s round-3 (Finding D).
             throw $e;
         } finally {
-            unset($this->pending[$requestId]);
+            unset(
+                $this->pending[$requestId],
+                $this->delivering[$requestId],
+                $this->overflow[$requestId],
+                $this->replyFailed[$requestId],
+            );
             // Close the channel as soon as this coroutine stops consuming it —
             // whether it finished normally or gave up early (browser gone,
             // timeout, or the exception path above). Closing wakes any push
@@ -477,13 +588,29 @@ final class RelayProxyBridge
      * in-flight request while the single shared subscriber waits on one stuck
      * consumer (Head-Of-Line blocking).
      *
-     * Strategy: push with timeout 0 (non-blocking). If the channel is
-     * temporarily full (consumer is slow but not gone), hand just that
-     * delivery to its own fiber with the full timeout — the stuck consumer
-     * blocks its own fiber, not the shared subscriber. If the channel is
-     * closed (consumer gone), the push fails immediately (timeout-0 on a
-     * closed channel returns false), and we drop the reply and untrack the
-     * request.
+     * Strategy (every step returns without blocking the subscriber):
+     *
+     *  1. A deliverer fiber is already parked for this request → APPEND the
+     *     phase to its bounded queue. Queueing rather than probing keeps phase
+     *     ORDER: a probe that happens to find room would otherwise overtake a
+     *     phase still parked in front of it.
+     *  2. Probe push (`timeout 0`). If accepted, done — the common fast path.
+     *  3. Probe failed, coroutine scheduler available → start this request's
+     *     ONE deliverer fiber ({@see self::deliverOverflow()}) carrying exactly
+     *     this phase; at most one fiber per request exists, ever, which is
+     *     what makes the retained-payload bound real (previously every
+     *     overflowing phase spawned a fresh fiber pinned to its own ~64 KB
+     *     payload with no cap, silently defeating the channel capacity).
+     *  4. Probe failed, no coroutine context (cid <= 0, e.g. a pcntl signal
+     *     handler) → fail the stream EXPLICITLY; we cannot block there and
+     *     must not truncate silently.
+     *
+     * Queue overflow past {@see self::REPLY_OVERFLOW_QUEUE_CAPACITY} and a
+     * deliverer push timeout both route through
+     * {@see self::failReplyDelivery()} — the single loud-failure point. A
+     * closed channel (consumer gone) makes every push fail; that path simply
+     * stops delivering (the consumer's own teardown already wrote the final
+     * bytes it intended).
      *
      * @param mixed $data The published reply/phase payload.
      *
@@ -503,6 +630,13 @@ final class RelayProxyBridge
             return;
         }
 
+        if (isset($this->replyFailed[$requestId])) {
+            // Delivery for this request already failed explicitly — stop
+            // absorbing its remaining frames (a memory bound on the broken
+            // stream continuing to publish into this worker).
+            return;
+        }
+
         $channel = $this->pending[$requestId] ?? null;
         if ($channel === null) {
             // Already timed out/closed and removed — drop the late reply.
@@ -510,67 +644,166 @@ final class RelayProxyBridge
         }
 
         /** @var array<string, mixed> $data */
-        // Try non-blocking first so the shared subscriber never stalls.
+
+        // Step 1: one deliverer already parked → keep order by queueing.
+        if (isset($this->delivering[$requestId])) {
+            $this->enqueueOverflow($requestId, $data);
+            return;
+        }
+
+        // Step 2: try non-blocking first so the shared subscriber never stalls.
         if ($channel->push($data, 0.0) === true) {
             return;
         }
 
-        // Channel is full (or closed). If we can create a fiber, hand this
-        // one delivery to its own fiber so it can block on the full channel
-        // without blocking the shared subscriber. If no coroutine context is
-        // available (cid < 0, e.g. pcntl signal handler), fall through to the
-        // drop path — we cannot safely block there.
+        // Step 3: claim the single-deliverer slot BEFORE creating the fiber so
+        // even a synchronous immediate run (non-Swoole fallback drivers) sees
+        // itself as the parked deliverer for any subsequent phase, and no
+        // second fiber can be created for this request.
         $cid = Coroutine::getCid();
         if ($cid > 0) {
-            Coroutine::create(function () use ($channel, $data, $requestId): void {
-                $this->deliverReplyInFiber($channel, $data, $requestId);
+            $this->delivering[$requestId] = true;
+            $this->overflow[$requestId] = [$data];
+            Coroutine::create(function () use ($channel, $requestId): void {
+                $this->deliverOverflow($channel, $requestId);
             });
             return;
         }
 
-        // No coroutine context — drop to avoid blocking the signal handler.
-        $this->dropReply($requestId);
+        // Step 4: no coroutine context and no room in the channel — we cannot
+        // safely block there, so fail explicitly instead of truncating.
+        $this->failReplyDelivery($requestId, $channel);
     }
 
     /**
-     * Push a reply from within a dedicated fiber.
+     * Append one overflowing phase to its request's bounded delivery queue.
      *
-     * This fiber blocks on the full channel so the stuck consumer's slow
-     * drain only delays its own replies, not other requests' replies.
+     * Called only while the request's single deliverer fiber is parked
+     * ({@see self::$delivering}). A phase that would exceed
+     * {@see self::REPLY_OVERFLOW_QUEUE_CAPACITY} fails the stream explicitly —
+     * the consumer has not drained the fragments already queued in front of it
+     * for a full bounded-push window, so further buffering would only deepen
+     * the very backlog the channel capacity exists to bound.
      *
-     * @param Channel                 $channel  The consumer's channel.
-     * @param array<string, mixed>     $data     The reply/phase payload.
-     * @param string                  $requestId Used for logging if drop occurs.
+     * @param string              $requestId The request whose deliverer is parked.
+     * @param array<string, mixed> $data     The phase payload to queue.
      *
      * @return void
      */
-    private function deliverReplyInFiber(Channel $channel, array $data, string $requestId): void
+    private function enqueueOverflow(string $requestId, array $data): void
     {
-        if ($channel->push($data, self::REPLY_PUSH_TIMEOUT_SECONDS) === false) {
-            $this->dropReply($requestId);
+        $queue = $this->overflow[$requestId] ?? [];
+        if (count($queue) >= self::REPLY_OVERFLOW_QUEUE_CAPACITY) {
+            $channel = $this->pending[$requestId] ?? null;
+            if ($channel !== null) {
+                $this->failReplyDelivery($requestId, $channel);
+            } else {
+                unset($this->delivering[$requestId], $this->overflow[$requestId]);
+            }
+            return;
+        }
+        $queue[] = $data;
+        $this->overflow[$requestId] = $queue;
+    }
+
+    /**
+     * Body of a request's ONE deliverer fiber.
+     *
+     * Drains the per-request overflow queue to the consumer channel in FIFO
+     * order, blocking (bounded) only this fiber on a full channel — never the
+     * shared {@see self::onReply()} subscriber. The phase is shifted off the
+     * queue BEFORE the suspending push, so the in-flight payload is not
+     * double-counted against the queue bound.
+     *
+     * A `false` push means either the bounded window expired or the consumer
+     * closed the channel mid-wait; the first is a stuck/dead stream and fails
+     * explicitly, the second is the consumer's own teardown
+     * ({@see self::failReplyDelivery()} discriminates via the pending entry).
+     *
+     * @param Channel $channel   The consumer's channel.
+     * @param string  $requestId The request this fiber delivers for.
+     *
+     * @return void
+     */
+    private function deliverOverflow(Channel $channel, string $requestId): void
+    {
+        while (true) {
+            if (
+                isset($this->replyFailed[$requestId])
+                || ($this->pending[$requestId] ?? null) !== $channel
+            ) {
+                // Consumer teardown (or an explicit failure) happened while
+                // this fiber was suspended — it already wrote the final bytes
+                // it intended; retire.
+                unset($this->delivering[$requestId], $this->overflow[$requestId]);
+                return;
+            }
+
+            $queue = $this->overflow[$requestId] ?? [];
+            if ($queue === []) {
+                unset($this->delivering[$requestId], $this->overflow[$requestId]);
+                return;
+            }
+            /** @var array<string, mixed> $phase */
+            $phase = array_shift($queue);
+            if ($queue === []) {
+                unset($this->overflow[$requestId]);
+            } else {
+                $this->overflow[$requestId] = $queue;
+            }
+
+            if ($channel->push($phase, self::REPLY_PUSH_TIMEOUT_SECONDS) === false) {
+                $this->failReplyDelivery($requestId, $channel);
+                return;
+            }
         }
     }
 
     /**
-     * Drop a reply and stop tracking its request.
+     * Fail one request's reply delivery EXPLICITLY — the single loud point of
+     * the bounded-delivery design (replaces the old silent drop-and-untrack
+     * that let a stream end TRUNCATED behind a 200).
      *
-     * This is the operationally-critical reply-drop (the channel-push drop
-     * H-R8 names at `RelayProxyBridge.php:527-530`): the reply is discarded
-     * because the client's consumer channel is full or closed — the H-H6 stall
-     * / H-H3 back-pressure failure mode an operator needs to alert on. Counted
-     * on the shared {@see MetricsCollector} so it reaches the drained
-     * `relay_reply_drops` counter (migration 036).
+     * Mirrors `RelayProxyManager::failBufferedOverflow()`'s precedent: untrack,
+     * count on the shared {@see MetricsCollector} (the H-R8 operationally-
+     * critical drop — the same `relay_reply_drops` counter migration 036
+     * drains), log, and make the failure OBSERVABLE to the consumer: the
+     * pending entry is removed and the channel closed, while the
+     * {@see self::$replyFailed} flag (set only while the consumer still owns
+     * the request, so it can never outlive the consumer's own `finally` that
+     * clears it) tells {@see self::stream()}'s next drained pop to synthesise
+     * a 502 `server.relay_unavailable` (nothing written yet) or ABORT the
+     * connection (bytes already on the wire) instead of ending cleanly.
      *
-     * @param string $requestId The request to stop tracking.
+     * @param string  $requestId The request to stop tracking.
+     * @param Channel $channel   Its consumer channel (identity-checked).
      *
      * @return void
      */
-    private function dropReply(string $requestId): void
+    private function failReplyDelivery(string $requestId, Channel $channel): void
     {
+        $queuedDropped = count($this->overflow[$requestId] ?? []);
+        unset($this->delivering[$requestId], $this->overflow[$requestId]);
+
+        if (($this->pending[$requestId] ?? null) !== $channel) {
+            // The consumer's own teardown already ran (or is running): it wrote
+            // the final bytes it intended. Stop delivering — flags cleared —
+            // but write NO replyFailed entry: nothing would clear it, and the
+            // request is over anyway.
+            return;
+        }
+
         unset($this->pending[$requestId]);
         $this->metrics?->recordRelayReplyDrop();
-        $this->logger->warning('Relay proxy: dropped reply — consumer channel unavailable', [
+        $this->logger->warning('Relay proxy: reply delivery failed — failing stream explicitly', [
             'request_id' => $requestId,
+            'queued_phases_dropped' => $queuedDropped,
         ]);
+        // Ordering contract: untrack, THEN mark failed, THEN close. The
+        // consumer's pop() returns false on the closed channel, observes
+        // $replyFailed, and renders the explicit failure; its `finally` clears
+        // the mark.
+        $this->replyFailed[$requestId] = true;
+        $channel->close();
     }
 }
