@@ -47,6 +47,50 @@ use Workerman\MySQL\Connection;
  *     created_at: string,
  *     updated_at: string
  * }
+ *
+ * @phpstan-type ArrConfig array{
+ *     sonarr?: array{
+ *         url?: string,
+ *         api_key?: string,
+ *         enabled?: bool,
+ *         root_folder?: string|null,
+ *         quality_profile_id?: int|null
+ *     },
+ *     radarr?: array{
+ *         url?: string,
+ *         api_key?: string,
+ *         enabled?: bool,
+ *         root_folder?: string|null,
+ *         quality_profile_id?: int|null
+ *     }
+ * }
+ *
+ * @psalm-type ArrConfig = array{
+ *     sonarr?: array{
+ *         url?: string,
+ *         api_key?: string,
+ *         enabled?: bool,
+ *         root_folder?: string|null,
+ *         quality_profile_id?: int|null
+ *     },
+ *     radarr?: array{
+ *         url?: string,
+ *         api_key?: string,
+ *         enabled?: bool,
+ *         root_folder?: string|null,
+ *         quality_profile_id?: int|null
+ *     }
+ * }
+ *
+ * @phpstan-type ArrClientConfig array{
+ *     sonarr?: array{url?: string, api_key?: string, enabled?: bool},
+ *     radarr?: array{url?: string, api_key?: string, enabled?: bool}
+ * }
+ *
+ * @psalm-type ArrClientConfig = array{
+ *     sonarr?: array{url?: string, api_key?: string, enabled?: bool},
+ *     radarr?: array{url?: string, api_key?: string, enabled?: bool}
+ * }
  */
 class RequestManager
 {
@@ -64,7 +108,10 @@ class RequestManager
      *        LIVE effective arr config (sonarr/radarr sections with url,
      *        api_key, enabled — boot config merged with the effective
      *        `server.arr.*` url/enabled overrides; api keys stay env-only per
-     *        the DENIED_KEYS law). Null keeps the boot-time factory verbatim.
+     *        the DENIED_KEYS law — plus, since S-hub-edge-37, the boot-only
+     *        add-target preferences root_folder / quality_profile_id, which
+     *        RequestManager parses at arrPreferences()). Null keeps the
+     *        boot-time factory verbatim.
      * @param ArrTransportInterface|null $arrTransport Transport forwarded into
      *        every effective-config factory rebuild (S-hub-edge-02): the same
      *        container-memoized CoroutineArrTransport the boot factory was
@@ -90,10 +137,32 @@ class RequestManager
     }
 
     /**
-     * The arr factory for THIS approval: effective-config-backed when a live
-     * resolver is wired, else the boot-time factory. Built per call (a
-     * stateless config wrapper) so no per-request state is retained on this
-     * long-lived, resident-memory manager.
+     * The effective arr config for THIS approval/sweep: the live resolver's
+     * output when one is wired, or null when the manager runs on the boot-time
+     * factory only (tests, unwired hosts). Returned raw so the SAME snapshot
+     * feeds both the factory rebuild and the add-target preferences below —
+     * one resolver call per operation, no half-refreshed config.
+     *
+     * @return ArrConfig|null
+     */
+    private function effectiveArrConfig(): ?array
+    {
+        $resolver = $this->arrConfigResolver;
+        if (!is_callable($resolver)) {
+            return null;
+        }
+
+        /** @var ArrConfig $config */
+        $config = $resolver();
+
+        return $config;
+    }
+
+    /**
+     * The arr factory for one effective-config snapshot: the boot factory when
+     * no resolver ran, else a rebuild. Built per call (a stateless config
+     * wrapper) so no per-request state is retained on this long-lived,
+     * resident-memory manager.
      *
      * Transport-forwarding law (S-hub-edge-02): the rebuild carries CONFIG and
      * the injected transport. Under the hub's curated hook mask the curl hooks
@@ -105,19 +174,121 @@ class RequestManager
      * coroutine-native posture as the boot one; a null seam (tests, unwired
      * callers) keeps the shared default-transport posture verbatim.
      *
-     * @return ArrClientFactory
+     * The root_folder / quality_profile_id keys (S-hub-edge-37) ride in the
+     * same snapshot but are hub-side add-target preferences: clientFacing-
+     * ArrConfig() curates the snapshot down to the vendor-documented shape
+     * (url/api_key/enabled) before construction — nothing but the shared
+     * factory's own vocabulary crosses into phlix-shared.
+     *
+     * @param ArrConfig|null $config
      */
-    private function effectiveArrFactory(): ArrClientFactory
+    private function arrFactory(?array $config): ArrClientFactory
     {
-        $resolver = $this->arrConfigResolver;
-        if (!is_callable($resolver)) {
+        if ($config === null) {
             return $this->arrClientFactory;
         }
 
-        /** @var array{sonarr?: array{url?: string, api_key?: string, enabled?: bool}, radarr?: array{url?: string, api_key?: string, enabled?: bool}} $config */
-        $config = $resolver();
+        return new ArrClientFactory(self::clientFacingArrConfig($config), $this->arrTransport);
+    }
 
-        return new ArrClientFactory($config, $this->arrTransport);
+    /**
+     * Curate one effective-config snapshot into the shape the vendored
+     * ArrClientFactory documents (S-hub-edge-37): per section only the
+     * client-facing url / api_key / enabled keys, each carried ONLY when
+     * present with its documented type so the vendor's own ?? defaults keep
+     * their exact semantics. Hub-side preferences (root_folder,
+     * quality_profile_id) are parsed by arrPreferences() and never dial into
+     * the factory.
+     *
+     * @param ArrConfig $config
+     * @return ArrClientConfig
+     */
+    private static function clientFacingArrConfig(array $config): array
+    {
+        $curated = [];
+
+        $sonarr = $config['sonarr'] ?? null;
+        if (is_array($sonarr)) {
+            $curated['sonarr'] = self::clientFacingArrSection($sonarr);
+        }
+
+        $radarr = $config['radarr'] ?? null;
+        if (is_array($radarr)) {
+            $curated['radarr'] = self::clientFacingArrSection($radarr);
+        }
+
+        return $curated;
+    }
+
+    /**
+     * @param array{
+     *     url?: string,
+     *     api_key?: string,
+     *     enabled?: bool,
+     *     root_folder?: string|null,
+     *     quality_profile_id?: int|null
+     * } $section
+     * @return array{url?: string, api_key?: string, enabled?: bool}
+     */
+    private static function clientFacingArrSection(array $section): array
+    {
+        $client = [];
+
+        $url = $section['url'] ?? null;
+        if (is_string($url)) {
+            $client['url'] = $url;
+        }
+
+        $apiKey = $section['api_key'] ?? null;
+        if (is_string($apiKey)) {
+            $client['api_key'] = $apiKey;
+        }
+
+        $enabled = $section['enabled'] ?? null;
+        if (is_bool($enabled)) {
+            $client['enabled'] = $enabled;
+        }
+
+        return $client;
+    }
+
+    /**
+     * The explicit add-target preferences (S-hub-edge-37) for one section,
+     * parsed at this trust boundary so every downstream arm sees typed values:
+     * `root_folder` is the configured non-empty string or null;
+     * `quality_profile_id` is a configured POSITIVE integer or null (0,
+     * negatives and non-numeric junk mean NOT configured — a 0-valued profile
+     * would otherwise be POSTed as a silent invention). A null config snapshot
+     * (boot posture) yields two nulls, routing both through the logged-
+     * fallback arms.
+     *
+     * @param ArrConfig|null $config
+     *
+     * @return array{root_folder: string|null, quality_profile_id: int|null}
+     */
+    private function arrPreferences(?array $config, string $section): array
+    {
+        $rootFolder = null;
+        $qualityProfileId = null;
+
+        if (is_array($config)) {
+            /** @var array<array-key, mixed> $sectionConfig */
+            $sectionConfig = is_array($config[$section] ?? null) ? $config[$section] : [];
+
+            /** @var mixed $rootFolderRaw */
+            $rootFolderRaw = $sectionConfig['root_folder'] ?? null;
+            if (is_string($rootFolderRaw) && $rootFolderRaw !== '') {
+                $rootFolder = $rootFolderRaw;
+            }
+
+            /** @var mixed $profileRaw */
+            $profileRaw = $sectionConfig['quality_profile_id'] ?? null;
+            if (is_numeric($profileRaw) && (int) $profileRaw > 0) {
+                $qualityProfileId = (int) $profileRaw;
+            }
+        }
+
+        return ['root_folder' => $rootFolder, 'quality_profile_id' => $qualityProfileId];
     }
 
     /**
@@ -141,6 +312,26 @@ class RequestManager
      * caps the rate.
      */
     public const int MAX_PENDING_REQUESTS_PER_USER = 50;
+
+    /**
+     * Documented default root folders (S-hub-edge-37). These are NOT silent
+     * inventions: they are the historical `/movies` / `/tv` literals, now
+     * named constants, honored only when the operator configured nothing
+     * (env knobs HUB_RADARR_ROOT_FOLDER / HUB_SONARR_ROOT_FOLDER, threaded via
+     * the effective-config resolver) AND the library holds nothing to infer
+     * from — and every time either is used, a NOTICE names the fallback and
+     * the config key that would silence it.
+     */
+    public const string DEFAULT_RADARR_ROOT_FOLDER = '/movies';
+    public const string DEFAULT_SONARR_ROOT_FOLDER = '/tv';
+
+    /**
+     * Documented default quality-profile id (S-hub-edge-37): the seed profile
+     * id both *arr instances ship. Same law as the folder defaults above —
+     * used only with nothing configured and nothing advertised-with-an-id,
+     * always under a naming NOTICE.
+     */
+    public const int DEFAULT_QUALITY_PROFILE_ID = 1;
 
     /**
      * Find a pending request by the SAME member for the SAME target
@@ -686,7 +877,7 @@ class RequestManager
      */
     private function importedMovieTmdbIds(): ?array
     {
-        $client = $this->effectiveArrFactory()->createRadarrClient(null);
+        $client = $this->arrFactory($this->effectiveArrConfig())->createRadarrClient(null);
         if ($client === null) {
             $this->logger->warning('Availability sweep skipped movies: Radarr not configured');
             return null;
@@ -732,7 +923,7 @@ class RequestManager
      */
     private function importedSeriesTmdbIds(): ?array
     {
-        $client = $this->effectiveArrFactory()->createSonarrClient(null);
+        $client = $this->arrFactory($this->effectiveArrConfig())->createSonarrClient(null);
         if ($client === null) {
             $this->logger->warning('Availability sweep skipped series: Sonarr not configured');
             return null;
@@ -783,7 +974,8 @@ class RequestManager
         // ArrClientFactory expects a PSR-3 LoggerInterface; StructuredLogger
         // is a Monolog wrapper without that interface, so we pass null and
         // log any failures through $this->logger ourselves.
-        $radarrClient = $this->effectiveArrFactory()->createRadarrClient(null);
+        $arrConfig = $this->effectiveArrConfig();
+        $radarrClient = $this->arrFactory($arrConfig)->createRadarrClient(null);
         if ($radarrClient === null) {
             $this->logger->warning('Cannot approve movie request: Radarr not configured', [
                 'request_id' => $request['id'],
@@ -791,16 +983,29 @@ class RequestManager
             return false;
         }
 
+        // One snapshot feeds the factory rebuild AND the add-target
+        // preferences (S-hub-edge-37) — the approval cannot straddle a
+        // half-refreshed config.
+        $preferences = $this->arrPreferences($arrConfig, 'radarr');
+
         try {
-            $qualityProfiles = $radarrClient->getQualityProfiles();
-            if (empty($qualityProfiles)) {
+            // Profile first (the historical dial order), then the folder.
+            $qualityProfileId = $this->getRadarrQualityProfileId(
+                $radarrClient,
+                $preferences['quality_profile_id'],
+                $request['id'],
+            );
+            if ($qualityProfileId === null) {
+                // Radarr advertises no profiles and none is configured: the
+                // historical silent refusal (no add is guessed onto a
+                // possibly-wrong profile).
                 return false;
             }
-            $firstProfile = $qualityProfiles[0];
-            $qualityProfileId = isset($firstProfile['id']) && is_numeric($firstProfile['id'])
-                ? (int) $firstProfile['id']
-                : 1;
-            $rootFolder = $this->getRadarrRootFolder($radarrClient);
+            $rootFolder = $this->getRadarrRootFolder(
+                $radarrClient,
+                $preferences['root_folder'],
+                $request['id'],
+            );
 
             $radarrClient->addMovie($request['tmdb_id'], $qualityProfileId, $rootFolder);
             return true;
@@ -823,7 +1028,8 @@ class RequestManager
     private function approveSeriesRequest(array $request): bool
     {
         // See approveMovieRequest() for the null-logger rationale.
-        $sonarrClient = $this->effectiveArrFactory()->createSonarrClient(null);
+        $arrConfig = $this->effectiveArrConfig();
+        $sonarrClient = $this->arrFactory($arrConfig)->createSonarrClient(null);
         if ($sonarrClient === null) {
             $this->logger->warning('Cannot approve series request: Sonarr not configured', [
                 'request_id' => $request['id'],
@@ -831,16 +1037,25 @@ class RequestManager
             return false;
         }
 
+        $preferences = $this->arrPreferences($arrConfig, 'sonarr');
+
         try {
-            $qualityProfiles = $sonarrClient->getQualityProfiles();
-            if (empty($qualityProfiles)) {
+            // Profile first (the historical dial order), then the folder.
+            $qualityProfileId = $this->getSonarrQualityProfileId(
+                $sonarrClient,
+                $preferences['quality_profile_id'],
+                $request['id'],
+            );
+            if ($qualityProfileId === null) {
+                // Sonarr advertises no profiles and none is configured: the
+                // historical silent refusal (see the movie arm above).
                 return false;
             }
-            $firstProfile = $qualityProfiles[0] ?? null;
-            $qualityProfileId = is_array($firstProfile) && isset($firstProfile['id']) && is_numeric($firstProfile['id'])
-                ? (int) $firstProfile['id']
-                : 1;
-            $rootFolder = $this->getSonarrRootFolder($sonarrClient);
+            $rootFolder = $this->getSonarrRootFolder(
+                $sonarrClient,
+                $preferences['root_folder'],
+                $request['id'],
+            );
 
             $sonarrClient->addSeries($request['tmdb_id'], $qualityProfileId, $rootFolder);
             return true;
@@ -854,10 +1069,23 @@ class RequestManager
     }
 
     /**
-     * Inspect Radarr to pick a sensible root folder, falling back to `/movies`.
+     * Root folder for a Radarr add (S-hub-edge-37).
+     *
+     * A configured path wins VERBATIM and the library listing is never
+     * dialed — no dirname-guessing when the operator already said where
+     * movies live. Without config the historical infer-from-first-imported-
+     * movie runs, then the documented default; every fallback taken is a
+     * logged NOTICE naming itself and the key that would silence it.
      */
-    private function getRadarrRootFolder(RadarrClient $radarrClient): string
-    {
+    private function getRadarrRootFolder(
+        RadarrClient $radarrClient,
+        ?string $configuredRootFolder,
+        string $requestId,
+    ): string {
+        if ($configuredRootFolder !== null && $configuredRootFolder !== '') {
+            return $configuredRootFolder;
+        }
+
         try {
             $movies = $radarrClient->getMovies();
             if (!empty($movies) && isset($movies[0]['movieFile'])) {
@@ -866,23 +1094,48 @@ class RequestManager
                 if (is_array($movieFile) && isset($movieFile['path']) && is_string($movieFile['path'])) {
                     $path = $movieFile['path'];
                     if ($path !== '') {
+                        $this->logger->notice('Radarr root folder fallback: inferred from the existing library', [
+                            'request_id'   => $requestId,
+                            'config_key'   => 'server.arr.radarr.root_folder',
+                            'fallback'     => 'inferred-path',
+                            'root_folder'  => dirname($path),
+                        ]);
+
                         return dirname($path);
                     }
                 }
             }
         } catch (\Throwable) {
-            // Fall through to default
+            // Fall through to the documented default below.
         }
-        return '/movies';
+
+        $this->logger->notice('Radarr root folder not configured; using the documented default', [
+            'request_id'   => $requestId,
+            'config_key'   => 'server.arr.radarr.root_folder',
+            'fallback'     => 'documented-default',
+            'root_folder'  => self::DEFAULT_RADARR_ROOT_FOLDER,
+        ]);
+
+        return self::DEFAULT_RADARR_ROOT_FOLDER;
     }
 
     /**
-     * Inspect Sonarr to pick a sensible root folder path, falling back to `/tv`.
+     * Root folder for a Sonarr add (S-hub-edge-37).
      *
-     * shared >= 0.55 takes the root folder as a PATH string (never an index).
+     * Same law as {@see getRadarrRootFolder()}: configured path verbatim,
+     * listing never dialed; the infer-then-default ladder logs each fallback
+     * it takes. shared >= 0.55 takes the root folder as a PATH string (never
+     * an index).
      */
-    private function getSonarrRootFolder(SonarrClient $sonarrClient): string
-    {
+    private function getSonarrRootFolder(
+        SonarrClient $sonarrClient,
+        ?string $configuredRootFolder,
+        string $requestId,
+    ): string {
+        if ($configuredRootFolder !== null && $configuredRootFolder !== '') {
+            return $configuredRootFolder;
+        }
+
         try {
             $series = $sonarrClient->getSeries();
             /** @var mixed $path */
@@ -890,13 +1143,122 @@ class RequestManager
             if (is_string($path) && $path !== '') {
                 $parent = dirname($path);
                 if ($parent !== '.') {
+                    $this->logger->notice('Sonarr root folder fallback: inferred from the existing library', [
+                        'request_id'   => $requestId,
+                        'config_key'   => 'server.arr.sonarr.root_folder',
+                        'fallback'     => 'inferred-path',
+                        'root_folder'  => $parent,
+                    ]);
+
                     return $parent;
                 }
             }
         } catch (\Throwable) {
-            // Fall through to default
+            // Fall through to the documented default below.
         }
-        return '/tv';
+
+        $this->logger->notice('Sonarr root folder not configured; using the documented default', [
+            'request_id'   => $requestId,
+            'config_key'   => 'server.arr.sonarr.root_folder',
+            'fallback'     => 'documented-default',
+            'root_folder'  => self::DEFAULT_SONARR_ROOT_FOLDER,
+        ]);
+
+        return self::DEFAULT_SONARR_ROOT_FOLDER;
+    }
+
+    /**
+     * Quality profile for a Radarr add (S-hub-edge-37).
+     *
+     * A configured positive id wins VERBATIM and the profile list is never
+     * dialed. Without it the historical first-advertised-profile pick (then
+     * the documented seed id) runs with a logged NOTICE naming the fallback.
+     * Null — no config AND no advertised profiles — keeps the historical
+     * silent refusal: nothing is guessed onto an unknown profile.
+     *
+     * @return int|null the id to POST, or null to refuse the add.
+     */
+    private function getRadarrQualityProfileId(
+        RadarrClient $radarrClient,
+        ?int $configuredProfileId,
+        string $requestId,
+    ): ?int {
+        if ($configuredProfileId !== null) {
+            return $configuredProfileId;
+        }
+
+        $qualityProfiles = $radarrClient->getQualityProfiles();
+        if (empty($qualityProfiles)) {
+            return null;
+        }
+
+        /** @var mixed $firstProfile */
+        $firstProfile = $qualityProfiles[0] ?? null;
+        if (is_array($firstProfile) && isset($firstProfile['id']) && is_numeric($firstProfile['id'])) {
+            $profileId = (int) $firstProfile['id'];
+            $this->logger->notice('Radarr quality profile not configured; using the first advertised profile', [
+                'request_id'          => $requestId,
+                'config_key'          => 'server.arr.radarr.quality_profile_id',
+                'fallback'            => 'first-advertised-profile',
+                'quality_profile_id'  => $profileId,
+            ]);
+
+            return $profileId;
+        }
+
+        $this->logger->notice('Radarr quality profile not configured; using the documented default', [
+            'request_id'          => $requestId,
+            'config_key'          => 'server.arr.radarr.quality_profile_id',
+            'fallback'            => 'documented-default',
+            'quality_profile_id'  => self::DEFAULT_QUALITY_PROFILE_ID,
+        ]);
+
+        return self::DEFAULT_QUALITY_PROFILE_ID;
+    }
+
+    /**
+     * Quality profile for a Sonarr add (S-hub-edge-37).
+     *
+     * Same law as {@see getRadarrQualityProfileId()}.
+     *
+     * @return int|null the id to POST, or null to refuse the add.
+     */
+    private function getSonarrQualityProfileId(
+        SonarrClient $sonarrClient,
+        ?int $configuredProfileId,
+        string $requestId,
+    ): ?int {
+        if ($configuredProfileId !== null) {
+            return $configuredProfileId;
+        }
+
+        $qualityProfiles = $sonarrClient->getQualityProfiles();
+        if (empty($qualityProfiles)) {
+            return null;
+        }
+
+        /** @var mixed $firstProfile */
+        $firstProfile = $qualityProfiles[0] ?? null;
+        if (is_array($firstProfile) && isset($firstProfile['id']) && is_numeric($firstProfile['id'])) {
+            $profileId = (int) $firstProfile['id'];
+            $this->logger->notice('Sonarr quality profile not configured; using the first advertised profile', [
+                'request_id'          => $requestId,
+                'config_key'          => 'server.arr.sonarr.quality_profile_id',
+                'fallback'            => 'first-advertised-profile',
+                'quality_profile_id'  => $profileId,
+            ]);
+
+            return $profileId;
+        }
+
+        $this->logger->notice('Sonarr quality profile not configured; using the documented default', [
+            'request_id'          => $requestId,
+            'config_key'          => 'server.arr.sonarr.quality_profile_id',
+            'fallback'            => 'documented-default',
+            'quality_profile_id'  => self::DEFAULT_QUALITY_PROFILE_ID,
+        ]);
+
+        return self::DEFAULT_QUALITY_PROFILE_ID;
     }
 
     /**

@@ -355,6 +355,11 @@ final class RequestManagerTest extends TestCase
      * HUB-S47: shared >= 0.55 takes the Sonarr root folder as a PATH string.
      * Pins the derivation: parent directory of the first series' path, with
      * `/tv` as the fallback for every shape that yields no usable parent.
+     * S-hub-edge-37 widens the seam: the second argument is the CONFIGURED
+     * folder (null here = nothing configured, so the ladder runs); the raw
+     * '/tv' literals below are now the documented
+     * {@see RequestManager::DEFAULT_SONARR_ROOT_FOLDER} constant, honored
+     * only under a naming NOTICE (asserted in RequestManagerArrPreferencesTest).
      *
      * @param list<array<string, mixed>> $series
      */
@@ -365,10 +370,11 @@ final class RequestManagerTest extends TestCase
         $client->method('getSeries')->willReturn($series);
 
         $method = new \ReflectionMethod(RequestManager::class, 'getSonarrRootFolder');
-        $actual = $method->invoke($this->manager, $client);
+        $actual = $method->invoke($this->manager, $client, null, 'test-id');
 
         self::assertIsString($actual);
         self::assertSame($expected, $actual);
+        self::assertSame(RequestManager::DEFAULT_SONARR_ROOT_FOLDER, '/tv');
     }
 
     /** @return array<string, array{0: list<array<string, mixed>>, 1: string}> */
@@ -392,7 +398,43 @@ final class RequestManagerTest extends TestCase
 
         $method = new \ReflectionMethod(RequestManager::class, 'getSonarrRootFolder');
 
-        self::assertSame('/tv', $method->invoke($this->manager, $client));
+        self::assertSame('/tv', $method->invoke($this->manager, $client, null, 'test-id'));
+    }
+
+    /**
+     * S-hub-edge-37 acceptance core: a CONFIGURED folder wins VERBATIM and the
+     * series listing is never dialed — the dirname-guessing inference must not
+     * run (and not merely have its result discarded) when the operator said
+     * where the shows live.
+     */
+    public function testConfiguredSonarrRootFolderWinsVerbatimWithoutDialingTheListing(): void
+    {
+        $client = $this->createMock(\Phlix\Shared\Arr\SonarrClient::class);
+        $client->expects(self::never())->method('getSeries');
+
+        $method = new \ReflectionMethod(RequestManager::class, 'getSonarrRootFolder');
+
+        self::assertSame(
+            '/volume2/TV-Wanted',
+            $method->invoke($this->manager, $client, '/volume2/TV-Wanted', 'test-id'),
+        );
+    }
+
+    /**
+     * Radarr twin of the same law (S-hub-edge-37): configured folder verbatim,
+     * getMovies() never dialed for its dirname.
+     */
+    public function testConfiguredRadarrRootFolderWinsVerbatimWithoutDialingTheListing(): void
+    {
+        $client = $this->createMock(\Phlix\Shared\Arr\RadarrClient::class);
+        $client->expects(self::never())->method('getMovies');
+
+        $method = new \ReflectionMethod(RequestManager::class, 'getRadarrRootFolder');
+
+        self::assertSame(
+            '/data/movies-configured',
+            $method->invoke($this->manager, $client, '/data/movies-configured', 'test-id'),
+        );
     }
 
     public function testMarkAvailable(): void

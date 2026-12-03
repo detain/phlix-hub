@@ -1141,7 +1141,12 @@ final class HubServicesProvider implements ServiceProviderInterface
                     HubSettingsResolvers::bool('requests.auto_approve', $autoApproveBoot),
                     // LIVE effective arr config: boot section (api keys stay
                     // env-only per DENIED_KEYS) with the four exposed knobs
-                    // overridden per approval.
+                    // overridden per approval. The root_folder /
+                    // quality_profile_id pair (S-hub-edge-37) is boot-only —
+                    // the admin-settings leg is held until phlix-shared
+                    // registers the keys — so this resolver threads the config
+                    // file values verbatim and RequestManager logs a NOTICE
+                    // naming any fallback it has to take when they are null.
                     static function () use ($arrBootConfig): array {
                         /** @var array<array-key, mixed> $sonarrBoot */
                         $sonarrBoot = is_array($arrBootConfig['sonarr'] ?? null) ? $arrBootConfig['sonarr'] : [];
@@ -1162,6 +1167,11 @@ final class HubServicesProvider implements ServiceProviderInterface
                         $sonarrKey = is_string($sonarrKeyRaw) ? $sonarrKeyRaw : '';
                         $radarrKey = is_string($radarrKeyRaw) ? $radarrKeyRaw : '';
 
+                        // Long on one line inside the return arrays below;
+                        // computed here so the corpus gate stays warning-free.
+                        $sonarrProfileId = self::nullableIntPreference($sonarrBoot['quality_profile_id'] ?? null);
+                        $radarrProfileId = self::nullableIntPreference($radarrBoot['quality_profile_id'] ?? null);
+
                         return [
                             'sonarr' => [
                                 'url'     => HubSettingsResolvers::string('server.arr.sonarr.url', $sonarrUrl)(),
@@ -1170,6 +1180,8 @@ final class HubServicesProvider implements ServiceProviderInterface
                                     'server.arr.sonarr.enabled',
                                     ($sonarrBoot['enabled'] ?? false) === true,
                                 )(),
+                                'root_folder' => self::nullableStringPreference($sonarrBoot['root_folder'] ?? null),
+                                'quality_profile_id' => $sonarrProfileId,
                             ],
                             'radarr' => [
                                 'url'     => HubSettingsResolvers::string('server.arr.radarr.url', $radarrUrl)(),
@@ -1178,6 +1190,8 @@ final class HubServicesProvider implements ServiceProviderInterface
                                     'server.arr.radarr.enabled',
                                     ($radarrBoot['enabled'] ?? false) === true,
                                 )(),
+                                'root_folder' => self::nullableStringPreference($radarrBoot['root_folder'] ?? null),
+                                'quality_profile_id' => $radarrProfileId,
                             ],
                         ];
                     },
@@ -1610,6 +1624,29 @@ final class HubServicesProvider implements ServiceProviderInterface
         /** @var mixed $value */
         $value = $config[$key] ?? null;
         return is_string($value) && $value !== '' ? $value : $default;
+    }
+
+    /**
+     * S-hub-edge-37: normalize an arr root-folder preference to its wire shape.
+     * Only null / '' (unset, or an env knob deliberately blanked) count as
+     * NOT configured; any other non-empty string is passed through verbatim,
+     * whitespace included — the path is the operator's, not ours to tidy.
+     */
+    private static function nullableStringPreference(mixed $value): ?string
+    {
+        return is_string($value) && $value !== '' ? $value : null;
+    }
+
+    /**
+     * S-hub-edge-37: normalize an arr quality-profile id. A profile id is
+     * load-bearing only when it is a positive integer; 0, negatives and
+     * non-numeric junk all mean NOT configured (the 0 case was the actual
+     * silent-invention hazard: (int) false / (int) 'x' both land on 0, and a
+     * 0-valued profile would have been POSTed happily).
+     */
+    private static function nullableIntPreference(mixed $value): ?int
+    {
+        return is_numeric($value) && (int) $value > 0 ? (int) $value : null;
     }
 
     /**

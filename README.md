@@ -1534,9 +1534,13 @@ at boot per worker).
 | `HUB_SONARR_URL` | `http://localhost:8989` | Sonarr base URL |
 | `HUB_SONARR_API_KEY` | _(empty)_ | Sonarr API key |
 | `HUB_SONARR_ENABLED` | `0` | Enable Sonarr fulfillment |
+| `HUB_SONARR_ROOT_FOLDER` | _(unset)_ | Sonarr root folder for approved series; unset falls back to the inferred library folder, then the documented default `/tv` (each fallback logs a NOTICE) |
+| `HUB_SONARR_PROFILE_ID` | _(unset)_ | Sonarr quality profile id for approved series; unset falls back to the first advertised profile, then the documented default `1` (each fallback logs a NOTICE) |
 | `HUB_RADARR_URL` | `http://localhost:7878` | Radarr base URL |
 | `HUB_RADARR_API_KEY` | _(empty)_ | Radarr API key |
 | `HUB_RADARR_ENABLED` | `0` | Enable Radarr fulfillment |
+| `HUB_RADARR_ROOT_FOLDER` | _(unset)_ | Radarr root folder for approved movies; unset falls back to the inferred library folder, then the documented default `/movies` (each fallback logs a NOTICE) |
+| `HUB_RADARR_PROFILE_ID` | _(unset)_ | Radarr quality profile id for approved movies; unset falls back to the first advertised profile, then the documented default `1` (each fallback logs a NOTICE) |
 
 ## Database schema
 

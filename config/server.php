@@ -326,16 +326,30 @@ return [
 
     // Sonarr/Radarr endpoints used by the request UI.
     // See \Phlix\Shared\Arr\ArrClientFactory for the expected shape.
+    //
+    // S-hub-edge-37: root_folder / quality_profile_id are the EXPLICIT
+    // add-target config (phlix-shared >= 0.55 takes the root folder as a path
+    // string, never an index). Null means "not configured" and RequestManager
+    // then falls back — with a logged NOTICE naming the fallback — to the
+    // folder of the existing library, and only after that to its documented
+    // defaults. These are hub-local boot knobs by design: promoting them to
+    // admin settings keys (server.arr.*.root_folder / .quality_profile_id)
+    // needs the phlix-shared schema registration duty first, so the live
+    // settings leg is deliberately held.
     'arr' => [
         'sonarr' => [
             'url'     => $envStr('HUB_SONARR_URL', 'http://localhost:8989'),
             'api_key' => $envStr('HUB_SONARR_API_KEY', ''),
             'enabled' => filter_var($envStr('HUB_SONARR_ENABLED', '0'), FILTER_VALIDATE_BOOLEAN),
+            'root_folder' => ($v = getenv('HUB_SONARR_ROOT_FOLDER')) !== false && $v !== '' ? $v : null,
+            'quality_profile_id' => is_numeric($v = getenv('HUB_SONARR_PROFILE_ID')) ? (int) $v : null,
         ],
         'radarr' => [
             'url'     => $envStr('HUB_RADARR_URL', 'http://localhost:7878'),
             'api_key' => $envStr('HUB_RADARR_API_KEY', ''),
             'enabled' => filter_var($envStr('HUB_RADARR_ENABLED', '0'), FILTER_VALIDATE_BOOLEAN),
+            'root_folder' => ($v = getenv('HUB_RADARR_ROOT_FOLDER')) !== false && $v !== '' ? $v : null,
+            'quality_profile_id' => is_numeric($v = getenv('HUB_RADARR_PROFILE_ID')) ? (int) $v : null,
         ],
     ],
 
