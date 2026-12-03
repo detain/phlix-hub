@@ -247,6 +247,32 @@ final class SyncPlayRelayWorker
     public const REVALIDATION_INTERVAL_SECONDS = 60;
 
     /**
+     * Maximum payload a WebSocket control frame may carry, in bytes
+     * (RFC 6455 §5.5, restated by {@see self::onWebSocketPing()}'s guard —
+     * S-tunnel-17 / finding phlix-hub-tunnel-023). The vendor parser rejects
+     * oversized control frames pre-dispatch (Websocket.php: "control frames
+     * must not be fragmented and carry at most 125 bytes"), but the pong this
+     * worker hand-builds encodes the length with a bare `chr(strlen(...))`:
+     * past 125 that byte silently aliases the 16-bit-length escape marker and
+     * desyncs the socket instead of failing. The invariant must live HERE, in
+     * the code that writes the byte, not only in a vendor pre-check.
+     */
+    public const MAX_CONTROL_PAYLOAD_BYTES = 125;
+
+    /**
+     * Application close code for a protocol-policy violation on this surface:
+     * RFC 6455 §7.4.1 code 1008, the same number
+     * {@see \Phlix\Hub\Relay\FederationWorker::CLOSE_POLICY} answers bad path /
+     * unknown peer on `:8805` — one value, one meaning, both relay surfaces.
+     * 1011 stays reserved for "the server itself failed"; here the client
+     * broke a framing law the RFC states verbatim, and the honest signal is
+     * the policy code (the reconnect-cured/do-not-retry split the liveness
+     * codes above draw is orthogonal: this socket is severed, not punished
+     * into a backoff loop).
+     */
+    public const CLOSE_POLICY = 1008;
+
+    /**
      * The liveness probe itself: a FIN-only server→client WebSocket ping
      * (opcode 0x9, empty payload, unmasked per RFC 6455 as required on the
      * server side). Sent raw ({@see TcpConnection::send()} second arg) because
@@ -1402,6 +1428,19 @@ final class SyncPlayRelayWorker
      * reason as {@see self::livenessTick()}. A client that pings us is by
      * definition not silent; stamping before answering is the whole contract.
      *
+     * S-tunnel-17 (finding phlix-hub-tunnel-023): the answer below encodes
+     * the echoed length with a bare `chr(strlen($pingData))` — byte-correct
+     * only while the payload fits RFC 6455 §5.5's 125-byte control-frame cap.
+     * Today the vendor pre-check refuses anything larger before this handler
+     * ever runs; a vendor change or a path that skips that pre-check would
+     * turn a big ping into a silently corrupt pong (the protocol desync this
+     * finding names) instead of a loud refusal. So the cap is enforced HERE,
+     * at the byte that would break: an oversized ping is never answered —
+     * one warning line (routing facts and the size, never the payload) and a
+     * {@see self::CLOSE_POLICY} frame, the same two-phase discipline every
+     * other refusal on this surface keeps. A ping AT the cap is answered with
+     * the identical bytes as before (pin: tests).
+     *
      * @param TcpConnection $connection The socket that pinged us.
      * @param string        $pingData   The ping payload to echo back.
      *
@@ -1412,6 +1451,19 @@ final class SyncPlayRelayWorker
         $client = self::$clients[spl_object_id($connection)] ?? null;
         if ($client !== null) {
             $client->lastSeenAt = time();
+        }
+
+        if (strlen($pingData) > self::MAX_CONTROL_PAYLOAD_BYTES) {
+            $logger = LoggerFactory::get(LogChannels::RELAY);
+            $logger->warning('SyncPlay: ping payload exceeds the control-frame cap — policy-violation close', [
+                'server_id' => $client !== null ? $client->serverId : null,
+                'client_id' => $client !== null ? $client->clientId : null,
+                'payload_bytes' => strlen($pingData),
+                'max_payload_bytes' => self::MAX_CONTROL_PAYLOAD_BYTES,
+            ]);
+
+            WebSocketCloseFrame::reject($connection, self::CLOSE_POLICY);
+            return;
         }
 
         $connection->send("\x8a" . chr(strlen($pingData)) . $pingData, true);

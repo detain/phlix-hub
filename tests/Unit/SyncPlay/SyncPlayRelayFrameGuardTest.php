@@ -7,11 +7,14 @@ namespace Phlix\Hub\Tests\Unit\SyncPlay;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Hub\ClientRelayTokenService;
 use Phlix\Hub\Hub\ServerInfoHandler;
+use Phlix\Hub\Relay\WebSocketCloseFrame;
 use Phlix\Hub\SyncPlay\SyncPlayRelayWorker;
 use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
+use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 use RuntimeException;
+use stdClass;
 use Workerman\Connection\TcpConnection;
 use Workerman\MySQL\Connection;
 use Workerman\Protocols\Http\Request as WorkermanRequest;
@@ -35,6 +38,8 @@ use function json_encode;
 use function mkdir;
 use function rmdir;
 use function str_contains;
+use function strlen;
+use function str_repeat;
 use function substr_count;
 use function sys_get_temp_dir;
 use function unlink;
@@ -65,6 +70,15 @@ use function uniqid;
  * and every test here reddens with the escaped JsonException; drop the
  * canonical reply and test 1 reddens; invent a bare error frame and test 2
  * reddens; strip the inner reply-failure catch and test 3 reddens.
+ *
+ * The file also owns the pong-size guard (S-tunnel-17 / finding
+ * phlix-hub-tunnel-023): {@see SyncPlayRelayWorker::onWebSocketPing()}
+ * hand-builds its pong with a bare `chr(strlen())` length byte, valid only
+ * while the echoed payload fits RFC 6455 §5.5's 125-byte control-frame cap.
+ * The cap was a vendor-only invariant; these tests make the repo enforce it
+ * — an oversized ping is refused loudly (policy-violation close, warning
+ * line, no pong byte written), a ping AT the cap keeps answering with the
+ * byte-identical legacy frame.
  *
  * Harness discipline is copied from {@see SyncPlayRelayCanonicalDialectTest}
  * (real upgrade-request auth path, real ClientRelayTokenService over a
@@ -292,6 +306,70 @@ final class SyncPlayRelayFrameGuardTest extends TestCase
         );
     }
 
+    // ---- Pong-size guard (S-tunnel-17 / phlix-hub-tunnel-023) --------------
+
+    public function testOversizedPingPayloadIsRefusedWithPolicyViolationClose(): void
+    {
+        $worker = $this->makeWorker();
+        $sink = [];
+        $connection = $this->authedMockClient($worker, 'token-d', $sink);
+        $this->makeHandshakeComplete($connection);
+
+        // The refusal must land as a REAL close frame carrying 1008, raw —
+        // the same two-phase discipline every other rejection on this
+        // surface keeps (auth 4401, liveness 1013, throttle 1013).
+        $connection->expects($this->once())->method('close')->with(
+            WebSocketCloseFrame::bytes(SyncPlayRelayWorker::CLOSE_POLICY),
+            true,
+        );
+
+        // 126 bytes is the first payload the vendor cap (and now OUR cap)
+        // outlaws — the byte at 0x7e is exactly where the legacy single-byte
+        // length encoding would alias the 16-bit escape marker. A canary
+        // rides inside: if payload content ever reaches the RELAY log, the
+        // estate's log-leak class is back (guard assertions above police it).
+        $payload = 'pong-payload-canary-' . str_repeat('o', 106);
+        self::assertSame(126, strlen($payload), 'the fixture itself must sit above the cap');
+        $worker->onWebSocketPing($connection, $payload);
+
+        self::assertSame([], $sink, 'an oversized ping is answered with NOTHING but the close frame');
+        self::assertNull(
+            $connection->onWebSocketConnected ?? null,
+            'a live socket takes the immediate-close arm; the deferred arming would mask the refusal',
+        );
+
+        $log = (string) file_get_contents($this->logFile);
+        self::assertSame(
+            1,
+            substr_count($log, 'SyncPlay: ping payload exceeds the control-frame cap'),
+            'the refusal is loud: exactly one warning line per violation',
+        );
+        self::assertStringContainsString('server-a', $log, 'routing facts ride the line');
+        self::assertStringContainsString('"payload_bytes":126', $log, 'the size is the routing fact the fix needs');
+        self::assertStringNotContainsString('pong-payload-canary', $log, 'payload values must never reach the log');
+    }
+
+    public function testPingAtTheControlFrameCapStillPongsByteIdentically(): void
+    {
+        $worker = $this->makeWorker();
+        $sink = [];
+        $connection = $this->authedMockClient($worker, 'token-e', $sink);
+        $connection->expects($this->never())->method('close');
+
+        // The 125-byte boundary is legal: the pre-guard wire bytes are the
+        // contract and MUST NOT move for compliant clients (the 1-byte case
+        // is pinned in SyncPlayLivenessTest; this pins the edge).
+        $payload = str_repeat('a', SyncPlayRelayWorker::MAX_CONTROL_PAYLOAD_BYTES);
+        $worker->onWebSocketPing($connection, $payload);
+
+        self::assertSame(
+            ["\x8a\x7d" . $payload],
+            $sink,
+            'pong at the cap: opcode 0x8a, length byte 0x7d=125, verbatim echo — unchanged wire',
+        );
+        self::assertSame(1, SyncPlayRelayWorker::getActiveConnectionCount(), 'the compliant socket stays up');
+    }
+
     // =====================================================================
     // Harness (mirrors SyncPlayRelayCanonicalDialectTest; the file-backed log
     // follows the Federation tests' established stream-handler pattern).
@@ -414,6 +492,54 @@ final class SyncPlayRelayFrameGuardTest extends TestCase
                 return true;
             },
         );
+
+        return $connection;
+    }
+
+    /**
+     * Mark the mock's handshake complete so {@see WebSocketCloseFrame::reject()}
+     * takes the PRODUCTION immediate-close branch — the state a socket is
+     * really in when the pong-size guard reaches it (a ping only arrives on a
+     * live, upgraded connection).
+     */
+    private function makeHandshakeComplete(TcpConnection $connection): void
+    {
+        $context = new stdClass();
+        $context->websocketHandshake = true;
+        $connection->context = $context;
+    }
+
+    /**
+     * Authenticated client typed as the PHPUnit mock
+     * (`TcpConnection&MockObject`) so `expects()` on close() stays visible to
+     * static analysis — house precedent
+     * {@see \Phlix\Hub\Tests\Unit\SyncPlay\SyncPlayRelayWorkerTest}-era
+     * `makeSweepConnection()`. Same auth path and same send-recording sink as
+     * {@see self::authedClient()}.
+     *
+     * @param array<int, string> $sink
+     */
+    private function authedMockClient(
+        SyncPlayRelayWorker $worker,
+        string $token,
+        array &$sink,
+        string $userId = 'user-a',
+        string $serverId = 'server-a',
+    ): TcpConnection&MockObject {
+        $this->grantToken($token, $userId, $serverId);
+        $this->setServerOwner($serverId, $userId);
+
+        $connection = $this->createMock(TcpConnection::class);
+        $connection->method('send')->willReturnCallback(
+            function (mixed $data) use (&$sink): bool {
+                if (is_string($data)) {
+                    $sink[] = $data;
+                }
+
+                return true;
+            },
+        );
+        $worker->onWebSocketConnect($connection, $this->makeUpgradeRequest("/syncplay/{$serverId}", $token));
 
         return $connection;
     }
