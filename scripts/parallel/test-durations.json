@@ -294,6 +294,7 @@
         "tests/Unit/Mcp/PlaybackControlToolTest.php": 0.053,
         "tests/Unit/Mcp/WorkermanStreamTimersTest.php": 0.001,
         "tests/Unit/Migrations/LibrarySharesServerScopedUkMigrationTest.php": 0.013,
+        "tests/Unit/Migrations/LibraryIdChar36MigrationTest.php": 0.014,
         "tests/Unit/Migrations/MigrationFileTest.php": 0.099,
         "tests/Unit/Migrations/RelayIdentityFkMigrationTest.php": 0.002,
         "tests/Unit/Migrations/RelaySessionsClosedAtIndexMigrationTest.php": 0.001,

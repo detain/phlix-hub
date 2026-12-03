@@ -25,6 +25,15 @@ use Phlix\Shared\Database\RowMap;
 /**
  * Handles library sharing business logic.
  *
+ * Library identity convention (tunnel-033, migration 065): every
+ * `library_id` the hub stores is a CHAR(36) column. The all-libraries grant
+ * is the empty string `''` on `library_shares` (the column is NOT NULL, so
+ * '' — not NULL — is its sentinel; 064 gives it its own server-scoped UNIQUE
+ * tuple), while `invite_links.library_id` uses NULL to mean "no library
+ * picked" and maps NULL to '' only at redemption. The two sentinel forms are
+ * deliberate; consumers of share payloads must treat `''` as the wildcard
+ * and never as a library identifier.
+ *
  * @package Phlix\Hub\Hub
  */
 class LibrarySharingHandler
@@ -53,7 +62,10 @@ class LibrarySharingHandler
      * @param string      $ownerId          Owner's user UUID.
      * @param string      $collaboratorEmail Email of the user to share with.
      * @param string      $serverId         Server UUID.
-     * @param string      $libraryId        Library UUID on the server.
+     * @param string      $libraryId        Library UUID on the server, or the
+     *                                      '' all-libraries sentinel (never
+     *                                      null — CHAR(36) NOT NULL storage
+     *                                      per migration 065).
      * @param string      $libraryName      Human-readable library name.
      * @param string      $permission       Permission level (read or readwrite).
      * @param int|null     $expiresAt        Optional Unix timestamp expiry.

@@ -26,7 +26,12 @@ final class SharedLibraryDto
      * @param string      $ownerName         Owner's display name.
      * @param string      $serverId         Server UUID.
      * @param string      $serverName       Human-readable server name.
-     * @param string      $libraryId        Library UUID on the server.
+     * @param string      $libraryId        Library UUID on the server — or the
+     *                                      '' all-libraries sentinel when the
+     *                                      grant covers every library
+     *                                      (CHAR(36) NOT NULL storage per
+     *                                      migration 065; the wildcard is
+     *                                      not an identifier).
      * @param string      $libraryName      Human-readable library name.
      * @param int         $libraryItemCount Approximate item count in library.
      * @param string      $permissionLevel  Permission level (read or readwrite).
@@ -68,6 +73,10 @@ final class SharedLibraryDto
 
     /**
      * Convert to array for JSON serialization.
+     *
+     * Wire note (tunnel-033): 'library_id' may carry the '' all-libraries
+     * sentinel instead of a UUID — consumers must treat '' as the wildcard
+     * grant and never render or re-validate it as an identifier.
      *
      * @return array<string, mixed>
      */
