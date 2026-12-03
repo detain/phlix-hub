@@ -301,8 +301,9 @@ final class UserCreateCommandTest extends TestCase
     /**
      * S-hub-identity-08 (finding phlix-hub-identity-031): the username field
      * runs through the ONE shared predicate — {@see AuthManager::usernameContractFailure()}
-     * — so the dotted name register() accepts is refused here with the same
-     * words (CLI's byte-matrix adds the trailing period the prose lines carry).
+     * — so both paths refuse a dotted name with the same words; the CLI line
+     * carries the trailing-period decoration the console renderer appends,
+     * while register()'s throw is period-less.
      */
     public function testCliRegistrationFieldParitySharedUsernameContractRefusesDottedName(): void
     {
