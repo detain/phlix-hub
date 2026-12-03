@@ -349,10 +349,25 @@ class LibrarySharingHandler
     /**
      * Revoke a share.
      *
-     * @param string $ownerId Owner of the share (must match the share owner).
+     * Authorisation is two-part (phlix-hub-tunnel-048): the caller must own
+     * the grant row AND still own its SERVER. Server ownership is
+     * schema-mutable (admin transfer path), so the grant-snapshot owner check
+     * alone would leave an ex-owner a live write path over grants created
+     * before a move. Post-transfer policy, stated here because the servers
+     * JOIN below is where it bites: transferred servers leave their existing
+     * share rows as audit facts of the transfer — the incoming owner acts on
+     * the server through their own grants, and the outgoing owner is locked
+     * out of every share write (revoke and permission alike) the instant
+     * `servers.user_id` moves. Cleaning up the ex-owner's now-unmanageable
+     * rows is a transfer-hook follow-up, not this write path's job.
+     *
+     * @param string $ownerId Owner of the share (must match the share owner
+     *                        AND the server's current owner).
      * @param string $shareId Share UUID to revoke.
      *
-     * @throws InvalidArgumentException When share not found (404) or not owned by caller (403).
+     * @throws InvalidArgumentException When share not found (404), not owned
+     *         by caller (403), caller no longer owns the server (403), or the
+     *         row changed concurrently under the write (409).
      */
     public function revokeShare(string $ownerId, string $shareId): void
     {
@@ -369,14 +384,41 @@ class LibrarySharingHandler
             return;
         }
 
+        // tunnel-048: fast-path refusal on CURRENT server ownership, before
+        // any write is attempted. The UPDATE re-binds the same fact through
+        // its servers JOIN, so a transfer racing this window still lands as a
+        // refused no-op — this read only keeps the common case out of the
+        // 409-retry envelope.
+        if (!$this->isServerOwnedByUser($share->serverId, $ownerId)) {
+            throw new InvalidArgumentException('You do not own this server', 403);
+        }
+
         $now = time();
-        $this->db->query(
-            'UPDATE library_shares SET revoked_at = :revoked_at WHERE id = :id',
+        /** @var mixed $affected */
+        $affected = $this->db->query(
+            'UPDATE library_shares ls
+                JOIN servers s ON s.id = ls.server_id AND s.user_id = :current_owner
+                SET ls.revoked_at = :revoked_at
+              WHERE ls.id = :id
+                AND ls.owner_user_id = :owner_id
+                AND ls.revoked_at IS NULL',
             [
+                'current_owner' => $ownerId,
                 'revoked_at' => $now,
                 'id' => $shareId,
+                'owner_id' => $ownerId,
             ],
         );
+
+        // tunnel-017 discipline, applied to revoke: the snapshot checks above
+        // are advisory; this write is the authority. 0 affected rows means the
+        // row vanished, a concurrent revoke won, or the server moved owners
+        // inside the window — refuse loudly instead of logging a revocation
+        // that never landed. The sequential double-revoke stays idempotent at
+        // the read guard; only a true concurrent race takes this arm.
+        if ((is_numeric($affected) ? (int) $affected : 0) !== 1) {
+            throw new InvalidArgumentException('Share changed concurrently — retry', 409);
+        }
 
         $this->logger->info('Library share revoked', [
             'share_id' => $shareId,
@@ -387,11 +429,18 @@ class LibrarySharingHandler
     /**
      * Update the permission level of a share.
      *
-     * @param string $ownerId     Owner of the share.
-     * @param string $shareId   Share UUID to update.
+     * Authorisation mirrors {@see revokeShare()} (phlix-hub-tunnel-048): the
+     * caller must own the grant row AND still own its server; a transferred
+     * server locks its ex-owner out of permission writes on the same law.
+     *
+     * @param string $ownerId    Owner of the share (must match the share owner
+     *                           AND the server's current owner).
+     * @param string $shareId    Share UUID to update.
      * @param string $permission New permission level (read or readwrite).
      *
-     * @throws InvalidArgumentException When share not found (404), not owned (403), or invalid permission.
+     * @throws InvalidArgumentException When share not found (404), not owned
+     *         (403), invalid permission (400), or the row changed concurrently
+     *         under the write (409 — revoked, deleted, or its server moved).
      */
     public function updateSharePermission(string $ownerId, string $shareId, string $permission): void
     {
@@ -408,14 +457,37 @@ class LibrarySharingHandler
             throw new InvalidArgumentException('You do not own this share', 403);
         }
 
-        $this->db->query(
-            'UPDATE library_shares SET permission_level = :permission WHERE id = :id AND revoked_at IS NULL',
+        // phlix-hub-tunnel-017 + -048: the UPDATE IS the authorisation, not
+        // the snapshot read above. It binds the grant owner, the CURRENT
+        // server owner through the servers JOIN (an ownership transfer
+        // racing this window cannot leave the ex-owner a write path), and
+        // revoked_at IS NULL (a concurrent revoke wins alone). The affected-
+        // row count is the verdict: this method used to discard it, so a
+        // share revoked between read and write answered with a success
+        // response plus an audit line for a write that never landed. Refuse
+        // exactly like reactivateShare — same law, same envelope.
+        /** @var mixed $affected */
+        $affected = $this->db->query(
+            'UPDATE library_shares ls
+                JOIN servers s ON s.id = ls.server_id AND s.user_id = :current_owner
+                SET ls.permission_level = :permission
+              WHERE ls.id = :id
+                AND ls.owner_user_id = :owner_id
+                AND ls.revoked_at IS NULL',
             [
+                'current_owner' => $ownerId,
                 'permission' => $permission,
                 'id' => $shareId,
+                'owner_id' => $ownerId,
             ],
         );
 
+        if ((is_numeric($affected) ? (int) $affected : 0) !== 1) {
+            throw new InvalidArgumentException('Share changed concurrently — retry', 409);
+        }
+
+        // Logged only after a write that actually landed — the audit line is
+        // evidence of the UPDATE, not of the intent (tunnel-017).
         $this->logger->info('Library share permission updated', [
             'share_id' => $shareId,
             'owner_id' => $ownerId,
@@ -583,20 +655,35 @@ class LibrarySharingHandler
     }
 
     /**
-     * Get distinct library_id/library_name pairs for a user's server.
+     * Get distinct library_id/library_name pairs visible to a user on a server.
      *
-     * If the user owns the server, returns all libraries from server_libraries cache.
-     * Otherwise returns libraries explicitly shared with the user.
+     * Dual-vantage read (phlix-hub-tunnel-025 made the second arm honest —
+     * it used to filter by `owner_user_id`, which can only ever answer for
+     * the grant's owner, i.e. exactly the caller the first arm already
+     * served, while its docblock promised the incoming direction):
      *
-     * @param string $ownerId  The user who owns the server.
+     *  - The server's CURRENT owner (`servers.user_id`, read live — after an
+     *    admin transfer the incoming user takes this arm and the outgoing
+     *    user drops to the other): every cached library of the server from
+     *    the `server_libraries` report.
+     *  - Anyone else, collaborator vantage: only libraries explicitly shared
+     *    TO them on that server — `library_shares` rows bound by
+     *    `collaborator_user_id`, unrevoked and unexpired, the same liveness
+     *    law every other share read applies.
+     *
+     * The '' all-libraries sentinel never surfaces as a pair on either arm:
+     * it is a wildcard grant, not a library identifier (class convention).
+     *
+     * @param string $userId    The requesting user (authenticated caller —
+     *                          server owner or collaborator; the arms decide).
      * @param string $serverId  The server UUID.
      *
      * @return list<array{library_id: string, library_name: string}>
      */
-    public function getDistinctLibrariesForServer(string $ownerId, string $serverId): array
+    public function getDistinctLibrariesForServer(string $userId, string $serverId): array
     {
         // First check if user owns the server
-        $isOwner = $this->isServerOwnedByUser($serverId, $ownerId);
+        $isOwner = $this->isServerOwnedByUser($serverId, $userId);
 
         if ($isOwner) {
             // Owner gets all libraries from server_libraries cache
@@ -623,14 +710,26 @@ class LibrarySharingHandler
             return $result;
         }
 
-        // Non-owner gets libraries from explicit shares
+        // Non-owner: libraries shared WITH this user on this server. The
+        // expiry predicate binds the PHP clock as a parameter (estate TZ
+        // law, assertWithinShareCap precedent) — MySQL NOW() would mix
+        // server timezones into the visibility decision. The revoked/expired
+        // arms mirror isActive(): a share that can no longer authorize reads
+        // must not advertise itself in a picker either.
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
             'SELECT DISTINCT library_id, library_name
              FROM library_shares
-             WHERE owner_user_id = :owner_id AND server_id = :server_id AND revoked_at IS NULL
+             WHERE collaborator_user_id = :user_id
+               AND server_id = :server_id
+               AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > :now)
              ORDER BY library_name ASC',
-            ['owner_id' => $ownerId, 'server_id' => $serverId],
+            [
+                'user_id' => $userId,
+                'server_id' => $serverId,
+                'now' => time(),
+            ],
         );
 
         $result = [];
