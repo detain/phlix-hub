@@ -21,6 +21,7 @@ use Workerman\Connection\TcpConnection;
 
 use function count;
 use function gethostname;
+use function is_array;
 use function is_string;
 
 /**
@@ -389,6 +390,9 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * Marks the tunnel as closed, sends TYPE_DISCONNECTED to all clients,
      * closes the server connection, and removes the tunnel from the map.
+     * A tunnel caught mid-handshake (pending, not yet promoted by
+     * finalizeServerConnection()) is evicted and closed too, so a sever
+     * cannot leave a ghost HELLO in flight.
      *
      * @param string $serverId Server UUID.
      * @param string $reason   Human-readable close reason.
@@ -397,6 +401,12 @@ final class TunnelManager implements TunnelManagerInterface
      */
     public function closeTunnel(string $serverId, string $reason): void
     {
+        $pending = $this->pendingTunnels[$serverId] ?? null;
+        if ($pending !== null) {
+            unset($this->pendingTunnels[$serverId]);
+            $pending->close($reason);
+        }
+
         $tunnel = $this->tunnels[$serverId] ?? null;
 
         if ($tunnel === null) {
@@ -412,6 +422,41 @@ final class TunnelManager implements TunnelManagerInterface
             'tunnel_id' => $tunnel->tunnelId,
             'reason' => $reason,
         ]);
+    }
+
+    /**
+     * Handle a deregister tunnel-sever event from the channel broker.
+     *
+     * Published by {@see \Phlix\Hub\Hub\DeregisterHandler} on the HTTP worker
+     * side; consumed here inside the :8802 relay worker, where the live
+     * tunnels actually live. Severs both the routing and pending entries for
+     * the named server via {@see closeTunnel()}. Malformed payloads (missing
+     * or non-string server_id) are logged and ignored — a bad broker frame
+     * must never fault the relay worker.
+     *
+     * @param mixed $data Decoded event payload from the channel broker.
+     *
+     * @return void
+     */
+    public function handleTunnelCloseEvent(mixed $data): void
+    {
+        if (!is_array($data)) {
+            $this->logger->warning('Relay: ignoring malformed tunnel-close event (not an array)');
+            return;
+        }
+
+        $serverId = $data['server_id'] ?? null;
+        if (!is_string($serverId) || $serverId === '') {
+            $this->logger->warning('Relay: ignoring malformed tunnel-close event (missing server_id)');
+            return;
+        }
+
+        $reason = $data['reason'] ?? null;
+        if (!is_string($reason) || $reason === '') {
+            $reason = 'server_deregistered';
+        }
+
+        $this->closeTunnel($serverId, $reason);
     }
 
     /**

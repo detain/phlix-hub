@@ -103,6 +103,100 @@ class TunnelManagerTest extends TestCase
         $this->assertNotSame(Tunnel::STATUS_CLOSED, $tunnel1->status);
     }
 
+    public function testCloseTunnelEvictsPendingMidHandshakeTunnelToo(): void
+    {
+        // S-tunnel-19 (phlix-hub-tunnel-046): a deregister sever must leave
+        // nothing behind — the routing incumbent AND a tunnel parked
+        // mid-handshake for the same server_id are both closed and removed,
+        // and a later finalize must not resurrect the evicted pending entry.
+        $manager = new TunnelManager(
+            $this->sessionManager,
+            $this->codec,
+            $this->logger,
+        );
+
+        $serverWs1 = $this->createMock(TcpConnection::class);
+        $serverWs2 = $this->createMock(TcpConnection::class);
+
+        $sessionId = 'session-123';
+        $this->sessionManager
+            ->method('registerServer')
+            ->willReturn($sessionId);
+
+        $tunnel1 = $manager->acceptServer('server-abc', $serverWs1);
+        $tunnel1->relaySessionId = $sessionId;
+        $tunnel1->status = Tunnel::STATUS_ACTIVE;
+
+        // A reconnect parks tunnel2 pending HELLO validation; tunnel1 stays
+        // the routing entry.
+        $tunnel2 = $manager->acceptServer('server-abc', $serverWs2);
+
+        $serverWs1->expects($this->once())->method('close');
+        $serverWs2->expects($this->once())->method('close');
+
+        $manager->closeTunnel('server-abc', 'server_deregistered');
+
+        $this->assertNull($manager->getTunnelForServer('server-abc'));
+        $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel1->status);
+        $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel2->status);
+
+        // The promoted-path is poisoned: finalize after the sever must not
+        // re-admit the evicted pending tunnel into routing.
+        $manager->finalizeServerConnection('server-abc');
+        $this->assertNull($manager->getTunnelForServer('server-abc'));
+    }
+
+    public function testHandleTunnelCloseEventSeversLiveTunnel(): void
+    {
+        $manager = new TunnelManager(
+            $this->sessionManager,
+            $this->codec,
+            $this->logger,
+        );
+
+        $serverWs = $this->createMock(TcpConnection::class);
+
+        $sessionId = 'session-123';
+        $this->sessionManager
+            ->method('registerServer')
+            ->willReturn($sessionId);
+
+        $tunnel = $manager->acceptServer('server-abc', $serverWs);
+        $tunnel->relaySessionId = $sessionId;
+        $tunnel->status = Tunnel::STATUS_ACTIVE;
+
+        $serverWs->expects($this->once())->method('close');
+
+        $manager->handleTunnelCloseEvent([
+            'server_id' => 'server-abc',
+            'reason' => 'server_deregistered',
+        ]);
+
+        $this->assertNull($manager->getTunnelForServer('server-abc'));
+        $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel->status);
+    }
+
+    public function testHandleTunnelCloseEventIgnoresMalformedPayloads(): void
+    {
+        // A bad broker frame must never fault the relay worker: each
+        // malformed shape is logged as a warning and dropped.
+        $manager = new TunnelManager(
+            $this->sessionManager,
+            $this->codec,
+            $this->logger,
+        );
+
+        $this->logger
+            ->expects($this->exactly(3))
+            ->method('warning');
+
+        $manager->handleTunnelCloseEvent('not-an-array');
+        $manager->handleTunnelCloseEvent(['reason' => 'server_deregistered']);
+        $manager->handleTunnelCloseEvent(['server_id' => '', 'reason' => 'server_deregistered']);
+
+        $this->assertNull($manager->getTunnelForServer('server-abc'));
+    }
+
     public function testFinalizeServerConnectionDrainsThenDisplacesIncumbent(): void
     {
         // HB-2.2 + H-R6: After JWT validation succeeds, finalizeServerConnection()

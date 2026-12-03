@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Relay;
 
+use InvalidArgumentException;
 use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Common\Time\MonotonicClock;
 use Phlix\Hub\Hub\EnrollmentJwtService;
@@ -526,9 +527,35 @@ final class Tunnel implements TunnelInterface
             return;
         }
 
-        // Register the session with RelaySessionManager
+        // Register the session with RelaySessionManager.
+        //
+        // registerServer() re-validates enrollment liveness against the
+        // `servers` table (a SELECT id FROM servers ... LIMIT 1) and throws
+        // InvalidArgumentException('SERVER_NOT_FOUND') when the row is gone —
+        // i.e. the server was deregistered after its enrollment JWT was
+        // minted. A valid signature alone must not admit a dead server: catch
+        // that specific failure here and reject via the existing close() path
+        // (no new wire code) so RelayWorker::handleHello() sees the tunnel is
+        // not ACTIVE and runs abortPendingConnection() as for every other
+        // HELLO-stage rejection. A row deleted in the sliver between this
+        // check and the ACTIVE transition is covered by the deregister tunnel
+        // -sever event (phlix.relay.tunnel.close) plus the consumers' own
+        // row-gone rechecks. Any other InvalidArgumentException is an
+        // unexpected wiring/DB fault: rethrow it to the caller unchanged.
         $workerNode = $this->getWorkerNode();
-        $this->relaySessionId = $this->sessionManager->registerServer($this->serverId, $workerNode);
+        try {
+            $this->relaySessionId = $this->sessionManager->registerServer($this->serverId, $workerNode);
+        } catch (InvalidArgumentException $e) {
+            if ($e->getMessage() !== 'SERVER_NOT_FOUND') {
+                throw $e;
+            }
+            $this->logger->warning('Relay: HELLO rejected: servers row gone (deregistered), closing tunnel', [
+                'server_id' => $this->serverId,
+                'tunnel_id' => $this->tunnelId,
+            ]);
+            $this->close('unauthorized');
+            return;
+        }
 
         // Transition to active
         $this->status = self::STATUS_ACTIVE;

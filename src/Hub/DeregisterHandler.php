@@ -11,28 +11,59 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Hub;
 
+use Channel\Client as ChannelClient;
+use Closure;
 use InvalidArgumentException;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Jwt\JwtHeader;
+use Phlix\Hub\Relay\RelayProxyProtocol;
+use Throwable;
 use Workerman\MySQL\Connection;
 
 /**
  * Handles voluntary server deregistration.
+ *
+ * Severing enrollment liveness (phlix-hub-tunnel-046): deleting the
+ * `servers` row alone leaves any already-established :8802 tunnel alive in
+ * the relay worker's process until its socket dies. Deregistration therefore
+ * also publishes a hub-internal broker event that makes the relay worker run
+ * {@see \Phlix\Hub\Relay\TunnelManager::closeTunnel()} for the server, and
+ * (belt for broker-down) closes the `relay_sessions` row directly.
  *
  * @package Phlix\Hub\Hub
  */
 class DeregisterHandler
 {
     /**
-     * @param Connection           $db         MySQL connection.
-     * @param EnrollmentJwtService $jwtService JWT validation service.
-     * @param StructuredLogger     $logger     Application logger.
+     * Publishes the tunnel-sever event for a deregistered server.
+     */
+    private readonly \Closure $tunnelSeverer;
+
+    /**
+     * @param Connection             $db             MySQL connection.
+     * @param EnrollmentJwtService   $jwtService     JWT validation service.
+     * @param StructuredLogger       $logger         Application logger.
+     * @param RelaySessionManager|null $sessionManager Session manager for the
+     *                                                 relay-session belt close
+     *                                                 (null in legacy 3-arg wiring).
+     * @param callable|null          $tunnelSeverer  Seam for the sever publish;
+     *                                               defaults to a channel-broker
+     *                                               publish of
+     *                                               {@see RelayProxyProtocol::TUNNEL_CLOSE_EVENT}.
      */
     public function __construct(
         private readonly Connection $db,
         private readonly EnrollmentJwtService $jwtService,
         private readonly StructuredLogger $logger,
+        private readonly ?RelaySessionManager $sessionManager = null,
+        ?callable $tunnelSeverer = null,
     ) {
+        $this->tunnelSeverer = Closure::fromCallable($tunnelSeverer ?? static function (string $serverId): void {
+            ChannelClient::publish(
+                RelayProxyProtocol::TUNNEL_CLOSE_EVENT,
+                ['server_id' => $serverId, 'reason' => 'server_deregistered'],
+            );
+        });
     }
 
     /**
@@ -68,6 +99,45 @@ class DeregisterHandler
 
         if ((is_numeric($affected) ? (int) $affected : 0) !== 1) {
             throw new InvalidArgumentException('SERVER_NOT_FOUND');
+        }
+
+        // The row is gone; now sever any live tunnel the old row was backing.
+        // The tunnels registry lives in the :8802 relay worker process, so the
+        // HTTP worker publishes the hub-internal close event and the relay
+        // worker's subscription runs closeTunnel() there (which performs the
+        // full Tunnel::close() teardown, TYPE_DISCONNECTED fan-out included).
+        // Best-effort: a broker outage must never fail a deregistration that
+        // already succeeded — until the tunnel next (re)HELLOs, the row-gone
+        // state is still enforced by the consumers' own rechecks (proxy 404,
+        // mount refusal, heartbeat/renew SERVER_NOT_FOUND) and the reapers.
+        try {
+            ($this->tunnelSeverer)($serverId);
+        } catch (Throwable $e) {
+            $this->logger->warning('Server deregistered but tunnel-sever publish failed', [
+                'server_id' => $serverId,
+                'error' => $e->getMessage(),
+            ]);
+        }
+
+        // Belt for broker-down: close the open `relay_sessions` row from this
+        // side too. When the relay worker receives the sever event its
+        // Tunnel::close() does this same closeSession(); if the event never
+        // arrived, this prevents a stale open row until the session reaper
+        // catches it. closeSession() is an idempotent UPDATE keyed on the
+        // session id, so double-closing is harmless.
+        if ($this->sessionManager !== null) {
+            try {
+                $session = $this->sessionManager->getActiveSession($serverId);
+                $sessionId = is_array($session) ? ($session['id'] ?? null) : null;
+                if (is_string($sessionId) && $sessionId !== '') {
+                    $this->sessionManager->closeSession($sessionId, 'server_deregistered');
+                }
+            } catch (Throwable $e) {
+                $this->logger->warning('Server deregistered but relay-session belt close failed', [
+                    'server_id' => $serverId,
+                    'error' => $e->getMessage(),
+                ]);
+            }
         }
 
         $this->logger->info('Server deregistered', [

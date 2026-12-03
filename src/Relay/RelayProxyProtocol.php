@@ -40,6 +40,14 @@ final class RelayProxyProtocol
     public const CANCEL_EVENT = 'phlix.relay.proxy.cancel';
 
     /**
+     * Channel event the HTTP workers publish when a server is deregistered;
+     * the relay-ws worker subscribes to it and severs any live tunnel for the
+     * named server_id. Hub-internal broker traffic only — it is not part of
+     * the :8802 wire protocol and adds no wire code.
+     */
+    public const TUNNEL_CLOSE_EVENT = 'phlix.relay.tunnel.close';
+
+    /**
      * Default localhost port the `workerman/channel` broker listens on.
      */
     public const DEFAULT_CHANNEL_PORT = 2206;

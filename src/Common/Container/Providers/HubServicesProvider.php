@@ -579,10 +579,12 @@ final class HubServicesProvider implements ServiceProviderInterface
             DeregisterHandler::class => factory(static function (
                 Connection $db,
                 EnrollmentJwtService $jwtService,
+                RelaySessionManager $sessions,
             ): DeregisterHandler {
-                return new DeregisterHandler($db, $jwtService, LoggerFactory::get(LogChannels::HUB));
+                return new DeregisterHandler($db, $jwtService, LoggerFactory::get(LogChannels::HUB), $sessions);
             })->parameter('db', get(Connection::class))
-                ->parameter('jwtService', get(EnrollmentJwtService::class)),
+                ->parameter('jwtService', get(EnrollmentJwtService::class))
+                ->parameter('sessions', get(RelaySessionManager::class)),
 
             RenewHandler::class => factory(static function (
                 Connection $db,

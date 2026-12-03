@@ -166,6 +166,15 @@ class EnrollmentJwtService
      * public key for the matched kid, so a 7-day enrollment JWT minted just
      * before a rotation keeps validating until its overlap window lapses.
      *
+     * DEFERRED (phlix-hub-tunnel-046, medium-term): revocation of a *single*
+     * still-signable token would need a `jti` claim plus a per-server
+     * token-epoch column validated by the consumers. Liveness is covered for
+     * now without any wire change: deregistration severs live tunnels over the
+     * hub-internal broker event (S-tunnel-19) and every HELLO re-validates the
+     * `servers` row via RelaySessionManager::registerServer(). A jti
+     * denylist/token-epoch scheme remains a future row if per-token revocation
+     * without row deletion is ever required.
+     *
      * @param string $token        The JWT to validate.
      * @param string $expectedKid  Expected key ID (from the token header matched against known keys).
      *

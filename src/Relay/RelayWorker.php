@@ -427,6 +427,8 @@ final class RelayWorker
                 ChannelClient::on(RelayProxyProtocol::REQUEST_EVENT, $proxyManager->onRequest(...));
                 /** @psalm-suppress InvalidArgument */
                 ChannelClient::on(RelayProxyProtocol::CANCEL_EVENT, $proxyManager->onCancel(...));
+                /** @psalm-suppress InvalidArgument */
+                ChannelClient::on(RelayProxyProtocol::TUNNEL_CLOSE_EVENT, $tunnelManager->handleTunnelCloseEvent(...));
                 $logger->info('Relay proxy: relay worker joined channel broker', [
                     'channel_host' => $this->channelHost,
                     'channel_port' => $this->channelPort,

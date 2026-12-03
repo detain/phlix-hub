@@ -650,6 +650,89 @@ class TunnelTest extends TestCase
     }
 
     /**
+     * S-tunnel-19 (phlix-hub-tunnel-053): a cryptographically valid HELLO must
+     * still be refused when the `servers` row is gone — deregistered servers
+     * may not re-admit on token validity alone. RelaySessionManager::registerServer
+     * performs the row SELECT and throws SERVER_NOT_FOUND; the tunnel now
+     * converts that into the existing structured close() path: no throw out of
+     * onServerMessage, no HELLO_ACK on the wire, tunnel CLOSED, so
+     * RelayWorker::handleHello runs abortPendingConnection as for any other
+     * HELLO-stage rejection.
+     */
+    public function testHelloWithValidJwtButMissingServerRowIsRejected(): void
+    {
+        $this->sessionManager
+            ->expects($this->once())
+            ->method('registerServer')
+            ->with('server-123', $this->anything())
+            ->willThrowException(new \InvalidArgumentException('SERVER_NOT_FOUND'));
+
+        $this->serverWs
+            ->expects($this->never())
+            ->method('send');
+
+        $this->serverWs
+            ->expects($this->once())
+            ->method('close');
+
+        $tunnel = new Tunnel(
+            'server-123',
+            $this->serverWs,
+            $this->sessionManager,
+            $this->codec,
+            $this->logger,
+            null,
+            $this->permissiveJwtService('server-123'),
+        );
+
+        $helloPayload = json_encode([
+            'type' => 'hello',
+            'enrollment_jwt' => $this->jwtWithKid('k1'),
+            'server_id' => 'server-123',
+        ]);
+
+        self::assertIsString($helloPayload);
+        $tunnel->onServerMessage($helloPayload);
+
+        $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel->status);
+        $this->assertNull($tunnel->relaySessionId);
+    }
+
+    /**
+     * An unexpected InvalidArgumentException from registerServer (wiring/DB
+     * fault, not the SERVER_NOT_FOUND row-gone contract) must NOT be laundered
+     * into an 'unauthorized' rejection — it rethrows to the caller unchanged.
+     */
+    public function testHelloRethrowsNonServerNotFoundRegisterFailure(): void
+    {
+        $this->sessionManager
+            ->expects($this->once())
+            ->method('registerServer')
+            ->willThrowException(new \InvalidArgumentException('DB_WENT_AWAY'));
+
+        $tunnel = new Tunnel(
+            'server-123',
+            $this->serverWs,
+            $this->sessionManager,
+            $this->codec,
+            $this->logger,
+            null,
+            $this->permissiveJwtService('server-123'),
+        );
+
+        $helloPayload = json_encode([
+            'type' => 'hello',
+            'enrollment_jwt' => $this->jwtWithKid('k1'),
+            'server_id' => 'server-123',
+        ]);
+
+        self::assertIsString($helloPayload);
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('DB_WENT_AWAY');
+        $tunnel->onServerMessage($helloPayload);
+    }
+
+    /**
      * A permissive EnrollmentJwtService double: any JWT whose header carries a
      * kid validates and binds to $serverId. Tests that activate a tunnel via
      * the HELLO wire path wire one explicitly — the null-validator arm now
