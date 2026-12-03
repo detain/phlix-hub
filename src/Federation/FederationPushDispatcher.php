@@ -449,7 +449,7 @@ final class FederationPushDispatcher
         }
 
         try {
-            $frame = $this->encoder->encode(RelayFrameType::DATA, 0, $payload);
+            $frame = $this->encoder->encodeFederation(RelayFrameType::DATA, 0, $payload);
             $delivered = $this->connMgr->sendTo($leafHubId, $frame);
         } catch (Throwable $e) {
             // Oversized/undecodable payload or a socket that died mid-write.
@@ -499,7 +499,7 @@ final class FederationPushDispatcher
 
         $this->connMgr->removeConnectionByConn($conn);
 
-        $frame = $this->encoder->encode(
+        $frame = $this->encoder->encodeFederation(
             RelayFrameType::DISCONNECTED,
             0,
             json_encode(['reason' => 'peer_deleted'], JSON_THROW_ON_ERROR),

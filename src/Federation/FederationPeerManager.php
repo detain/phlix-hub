@@ -1361,7 +1361,7 @@ class FederationPeerManager
             ],
         ], JSON_THROW_ON_ERROR);
 
-        $frame = $this->encoder->encode(RelayFrameType::DATA, 0, $payload);
+        $frame = $this->encoder->encodeFederation(RelayFrameType::DATA, 0, $payload);
 
         return $this->trackAndRecordOutbound($connection->send($frame), $frame, 'library_share_offer');
     }
@@ -1387,7 +1387,7 @@ class FederationPeerManager
             'share_id' => $shareId,
         ], JSON_THROW_ON_ERROR);
 
-        $frame = $this->encoder->encode(RelayFrameType::DATA, 0, $payload);
+        $frame = $this->encoder->encodeFederation(RelayFrameType::DATA, 0, $payload);
 
         return $this->trackAndRecordOutbound($connection->send($frame), $frame, 'library_share_revoked');
     }
@@ -1468,7 +1468,7 @@ class FederationPeerManager
             }
 
             $payload = json_encode(['shares' => $shares], JSON_THROW_ON_ERROR);
-            $frame = $this->encoder->encode(RelayFrameType::DATA, 0, $payload);
+            $frame = $this->encoder->encodeFederation(RelayFrameType::DATA, 0, $payload);
             $this->trackAndRecordOutbound($connection->send($frame), $frame, 'library_share_replay');
         } catch (Throwable $e) {
             // Fail-soft law above: the link stays up; the loss is loud.
@@ -2002,6 +2002,13 @@ class FederationPeerManager
      * the head gate keep the historical charge-before-decode posture,
      * honestly bounded: their failure leg (InvalidFrameType) is
      * self-limiting — the first undecodable frame recycles the link.
+     * Since S-tunnel-15 (phlix-hub-tunnel-052) the screen can no longer
+     * silently drop a law-abiding frame: every federation sender on this
+     * host builds its frames through {@see FrameEncoder::encodeFederation()},
+     * which refuses a sequence above {@see FrameEncoder::FEDERATION_SEQ_MAX}
+     * (0xFFFFFF — the 2^24 the head byte can carry) loudly at the SENDING
+     * site. The head gate stays strict; the validate-then-charge law is
+     * not relaxed, only its sender-side coupling is now enforced.
      *
      * Vacuous inputs (empty string, non-UTF-8 junk, short bodies, wrong
      * head) are all refused here, before any parse or charge.
@@ -2489,7 +2496,7 @@ class FederationPeerManager
             return;
         }
 
-        $frame = $this->encoder->encode(RelayFrameType::HEARTBEAT, 0, '');
+        $frame = $this->encoder->encodeFederation(RelayFrameType::HEARTBEAT, 0, '');
         $this->trackAndRecordOutbound($this->masterConnection->send($frame), $frame, 'heartbeat');
 
         // H-2: the LOCAL mirror session row is addressed by peer id — the
@@ -2894,7 +2901,7 @@ class FederationPeerManager
             return;
         }
 
-        $frame = $this->encoder->encode(RelayFrameType::HEARTBEAT, 0, '');
+        $frame = $this->encoder->encodeFederation(RelayFrameType::HEARTBEAT, 0, '');
         $this->trackAndRecordOutbound($this->masterConnection->send($frame), $frame, 'heartbeat');
 
         // H-2: refresh the LOCAL mirror session row by peer id (see

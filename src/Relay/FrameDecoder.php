@@ -57,9 +57,19 @@ final class FrameDecoder implements RelayWireCodecInterface
     private string $buffer = '';
 
     /**
+     * tunnel-038: read cursor into {@see $buffer}. Consumed frames only
+     * advance this offset; the buffer is re-sliced (compacted) at most once
+     * per public call, so draining a batched message of N frames costs O(N)
+     * instead of the old per-frame {@code substr} re-slice which was O(N²)
+     * across a 4096-frame batch.
+     */
+    private int $offset = 0;
+
+    /**
      * @inheritDoc
      *
-     * @throws InvalidArgumentException If the payload exceeds 65535 bytes.
+     * @throws InvalidArgumentException If the sequence number is outside uint32 range,
+     *         or the payload exceeds 65535 bytes.
      */
     public function encode(RelayFrameType $type, int $seq, string $payload): string
     {
@@ -89,10 +99,24 @@ final class FrameDecoder implements RelayWireCodecInterface
      *
      * @return string Binary-encoded frame.
      *
-     * @throws InvalidArgumentException If the payload exceeds 65535 bytes.
+     * @throws InvalidArgumentException If the sequence number is outside uint32
+     *         range (tunnel-052: pack('N') silently masked out-of-range values,
+     *         so a seq crossing 2^32 used to emit a shapeless wrapped frame),
+     *         or the payload exceeds 65535 bytes.
      */
     private static function encodeFrame(RelayFrameType $type, int $seq, string $payload): string
     {
+        // tunnel-052: the leading 4-byte field is a uint32 on the wire. Refuse
+        // anything the wire cannot represent instead of letting pack('N') wrap
+        // it silently — an encoder must never emit bytes its own decoder would
+        // attribute to a different sequence. Vendored RelayFrame enforces the
+        // same range on the decode side; keep the twins honest.
+        if ($seq < 0 || $seq > 0xFFFFFFFF) {
+            throw new InvalidArgumentException(
+                sprintf('Sequence number must be a uint32 in 0..4294967295 (got %d)', $seq),
+            );
+        }
+
         $len = strlen($payload);
 
         if ($len > 65535) {
@@ -156,25 +180,53 @@ final class FrameDecoder implements RelayWireCodecInterface
         // Append new data to buffer
         $this->buffer .= $bytes;
 
-        if (strlen($this->buffer) > self::MAX_BUFFER_SIZE) {
-            // A dribbling / oversized-length peer grew the buffer past the hard
-            // ceiling without ever completing a frame (H-R7). Drop the oversized
-            // buffer immediately so we don't keep it resident, and raise a fatal
-            // protocol violation — the consumer's existing InvalidFrameType catch
-            // closes the tunnel/connection cleanly.
-            $overflowSize = strlen($this->buffer);
+        $frame = $this->consumeFrame();
+        // tunnel-038: one tail compaction per public call (no-op when the
+        // frame fully drained the buffer or nothing was consumed).
+        $this->compactTail();
+
+        return $frame;
+    }
+
+    /**
+     * Consume one complete frame from the cursor position, advancing the
+     * offset instead of re-slicing the buffer (tunnel-038). A full drain
+     * resets buffer and offset for free; partial tails stay buffered until
+     * the enclosing public call compacts once.
+     *
+     * @param string|null $raw Out-param: when given, receives the exact raw
+     *        wire bytes of the consumed frame (tunnel-014 pass-through slice).
+     *
+     * @return RelayFrame|null The next complete frame, or null when the
+     *         buffered bytes do not (yet) hold one.
+     *
+     * @throws FrameBufferOverflowException (H-R7 — see {@see decode()}).
+     * @throws InvalidFrameTypeException (see {@see decode()}).
+     */
+    private function consumeFrame(?string &$raw = null): ?RelayFrame
+    {
+        $available = strlen($this->buffer) - $this->offset;
+
+        if ($available > self::MAX_BUFFER_SIZE) {
+            // A dribbling / oversized-length peer grew the unread buffer past
+            // the hard ceiling without ever completing a frame (H-R7). Drop it
+            // immediately so we don't keep it resident, and raise a fatal
+            // protocol violation — the consumer's existing InvalidFrameType
+            // catch closes the tunnel/connection cleanly.
             $this->buffer = '';
-            throw new FrameBufferOverflowException($overflowSize, self::MAX_BUFFER_SIZE);
+            $this->offset = 0;
+            throw new FrameBufferOverflowException($available, self::MAX_BUFFER_SIZE);
         }
 
         // Minimum frame is 7 bytes: 4 (seq) + 1 (type) + 2 (len) = 7
-        if (strlen($this->buffer) < 7) {
+        if ($available < 7) {
             return null;
         }
 
-        // Parse header: [4-byte seq][1-byte type][2-byte len]
+        // Parse header: [4-byte seq][1-byte type][2-byte len] — read at the
+        // cursor, no substr for the fixed-size header (tunnel-038).
         /** @var array{seq: int, type: int, len: int} $header */
-        $header = unpack('Nseq/Ctype/nlen', $this->buffer);
+        $header = unpack('Nseq/Ctype/nlen', $this->buffer, $this->offset);
 
         $seq = $header['seq'];
         $typeValue = $header['type'];
@@ -183,28 +235,59 @@ final class FrameDecoder implements RelayWireCodecInterface
         // Validate frame type
         if (!RelayFrameType::isValid($typeValue)) {
             $this->buffer = '';
+            $this->offset = 0;
             throw new InvalidFrameTypeException($typeValue, 'Unrecognized frame type');
         }
 
         // Total frame size = 7 bytes header + payload len
         $totalFrameSize = 7 + $len;
 
-        if (strlen($this->buffer) < $totalFrameSize) {
+        if ($available < $totalFrameSize) {
             // Incomplete frame - keep buffering
             return null;
         }
 
-        // Extract payload
-        $payload = substr($this->buffer, 7, $len);
+        $frameStart = $this->offset;
 
-        // Remove consumed bytes from buffer
-        $this->buffer = substr($this->buffer, $totalFrameSize);
+        // Extract payload (the one unavoidable per-frame copy: bytes handed out)
+        $payload = substr($this->buffer, $frameStart + 7, $len);
+
+        if ($raw !== null) {
+            // tunnel-014: byte-identical slice of the whole frame, for verbatim
+            // re-emission by the relay pass-through path (no re-encode).
+            $raw = substr($this->buffer, $frameStart, $totalFrameSize);
+        }
+
+        // Advance the cursor over the consumed frame
+        $this->offset += $totalFrameSize;
+        if ($this->offset === strlen($this->buffer)) {
+            // Fully drained: release the buffer outright rather than compacting.
+            $this->buffer = '';
+            $this->offset = 0;
+        }
 
         return new RelayFrame(
             RelayFrameType::fromValue($typeValue),
             $seq,
             $payload,
         );
+    }
+
+    /**
+     * Compact the unconsumed tail to the front of the buffer exactly once per
+     * public call (tunnel-038). No-op when nothing was consumed or the buffer
+     * was already fully drained.
+     *
+     * @return void
+     */
+    private function compactTail(): void
+    {
+        if ($this->offset === 0) {
+            return;
+        }
+
+        $this->buffer = substr($this->buffer, $this->offset);
+        $this->offset = 0;
     }
 
     /**
@@ -235,12 +318,13 @@ final class FrameDecoder implements RelayWireCodecInterface
     {
         /** @var list<RelayFrame> $frames */
         $frames = [];
+        $this->buffer .= $bytes;
 
         while (true) {
-            $frame = $this->decode($bytes);
-            $bytes = '';
+            $frame = $this->consumeFrame();
 
             if ($frame === null) {
+                $this->compactTail();
                 return $frames;
             }
 
@@ -249,12 +333,67 @@ final class FrameDecoder implements RelayWireCodecInterface
             if (count($frames) >= self::MAX_FRAMES_PER_MESSAGE) {
                 // Probe once more: if another complete frame is already
                 // buffered, the peer batched past the sanity cap.
-                if ($this->decode('') !== null) {
+                if ($this->consumeFrame() !== null) {
                     throw new InvalidFrameTypeException(
                         0,
                         sprintf('peer batched more than %d frames into one message', self::MAX_FRAMES_PER_MESSAGE),
                     );
                 }
+                $this->compactTail();
+                return $frames;
+            }
+        }
+    }
+
+    /**
+     * Decode every complete frame carried by one WebSocket message, pairing
+     * each frame with the exact raw wire bytes it was decoded from.
+     *
+     * tunnel-014: the relay's server→client direction forwards DATA frames
+     * byte-identically; re-encoding them duplicated ~4 copies of every frame
+     * per hop. This shape lets {@see Tunnel} hand the ORIGINAL frame slice to
+     * the client socket verbatim — the pass-through never re-encodes, so what
+     * left the server is exactly what reaches the client.
+     *
+     * @param string $bytes Raw WS message payload.
+     *
+     * @return list<array{0: RelayFrame, 1: string}> Frames in wire order,
+     *         each paired with its byte-identical raw slice; possibly empty
+     *         (incomplete data still buffering).
+     *
+     * @throws FrameBufferOverflowException Propagated from consumption.
+     * @throws InvalidFrameTypeException As with {@see decodeAll()}.
+     *
+     * @since 0.12.0
+     */
+    public function decodeAllWithRaw(string $bytes): array
+    {
+        /** @var list<array{0: RelayFrame, 1: string}> $frames */
+        $frames = [];
+        $this->buffer .= $bytes;
+
+        while (true) {
+            $raw = '';
+            $frame = $this->consumeFrame($raw);
+
+            if ($frame === null) {
+                $this->compactTail();
+                return $frames;
+            }
+
+            $frames[] = [$frame, $raw];
+
+            if (count($frames) >= self::MAX_FRAMES_PER_MESSAGE) {
+                // Same sanity-cap probe as decodeAll(); the raw slices of the
+                // returned frames are moot once the protocol violation closes
+                // the tunnel, so the probe frame is consumed and discarded.
+                if ($this->consumeFrame() !== null) {
+                    throw new InvalidFrameTypeException(
+                        0,
+                        sprintf('peer batched more than %d frames into one message', self::MAX_FRAMES_PER_MESSAGE),
+                    );
+                }
+                $this->compactTail();
                 return $frames;
             }
         }
@@ -270,6 +409,7 @@ final class FrameDecoder implements RelayWireCodecInterface
     public function reset(): void
     {
         $this->buffer = '';
+        $this->offset = 0;
     }
 
     /**
@@ -279,6 +419,6 @@ final class FrameDecoder implements RelayWireCodecInterface
      */
     public function getBufferSize(): int
     {
-        return strlen($this->buffer);
+        return strlen($this->buffer) - $this->offset;
     }
 }

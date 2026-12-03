@@ -14,6 +14,7 @@ namespace Phlix\Hub\Tests\Unit\Relay;
 use InvalidArgumentException;
 use Phlix\Hub\Relay\FrameDecoder;
 use Phlix\Hub\Relay\FrameEncoder;
+use Phlix\Shared\Relay\RelayFrame;
 use Phlix\Shared\Relay\RelayFrameType;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -252,5 +253,52 @@ final class FrameWireCorpusTest extends TestCase
         }
 
         return $ramp;
+    }
+
+    // ---------------------------------------------------------------
+    // S-tunnel-15 (phlix-hub-tunnel-052): the seq RANGE law at the single
+    // byte-emitting encoder. The pinned corpus above stays untouched;
+    // these methods cover the boundaries the corpus seq set never stressed.
+    // ---------------------------------------------------------------
+
+    public function testSeqCrossingTwoPow24RoundTripsOnRelayWire(): void
+    {
+        // A seq past the federation head-byte cap is still a VALID relay
+        // frame: the relay surface must round-trip it intact, never drop or
+        // mis-attribute it. This pins the exact 2^24 boundary end-to-end.
+        $encoder = new FrameDecoder();
+        $payload = 'boundary-crossing';
+
+        $wire = $encoder->encode(RelayFrameType::DATA, 0x01000000, $payload);
+        $this->assertSame("\x01", $wire[0], 'uint32 head byte is 0x01 at exactly 2^24');
+
+        $decoded = (new FrameDecoder())->decode($wire);
+        $this->assertInstanceOf(RelayFrame::class, $decoded);
+        $this->assertSame(RelayFrameType::DATA, $decoded->type);
+        $this->assertSame(0x01000000, $decoded->seq);
+        $this->assertSame($payload, $decoded->payload);
+    }
+
+    public function testOutOfRangeSeqFailsLoudNeverSilentWrap(): void
+    {
+        // tunnel-052: before the guard, pack('N') SILENTLY masked seq values
+        // outside uint32 — the encoder emitted bytes its own decoder would
+        // attribute to a different sequence. Both bounds must now fail loud.
+        $encoder = new FrameDecoder();
+
+        foreach ([-1, 0x100000000, PHP_INT_MAX] as $seq) {
+            $thrown = null;
+            try {
+                $encoder->encode(RelayFrameType::DATA, $seq, 'wrap-me');
+            } catch (InvalidArgumentException $e) {
+                $thrown = $e;
+            }
+            $this->assertInstanceOf(InvalidArgumentException::class, $thrown, 'seq ' . $seq . ' must be refused');
+            $this->assertStringContainsString('uint32', $thrown->getMessage());
+        }
+
+        // The very top of the legal range stays encodable (belt for the
+        // boundary operator; the corpus golden vectors cover 0xFFFFFFFF).
+        $this->assertNotSame('', $encoder->encode(RelayFrameType::DATA, 0xFFFFFFFF, 'top-of-range'));
     }
 }

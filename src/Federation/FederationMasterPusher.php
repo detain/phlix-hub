@@ -203,7 +203,7 @@ class FederationMasterPusher
 
         $this->connMgr->removeConnectionByConn($conn);
 
-        $frame = $this->encoder->encode(
+        $frame = $this->encoder->encodeFederation(
             RelayFrameType::DISCONNECTED,
             0,
             json_encode(['reason' => 'peer_deleted'], JSON_THROW_ON_ERROR),
@@ -292,7 +292,7 @@ class FederationMasterPusher
      */
     private function send(string $leafHubId, RelayFrameType $type, string $payload): bool
     {
-        $frame = $this->encoder->encode($type, 0, $payload);
+        $frame = $this->encoder->encodeFederation($type, 0, $payload);
 
         return $this->connMgr->sendTo($leafHubId, $frame);
     }

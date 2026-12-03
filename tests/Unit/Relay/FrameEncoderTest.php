@@ -11,6 +11,7 @@ use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
 use Phlix\Shared\Relay\RelayFrame;
 use Phlix\Shared\Relay\RelayFrameType;
 use PHPUnit\Framework\TestCase;
+use ReflectionClass;
 
 class FrameEncoderTest extends TestCase
 {
@@ -207,5 +208,103 @@ class FrameEncoderTest extends TestCase
 
         $this->expectException(InvalidArgumentException::class);
         FrameEncoder::data(1, $payload);
+    }
+
+    // ---------------------------------------------------------------
+    // S-tunnel-15 (phlix-hub-tunnel-039 / tunnel-052): lazy shared
+    // statics backing, and the federation seq cap as a loud law.
+    // ---------------------------------------------------------------
+
+    public function testSharedInstanceIsStableAcrossCalls(): void
+    {
+        // tunnel-039: the static entry points allocate ONE encoder for the
+        // process instead of a fresh one (plus a throwaway decoder) per call.
+        $this->assertSame(FrameEncoder::sharedInstance(), FrameEncoder::sharedInstance());
+    }
+
+    public function testStaticsByteEqualInstancePath(): void
+    {
+        $direct = new FrameEncoder();
+
+        $this->assertSame(
+            $direct->encode(RelayFrameType::DATA, 5, 'payload'),
+            FrameEncoder::data(5, 'payload'),
+        );
+        $this->assertSame(
+            $direct->encode(RelayFrameType::HEARTBEAT, 9, ''),
+            FrameEncoder::heartbeat(9),
+        );
+        $this->assertSame(
+            $direct->encode(RelayFrameType::ERROR, 1, (string) json_encode(['code' => 'c', 'message' => 'm'])),
+            FrameEncoder::error(1, 'c', 'm'),
+        );
+        $this->assertSame(
+            $direct->encode(RelayFrameType::CLIENT_CONNECT, 3, (string) json_encode(['client_id' => 'cid', 'session_id' => 'sid'])),
+            FrameEncoder::clientConnect(3, 'cid', 'sid'),
+        );
+        $this->assertSame(
+            $direct->encode(RelayFrameType::CLIENT_DISCONNECT, 4, (string) json_encode(['client_id' => 'cid'])),
+            FrameEncoder::clientDisconnect(4, 'cid'),
+        );
+        $this->assertSame(
+            $direct->encode(RelayFrameType::DISCONNECTED, 6, (string) json_encode(['reason' => 'r'])),
+            FrameEncoder::disconnected(6, 'r'),
+        );
+        $this->assertSame(
+            $direct->encodeHello('jwt', 'server-1'),
+            FrameEncoder::encodeHelloStatic('jwt', 'server-1'),
+        );
+        $this->assertSame(
+            $direct->encodeHelloAck('session-1', 'tunnel-1'),
+            FrameEncoder::encodeHelloAckStatic('session-1', 'tunnel-1'),
+        );
+    }
+
+    public function testNoStaticHotPathAllocatesItsOwnEncoder(): void
+    {
+        // tunnel-039 structural pin: exactly ONE self-construction may exist
+        // in the class — the lazily-built sharedInstance() itself. Every
+        // static helper must route through it.
+        $source = (string) file_get_contents((new ReflectionClass(FrameEncoder::class))->getFileName());
+
+        $this->assertSame(1, substr_count($source, 'new self()'));
+
+        $sharedFrom = strpos($source, 'function sharedInstance');
+        $this->assertIsInt($sharedFrom);
+        $this->assertStringContainsString('new self()', substr($source, $sharedFrom));
+        $this->assertStringNotContainsString('new self()', substr($source, 0, $sharedFrom));
+    }
+
+    public function testEncodeFederationAdmitsEveryHeadByteZeroSequence(): void
+    {
+        // tunnel-052: admitted seqs emit the SAME bytes as encode(), and every
+        // admitted frame satisfies the receiver's 0x00 uint32-head screen.
+        $encoder = new FrameEncoder();
+
+        foreach ([0, 1, 0xFFFFFE, FrameEncoder::FEDERATION_SEQ_MAX] as $seq) {
+            $wire = $encoder->encodeFederation(RelayFrameType::DATA, $seq, 'federation-bytes');
+            $this->assertSame($encoder->encode(RelayFrameType::DATA, $seq, 'federation-bytes'), $wire);
+            $this->assertSame("\x00", $wire[0], 'head byte for admitted seq ' . $seq);
+        }
+    }
+
+    public function testEncodeFederationRefusesSeqThePeerWouldSilentlyDrop(): void
+    {
+        // tunnel-052: a seq past the 2^24 head-byte cap used to be a SILENT
+        // drop trap (all senders hardcoded 0 by convention only). It now fails
+        // LOUD at the sending site instead of shipping a frame the receiver's
+        // shape screen would discard without a trace.
+        $encoder = new FrameEncoder();
+
+        foreach ([-1, 0x01000000, FrameEncoder::FEDERATION_SEQ_MAX + 1, 0xFFFFFFFF] as $seq) {
+            $thrown = null;
+            try {
+                $encoder->encodeFederation(RelayFrameType::DATA, $seq, 'nope');
+            } catch (InvalidArgumentException $e) {
+                $thrown = $e;
+            }
+            $this->assertInstanceOf(InvalidArgumentException::class, $thrown, 'seq ' . $seq . ' must fail loud');
+            $this->assertMatchesRegularExpression('/Federation frames must carry a sequence/i', $thrown->getMessage());
+        }
     }
 }

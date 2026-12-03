@@ -41,9 +41,27 @@ use function json_encode;
 final class FrameEncoder
 {
     /**
+     * tunnel-052: the federation binary-frame classifier on the receiving side
+     * (FederationPeerManager::isProtocolShapedFrame) admits binary frames only
+     * when the leading uint32 seq's most-significant head byte is 0x00 — i.e.
+     * seq < 2^24. Every federation sender emits seq 0 by convention; this cap
+     * makes that convention a LOUD law instead of a silent-drop trap: a frame
+     * whose seq would break the receiver's head-byte screen is refused at the
+     * sending site, never shaped off the wire.
+     */
+    public const FEDERATION_SEQ_MAX = 0xFFFFFF;
+
+    /**
      * @var RelayWireCodecInterface
      */
     private RelayWireCodecInterface $codec;
+
+    /**
+     * tunnel-039: the one lazily-built encoder shared by every static entry
+     * point, replacing the per-call self-construction (each of which also
+     * allocated a throwaway FrameDecoder for pure-encode work).
+     */
+    private static ?self $shared = null;
 
     /**
      * @param RelayWireCodecInterface|null $codec Optional codec (uses FrameDecoder if null).
@@ -51,6 +69,15 @@ final class FrameEncoder
     public function __construct(?RelayWireCodecInterface $codec = null)
     {
         $this->codec = $codec ?? new FrameDecoder();
+    }
+
+    /**
+     * tunnel-039: process-wide shared instance backing the static helpers.
+     * Encoding is stateless, so one allocation serves all callers.
+     */
+    public static function sharedInstance(): self
+    {
+        return self::$shared ??= new self();
     }
 
     /**
@@ -62,10 +89,47 @@ final class FrameEncoder
      *
      * @return string Binary-encoded frame.
      *
-     * @throws InvalidArgumentException If the payload exceeds 65535 bytes.
+     * @throws InvalidArgumentException If the sequence number is outside uint32
+     *         range, or the payload exceeds 65535 bytes.
      */
     public function encode(RelayFrameType $type, int $seq, string $payload): string
     {
+        return $this->codec->encode($type, $seq, $payload);
+    }
+
+    /**
+     * Encode a frame destined for the federation (:8805) binary channel.
+     *
+     * tunnel-052: identical bytes to {@see encode()} for every admitted seq,
+     * plus the federation head-byte law enforced at the SENDING site: seq must
+     * satisfy 0 <= seq <= {@see FEDERATION_SEQ_MAX}, or the call fails loud.
+     * The receiving classifier screens binary frames on a 0x00 uint32 head
+     * byte; a violating frame is therefore refused here rather than silently
+     * dropped (shapeless) at the peer.
+     *
+     * @param RelayFrameType $type    Frame type.
+     * @param int            $seq     Federation sequence number (< 2^24).
+     * @param string         $payload Raw byte payload.
+     *
+     * @return string Binary-encoded frame.
+     *
+     * @throws InvalidArgumentException If the seq violates the federation law
+     *         (or the underlying uint32/payload laws via encode()).
+     */
+    public function encodeFederation(RelayFrameType $type, int $seq, string $payload): string
+    {
+        if ($seq < 0 || $seq > self::FEDERATION_SEQ_MAX) {
+            throw new InvalidArgumentException(
+                sprintf(
+                    'Federation frames must carry a sequence in 0..%d to satisfy the receiver '
+                    . 'head-byte screen (0x00 uint32 head); got %d — refusing to emit a frame '
+                    . 'the peer would silently drop',
+                    self::FEDERATION_SEQ_MAX,
+                    $seq,
+                ),
+            );
+        }
+
         return $this->codec->encode($type, $seq, $payload);
     }
 
@@ -105,7 +169,7 @@ final class FrameEncoder
      */
     public static function encodeHelloStatic(string $enrollmentJwt, string $serverId): string
     {
-        return (new self())->encodeHello($enrollmentJwt, $serverId);
+        return self::sharedInstance()->encodeHello($enrollmentJwt, $serverId);
     }
 
     /**
@@ -118,7 +182,7 @@ final class FrameEncoder
      */
     public static function encodeHelloAckStatic(string $relaySessionId, string $tunnelId): string
     {
-        return (new self())->encodeHelloAck($relaySessionId, $tunnelId);
+        return self::sharedInstance()->encodeHelloAck($relaySessionId, $tunnelId);
     }
 
     /**
@@ -133,7 +197,7 @@ final class FrameEncoder
      */
     public static function data(int $seq, string $payload): string
     {
-        return (new self())->encode(RelayFrameType::DATA, $seq, $payload);
+        return self::sharedInstance()->encode(RelayFrameType::DATA, $seq, $payload);
     }
 
     /**
@@ -152,7 +216,7 @@ final class FrameEncoder
             'session_id' => $sessionId,
         ], JSON_THROW_ON_ERROR);
 
-        return (new self())->encode(RelayFrameType::CLIENT_CONNECT, $seq, $payload);
+        return self::sharedInstance()->encode(RelayFrameType::CLIENT_CONNECT, $seq, $payload);
     }
 
     /**
@@ -169,7 +233,7 @@ final class FrameEncoder
             'client_id' => $clientId,
         ], JSON_THROW_ON_ERROR);
 
-        return (new self())->encode(RelayFrameType::CLIENT_DISCONNECT, $seq, $payload);
+        return self::sharedInstance()->encode(RelayFrameType::CLIENT_DISCONNECT, $seq, $payload);
     }
 
     /**
@@ -181,7 +245,7 @@ final class FrameEncoder
      */
     public static function heartbeat(int $seq): string
     {
-        return (new self())->encode(RelayFrameType::HEARTBEAT, $seq, '');
+        return self::sharedInstance()->encode(RelayFrameType::HEARTBEAT, $seq, '');
     }
 
     /**
@@ -198,7 +262,7 @@ final class FrameEncoder
             'reason' => $reason,
         ], JSON_THROW_ON_ERROR);
 
-        return (new self())->encode(RelayFrameType::DISCONNECTED, $seq, $payload);
+        return self::sharedInstance()->encode(RelayFrameType::DISCONNECTED, $seq, $payload);
     }
 
     /**
@@ -217,7 +281,7 @@ final class FrameEncoder
             'message' => $message,
         ], JSON_THROW_ON_ERROR);
 
-        return (new self())->encode(RelayFrameType::ERROR, $seq, $payload);
+        return self::sharedInstance()->encode(RelayFrameType::ERROR, $seq, $payload);
     }
 
     /**

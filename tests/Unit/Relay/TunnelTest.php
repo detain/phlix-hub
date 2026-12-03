@@ -2642,4 +2642,147 @@ class TunnelTest extends TestCase
         $recount = new \ReflectionMethod($tunnel, 'recountPendingBytes');
         (new \ReflectionProperty($tunnel, 'pendingBytesTotal'))->setValue($tunnel, $recount->invoke($tunnel));
     }
+
+    // ---------------------------------------------------------------
+    // S-tunnel-15 (phlix-hub-tunnel-014): server→client DATA is forwarded
+    // VERBATIM — the exact wire slice the decoder consumed reaches the
+    // client socket untouched, and the tunnel's own codec is never asked
+    // to re-encode it on that path.
+    // ---------------------------------------------------------------
+
+    public function testServerDataFrameIsForwardedByteIdentically(): void
+    {
+        $tunnel = $this->activeTunnel();
+        $this->serverWs->method('send')->willReturn(true); // CLIENT_CONNECT leg
+
+        $clientWs = $this->createMock(TcpConnection::class);
+        /** @var list<string> $delivered */
+        $delivered = [];
+        $clientWs->method('send')->willReturnCallback(
+            function (mixed $data) use (&$delivered): bool {
+                $this->assertIsString($data);
+                $delivered[] = $data;
+                return true;
+            }
+        );
+
+        $client = new ClientConnection($clientWs, 'server-123', 'client-1', $this->clientLogger, '');
+        $tunnel->registerClient($client);
+
+        // Deliberately non-trivial bytes (NUL/high-bit ramp in the payload) —
+        // pass-through must preserve every byte, not merely well-formed ASCII.
+        $wire = $this->codec->encode(RelayFrameType::DATA, $client->channelId, "\x00\xFF segment \x7F bytes");
+
+        $tunnel->onServerMessage($wire);
+
+        $this->assertCount(1, $delivered, 'server DATA must reach its channel client');
+        $this->assertSame($wire, $delivered[0], 'forwarded bytes must equal the received wire bytes exactly');
+    }
+
+    public function testServerDataPassThroughNeverCallsTheTunnelCodecEncode(): void
+    {
+        // Byte-identity alone could coincide with encoder parity. This pin
+        // proves the DATA path never ENCODES at all: a recording codec spy
+        // sees the registration-era CLIENT_CONNECT but must see NOTHING for
+        // the forwarded DATA frame.
+        $inner = new FrameDecoder();
+        /** @var \ArrayObject<int, RelayFrameType> $encodeCalls */
+        $encodeCalls = new \ArrayObject();
+        $spy = new class ($inner, $encodeCalls) implements RelayWireCodecInterface {
+            /** @param \ArrayObject<int, RelayFrameType> $calls */
+            public function __construct(private readonly RelayWireCodecInterface $inner, private readonly \ArrayObject $calls)
+            {
+            }
+
+            public function encode(RelayFrameType $type, int $seq, string $payload): string
+            {
+                $this->calls->append($type);
+
+                return $this->inner->encode($type, $seq, $payload);
+            }
+
+            public function encodeHello(string $enrollmentJwt, string $serverId): string
+            {
+                return $this->inner->encodeHello($enrollmentJwt, $serverId);
+            }
+
+            public function encodeHelloAck(string $relaySessionId, string $tunnelId): string
+            {
+                return $this->inner->encodeHelloAck($relaySessionId, $tunnelId);
+            }
+
+            public function decode(string $bytes): ?RelayFrame
+            {
+                return $this->inner->decode($bytes);
+            }
+        };
+
+        $this->sessionManager->method('registerServer')->willReturn('session-456');
+        $tunnel = new Tunnel('server-123', $this->serverWs, $this->sessionManager, $spy, $this->logger);
+        $tunnel->relaySessionId = 'session-456';
+        $tunnel->status = Tunnel::STATUS_ACTIVE;
+        $this->serverWs->method('send')->willReturn(true);
+
+        $clientWs = $this->createMock(TcpConnection::class);
+        $clientWs->method('send')->willReturn(true);
+
+        $client = new ClientConnection($clientWs, 'server-123', 'client-1', $this->clientLogger, '');
+        $tunnel->registerClient($client); // CLIENT_CONNECT is legitimately encoded
+
+        $encodeCalls->exchangeArray([]); // clear registration-era calls only
+
+        // Build the wire with the plain codec — routing it through the spy
+        // would itself record an encode and poison the very assertion below.
+        $wire = $this->codec->encode(RelayFrameType::DATA, $client->channelId, 'PASS-THROUGH');
+        $tunnel->onServerMessage($wire);
+
+        $this->assertSame(
+            [],
+            $encodeCalls->getArrayCopy(),
+            'DATA pass-through must not re-encode through the tunnel codec (tunnel-014)',
+        );
+    }
+
+    public function testBackloggedPassThroughFrameIsDeliveredByteIdenticallyOnDrain(): void
+    {
+        // The backlog stores the WIRE bytes the tunnel received — a congested
+        // client must see the original frame verbatim on flush, never a
+        // re-encoded reconstruction.
+        $tunnel = $this->activeTunnel();
+
+        $this->serverWs->expects($this->once())->method('pauseRecv');
+        $this->serverWs->expects($this->once())->method('resumeRecv');
+        $this->serverWs->method('send')->willReturn(true);
+
+        $clientWs = $this->createMock(TcpConnection::class);
+        /** @var bool $full */
+        $full = true;
+        /** @var list<string> $delivered */
+        $delivered = [];
+        $clientWs->method('send')->willReturnCallback(
+            function (string $data) use (&$full, &$delivered): bool {
+                if ($full) {
+                    return false; // buffer full — Workerman would DROP this frame
+                }
+                $delivered[] = $data;
+                return true;
+            }
+        );
+
+        $client = new ClientConnection($clientWs, 'server-123', 'client-1', $this->clientLogger, '');
+        $tunnel->registerClient($client);
+
+        $wire = $this->codec->encode(RelayFrameType::DATA, $client->channelId, 'CONGESTED-SEGMENT');
+
+        $tunnel->onServerMessage($wire); // send fails, frame queues, server pauses
+
+        $this->assertSame([], $delivered, 'a frame dropped by a full client buffer must not count as delivered');
+
+        $full = false;
+        $this->assertIsCallable($clientWs->onBufferDrain);
+        ($clientWs->onBufferDrain)();
+
+        $this->assertCount(1, $delivered, 'the backlog flush must deliver the queued frame');
+        $this->assertSame($wire, $delivered[0], 'backlog flush must preserve the received wire bytes verbatim');
+    }
 }

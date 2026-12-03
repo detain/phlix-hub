@@ -12,6 +12,7 @@ use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
 use Phlix\Shared\Relay\RelayFrame;
 use Phlix\Shared\Relay\RelayFrameType;
 use PHPUnit\Framework\TestCase;
+use ReflectionClass;
 
 class FrameDecoderTest extends TestCase
 {
@@ -383,5 +384,117 @@ class FrameDecoderTest extends TestCase
 
         $this->assertCount(FrameDecoder::MAX_FRAMES_PER_MESSAGE, $frames);
         $this->assertSame(0, $this->decoder->getBufferSize());
+    }
+
+    // ---------------------------------------------------------------
+    // S-tunnel-15 (phlix-hub-tunnel-038 / tunnel-014): cursor decode,
+    // at-most-one compaction per call, and byte-identical raw slices.
+    // ---------------------------------------------------------------
+
+    public function testDecodeAllWithRawReturnsByteIdenticalFrameSlices(): void
+    {
+        // tunnel-014: every raw slice handed back must equal the EXACT input
+        // bytes of that frame — the relay forwards them verbatim, so slice
+        // fidelity is the pass-through contract itself.
+        $ramp = '';
+        for ($byte = 0; $byte <= 255; $byte++) {
+            $ramp .= chr($byte);
+        }
+
+        $specs = [
+            [RelayFrameType::DATA, 1, 'alpha'],
+            [RelayFrameType::DATA, 0x01000000, substr($ramp, 0, 17)], // head byte non-zero
+            [RelayFrameType::HEARTBEAT, 0, ''],
+            [RelayFrameType::DATA, 0xFFFFFFFF, substr($ramp, 0, 256)],
+            [RelayFrameType::ERROR, 42, '{"code":"x","message":"y"}'],
+        ];
+
+        $input = '';
+        $spans = [];
+        foreach ($specs as [$type, $seq, $payload]) {
+            $wire = $this->decoder->encode($type, $seq, $payload);
+            $spans[] = [strlen($input), strlen($wire)];
+            $input .= $wire;
+        }
+
+        $pairs = $this->decoder->decodeAllWithRaw($input);
+
+        $this->assertCount(count($specs), $pairs);
+        foreach ($pairs as $i => [$frame, $raw]) {
+            [$start, $length] = $spans[$i];
+            $this->assertSame($specs[$i][0], $frame->type);
+            $this->assertSame($specs[$i][1], $frame->seq);
+            $this->assertSame($specs[$i][2], $frame->payload);
+            $this->assertSame(substr($input, $start, $length), $raw, 'raw slice #' . $i);
+        }
+        $this->assertSame(0, $this->decoder->getBufferSize(), 'a full batch drains to zero');
+    }
+
+    public function testDecodeAllWithRawBuffersPartialTailAcrossCalls(): void
+    {
+        $first = $this->decoder->encode(RelayFrameType::DATA, 7, 'complete-frame');
+        $second = $this->decoder->encode(RelayFrameType::DATA, 8, 'tail-split-here');
+
+        $wire = $first . $second;
+        $cut = strlen($first) + 4; // splits the second frame mid-header
+
+        $pairs = $this->decoder->decodeAllWithRaw(substr($wire, 0, $cut));
+        $this->assertCount(1, $pairs);
+        $this->assertSame($first, $pairs[0][1]);
+        $this->assertSame($cut - strlen($first), $this->decoder->getBufferSize());
+
+        $rest = $this->decoder->decodeAllWithRaw(substr($wire, $cut));
+        $this->assertCount(1, $rest);
+        // The raw slice spans the previously buffered head plus the new bytes:
+        // pass-through still hands the client the frame's complete original wire.
+        $this->assertSame($second, $rest[0][1]);
+        $this->assertSame(0, $this->decoder->getBufferSize());
+    }
+
+    public function testBatchedDecodeCompactsAtMostOncePerCall(): void
+    {
+        // tunnel-038 structural pin: the old per-frame shape re-sliced the
+        // WHOLE buffer on every consumed frame (O(N^2) across a batch). Now
+        // exactly ONE buffer re-slice exists in the class — inside compactTail,
+        // reached at most once per public call.
+        $source = (string) file_get_contents((new ReflectionClass(FrameDecoder::class))->getFileName());
+
+        $this->assertSame(
+            1,
+            substr_count($source, '$this->buffer = substr('),
+            'exactly one buffer compaction site may exist (compactTail)',
+        );
+
+        $compactFrom = strpos($source, 'function compactTail');
+        $this->assertIsInt($compactFrom);
+        $this->assertStringContainsString('$this->buffer = substr(', substr($source, $compactFrom));
+
+        $consumeFrom = strpos($source, 'function consumeFrame');
+        $this->assertIsInt($consumeFrom);
+        $this->assertStringNotContainsString(
+            '$this->buffer = substr(',
+            substr($source, $consumeFrom, $compactFrom - $consumeFrom),
+            'the consume loop must advance a cursor, not re-slice the buffer',
+        );
+    }
+
+    public function testCursorAccountingAcrossPartialDrainAndReset(): void
+    {
+        $wire = $this->decoder->encode(RelayFrameType::DATA, 9, 'reset-me');
+
+        $frame = $this->decoder->decode($wire); // full drain: buffer freed outright
+        $this->assertInstanceOf(RelayFrame::class, $frame);
+        $this->assertSame(0, $this->decoder->getBufferSize());
+
+        $this->decoder->decode(substr($wire, 0, 3)); // partial header buffers
+        $this->assertSame(3, $this->decoder->getBufferSize());
+
+        $this->decoder->reset();
+        $this->assertSame(0, $this->decoder->getBufferSize());
+
+        // A fresh append after reset must decode cleanly (the cursor is zeroed too).
+        $replay = $this->decoder->decode($wire);
+        $this->assertInstanceOf(RelayFrame::class, $replay);
+        $this->assertSame('reset-me', $replay->payload);
     }
 }

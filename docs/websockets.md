@@ -92,6 +92,14 @@ single reliable WS/TCP stream, so the field is used for multiplexing instead:
   different frame types.
 - Tunnel-scoped frames (handshake, heartbeat, errors) use channel **0**.
 
+The field is a full uint32 on the relay surfaces, and range is enforced at the
+single byte-emitting encoder: a value outside `0..4294967295` fails loud rather
+than being silently masked. Federation (`:8805`) senders carry a stricter law —
+they build frames through `FrameEncoder::encodeFederation()`, which refuses any
+sequence `>= 2^24` at the sending site, because the receiving shape screen
+admits binary frames only when the uint32 head byte is `0x00`. A law-abiding
+federation frame therefore can never be silently dropped by that screen.
+
 ### Frame type catalog
 
 | Code | Name | Direction | Channel | Payload |

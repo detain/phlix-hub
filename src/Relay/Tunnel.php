@@ -55,7 +55,9 @@ use function strlen;
  *   - Client→server DATA is re-tagged with the originating client's channel id
  *     in {@see sendClientData()} before forwarding to the server.
  *   - Server→client DATA is routed to the single client owning that channel via
- *     {@see sendToClient()} (replacing the old broadcast-to-all behaviour). A
+ *     {@see sendToClient()} (replacing the old broadcast-to-all behaviour), and
+ *     forwarded VERBATIM — the original wire slice of the decoded frame is what
+ *     reaches the client socket, never a re-encode (tunnel-014). A
  *     DATA frame for an unknown/closed channel is dropped and logged.
  *
  * State transitions:
@@ -401,7 +403,11 @@ final class Tunnel implements TunnelInterface
             // sat in the buffer until the next message arrived — a silent stall
             // that was safe only while the encoder happened to emit exactly one
             // frame per message.
-            $frames = $this->serverDecoder->decodeAll($data);
+            //
+            // tunnel-014: decodeAllWithRaw pairs each frame with its exact raw
+            // wire slice; the DATA pass-through below re-emits those bytes
+            // verbatim instead of re-encoding (byte-identity across the relay).
+            $frames = $this->serverDecoder->decodeAllWithRaw($data);
         } catch (FrameBufferOverflowException $e) {
             // A dribbling / oversized-length server grew the decode buffer past
             // the 128 KB hard cap without completing a frame (H-R7). Left
@@ -435,7 +441,7 @@ final class Tunnel implements TunnelInterface
             return;
         }
 
-        foreach ($frames as $frame) {
+        foreach ($frames as [$frame, $rawFrameBytes]) {
             // Read through getStatus() so the check re-samples the mutable
             // property: handleBinaryFrame() can tear the tunnel down mid-batch,
             // a mutation static analysis cannot see from the entry guard above.
@@ -445,7 +451,7 @@ final class Tunnel implements TunnelInterface
                 return;
             }
 
-            $this->handleBinaryFrame($frame);
+            $this->handleBinaryFrame($frame, $rawFrameBytes);
         }
     }
 
@@ -576,16 +582,20 @@ final class Tunnel implements TunnelInterface
     /**
      * Handle a binary frame decoded from the server.
      *
-     * @param RelayFrame $frame Decoded binary frame.
+     * @param RelayFrame $frame         Decoded binary frame.
+     * @param string     $rawFrameBytes tunnel-014: the exact wire bytes this
+     *        frame was decoded from (for verbatim pass-through re-emission);
+     *        '' when unavailable, in which case the DATA arm re-encodes as it
+     *        historically did.
      *
      * @return void
      */
-    private function handleBinaryFrame(RelayFrame $frame): void
+    private function handleBinaryFrame(RelayFrame $frame, string $rawFrameBytes = ''): void
     {
         $this->lastFrameAt = (int) MonotonicClock::now();
 
         match ($frame->type) {
-            RelayFrameType::DATA => $this->sendToClient($frame->channelId(), $frame),
+            RelayFrameType::DATA => $this->sendToClient($frame->channelId(), $frame, $rawFrameBytes),
             RelayFrameType::HTTP_RESPONSE => $this->onHttpResponse($frame),
             RelayFrameType::HTTP_CANCEL => $this->onHttpCancel($frame),
             RelayFrameType::HEARTBEAT => $this->onHeartbeat($frame),
@@ -1163,12 +1173,17 @@ final class Tunnel implements TunnelInterface
      * warning is logged — this prevents the old broadcast-to-all cross-talk
      * between concurrent clients.
      *
-     * @param int        $channelId Channel id the bytes belong to.
-     * @param RelayFrame $frame     DATA frame to deliver.
+     * @param int        $channelId    Channel id the bytes belong to.
+     * @param RelayFrame $frame        DATA frame to deliver.
+     * @param string|null $rawFrameBytes tunnel-014: exact wire bytes the frame
+     *        was decoded from; when supplied the pass-through re-emits them
+     *        VERBATIM (no re-encode — byte-identity across the relay). Null /
+     *        '' (frames this tunnel did not decode from the wire) fall back to
+     *        the historical re-encode path, which produces the same bytes.
      *
      * @return void
      */
-    public function sendToClient(int $channelId, RelayFrame $frame): void
+    public function sendToClient(int $channelId, RelayFrame $frame, ?string $rawFrameBytes = null): void
     {
         // M-4: a DRAINING (CLOSING) tunnel keeps delivering server→client bytes —
         // finishing in-flight responses is the entire point of the reconnect
@@ -1189,7 +1204,14 @@ final class Tunnel implements TunnelInterface
             return;
         }
 
-        $encoded = $this->codec->encode($frame->type, $frame->seq, $frame->payload);
+        // tunnel-014: pass-through first. When the caller hands us the frame's
+        // original wire slice we forward those bytes untouched; the byte-for-byte
+        // round trip is then guaranteed by construction, not by encoder parity.
+        // Without a raw slice (frames this tunnel built itself) the historical
+        // re-encode stands — it emits identical bytes for identical frames.
+        $encoded = $rawFrameBytes !== null && $rawFrameBytes !== ''
+            ? $rawFrameBytes
+            : $this->codec->encode($frame->type, $frame->seq, $frame->payload);
 
         // Per-user bandwidth throttle (S42, phlix-docs docs/old/updates.md #50). A client mounted with
         // a finite cap (throttle_bps > 0) is paced by its own per-connection token
