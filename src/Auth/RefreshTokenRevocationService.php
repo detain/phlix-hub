@@ -12,6 +12,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Auth;
 
 use Phlix\Hub\Common\Database\KeySweeper;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Workerman\MySQL\Connection;
 
 use function is_array;
@@ -61,8 +63,20 @@ class RefreshTokenRevocationService
     }
 
     /**
-     * Record `$jti` as revoked. Idempotent — re-logout of the same token is
-     * a no-op that still returns true.
+     * Record `$jti` as revoked.
+     *
+     * Idempotence, scoped truthfully (identity-028 — the old unconditional
+     * "re-logout of the same token is a no-op that still returns true" was
+     * a lie for one arm): re-logout of a token still inside its own
+     * lifetime returns true — the duplicate INSERT IGNORE yields the
+     * driver's null arm (zero-row inserts report lastInsertId-or-null,
+     * see vendor/workerman/mysql Connection::query), and {@see isRevoked()}
+     * vouches for the still-live row. Re-logout of an EXPIRED-but-unpruned
+     * jti returns false: the registry answers only for live tokens — the
+     * same expiry cutoff {@see isRevoked()} applies between prunes — and a
+     * dead lineage cannot be killed twice. Wire impact nil either way: the
+     * sole caller ({@see AuthManager::logout()}) treats the call as
+     * best-effort cleanup and ignores the return.
      *
      * @param string $jti       Token id claim of the refresh JWT.
      * @param string $userId    Subject the token was minted for (audit column).
@@ -77,12 +91,16 @@ class RefreshTokenRevocationService
         // HUB-5.2 (bug #8): same janitor law as the mint path — a sweep
         // failure must never turn a logout into a 500 (the revocation row
         // below is the security-bearing write; the prune behind it is not).
+        // identity-014: the announcement rides the AUTH channel, never the
+        // bare error_log builtin — channel routing keeps the line inside the
+        // HUB_LOG_LEVEL / HUB_LOG_DIR seams every other operator surface
+        // respects (AGENTS.md logging law; precedent SharedUiController).
         try {
             $this->pruneExpired();
         } catch (\Throwable $pruneFailure) {
-            error_log(
-                '[phlix-hub][RefreshTokenRevocationService] expiry prune failed during revoke; '
-                . 'revoking anyway: ' . $pruneFailure->getMessage()
+            LoggerFactory::get(LogChannels::AUTH)->warning(
+                'expiry prune failed during revoke; revoking anyway: {error}',
+                ['error' => $pruneFailure->getMessage()],
             );
         }
 

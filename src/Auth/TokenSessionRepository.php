@@ -12,6 +12,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Auth;
 
 use Phlix\Hub\Common\Database\KeySweeper;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Support\Ids;
 use Phlix\Shared\Auth\GrantConsume;
 use Workerman\MySQL\Connection;
@@ -288,15 +290,18 @@ class TokenSessionRepository
         // dependency: a sweep hiccup (deadlock victim, lock wait timeout,
         // blips on the sweeps ledger) must cost at most one retained
         // expired row, never a 500 on the user's credential write. The
-        // failure is LOUD on the error channel — it is swallowed here only
-        // in the sense that the mint proceeds. pruneExpired() itself keeps
-        // its honest `int` contract for direct callers (tests, operators).
+        // failure is announced LOUD on the AUTH channel (identity-014 —
+        // never the bare error_log builtin, which escaped the HUB_LOG_LEVEL /
+        // HUB_LOG_DIR routing every other operator surface respects);
+        // it is swallowed here only in the sense that the mint proceeds.
+        // pruneExpired() itself keeps its honest `int` contract for direct
+        // callers (tests, operators).
         try {
             $this->pruneExpired();
         } catch (\Throwable $pruneFailure) {
-            error_log(
-                '[phlix-hub][TokenSessionRepository] expiry prune failed during grant mint; '
-                . 'minting anyway: ' . $pruneFailure->getMessage()
+            LoggerFactory::get(LogChannels::AUTH)->warning(
+                'expiry prune failed during grant mint; minting anyway: {error}',
+                ['error' => $pruneFailure->getMessage()],
             );
         }
 

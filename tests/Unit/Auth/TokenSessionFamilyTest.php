@@ -34,6 +34,8 @@ use Phlix\Hub\Auth\RefreshTokenRevocationService;
 use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\RateLimiter;
 use Phlix\Hub\Http\Middleware\AuthMiddleware;
@@ -830,8 +832,11 @@ final class TokenSessionFamilyTest extends TestCase
         // HUB-5.2 (bug #8): the estate's janitor law — housekeeping may
         // never become a login dependency. When the sweep inside
         // recordGrant() raises, the mint must still write the grant row
-        // exactly as it would have, and the failure must surface on the
-        // error channel — never as an exception out of the credential write.
+        // exactly as it would have, and the failure must surface — never
+        // as an exception out of the credential write. identity-014 says
+        // it now surfaces LOUD on the AUTH channel (captured through the
+        // same temp-config idiom as the revocation suite), not via the raw
+        // builtin, whose line escaped HUB_LOG_LEVEL / HUB_LOG_DIR routing.
         $grants = [];
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
@@ -852,15 +857,35 @@ final class TokenSessionFamilyTest extends TestCase
         );
         $store = new TokenSessionRepository($db);
 
+        $tmp = sys_get_temp_dir() . '/phlix-hub-tsf-logger-' . bin2hex(random_bytes(6));
+        mkdir($tmp, 0700, true);
+        file_put_contents(
+            $tmp . '/logger.php',
+            "<?php return ['default' => 'mem', 'handlers' => ['mem' => "
+            . "['type' => 'stream', 'path' => '" . $tmp . "/capture.log', 'level' => 'debug']]];",
+        );
+        LoggerFactory::reset();
+        LoggerFactory::init($tmp . '/logger.php');
+        // Build the AUTH channel logger before arming the raw-error-log
+        // witness file: first-get() chatter must not pollute the empty pin.
+        LoggerFactory::get(LogChannels::AUTH);
+
         $previousLog = ini_get('error_log');
-        $logFile = (string) tempnam(sys_get_temp_dir(), 'phlix-hub-52-');
-        ini_set('error_log', $logFile);
+        $rawFile = (string) tempnam(sys_get_temp_dir(), 'phlix-hub-014-');
+        ini_set('error_log', $rawFile);
         try {
             $store->recordGrant('j-mint', 'fam-1', 1_800_000_000);
-            $written = (string) file_get_contents($logFile);
+            $capture = is_file($tmp . '/capture.log') ? (string) file_get_contents($tmp . '/capture.log') : '';
+            $rawWritten = (string) file_get_contents($rawFile);
         } finally {
             ini_set('error_log', (string) $previousLog);
-            unlink($logFile);
+            LoggerFactory::reset();
+            foreach ([$tmp . '/logger.php', $tmp . '/capture.log', $rawFile] as $file) {
+                if (is_file($file)) {
+                    unlink($file);
+                }
+            }
+            rmdir($tmp);
         }
 
         self::assertSame(
@@ -868,8 +893,14 @@ final class TokenSessionFamilyTest extends TestCase
             $grants,
             'a failing sweep must not swallow the grant mint',
         );
-        self::assertStringContainsString('prune failed during grant mint', $written);
-        self::assertStringContainsString('simulated sweep outage', $written);
+        self::assertStringContainsString(
+            'auth.WARNING',
+            $capture,
+            'identity-014: the sweep hiccup is a WARNING on the AUTH channel',
+        );
+        self::assertStringContainsString('expiry prune failed during grant mint', $capture);
+        self::assertStringContainsString('simulated sweep outage', $capture);
+        self::assertSame('', $rawWritten, 'identity-014: nothing reaches the raw error log any more');
     }
 
     /**

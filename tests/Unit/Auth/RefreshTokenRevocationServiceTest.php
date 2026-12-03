@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Auth;
 
 use Phlix\Hub\Auth\RefreshTokenRevocationService;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Workerman\MySQL\Connection;
@@ -153,19 +155,24 @@ final class RefreshTokenRevocationServiceTest extends TestCase
         self::assertArrayHasKey('alive', $this->table);
     }
 
-    public function testRevokeSurvivesPruneOutageAndLogsItLoudly(): void
+    public function testRefreshRevocationLoggingSweepFailureRidesTheAuthChannel(): void
     {
         // HUB-5.2 (bug #8): the registry INSERT is the security-bearing
         // write of a logout; the sweep is housekeeping. A throwing sweep
         // must therefore never preempt the jti row — otherwise a failed
         // prune would "log the user out" while leaving the refresh token
-        // mintable. The failure belongs on the error channel, loudly.
+        // mintable.
+        // identity-014: the announcement rides the AUTH channel through
+        // LoggerFactory (a WARNING, not a silent note) — captured below
+        // through the same temp-config idiom as the federation suite. The
+        // raw error log must stay EMPTY: the builtin escaped HUB_LOG_LEVEL
+        // and HUB_LOG_DIR routing, which is exactly what the cure closed.
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
             /**
              * @param array<string, mixed>|null $params
              */
-            function (string $sql, ?array $params = null): int {
+            function (string $sql, ?array $params = null): int|null {
                 $params ??= [];
                 /** @var array<string, mixed> $params */
                 $this->log[] = ['sql' => $sql, 'params' => $params];
@@ -181,18 +188,38 @@ final class RefreshTokenRevocationServiceTest extends TestCase
         );
         $service = new RefreshTokenRevocationService($db);
 
+        $tmp = sys_get_temp_dir() . '/phlix-hub-rtr-logger-' . bin2hex(random_bytes(6));
+        mkdir($tmp, 0700, true);
+        file_put_contents(
+            $tmp . '/logger.php',
+            "<?php return ['default' => 'mem', 'handlers' => ['mem' => "
+            . "['type' => 'stream', 'path' => '" . $tmp . "/capture.log', 'level' => 'debug']]];",
+        );
+        LoggerFactory::reset();
+        LoggerFactory::init($tmp . '/logger.php');
+        // Build the AUTH channel logger NOW: autoload chatter from the very
+        // first get() must not land in the raw-error-log witness file.
+        LoggerFactory::get(LogChannels::AUTH);
+
         $previousLog = ini_get('error_log');
-        $logFile = (string) tempnam(sys_get_temp_dir(), 'phlix-hub-52-');
-        ini_set('error_log', $logFile);
+        $rawFile = (string) tempnam(sys_get_temp_dir(), 'phlix-hub-014-');
+        ini_set('error_log', $rawFile);
         try {
             self::assertTrue(
                 $service->revoke('j-logout', 'u-1', $this->now + 3600),
                 'a failing sweep must not fail the revoke',
             );
-            $written = (string) file_get_contents($logFile);
+            $capture = is_file($tmp . '/capture.log') ? (string) file_get_contents($tmp . '/capture.log') : '';
+            $rawWritten = (string) file_get_contents($rawFile);
         } finally {
             ini_set('error_log', (string) $previousLog);
-            unlink($logFile);
+            LoggerFactory::reset();
+            foreach ([$tmp . '/logger.php', $tmp . '/capture.log', $rawFile] as $file) {
+                if (is_file($file)) {
+                    unlink($file);
+                }
+            }
+            rmdir($tmp);
         }
 
         // The sweep is still ATTEMPTED first (the ordering law of the
@@ -206,8 +233,93 @@ final class RefreshTokenRevocationServiceTest extends TestCase
             ['jti' => 'j-logout', 'user_id' => 'u-1', 'expires_at' => $this->now + 3600],
             $write['params'],
         );
-        self::assertStringContainsString('prune failed during revoke', $written);
-        self::assertStringContainsString('simulated sweep outage', $written);
+
+        self::assertStringContainsString(
+            'auth.WARNING',
+            $capture,
+            'identity-014: a sweep hiccup is a WARNING on the AUTH channel',
+        );
+        self::assertStringContainsString('expiry prune failed during revoke', $capture);
+        self::assertStringContainsString(
+            'simulated sweep outage',
+            $capture,
+            'PsrLogMessageProcessor interpolates {error} into the line',
+        );
+        self::assertStringNotContainsString(
+            '[phlix-hub]',
+            $capture,
+            'the channel names the source; no hand-rolled prefix survives the cure',
+        );
+        self::assertSame('', $rawWritten, 'identity-014: nothing reaches the raw error log any more');
+    }
+
+    /**
+     * identity-028: the contract this suite now pins (and the revoke()
+     * docblock now tells): the driver answers a zero-row INSERT IGNORE with
+     * NULL, so the duplicate arm falls through to isRevoked() — which
+     * honours the expiry cutoff. Re-logout of an EXPIRED-but-unpruned jti
+     * therefore reports false (a dead token cannot be killed twice), while
+     * re-logout inside a live token's lifetime still reports true.
+     * AuthManager::logout() ignores the return, so no wire ever observed
+     * the old unconditional promise.
+     */
+    public function testRefreshRevocationLoggingRevokeOfExpiredUnprunedRowReportsFalse(): void
+    {
+        $service = new RefreshTokenRevocationService($this->makeFakeDb());
+
+        // Expired, but inside the prune grace: the sweep leaves the row,
+        // the duplicate INSERT takes the null arm, and the registry is
+        // honest that the token was already dead.
+        $this->table['dead-lineage'] = ['user_id' => 'u-1', 'expires_at' => $this->now - 60];
+
+        self::assertFalse(
+            $service->revoke('dead-lineage', 'u-1', $this->now - 60),
+            'expired-unpruned re-revoke answers false through the null arm — the truth, not the old promise',
+        );
+        self::assertArrayHasKey(
+            'dead-lineage',
+            $this->table,
+            'the write is a no-op; the sweep, not revoke, owns removal',
+        );
+        self::assertStringStartsWith(
+            'SELECT 1 AS revoked',
+            ltrim($this->log[2]['sql']),
+            'the null arm must fall back to isRevoked()',
+        );
+
+        // The live duplicate keeps reporting success through the same arm.
+        self::assertTrue($service->revoke('live-jti', 'u-1', $this->now + 3600));
+        self::assertTrue(
+            $service->revoke('live-jti', 'u-1', $this->now + 3600),
+            'a re-logout inside the token lifetime is still a no-op-true',
+        );
+    }
+
+    /**
+     * identity-014 census law, pinned at the post-cure state: both identity
+     * files' request-path catches announce through the AUTH channel via
+     * LoggerFactory — neither may carry a raw error log call site again.
+     * The grep asserts on the builtin with its opening paren, so prose that
+     * merely names the builtin (as these files' comments do) stays honest.
+     */
+    public function testRefreshRevocationLoggingKeepsIdentityFilesOffRawErrorLog(): void
+    {
+        $authDir = dirname(__DIR__, 3) . '/src/Auth/';
+
+        foreach (['TokenSessionRepository.php', 'RefreshTokenRevocationService.php'] as $file) {
+            $contents = (string) file_get_contents($authDir . $file);
+
+            self::assertStringNotContainsString(
+                'error_log(',
+                $contents,
+                $file . ': identity-014 — request-path announcements ride LoggerFactory, never the raw builtin',
+            );
+            self::assertStringContainsString(
+                'LoggerFactory::get(LogChannels::AUTH)->warning(',
+                $contents,
+                $file . ': the cured call site must stay channel-routed at WARNING',
+            );
+        }
     }
 
     // ------------------------------------------------------------------
@@ -220,9 +332,9 @@ final class RefreshTokenRevocationServiceTest extends TestCase
         $db->method('query')->willReturnCallback(
             /**
              * @param array<string, mixed>|null $params
-             * @return list<array<string, mixed>>|int
+             * @return list<array<string, mixed>>|int|null
              */
-            function (string $sql, ?array $params = null): array|int {
+            function (string $sql, ?array $params = null): array|int|null {
                 $params ??= [];
                 /** @var array<string, mixed> $params */
                 $this->log[] = ['sql' => $sql, 'params' => $params];
@@ -265,11 +377,17 @@ final class RefreshTokenRevocationServiceTest extends TestCase
     /**
      * @param array<string, mixed> $params
      */
-    private function applyInsert(array $params): int
+    private function applyInsert(array $params): int|null
     {
         $jti = self::asString($params['jti'] ?? '');
         if ($jti === '' || isset($this->table[$jti])) {
-            return 0; // INSERT IGNORE on an existing PK: affected rows 0.
+            // identity-028: the REAL driver shape. workerman/mysql
+            // Connection::query() answers an INSERT with lastInsertId()
+            // only when rows changed; a zero-row INSERT IGNORE comes back
+            // NULL, not 0. The fake once returned 0 — numeric, so it hid
+            // the null arm revoke() must survive. Now the duplicate path
+            // walks exactly the vendor behaviour the docblock describes.
+            return null;
         }
         $this->table[$jti] = [
             'user_id'    => self::asString($params['user_id'] ?? ''),
