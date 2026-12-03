@@ -37,13 +37,13 @@ use function is_string;
  *     {@see UserRepository::deleteGuardingLastAdmin()} below: the revoke
  *     and the DELETE itself run BEGIN → `SELECT … FROM users WHERE
  *     is_admin = 1 FOR UPDATE` → guard → REVOKE (the user's OAuth grants,
- *     S-hub-identity-03) → DELETE → COMMIT (S-hub-identity-07), so a
- *     concurrent demote of the same admin set cannot slip through a
- *     check-then-write window and cannot evade the guard either —
- *     deleting is serialised against the locked admin set, and the
- *     account never goes while its third-party tokens stay live (a
- *     refused guard or a failed persist writes neither). Deleting an
- *     account is irreversible, so this runs before any convenience.
+ *     MCP tokens, and login families — S-hub-identity-03/03b) → DELETE →
+ *     COMMIT (S-hub-identity-07), so a concurrent demote of the same admin
+ *     set cannot slip through a check-then-write window and cannot evade
+ *     the guard either — deleting is serialised against the locked admin
+ *     set, and the account never goes while any credential it minted stays
+ *     live (a refused guard or a failed persist writes neither). Deleting
+ *     an account is irreversible, so this runs before any convenience.
  *  2. `--force` is only a CONFIRMATION bypass. A deletion without it is refused
  *     with a message telling the operator to re-run — the human-facing "are you
  *     sure?" made scriptable — and never overrides gate 1.

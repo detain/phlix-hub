@@ -29,10 +29,13 @@ use Workerman\MySQL\Connection;
  * bound stays where the hub always had it: the carrier layer — the `jti`
  * revocation registry written by logout ({@see RefreshTokenRevocationService})
  * and the users FK CASCADE that sweeps both tables on account deletion. The
- * hub has no per-user token watermark, so unlike the server twin there is no
- * account-wide UPDATE primitive here at all: user deletion IS the account-
- * wide revocation event, and the CASCADE is its complete execution. Every
- * public primitive on this class therefore has a production caller
+ * hub has no per-user token watermark, so user deletion remains the ONLY
+ * account-wide revocation trigger — but since S-hub-identity-03b it no
+ * longer rests on the CASCADE alone: the deletion transaction runs
+ * {@see self::revokeAllForUser()} as its service-leg first cut, and the FK
+ * CASCADE stays as the storage-level belt (the adjudication that minted this
+ * primitive — and the census law it satisfies — is recorded on the method).
+ * Every public primitive on this class therefore has a production caller
  * (pinned by a census test in the family suite).
  *
  * `auth_refresh_grants` is the theft sensor: every MINTED refresh token
@@ -471,6 +474,55 @@ class TokenSessionRepository
             . " WHERE id = :id AND status = 'active'",
             ['reason' => $reason, 'id' => $sessionId],
         );
+    }
+
+    /**
+     * End EVERY family of one user — the account-wide revocation leg
+     * (S-hub-identity-03b).
+     *
+     * Named to mirror the server twin's
+     * `Phlix\Auth\TokenSessionRepository::revokeAllForUser()`, with two
+     * honest hub differences: the hub carries no per-user watermark, so this
+     * has exactly one production caller (the user-deletion seam in
+     * {@see UserRepository::deleteGuardingLastAdmin()}, pinned by the family
+     * suite's census test), and it reports the affected-row count so the
+     * teardown leg speaks the same `int` vocabulary as its OAuth and MCP
+     * siblings instead of vanishing silently.
+     *
+     * Why the service leg exists even though 055's FK CASCADE already sweeps
+     * `auth_token_sessions` on user deletion: CASCADE physically removes the
+     * rows with no durable audit trail (no `revoke_reason`, nothing left to
+     * read), it only fires on databases that actually applied the migration,
+     * and the hub's delete law is that credentials go dark BEFORE the
+     * identity row dies — this UPDATE inside the delete transaction is that
+     * first cut, observed row-by-row by the recorder suite. The CASCADE
+     * remains the storage-level belt underneath.
+     *
+     * Idempotent at the SQL level (`AND status = 'active'`) so a family
+     * already dark keeps its original reason and timestamp untouched; the
+     * empty-id guard issues NO query at all.
+     *
+     * @param string $userId Owner whose families all die.
+     * @param string $reason Audit context carried into `revoke_reason`
+     *                       ('user_deleted' from the delete seam) —
+     *                       free-form, never a wire code.
+     *
+     * @return int Rows revoked.
+     */
+    public function revokeAllForUser(string $userId, string $reason): int
+    {
+        if ($userId === '') {
+            return 0;
+        }
+
+        /** @var mixed $result */
+        $result = $this->db->query(
+            "UPDATE auth_token_sessions SET status = 'revoked', revoke_reason = :reason, revoked_at = NOW()"
+            . " WHERE user_id = :user_id AND status = 'active'",
+            ['reason' => $reason, 'user_id' => $userId],
+        );
+
+        return is_numeric($result) ? (int) $result : 0;
     }
 
     /**

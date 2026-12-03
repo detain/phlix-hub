@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Integration\OAuth;
 
+use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Http\Controllers\OAuthController;
@@ -106,6 +107,23 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
         $this->codes   = new AuthorizationCodeService($this->db);
         $this->tokens  = new OAuthTokenService($this->db);
 
+        // S-hub-identity-03b: refresh rotation now checks the grant's user
+        // still exists. This file's consent path trusts the session's user
+        // id (nothing here ever inserted a users row), so seed the one
+        // identity the tests mint grants for. resetAllTableData() (the
+        // parent) empties `users` too, so the insert is collision-free.
+        $this->db->query(
+            'INSERT INTO users (id, username, email, password_hash, display_name, is_admin)'
+                . ' VALUES (:id, :username, :email, :hash, :displayName, 0)',
+            [
+                'id'          => self::USER,
+                'username'    => 'flow-user',
+                'email'       => 'flow-user@example.test',
+                'hash'        => 'seeded-hash-not-authenticated-here',
+                'displayName' => 'Flow User',
+            ],
+        );
+
         $this->controller = new OAuthController(
             $this->clients,
             new ConsentTicketService($this->db),
@@ -113,6 +131,7 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
             $this->tokens,
             new AuditLogger(new StructuredLogger('test-audit', $loggerConfig)),
             $log,
+            new UserRepository($this->db),
         );
 
         // The acceptance criterion: "the client registry supports at least the
@@ -1084,6 +1103,43 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
 
         self::assertSame(400, $response->statusCode);
         self::assertSame(OAuthError::UNSUPPORTED_GRANT_TYPE, self::json($response)['error']);
+    }
+
+    /**
+     * S-hub-identity-03b: a refresh rotation for a user row that no longer
+     * exists is refused even though the grant itself is live — the exact
+     * state a deletion whose revoke leg never landed would leave behind.
+     *
+     * The control is the SAME rotation succeeding one statement earlier:
+     * the only thing that changes between the 200 and the 400 is the
+     * `users` row. The DELETE is raw SQL on purpose — it simulates the
+     * un-seamed deletion surfaces (raw maintenance, a pre-fix restore)
+     * the liveness arm exists to cover.
+     */
+    public function testARefreshRotationForADeletedUserIsRefused(): void
+    {
+        $first = self::json($this->controller->token($this->tokenRequest($this->obtainCode())));
+
+        $rotated = $this->controller->token($this->postRequest('/oauth/token', [
+            'grant_type'    => 'refresh_token',
+            'client_id'     => self::CLIENT_ID,
+            'client_secret' => self::SECRET,
+            'refresh_token' => self::stringNode($first['refresh_token']),
+        ], null));
+        self::assertSame(200, $rotated->statusCode, 'control: rotation while the account exists');
+        $second = self::json($rotated);
+
+        $this->db->query('DELETE FROM users WHERE id = :id', ['id' => self::USER]);
+
+        $ghost = $this->controller->token($this->postRequest('/oauth/token', [
+            'grant_type'    => 'refresh_token',
+            'client_id'     => self::CLIENT_ID,
+            'client_secret' => self::SECRET,
+            'refresh_token' => self::stringNode($second['refresh_token']),
+        ], null));
+
+        self::assertSame(400, $ghost->statusCode);
+        self::assertSame(OAuthError::INVALID_GRANT, self::json($ghost)['error']);
     }
 
     // =====================================================================

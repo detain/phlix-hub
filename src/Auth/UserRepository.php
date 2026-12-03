@@ -13,6 +13,7 @@ namespace Phlix\Hub\Auth;
 
 use InvalidArgumentException;
 use Phlix\Hub\Common\Support\Ids;
+use Phlix\Hub\Mcp\McpTokenService;
 use Phlix\Hub\OAuth\OAuthTokenService;
 use Throwable;
 use Workerman\MySQL\Connection;
@@ -44,10 +45,16 @@ class UserRepository
     /**
      * Lazily built over the SAME connection as the user rows, so a
      * credential revoke issued through it joins the transaction the caller
-     * already has open (S-hub-identity-03). Never constructed for readers
-     * and non-deleting writers — repositories that never delete cost zero.
+     * already has open (S-hub-identity-03/03b). The trio behind the delete
+     * seam's teardown ({@see self::revokeCredentialsFor()}); never
+     * constructed for readers and non-deleting writers — repositories that
+     * never delete cost zero.
      */
     private ?OAuthTokenService $oauthTokenService = null;
+
+    private ?McpTokenService $mcpTokenService = null;
+
+    private ?TokenSessionRepository $tokenSessions = null;
 
     /**
      * Fetch a user row by primary key.
@@ -441,10 +448,11 @@ class UserRepository
      * the credential teardown and the DELETE run inside the same
      * BEGIN → LOCK(admins) → guard → REVOKE → WRITE → COMMIT protocol, so
      * deleting the last admin — or racing a concurrent demote against the
-     * same admin set — is impossible, and no user ever dies with its
-     * third-party grants still live (S-hub-identity-03). Refusal by the
-     * guard writes nothing, including no revoke; a failing persist rolls
-     * the revoke back with the DELETE.
+     * same admin set — is impossible, and no user ever dies with its OAuth
+     * grants, MCP tokens, or login families still live
+     * (S-hub-identity-03/03b, {@see self::revokeCredentialsFor()}).
+     * Refusal by the guard writes nothing, including no revoke; a failing
+     * persist rolls the whole teardown back with the DELETE.
      *
      * @return bool false when the delete was refused (last admin).
      */
@@ -455,30 +463,48 @@ class UserRepository
             // immaterial to atomicity, but the order is what the recorder
             // tests pin as the shape of the teardown: credentials go dark
             // before the identity that minted them disappears.
-            $this->revokeOAuthGrants($id);
+            $this->revokeCredentialsFor($id);
             $this->delete($id);
         });
     }
 
     /**
-     * Revoke every live OAuth grant the user issued (S-hub-identity-03).
+     * Darken EVERY credential family the user minted, on the caller's open
+     * transaction (S-hub-identity-03 + the 03b widening):
+     *
+     *  1. OAuth grants across all clients — {@see OAuthTokenService::revokeForUser()},
+     *     the ghost-30-day-rotation cure;
+     *  2. MCP personal access tokens — {@see McpTokenService::revokeAllForUser()},
+     *     the ghost-90-day-PAT cure (044 gives `mcp_tokens` no users FK, so
+     *     nothing else ever touches these rows on deletion);
+     *  3. login session families — {@see TokenSessionRepository::revokeAllForUser()},
+     *     the service-level first cut over the tables whose 055 FK CASCADE
+     *     stays as the storage-level belt.
      *
      * MUST run on the transaction the caller has open: the whole point of
-     * this leg is that a user row and its third-party credentials cannot be
-     * observed in a half-deleted state by any other connection, and a
-     * rollback must discard the revoke exactly as it discards the DELETE.
-     *
-     * This is the single seam the follow-up step widens with the MCP PAT and
-     * session-family legs (S-hub-identity-03b); callers outside a
-     * transaction must open one first rather than call it raw.
+     * this leg is that a user row and its credentials cannot be observed in
+     * a half-deleted state by any other connection, and a rollback must
+     * discard every revoke exactly as it discards the DELETE. This is the
+     * single teardown seam; callers outside a transaction must open one
+     * first rather than call any leg raw.
      */
-    private function revokeOAuthGrants(string $userId): void
+    private function revokeCredentialsFor(string $userId): void
     {
         if ($this->oauthTokenService === null) {
             $this->oauthTokenService = new OAuthTokenService($this->db);
         }
 
+        if ($this->mcpTokenService === null) {
+            $this->mcpTokenService = new McpTokenService($this->db);
+        }
+
+        if ($this->tokenSessions === null) {
+            $this->tokenSessions = new TokenSessionRepository($this->db);
+        }
+
         $this->oauthTokenService->revokeForUser($userId);
+        $this->mcpTokenService->revokeAllForUser($userId);
+        $this->tokenSessions->revokeAllForUser($userId, 'user_deleted');
     }
 
     /**

@@ -24,9 +24,10 @@ use Workerman\MySQL\Connection;
  * set-admin demote, HTTP delete) must converge on
  * {@see UserRepository::mutateRemovingAdmin()} and issue, in order:
  * BEGIN → SELECT … FOR UPDATE (the locked admin-set read) → the guard →
- * [REVOKE — delete arms only, the OAuth credential teardown of
- * S-hub-identity-03] → the WRITE → COMMIT — with refusal rolling back and
- * writing nothing (no revoke either).
+ * [REVOKE → MCP_REVOKE → FAMILY_REVOKE — delete arms only, the three-leg
+ * credential teardown of S-hub-identity-03/03b: OAuth grants, MCP PATs,
+ * and login session families] → the WRITE → COMMIT — with refusal rolling
+ * back and writing nothing (no revoke either).
  *
  * The recorder below models a real InnoDB transaction: the lock read sees
  * only COMMITTED state, staged writes become visible solely on COMMIT, and
@@ -51,6 +52,13 @@ final class LastAdminAtomicGuardTest extends TestCase
     private const SQL_DELETE = 'DELETE FROM users WHERE id = :id';
     private const SQL_REVOKE_USER = 'UPDATE oauth_tokens SET revoked_at = NOW()'
         . ' WHERE user_id = :user_id AND revoked_at IS NULL';
+    // Must match src/Mcp/McpTokenService.php + src/Auth/TokenSessionRepository.php
+    // verbatim — same exact-equality tripwire law as SQL_REVOKE_USER.
+    private const SQL_MCP_REVOKE = 'UPDATE mcp_tokens SET revoked_at = NOW()'
+        . ' WHERE user_id = :user_id AND revoked_at IS NULL';
+    private const SQL_SESSION_REVOKE =
+        "UPDATE auth_token_sessions SET status = 'revoked', revoke_reason = :reason, revoked_at = NOW()"
+        . " WHERE user_id = :user_id AND status = 'active'";
     private const SQL_COUNT = 'SELECT COUNT(*) AS c FROM users WHERE is_admin = 1';
     private const SQL_FIND_BY_ID = 'SELECT id, username, email, password_hash, display_name, is_admin'
         . ', created_at, updated_at FROM users WHERE id = :id';
@@ -107,10 +115,10 @@ final class LastAdminAtomicGuardTest extends TestCase
 
         self::assertSame(Command::SUCCESS, $exit);
         // The advisory gate 1 is read-only; the authoritative guard is the
-        // BEGIN → LOCK → REVOKE → WRITE → COMMIT the delete itself now runs
-        // under: the user's OAuth grants go dark inside the same
-        // transaction, ordered before the row dies (S-hub-identity-03).
-        self::assertSame(['BEGIN', 'LOCK', 'REVOKE', 'WRITE', 'COMMIT'], $this->events);
+        // BEGIN → LOCK → REVOKE×3 → WRITE → COMMIT the delete itself now
+        // runs under: all three credential legs go dark inside the same
+        // transaction, ordered before the row dies (S-hub-identity-03/03b).
+        self::assertSame(['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE', 'WRITE', 'COMMIT'], $this->events);
         self::assertArrayNotHasKey('carol', $this->committed);
     }
 
@@ -145,8 +153,9 @@ final class LastAdminAtomicGuardTest extends TestCase
 
         self::assertSame(200, $res->statusCode);
         // Same teardown transaction as the CLI arm — every delete surface
-        // revokes before it removes (S-hub-identity-03).
-        self::assertSame(['BEGIN', 'LOCK', 'REVOKE', 'WRITE', 'COMMIT'], $this->events);
+        // revokes all three credential families before it removes
+        // (S-hub-identity-03/03b).
+        self::assertSame(['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE', 'WRITE', 'COMMIT'], $this->events);
         self::assertArrayNotHasKey('carol', $this->committed);
     }
 
@@ -407,6 +416,30 @@ final class LastAdminAtomicGuardTest extends TestCase
             // effect on real grants is asserted, row-by-row, in
             // UserDeletionCredentialTeardownTest.
             $this->events[] = 'REVOKE';
+
+            return 0;
+        }
+
+        if ($sql === self::SQL_MCP_REVOKE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for MCP revoke');
+            }
+            self::paramString($params, 'user_id');
+            // Same users-only honesty as the OAuth arm above: the EVENT and
+            // its order is this suite's law; the effects live row-by-row in
+            // UserDeletionCredentialTeardownTest.
+            $this->events[] = 'MCP_REVOKE';
+
+            return 0;
+        }
+
+        if ($sql === self::SQL_SESSION_REVOKE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for session-family revoke');
+            }
+            self::paramString($params, 'user_id');
+            self::paramString($params, 'reason');
+            $this->events[] = 'FAMILY_REVOKE';
 
             return 0;
         }

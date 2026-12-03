@@ -905,10 +905,13 @@ final class TokenSessionFamilyTest extends TestCase
         // HUB-5.4 (bug #14): an account-wide primitive with no production
         // caller is a trap — it reads as available surface while nothing
         // exercises it. The hub keeps exactly ONE account-wide revocation
-        // event: user deletion, swept completely by the 055 FK CASCADE
-        // (sessions.user_id and grants.session_id both cascade). No
-        // "disabled-but-alive" state exists to revoke (users carries no
-        // status column), so no second primitive may accrete behind us.
+        // event: user deletion. Since S-hub-identity-03b the delete seam
+        // fires TokenSessionRepository::revokeAllForUser() as the service-
+        // level first cut, with the 055 FK CASCADE (sessions.user_id and
+        // grants.session_id both cascade) demoted to the storage-level
+        // belt. No "disabled-but-alive" state exists to revoke (users
+        // carries no status column), so no further primitive may accrete
+        // behind us.
         $methods = (new ReflectionClass(TokenSessionRepository::class))
             ->getMethods(ReflectionMethod::IS_PUBLIC);
         $srcRoot = dirname(__DIR__, 3) . '/src';

@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Http\Controllers;
 
+use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Http\ControllerRequests;
@@ -124,6 +125,7 @@ final class OAuthController
         private readonly OAuthTokenService $tokens,
         private readonly AuditLogger $audit,
         private readonly StructuredLogger $log,
+        private readonly UserRepository $users,
     ) {
     }
 
@@ -554,6 +556,25 @@ final class OAuthController
                 OAuthError::INVALID_SCOPE,
                 'This application is no longer registered for the scopes on this grant.',
             );
+        }
+
+        // Last gate before re-minting (S-hub-identity-03b): the account
+        // behind this refresh chain must still EXIST. The delete path
+        // revokes grants inside the same transaction, so a live grant whose
+        // user row is gone means the teardown never landed — raw SQL
+        // removal, a restore from before the teardown commits, or a future
+        // deletion surface that skipped the seam. Rotating here would hand
+        // a ghost identity fresh credentials; the row probe refuses, and
+        // the audit names it. (The client-authenticated token endpoint has
+        // no user-session middleware, so nothing else on this path checks
+        // the user table.)
+        if (!$this->users->userExists($grant->userId)) {
+            $this->refuse('oauth.token.refresh_user_gone', [
+                'client_id' => $client->clientId,
+                'code_id'   => $grant->codeId,
+            ]);
+
+            return $this->tokenError(400, OAuthError::INVALID_GRANT, 'The refresh token is not valid.');
         }
 
         $issued = $this->tokens->issue($grant->clientId, $grant->userId, $scopes, $grant->codeId);

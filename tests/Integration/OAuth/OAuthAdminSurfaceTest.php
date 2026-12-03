@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Integration\OAuth;
 
+use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\Support\Ids;
@@ -111,6 +112,7 @@ final class OAuthAdminSurfaceTest extends RealDatabaseTestCase
             $this->tokens,
             new AuditLogger(new StructuredLogger('s286-admin-audit', $loggerConfig)),
             $log,
+            new UserRepository($this->db),
         );
 
         $this->userId = Ids::uuidV4();

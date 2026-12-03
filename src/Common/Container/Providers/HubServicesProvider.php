@@ -409,6 +409,7 @@ final class HubServicesProvider implements ServiceProviderInterface
                 AuthorizationCodeService $codes,
                 OAuthTokenService $tokens,
                 AuditLogger $audit,
+                UserRepository $users,
             ): OAuthController {
                 return new OAuthController(
                     $clients,
@@ -417,12 +418,14 @@ final class HubServicesProvider implements ServiceProviderInterface
                     $tokens,
                     $audit,
                     LoggerFactory::get(LogChannels::AUTH),
+                    $users,
                 );
             })->parameter('clients', get(OAuthClientRegistry::class))
                 ->parameter('tickets', get(ConsentTicketService::class))
                 ->parameter('codes', get(AuthorizationCodeService::class))
                 ->parameter('tokens', get(OAuthTokenService::class))
-                ->parameter('audit', get(AuditLogger::class)),
+                ->parameter('audit', get(AuditLogger::class))
+                ->parameter('users', get(UserRepository::class)),
 
             // --- OAuth resource server (S286) -------------------------------
             // The consumer S92 never had. Until this binding existed an OAuth

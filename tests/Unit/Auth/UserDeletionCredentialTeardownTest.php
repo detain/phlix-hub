@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Auth;
 
+use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Console\Commands\UserDeleteCommand;
+use Phlix\Hub\Mcp\McpScopes;
+use Phlix\Hub\Mcp\McpTokenService;
 use Phlix\Hub\OAuth\OAuthGrant;
 use Phlix\Hub\OAuth\OAuthScopes;
 use Phlix\Hub\OAuth\OAuthTokenService;
@@ -17,30 +20,39 @@ use Symfony\Component\Console\Tester\CommandTester;
 use Workerman\MySQL\Connection;
 
 /**
- * S-hub-identity-03: user deletion transactionally revokes the user's
- * third-party OAuth grants.
+ * S-hub-identity-03 / S-hub-identity-03b: user deletion transactionally
+ * revokes EVERY credential the account ever minted — OAuth grants, MCP
+ * personal access tokens, and login session families.
  *
  * The finding: deleting a hub account left its OAuth tokens live until the
  * TTL — a ghost identity kept rotating refresh tokens for thirty days
- * ({@see OAuthTokenService::REFRESH_TTL_SECONDS}). The cure rides the
- * S-hub-identity-07 transaction: the delete arms of
- * {@see UserRepository::deleteGuardingLastAdmin()} issue
- * {@see OAuthTokenService::revokeForUser()} as the persist's first leg, so
- * BEGIN → LOCK → guard → REVOKE → DELETE → COMMIT makes identity and
- * credentials go dark together, or neither does.
+ * ({@see OAuthTokenService::REFRESH_TTL_SECONDS}) — while its MCP personal
+ * access tokens stayed valid for ninety ({@see McpTokenService::DEFAULT_TTL_SECONDS})
+ * because mcp_tokens carries no FK to users, and the login family only went
+ * dark through the 055 FK CASCADE, invisible to the service-level law. The
+ * cure rides the S-hub-identity-07 transaction: the delete arms of
+ * {@see UserRepository::deleteGuardingLastAdmin()} run
+ * {@see UserRepository::revokeCredentialsFor()} — OAuth revoke, MCP revoke,
+ * family revoke — as the persist's first legs, so BEGIN → LOCK → guard →
+ * REVOKE × 3 → DELETE → COMMIT makes identity and credentials go dark
+ * together, or neither does.
  *
  * Unlike {@see LastAdminAtomicGuardTest} — whose store models `users` only
- * and pins the transaction SHAPE — this recorder keeps a live `oauth_tokens`
- * table with the same predicate semantics the real UPDATEs carry
- * (`revoked_at IS NULL`, `expires_at > NOW()`), so it can assert the revoke's
- * EFFECT: real {@see OAuthTokenService} code, real {@see UserDeleteCommand},
- * refresh consumption actually refused after the delete. Every SQL string is
- * matched by exact equality against the src literals (duplicated here as the
- * tripwire — a stripped leg or a widened predicate lands in the
- * unclassified-SQL throw or fails an assertion, mirroring the B2 precedent).
+ * and pins the transaction SHAPE — this recorder keeps live `oauth_tokens`,
+ * `mcp_tokens`, `auth_token_sessions` and `users` tables with the same
+ * predicate semantics the real UPDATEs carry (`revoked_at IS NULL`,
+ * `expires_at > NOW()`, `status = 'active'`) — and models the MCP liveness
+ * JOIN's predicate (`u.id = m.user_id` over committed users) too, so it can
+ * assert each revoke's EFFECT: real service code, real
+ * {@see UserDeleteCommand}, refresh consumption actually refused after the
+ * delete. Every SQL string is matched by exact equality against the src
+ * literals (duplicated here as the tripwire — a stripped leg or a widened
+ * predicate lands in the unclassified-SQL throw or fails an assertion,
+ * mirroring the B2 precedent).
  *
- * Part 2 (S-hub-identity-03b) adds the MCP PAT and session-family legs to
- * the same transaction; this class is the OAuth-grant half of the law.
+ * Each leg is also pinned surgically at the store: pre-revoked rows keep
+ * their original stamp, another user's rows are never touched, and an empty
+ * user id issues no query at all.
  *
  * @package Phlix\Hub\Tests\Unit\Auth
  */
@@ -67,6 +79,20 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         . ' WHERE token_hash = :token_hash AND kind = :kind'
         . ' AND revoked_at IS NULL AND expires_at > NOW() LIMIT 1';
 
+    // --- mcp-side SQL (verbatim src/Mcp/McpTokenService.php) --------------
+    private const SQL_MCP_REVOKE = 'UPDATE mcp_tokens SET revoked_at = NOW()'
+        . ' WHERE user_id = :user_id AND revoked_at IS NULL';
+    private const SQL_MCP_VALIDATE = 'SELECT m.id, m.user_id, m.scopes FROM mcp_tokens m'
+        . ' JOIN users u ON u.id = m.user_id'
+        . ' WHERE m.token_hash = :token_hash'
+        . ' AND m.revoked_at IS NULL'
+        . ' AND m.expires_at > NOW()'
+        . ' LIMIT 1';
+
+    // --- session-side SQL (verbatim src/Auth/TokenSessionRepository.php) --
+    private const SQL_SESSION_REVOKE = "UPDATE auth_token_sessions SET status = 'revoked', revoke_reason = :reason,"
+        . " revoked_at = NOW() WHERE user_id = :user_id AND status = 'active'";
+
     /** Marker `revoked_at` on a pre-revoked seed — must survive untouched. */
     private const PRE_REVOKED_AT = 123;
 
@@ -76,7 +102,13 @@ final class UserDeletionCredentialTeardownTest extends TestCase
     /** @var array<string, array<string, mixed>> oauth_tokens rows, keyed by row id */
     private array $tokens = [];
 
-    /** @var list<string> transaction-protocol events (BEGIN/LOCK/REVOKE/WRITE/COMMIT/ROLLBACK) */
+    /** @var array<string, array<string, mixed>> mcp_tokens rows, keyed by row id */
+    private array $mcpTokens = [];
+
+    /** @var array<string, array<string, mixed>> auth_token_sessions rows, keyed by session id */
+    private array $sessions = [];
+
+    /** @var list<string> transaction-protocol events (BEGIN/LOCK/REVOKE/MCP_REVOKE/FAMILY_REVOKE/WRITE/COMMIT/ROLLBACK) */
     private array $events = [];
 
     /** @var list<callable(): void> writes staged inside the open transaction */
@@ -91,18 +123,23 @@ final class UserDeletionCredentialTeardownTest extends TestCase
 
     private int $tokenSeq = 0;
 
+    private int $mcpSeq = 0;
+
     private Connection $db;
 
     protected function setUp(): void
     {
         $this->committed = [];
         $this->tokens = [];
+        $this->mcpTokens = [];
+        $this->sessions = [];
         $this->events = [];
         $this->pending = [];
         $this->inTx = false;
         $this->failNextWrite = false;
         $this->queryCount = 0;
         $this->tokenSeq = 0;
+        $this->mcpSeq = 0;
         $this->db = $this->makeRecorder();
     }
 
@@ -137,9 +174,11 @@ final class UserDeletionCredentialTeardownTest extends TestCase
 
     /**
      * THE acceptance test: the CLI delete orders BEGIN → LOCK → REVOKE →
-     * WRITE → COMMIT and, afterwards, every grant of the deleted user is
-     * dark — access validation and the 30-day rotation chain both refuse —
-     * while another user's grant on the same client stays live (surgical).
+     * MCP_REVOKE → FAMILY_REVOKE → WRITE → COMMIT and, afterwards, every
+     * credential of the deleted user is dark — access validation and the
+     * 30-day rotation chain refuse, the 90-day MCP personal access token
+     * refuses, and the whole login family reads revoked — while another
+     * user's grant, token, and family on the same stores stay live (surgical).
      */
     public function testDeleteViaCommandRevokesEveryGrantBeforeRemovingUser(): void
     {
@@ -150,20 +189,35 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         [$access1, $refresh1] = $this->seedGrant('u-3', 'client-1');
         [$access2, $refresh2] = $this->seedGrant('u-3', 'client-2');
         [$daveAccess, $daveRefresh] = $this->seedGrant('u-9', 'client-1');
+        [$carolPat, ] = $this->seedMcpToken('u-3');
+        [$davePat, ] = $this->seedMcpToken('u-9');
+        $this->seedSession('s-carol-1', 'u-3');
+        $this->seedSession('s-carol-2', 'u-3');
+        $this->seedSession('s-dave-1', 'u-9');
 
         $service = new OAuthTokenService($this->db);
+        $mcp = new McpTokenService($this->db);
         self::assertNotNull($service->validateAccess($access2));
         self::assertNotNull($service->validateAccess($daveAccess));
+        // Controls (anti-vacuity): the fake serves live PATs and live
+        // families before the delete, exactly as the real store does.
+        self::assertNotNull($mcp->validate($carolPat));
+        self::assertNotNull($mcp->validate($davePat));
+        self::assertSame('active', $this->sessions['s-carol-1']['status']);
 
         $tester = $this->deleteTester();
         $exit = $tester->execute(['user' => 'carol', '--force' => true]);
 
         self::assertSame(Command::SUCCESS, $exit);
         self::assertSame('Deleted user "carol" (u-3).', trim($tester->getDisplay()));
-        // The REVOKE leg orders strictly before the WRITE (the user DELETE):
-        // dropping it, or reordering it after the row dies, reddens this
-        // exact-match (and the post-delete refusals below).
-        self::assertSame(['BEGIN', 'LOCK', 'REVOKE', 'WRITE', 'COMMIT'], $this->events);
+        // The three REVOKE legs order strictly before the WRITE (the user
+        // DELETE), each after the OAuth leg: dropping one, or reordering it
+        // after the row dies, reddens this exact-match (and that leg's
+        // post-delete refusals below).
+        self::assertSame(
+            ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE', 'WRITE', 'COMMIT'],
+            $this->events
+        );
 
         self::assertArrayNotHasKey('carol', $this->committed);
         // Both of carol's grants go dark — access AND the rotation door:
@@ -172,6 +226,18 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         self::assertNull($service->validateAccess($access2));
         self::assertNull($service->consumeRefresh($refresh1));
         self::assertNull($service->consumeRefresh($refresh2));
+        // Her MCP personal access token goes dark with the account — the
+        // ghost-90-day bug. mcp_tokens carries no FK to users, so this
+        // service leg is the ONLY revocation that fires at all.
+        self::assertNull($mcp->validate($carolPat));
+        // The login family is stamped revoked at the service level, reason
+        // and stamp included — the 055 CASCADE alone would leave the rows
+        // readable through any path that skips the FK (and the cascade does
+        // not carry a reason).
+        self::assertSame('revoked', $this->sessions['s-carol-1']['status']);
+        self::assertSame('revoked', $this->sessions['s-carol-2']['status']);
+        self::assertSame('user_deleted', $this->sessions['s-carol-1']['revoke_reason']);
+        self::assertNotNull($this->sessions['s-carol-1']['revoked_at']);
         // Surgical: dave shares client-1 with carol and must be untouched —
         // a revoke predicate that dropped `user_id =` would go red here.
         self::assertNotNull($service->validateAccess($daveAccess));
@@ -180,13 +246,15 @@ final class UserDeletionCredentialTeardownTest extends TestCase
             $service->consumeRefresh($daveRefresh),
             'another user rotation on the same client must survive the teardown'
         );
+        self::assertNotNull($mcp->validate($davePat));
+        self::assertSame('active', $this->sessions['s-dave-1']['status']);
     }
 
     /**
      * The failing-persist arm: when the user DELETE throws mid-transaction,
-     * the rollback must discard the staged revoke exactly as it discards the
-     * row removal — no half-deleted state where the identity lives with its
-     * credentials dark.
+     * the rollback must discard ALL THREE staged revokes exactly as it
+     * discards the row removal — no half-deleted state where the identity
+     * lives with its credentials dark.
      */
     public function testPersistFailureRollbackDiscardsTheRevoke(): void
     {
@@ -194,6 +262,11 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         $this->seedUser('u-2', 'bob', 1);
         $this->seedUser('u-3', 'carol', 0);
         [$access, $refresh] = $this->seedGrant('u-3', 'client-1');
+        [$carolPat, ] = $this->seedMcpToken('u-3');
+        $this->seedSession('s-carol-1', 'u-3');
+
+        $mcp = new McpTokenService($this->db);
+        self::assertNotNull($mcp->validate($carolPat));
 
         $this->failNextWrite = true;
 
@@ -202,13 +275,19 @@ final class UserDeletionCredentialTeardownTest extends TestCase
 
         self::assertSame(Command::FAILURE, $exit);
         self::assertSame('User deletion failed: db down', trim($tester->getDisplay()));
-        self::assertSame(['BEGIN', 'LOCK', 'REVOKE', 'WRITE', 'ROLLBACK'], $this->events);
+        self::assertSame(
+            ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE', 'WRITE', 'ROLLBACK'],
+            $this->events
+        );
 
-        // Both legs were attempted and neither landed:
+        // All legs were attempted and none landed:
         self::assertArrayHasKey('carol', $this->committed);
         $service = new OAuthTokenService($this->db);
         self::assertNotNull($service->validateAccess($access));
         self::assertInstanceOf(OAuthGrant::class, $service->consumeRefresh($refresh));
+        self::assertNotNull($mcp->validate($carolPat));
+        self::assertSame('active', $this->sessions['s-carol-1']['status']);
+        self::assertNull($this->sessions['s-carol-1']['revoked_at']);
     }
 
     /**
@@ -284,6 +363,86 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         // lives in the command test above:
         self::assertNotNull($service->validateAccess($daveAccess));
         self::assertInstanceOf(OAuthGrant::class, $service->consumeRefresh($daveRefresh));
+    }
+
+    /**
+     * Direct store semantics of the MCP leg (S-hub-identity-03b): exact
+     * predicate. Only the named user's live rows go dark, the count reports
+     * what was stamped, and the empty-user guard issues NO query at all.
+     */
+    public function testMcpRevokeAllForUserIsSurgicalAtTheStore(): void
+    {
+        $this->seedUser('u-3', 'carol', 0);
+        $this->seedUser('u-9', 'dave', 0);
+        [$carolPat, ] = $this->seedMcpToken('u-3');
+        [, $preRevokedId] = $this->seedMcpToken('u-3', self::PRE_REVOKED_AT);
+        [$davePat, ] = $this->seedMcpToken('u-9');
+
+        $service = new McpTokenService($this->db);
+
+        self::assertSame(0, $service->revokeAllForUser(''));
+        self::assertSame(0, $this->queryCount, 'the empty-user guard must issue no query');
+
+        self::assertSame(1, $service->revokeAllForUser('u-3'));
+
+        self::assertNull($service->validate($carolPat));
+        // A row already revoked keeps its original stamp — the predicate's
+        // `revoked_at IS NULL` half is load-bearing for the count and for
+        // not clobbering forensic timestamps.
+        self::assertSame(
+            self::PRE_REVOKED_AT,
+            $this->mcpTokens[$preRevokedId]['revoked_at'],
+            'pre-revoked rows must not be re-stamped'
+        );
+        self::assertNotNull($service->validate($davePat));
+    }
+
+    /**
+     * Direct store semantics of the session-family leg (S-hub-identity-03b):
+     * exact predicate. Only the named user's ACTIVE rows flip, the reason
+     * rides the UPDATE, an already-revoked member keeps its original forensic
+     * stamp and reason, and the empty-user guard issues no query at all.
+     */
+    public function testSessionRevokeAllForUserIsSurgicalAtTheStore(): void
+    {
+        $this->seedSession('s-1', 'u-3');
+        $this->seedSession('s-2', 'u-3');
+        $this->seedSession('s-3', 'u-3', 'revoked', self::PRE_REVOKED_AT, 'logout');
+        $this->seedSession('s-4', 'u-9');
+
+        $repo = new TokenSessionRepository($this->db);
+
+        self::assertSame(0, $repo->revokeAllForUser('', 'user_deleted'));
+        self::assertSame(0, $this->queryCount, 'the empty-user guard must issue no query');
+
+        self::assertSame(2, $repo->revokeAllForUser('u-3', 'user_deleted'));
+
+        self::assertSame('revoked', $this->sessions['s-1']['status']);
+        self::assertSame('user_deleted', $this->sessions['s-1']['revoke_reason']);
+        self::assertNotNull($this->sessions['s-1']['revoked_at']);
+        self::assertSame('revoked', $this->sessions['s-2']['status']);
+        self::assertSame(self::PRE_REVOKED_AT, $this->sessions['s-3']['revoked_at']);
+        self::assertSame('logout', $this->sessions['s-3']['revoke_reason']);
+        self::assertSame('active', $this->sessions['s-4']['status']);
+    }
+
+    /**
+     * The second belt of S-hub-identity-03b: a PAT whose owning user row is
+     * gone (or never existed — e.g. a raw-SQL deletion that skipped the
+     * service legs) is refused by the liveness JOIN alone, while the row
+     * itself is otherwise clean. The control (a live user's PAT through the
+     * same arm) pins that the fake models user LIVENESS, not emptiness.
+     */
+    public function testGhostPatIsRefusedByTheLivenessArmAlone(): void
+    {
+        $this->seedUser('u-3', 'carol', 0);
+        [$ghostPat, ] = $this->seedMcpToken('u-nope');
+        [$livePat, ] = $this->seedMcpToken('u-3');
+
+        $service = new McpTokenService($this->db);
+
+        self::assertNull($service->validate($ghostPat));
+        self::assertNotNull($service->validate($livePat));
     }
 
     // ------------------------------------------------------------------ //
@@ -369,6 +528,65 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         ];
 
         return $id;
+    }
+
+    /**
+     * Seed one mcp_tokens row, hashed exactly as the real INSERT persists
+     * it (sha256 over the plaintext) so the service's lookup paths hit it.
+     *
+     * @return array{0: string, 1: string} plaintext [token, row id]
+     */
+    private function seedMcpToken(string $userId, ?int $revokedAt = null): array
+    {
+        $plaintext = McpTokenService::TOKEN_PREFIX . bin2hex(random_bytes(8));
+        $id = 'm-' . (++$this->mcpSeq);
+        $this->mcpTokens[$id] = [
+            'id' => $id,
+            'token_hash' => hash('sha256', $plaintext),
+            'user_id' => $userId,
+            'scopes' => McpScopes::toStorage([McpScopes::SERVERS_READ]),
+            'revoked_at' => $revokedAt,
+            'expires_at' => time() + 3600,
+        ];
+
+        return [$plaintext, $id];
+    }
+
+    /**
+     * Seed one auth_token_sessions row (login-family member) in the shape
+     * the store keeps: status / revoke_reason / revoked_at.
+     */
+    private function seedSession(
+        string $id,
+        string $userId,
+        string $status = 'active',
+        ?int $revokedAt = null,
+        string $reason = '',
+    ): void {
+        $this->sessions[$id] = [
+            'id' => $id,
+            'user_id' => $userId,
+            'status' => $status,
+            'revoke_reason' => $reason,
+            'revoked_at' => $revokedAt,
+        ];
+    }
+
+    /**
+     * The `JOIN users u ON u.id = m.user_id` predicate of the MCP liveness
+     * arm: only rows referencing a COMMITTED user join. Staged deletes are
+     * invisible until COMMIT, matching InnoDB read semantics the fake
+     * already models for the LOCK arm.
+     */
+    private function userCommitted(string $userId): bool
+    {
+        foreach ($this->committed as $row) {
+            if (self::rowString($row, 'id') === $userId) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function makeRecorder(): Connection
@@ -490,6 +708,86 @@ final class UserDeletionCredentialTeardownTest extends TestCase
                     $row = $this->tokens[$id];
                     $row['revoked_at'] = $now;
                     $this->tokens[$id] = $row;
+                }
+            });
+
+            return count($affected);
+        }
+
+        // --- mcp_tokens table (S-hub-identity-03b) ------------------------
+        if ($sql === self::SQL_MCP_REVOKE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for MCP revoke');
+            }
+            $userId = self::paramString($params, 'user_id');
+            $this->events[] = 'MCP_REVOKE';
+            // Same "dark NOW, staged at COMMIT" accounting as the OAuth leg.
+            $affected = [];
+            foreach ($this->mcpTokens as $id => $row) {
+                if (self::rowString($row, 'user_id') === $userId && $row['revoked_at'] === null) {
+                    $affected[] = $id;
+                }
+            }
+            $this->applyWrite(function () use ($affected): void {
+                $now = time();
+                foreach ($affected as $id) {
+                    $row = $this->mcpTokens[$id];
+                    $row['revoked_at'] = $now;
+                    $this->mcpTokens[$id] = $row;
+                }
+            });
+
+            return count($affected);
+        }
+
+        if ($sql === self::SQL_MCP_VALIDATE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for MCP validate');
+            }
+            $hash = self::paramString($params, 'token_hash');
+            foreach ($this->mcpTokens as $row) {
+                // The `userCommitted()` half models the liveness JOIN
+                // (`u.id = m.user_id` over committed users) — the second
+                // belt S-hub-identity-03b ships beside the revoke legs.
+                if (
+                    self::rowString($row, 'token_hash') === $hash
+                    && $row['revoked_at'] === null
+                    && self::rowInt($row, 'expires_at') > time()
+                    && $this->userCommitted(self::rowString($row, 'user_id'))
+                ) {
+                    return [[
+                        'id' => $row['id'],
+                        'user_id' => $row['user_id'],
+                        'scopes' => $row['scopes'],
+                    ]];
+                }
+            }
+
+            return [];
+        }
+
+        // --- auth_token_sessions table (S-hub-identity-03b) ---------------
+        if ($sql === self::SQL_SESSION_REVOKE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for session-family revoke');
+            }
+            $userId = self::paramString($params, 'user_id');
+            $reason = self::paramString($params, 'reason');
+            $this->events[] = 'FAMILY_REVOKE';
+            $affected = [];
+            foreach ($this->sessions as $id => $row) {
+                if (self::rowString($row, 'user_id') === $userId && self::rowString($row, 'status') === 'active') {
+                    $affected[] = $id;
+                }
+            }
+            $this->applyWrite(function () use ($affected, $reason): void {
+                $now = time();
+                foreach ($affected as $id) {
+                    $row = $this->sessions[$id];
+                    $row['status'] = 'revoked';
+                    $row['revoke_reason'] = $reason;
+                    $row['revoked_at'] = $now;
+                    $this->sessions[$id] = $row;
                 }
             });
 

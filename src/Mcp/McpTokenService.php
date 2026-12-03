@@ -18,6 +18,7 @@ use Workerman\MySQL\Connection;
 use function hash;
 use function is_array;
 use function is_int;
+use function is_numeric;
 use function is_string;
 use function str_starts_with;
 use function time;
@@ -40,9 +41,10 @@ use function time;
  *    returned to the caller exactly ONCE at mint time. Only its SHA-256 hash is
  *    persisted, so a database disclosure never yields a usable credential;
  *  - {@see validate()} hashes the presented token and looks the hash up,
- *    rejecting anything expired or revoked, and returns the bound identity so
- *    the caller can re-derive `user_id` — callers must never take a user id from
- *    the request envelope.
+ *    rejecting anything expired, revoked, or owned by an account that no
+ *    longer exists, and returns the bound identity so the caller can
+ *    re-derive `user_id` — callers must never take a user id from the
+ *    request envelope.
  *
  * ⚠ Ownership is NOT this class's job and must not be read into it. A valid
  * token says only "this is user X". Which servers user X may reach is decided
@@ -165,9 +167,21 @@ final class McpTokenService
     /**
      * Validate a presented plaintext token.
      *
-     * Hashes the token and looks up an active row (matching hash, not expired,
-     * not revoked). Returns null for unknown, expired or revoked tokens so
-     * callers fail closed.
+     * Hashes the token and looks up an active row (matching hash, not
+     * expired, not revoked) whose OWNER STILL EXISTS — the `users` join is
+     * the S-hub-identity-03b liveness arm. Returns null for unknown,
+     * expired, revoked, or ghost-owned tokens so callers fail closed.
+     *
+     * Why the join exists even though the delete path now revokes every
+     * PAT in-transaction (S-hub-identity-03b): `mcp_tokens` deliberately
+     * carries NO users FK (044), and the sweeper only deletes rows that are
+     * already revoked or expired — so a revoke leg that never landed (raw
+     * SQL removal, a restore from before the teardown commit, a future
+     * deletion surface that forgets the seam) would leave a minted PAT
+     * authenticating a ghost identity for its full 90-day TTL. The join
+     * makes account existence a per-request condition of credential validity
+     * at one indexed primary-key lookup, mirroring how the server twin's
+     * watermark arbiter fails closed for gone accounts.
      *
      * @param string $token The plaintext token presented by the client.
      *
@@ -181,10 +195,11 @@ final class McpTokenService
 
         /** @var mixed $rows */
         $rows = $this->db->query(
-            'SELECT id, user_id, scopes FROM mcp_tokens'
-                . ' WHERE token_hash = :token_hash'
-                . ' AND revoked_at IS NULL'
-                . ' AND expires_at > NOW()'
+            'SELECT m.id, m.user_id, m.scopes FROM mcp_tokens m'
+                . ' JOIN users u ON u.id = m.user_id'
+                . ' WHERE m.token_hash = :token_hash'
+                . ' AND m.revoked_at IS NULL'
+                . ' AND m.expires_at > NOW()'
                 . ' LIMIT 1',
             ['token_hash' => $this->hashToken($token)],
         );
@@ -326,6 +341,42 @@ final class McpTokenService
         );
 
         return is_int($result) && $result > 0;
+    }
+
+    /**
+     * Revoke EVERY live PAT a user holds — the "user is gone" cut-off
+     * (S-hub-identity-03b, the third-party-credential twin of
+     * {@see \Phlix\Hub\OAuth\OAuthTokenService::revokeForUser()}).
+     *
+     * `mcp_tokens` has no users FK (044), so unlike the session tables this
+     * row family does NOT cascade away with the account: without this leg a
+     * deleted user's PAT kept authenticating until its 90-day expiry. The
+     * predicate constrains `idx_mcp_tokens_user` (044), so the direct UPDATE
+     * is the index range scan; `revoked_at IS NULL` keeps already-dark rows
+     * from having their forensic timestamps re-stamped. Revoking rather than
+     * deleting keeps the audit trail (the row stays listable until
+     * {@see pruneExpiredTokens()} sweeps it).
+     *
+     * MUST run on the transaction the delete path has open, exactly like the
+     * OAuth leg; the empty-id guard issues NO query at all.
+     *
+     * @param string $userId Hub user whose PATs are cut off.
+     *
+     * @return int Rows revoked.
+     */
+    public function revokeAllForUser(string $userId): int
+    {
+        if ($userId === '') {
+            return 0;
+        }
+
+        /** @var mixed $result */
+        $result = $this->db->query(
+            'UPDATE mcp_tokens SET revoked_at = NOW() WHERE user_id = :user_id AND revoked_at IS NULL',
+            ['user_id' => $userId],
+        );
+
+        return is_numeric($result) ? (int) $result : 0;
     }
 
     /**

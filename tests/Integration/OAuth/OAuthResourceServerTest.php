@@ -6,6 +6,7 @@ namespace Phlix\Hub\Tests\Integration\OAuth;
 
 use Phlix\Hub\Application;
 use Phlix\Hub\Auth\JwtHandler;
+use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Container\ContainerFactory;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LoggerFactory;
@@ -677,6 +678,7 @@ final class OAuthResourceServerTest extends RealDatabaseTestCase
             $this->tokens,
             new AuditLogger(new StructuredLogger('s286-audit', $loggerConfig)),
             $log,
+            new UserRepository($this->db),
         );
     }
 
