@@ -1277,6 +1277,18 @@ final class ServerProxyController
                 );
             }
 
+            // S-tunnel-11 note (controller-local): the per-user stream cap above
+            // binds ONLY when a relay_user_quotas row exists (a missing row
+            // reports maxConcurrentStreams 0 = unlimited). The relay worker now
+            // enforces aggregate pending-count/byte AND per-user in-flight
+            // ceilings at admission inside RelayProxyManager::onRequest() —
+            // keyed off the X-Phlix-Relay-User header stamped below, with no
+            // database involvement, so a quota-row-less member can no longer
+            // pile up unbounded buffered entries there. Refusal 503s (code
+            // provider_unavailable) ride the manager reply verbatim through BOTH
+            // the streaming and buffered arms; this quota-row-gated check keeps
+            // governing HTTP-worker stream-slot accounting only.
+
             return $this->buildStreamingResponse(
                 $userId,
                 $serverId,

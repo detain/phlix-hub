@@ -60,8 +60,8 @@ final class RelayProxyManager
     private const MAX_REQUEST_ID = 0xFFFFFFFF;
 
     /**
-     * Absolute ceiling (seconds) on how long a single streaming response may
-     * remain open, regardless of activity.
+     * Absolute ceiling (seconds) on how long any in-flight response entry —
+     * streaming OR buffered — may remain open, regardless of activity.
      *
      * The per-request timer (inactivity timeout) is now replaced by a single
      * sweep timer that runs periodically and checks ALL pending entries. A
@@ -69,11 +69,15 @@ final class RelayProxyManager
      * compromised/misbehaving paired server sending one byte every
      * `<timeout>s`) could otherwise keep the entry alive forever and hold the
      * browser connection, this pending entry, and the underlying server-side
-     * transfer open indefinitely. This is defense-in-depth: once a stream has
+     * transfer open indefinitely. This is defense-in-depth: once an entry has
      * been open this long it is terminated even if the inactivity timeout has
-     * not yet fired. Deliberately generous (15 minutes — well beyond any real
-     * HLS/DASH segment or direct-play transfer) so it never clips a legitimate
-     * slow-but-finite transfer; it exists purely to bound the
+     * not yet fired. S-tunnel-11 extended the bound to buffered entries too
+     * (finding hub-tunnel-012): a buffered entry's `lastActivityAt` also
+     * refreshes on every BODY frame, so before this change a steadily-dripping
+     * paired server could hold a buffered entry — and its whole reassembled
+     * body — open forever. Deliberately generous (15 minutes — well beyond any
+     * real HLS/DASH segment or direct-play transfer) so it never clips a
+     * legitimate slow-but-finite transfer; it exists purely to bound the
      * pathological/malicious case. Low risk in today's threat model (the origin
      * is the authenticated owner's own paired server), so a generous bound is
      * appropriate.
@@ -96,14 +100,46 @@ final class RelayProxyManager
      * Buffered reassembly holds the WHOLE body in resident relay-worker memory
      * (`$entry['body'] .= $chunk->body` on every HTTP_RESPONSE BODY chunk).
      * Without a cap, a paired server streaming endless chunks on one request_id
-     * grows that string until the worker OOMs — the stream-path ceilings
-     * ({@see self::MAX_STREAM_DURATION_SECONDS}, the sweep's inactivity check)
-     * deliberately only guard `stream=true` entries, and the inactivity timeout
-     * is refreshed by every frame, so a steadily-dripping server never trips it.
-     * 50 MB comfortably covers legitimate API payloads while bounding the worst
-     * case per in-flight request; configurable via the constructor.
+     * grows that string until the worker OOMs. The stream-path ceilings now
+     * guard buffered entries as well: {@see self::MAX_STREAM_DURATION_SECONDS}
+     * bounds every in-flight entry regardless of activity (S-tunnel-11, finding
+     * hub-tunnel-012), and the aggregate pending ceilings below cap the resident
+     * TOTAL across concurrent requests — a per-request cap alone multiplies
+     * against the relay rate limit. 50 MB comfortably covers legitimate API
+     * payloads while bounding the worst case per in-flight request; configurable
+     * via the constructor.
      */
     public const DEFAULT_MAX_BUFFERED_RESPONSE_BYTES = 50 * 1024 * 1024;
+
+    /**
+     * S-tunnel-11 (finding hub-tunnel-012): default ceiling on the TOTAL number
+     * of pending relay-proxy requests admitted by {@see onRequest()}. Beyond it
+     * new requests are refused 503 fail-fast at admission. The count=1 relay
+     * worker processes every tunnel's frames in one loop; an unbounded pending
+     * map degrades all tenants at once. 256 comfortably exceeds realistic
+     * concurrent fan-out while bounding worst-case map/sweep work.
+     */
+    public const DEFAULT_MAX_PENDING_REQUESTS = 256;
+
+    /**
+     * S-tunnel-11 (finding hub-tunnel-012): default ceiling on the aggregate
+     * buffered-body bytes resident across ALL pending requests. The H-3 cap is
+     * per-request only; the rate limiter admits ~600 requests/60s, and
+     * 600 x 50 MB of permitted buffering is far more RAM than the worker has —
+     * the aggregate gate is what actually bounds resident memory. 100 MB total;
+     * every buffered BODY byte counts here and is released on teardown.
+     */
+    public const DEFAULT_MAX_PENDING_BYTES = 100 * 1024 * 1024;
+
+    /**
+     * S-tunnel-11 (finding hub-tunnel-012): default ceiling on concurrent
+     * in-flight requests for ONE requesting user, enforced at admission inside
+     * the relay worker — regardless of whether a `relay_user_quotas` row exists
+     * (the HTTP-worker quota check treats a missing row as unlimited, leaving a
+     * single member able to pile up buffered entries unbounded). 64 per user;
+     * keyed off the `X-Phlix-Relay-User` header the HTTP worker stamps.
+     */
+    public const DEFAULT_MAX_PENDING_REQUESTS_PER_USER = 64;
 
     /**
      * @var int Next request id to allocate.
@@ -113,8 +149,12 @@ final class RelayProxyManager
     /**
      * O(1) lookup map: clientRequestId → relayRequestId.
      *
-     * Populated in {@see onRequest()} and cleared when the request completes
-     * (onReply, onCancel, onTimeout, failServer). Enables O(1) cancel lookups
+     * Populated in {@see onRequest()} and cleared symmetrically with the pending
+     * entry by EVERY terminal path — END, failBufferedOverflow, failServer,
+     * onTimeout, and cancelRequest itself (all funnel through
+     * {@see dropEntry()}; finding hub-tunnel-036). No path may drop one map
+     * without the other: cancelRequest owns the reverse entry, so its sole
+     * caller onCancel() must not unset it first. Enables O(1) cancel lookups
      * instead of the prior O(N) linear scan through $pending.
      *
      * @var array<string, int>
@@ -123,6 +163,13 @@ final class RelayProxyManager
 
     /**
      * In-flight proxy requests keyed by request id.
+     *
+     * S-tunnel-11 accounting keys: `user` is the authenticated requesting user
+     * extracted from the `X-Phlix-Relay-User` header at admission ('' when
+     * absent) and `bytes_counted` is this entry's live contribution to the
+     * aggregate buffered-byte counter; {@see dropEntry()} releases both on every
+     * terminal path. Entries injected directly by tests may lack these keys —
+     * teardown treats them as untracked (no counter math, maps still dropped).
      *
      * @todo Cancel-frame gap, deliberately deferred (D3s round 1 Finding 4):
      *       when a streaming entry's browser side is abandoned,
@@ -150,10 +197,28 @@ final class RelayProxyManager
      *     timeout: float,
      *     stream_opened_at: float,
      *     sent_at: float,
-     *     lastActivityAt: float
+     *     lastActivityAt: float,
+     *     user: string,
+     *     bytes_counted: int
      * }>
      */
     private array $pending = [];
+
+    /**
+     * S-tunnel-11: total bytes currently reassembled across ALL buffered pending
+     * entries (each BODY append adds, every teardown subtracts the entry's
+     * tracked `bytes_counted`). Gate value for {@see self::$maxPendingBytes}.
+     */
+    private int $pendingBufferedBytes = 0;
+
+    /**
+     * S-tunnel-11: in-flight request count keyed by requesting user (admission
+     * increments when the entry carries a non-'' `user`, teardown decrements).
+     * Gate value for {@see self::$maxPendingRequestsPerUser}.
+     *
+     * @var array<string, int>
+     */
+    private array $pendingPerUser = [];
 
     /**
      */
@@ -179,6 +244,20 @@ final class RelayProxyManager
      *        H-3: per-request ceiling for buffered (stream=false) response bodies
      *        in bytes. Beyond it the request fails with 502 and the server is
      *        cancelled. {@see self::DEFAULT_MAX_BUFFERED_RESPONSE_BYTES}.
+     * @param int                                                 $maxPendingRequests
+     *        S-tunnel-11: aggregate admission ceiling on the TOTAL number of
+     *        pending requests; 0 disables the gate.
+     *        {@see self::DEFAULT_MAX_PENDING_REQUESTS}.
+     * @param int                                                 $maxPendingBytes
+     *        S-tunnel-11: aggregate admission ceiling on the total buffered-body
+     *        bytes resident across all pending requests (also enforced during
+     *        reassembly); 0 disables the gate.
+     *        {@see self::DEFAULT_MAX_PENDING_BYTES}.
+     * @param int                                                 $maxPendingRequestsPerUser
+     *        S-tunnel-11: admission ceiling on concurrent in-flight requests per
+     *        authenticated requesting user, enforced in the relay worker with no
+     *        database involvement (a missing quota row cannot bypass it); 0
+     *        disables the gate. {@see self::DEFAULT_MAX_PENDING_REQUESTS_PER_USER}.
      */
     public function __construct(
         private readonly TunnelManagerInterface $tunnelManager,
@@ -187,6 +266,9 @@ final class RelayProxyManager
         ?callable $publisher = null,
         ?MetricsCollector $metrics = null,
         private readonly int $maxBufferedResponseBytes = self::DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
+        private readonly int $maxPendingRequests = self::DEFAULT_MAX_PENDING_REQUESTS,
+        private readonly int $maxPendingBytes = self::DEFAULT_MAX_PENDING_BYTES,
+        private readonly int $maxPendingRequestsPerUser = self::DEFAULT_MAX_PENDING_REQUESTS_PER_USER,
     ) {
         $this->publisher = \Closure::fromCallable($publisher ?? static function (string $event, array $data): void {
             ChannelClient::publish($event, $data);
@@ -254,6 +336,42 @@ final class RelayProxyManager
 
         $headers = self::stringMap($data['headers'] ?? null);
 
+        // S-tunnel-11 (finding hub-tunnel-012): aggregate admission ceilings.
+        // The per-request H-3 cap alone multiplies against the relay rate limit
+        // into unbounded resident memory on the count=1 relay worker, and the
+        // HTTP-worker per-user stream quota only binds when a relay_user_quotas
+        // row exists. These gates run BEFORE any pending entry is created, so a
+        // refusal leaves the maps and the aggregate counters untouched.
+        $user = self::requestingUser($headers);
+        if ($this->maxPendingRequests > 0 && count($this->pending) >= $this->maxPendingRequests) {
+            $this->refuseAdmission($replyEvent, $clientRequestId, 'pending request count cap reached', [
+                'server_id' => $serverId,
+                'pending_count' => count($this->pending),
+                'limit' => $this->maxPendingRequests,
+            ]);
+            return;
+        }
+        if ($this->maxPendingBytes > 0 && $this->pendingBufferedBytes >= $this->maxPendingBytes) {
+            $this->refuseAdmission($replyEvent, $clientRequestId, 'aggregate buffered-bytes cap reached', [
+                'server_id' => $serverId,
+                'pending_bytes' => $this->pendingBufferedBytes,
+                'limit_bytes' => $this->maxPendingBytes,
+            ]);
+            return;
+        }
+        if (
+            $user !== ''
+            && $this->maxPendingRequestsPerUser > 0
+            && ($this->pendingPerUser[$user] ?? 0) >= $this->maxPendingRequestsPerUser
+        ) {
+            $this->refuseAdmission($replyEvent, $clientRequestId, 'per-user in-flight cap reached', [
+                'server_id' => $serverId,
+                'active_for_user' => $this->pendingPerUser[$user] ?? 0,
+                'limit' => $this->maxPendingRequestsPerUser,
+            ]);
+            return;
+        }
+
         $bodyB64 = self::asString($data['body_b64'] ?? null);
         $decoded = $bodyB64 === '' ? '' : base64_decode($bodyB64, true);
         $body = is_string($decoded) ? $decoded : '';
@@ -308,8 +426,18 @@ final class RelayProxyManager
             // entry is only terminated once it has been genuinely IDLE for
             // `timeout` seconds — never `timeout` seconds after it STARTED.
             'lastActivityAt' => $now,
+            // S-tunnel-11 accounting: the authenticated requesting user as
+            // stamped by the HTTP worker ('' when absent — the per-user ceiling
+            // then does not bind, aggregate ceilings still do), and this
+            // entry's live contribution to the aggregate buffered-byte counter
+            // (kept in lockstep with the BODY-append path in onResponseFrame()).
+            'user' => $user,
+            'bytes_counted' => 0,
         ];
         $this->clientToRelayRequestId[$clientRequestId] = $requestId;
+        if ($user !== '') {
+            $this->pendingPerUser[$user] = ($this->pendingPerUser[$user] ?? 0) + 1;
+        }
         $this->metrics?->setRelayPendingRequests(count($this->pending));
 
         // Use chunked sending when the body is large enough that the
@@ -355,6 +483,91 @@ final class RelayProxyManager
             'method' => $envelope->method,
             'path' => $envelope->path,
         ]);
+    }
+
+    /**
+     * S-tunnel-11: refuse a proxy request at admission (finding hub-tunnel-012).
+     *
+     * Publishes the byte-shaped 503 error reply the client's proxy call is
+     * waiting on and counts it in the relay error metrics. No pending entry or
+     * aggregate counter is created or touched — this runs before admission
+     * bookkeeping. `provider_unavailable` is an already-registered contracts
+     * error code (no new codes minted; wire law), matching the degraded-boot 503
+     * shape the same HTTP route family already returns.
+     *
+     * @param array<string, int|string> $context Bounded log context (never
+     *        user-identifying beyond the key already logged by callers).
+     */
+    private function refuseAdmission(string $replyEvent, string $clientRequestId, string $reason, array $context): void
+    {
+        $this->metrics?->recordRelayError(503);
+        $this->reply(
+            $replyEvent,
+            $clientRequestId,
+            503,
+            [],
+            Response::errorBody(
+                'provider_unavailable',
+                'The relay proxy is at its pending-capacity limit. Retry shortly.',
+            ),
+        );
+        $this->logger->warning('Relay proxy: request refused at admission — ' . $reason, $context);
+    }
+
+    /**
+     * S-tunnel-11: drop a pending entry and BOTH of its map registrations, in
+     * lockstep, on every terminal path (END, failBufferedOverflow, failServer,
+     * onTimeout, cancelRequest) — the symmetry invariant from finding
+     * hub-tunnel-036. No caller may unset one map without the other.
+     *
+     * Also releases the entry's S-tunnel-11 aggregate accounting. Entries
+     * injected directly into $pending (legacy test fixtures) may lack the
+     * tracking keys; they are treated as never-counted (null-safe defaults) so
+     * the counters cannot drift negative, and the maps are still dropped.
+     *
+     * @param array<string, mixed> $entry The live pending entry (legacy shapes may omit the tracking keys).
+     */
+    private function dropEntry(int $requestId, array $entry): void
+    {
+        $clientRequestId = isset($entry['request_id']) && is_string($entry['request_id'])
+            ? $entry['request_id']
+            : '';
+        $trackedBytes = isset($entry['bytes_counted']) && is_int($entry['bytes_counted'])
+            ? $entry['bytes_counted']
+            : 0;
+        $user = isset($entry['user']) && is_string($entry['user']) ? $entry['user'] : '';
+
+        unset($this->pending[$requestId], $this->clientToRelayRequestId[$clientRequestId]);
+        $this->pendingBufferedBytes = max(0, $this->pendingBufferedBytes - $trackedBytes);
+        if ($user !== '') {
+            $remaining = ($this->pendingPerUser[$user] ?? 0) - 1;
+            if ($remaining > 0) {
+                $this->pendingPerUser[$user] = $remaining;
+            } else {
+                unset($this->pendingPerUser[$user]);
+            }
+        }
+        $this->metrics?->setRelayPendingRequests(count($this->pending));
+    }
+
+    /**
+     * S-tunnel-11: extract the authenticated requesting user from a proxy
+     * request's forwarded headers — the `X-Phlix-Relay-User` value the HTTP
+     * worker stamps AFTER stripping client-supplied copies. Case-insensitive key
+     * scan (header casing is not guaranteed across hops); '' when absent, in
+     * which case the per-user ceiling simply does not bind.
+     *
+     * @param array<string, string> $headers
+     */
+    private static function requestingUser(array $headers): string
+    {
+        foreach ($headers as $name => $value) {
+            if (strcasecmp($name, 'X-Phlix-Relay-User') === 0 && $value !== '') {
+                return $value;
+            }
+        }
+
+        return '';
     }
 
     /**
@@ -466,13 +679,20 @@ final class RelayProxyManager
                 );
                 return;
             }
+            $added = strlen($chunk->body);
             $this->pending[$requestId]['body'] .= $chunk->body;
+            $this->pending[$requestId]['bytes_counted'] = ($entry['bytes_counted'] ?? 0) + $added;
+            $this->pendingBufferedBytes += $added;
             // H-3: hard bound on buffered reassembly. Each appended chunk is an
             // O(n) copy already; letting the string grow without limit lets a
-            // paired server OOM this resident worker. Fail the request — the
-            // pending entry disappears so any further chunks (including END)
-            // drop at the unknown-request guard above.
+            // paired server OOM this resident worker. S-tunnel-11 adds the
+            // AGGREGATE companion: the same trickling across several requests
+            // must not exceed maxPendingBytes in total either. Either cap
+            // failure drops the entry — later chunks (including END) then fall
+            // at the unknown-request guard above.
             if (strlen($this->pending[$requestId]['body']) > $this->maxBufferedResponseBytes) {
+                $this->failBufferedOverflow($requestId);
+            } elseif ($this->maxPendingBytes > 0 && $this->pendingBufferedBytes > $this->maxPendingBytes) {
                 $this->failBufferedOverflow($requestId);
             }
             return;
@@ -480,8 +700,7 @@ final class RelayProxyManager
 
         // KIND_END.
         $entry = $this->pending[$requestId];
-        unset($this->pending[$requestId], $this->clientToRelayRequestId[$entry['request_id']]);
-        $this->metrics?->setRelayPendingRequests(count($this->pending));
+        $this->dropEntry($requestId, $entry);
 
         if ($streaming) {
             $this->publishPhaseEnd($entry['reply_event'], $entry['request_id']);
@@ -524,8 +743,7 @@ final class RelayProxyManager
     private function failBufferedOverflow(int $requestId): void
     {
         $entry = $this->pending[$requestId];
-        unset($this->pending[$requestId], $this->clientToRelayRequestId[$entry['request_id']]);
-        $this->metrics?->setRelayPendingRequests(count($this->pending));
+        $this->dropEntry($requestId, $entry);
         $this->metrics?->recordRelayError(502);
 
         $tunnel = $this->tunnelManager->getTunnelForServer($entry['server_id']);
@@ -537,6 +755,8 @@ final class RelayProxyManager
             'request_id' => $requestId,
             'server_id' => $entry['server_id'],
             'limit_bytes' => $this->maxBufferedResponseBytes,
+            'pending_bytes' => $this->pendingBufferedBytes,
+            'aggregate_limit_bytes' => $this->maxPendingBytes,
         ]);
 
         $this->reply(
@@ -566,7 +786,8 @@ final class RelayProxyManager
             if ($entry['server_id'] !== $serverId) {
                 continue;
             }
-            unset($this->pending[$requestId], $this->clientToRelayRequestId[$entry['request_id']]);
+            // S-tunnel-11: symmetric teardown (both maps + aggregate counters) via dropEntry().
+            $this->dropEntry($requestId, $entry);
             $this->metrics?->recordRelayError(503);
             if ($entry['stream'] && $entry['stream_started']) {
                 // The head (and some body) already reached the browser — a fresh
@@ -593,6 +814,12 @@ final class RelayProxyManager
      * delivered. The pending entry is removed immediately; any subsequent
      * frames from the server for this request are dropped at O(1) cost.
      *
+     * S-tunnel-11 (finding hub-tunnel-036): teardown is SYMMETRIC like every
+     * other terminal path — dropEntry() unsets BOTH $pending and the
+     * clientToRelayRequestId reverse entry (previously only $pending was
+     * dropped here, leaving a stale reverse-map row unless the caller happened
+     * to unset it first — a latent trap for any future direct caller).
+     *
      * @param int $requestId The hub-assigned relay request id to cancel.
      *
      * @return void
@@ -607,8 +834,7 @@ final class RelayProxyManager
             return;
         }
 
-        unset($this->pending[$requestId]);
-        $this->metrics?->setRelayPendingRequests(count($this->pending));
+        $this->dropEntry($requestId, $entry);
         // Count the cancel-to-stop signal: the client abandoned this request, so
         // the hub is about to ask the server (via HTTP_CANCEL) to stop work on a
         // response that can no longer be delivered. Pairs with server SV-4.2.
@@ -676,7 +902,9 @@ final class RelayProxyManager
             return;
         }
 
-        unset($this->clientToRelayRequestId[$clientRequestId]);
+        // S-tunnel-11 (finding hub-tunnel-036): cancelRequest() now owns the
+        // symmetric teardown of BOTH maps via dropEntry() — do not unset the
+        // reverse entry here.
         $this->cancelRequest($relayRequestId);
     }
 
@@ -693,8 +921,8 @@ final class RelayProxyManager
         if ($entry === null) {
             return;
         }
-        unset($this->pending[$requestId], $this->clientToRelayRequestId[$entry['request_id']]);
-        $this->metrics?->setRelayPendingRequests(count($this->pending));
+        // S-tunnel-11: symmetric teardown (both maps + aggregate counters).
+        $this->dropEntry($requestId, $entry);
         $this->metrics?->recordRelayError(504);
 
         if ($entry['stream'] && $entry['stream_started']) {
@@ -754,11 +982,14 @@ final class RelayProxyManager
                 continue;
             }
 
-            // Absolute duration ceiling for streaming entries: once a stream
-            // has been open this long it is terminated even if frames are still
-            // actively arriving (defense-in-depth against a steadily-dripping
-            // origin that would otherwise keep resetting the inactivity bound).
-            if ($entry['stream'] && ($now - $entry['stream_opened_at'] >= self::MAX_STREAM_DURATION_SECONDS)) {
+            // Absolute duration ceiling for EVERY pending entry — streaming or
+            // buffered (S-tunnel-11, finding hub-tunnel-012). Once an entry has
+            // been open this long it is terminated even if frames are still
+            // actively arriving: the inactivity clock refreshes on every BODY
+            // frame, so without this bound a steadily-dripping paired server
+            // could hold a buffered entry — its reassembled body and both map
+            // registrations — open forever.
+            if ($now - $entry['stream_opened_at'] >= self::MAX_STREAM_DURATION_SECONDS) {
                 $this->onTimeout($requestId);
                 continue;
             }

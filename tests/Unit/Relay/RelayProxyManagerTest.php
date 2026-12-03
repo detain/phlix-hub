@@ -2786,4 +2786,512 @@ final class RelayProxyManagerTest extends TestCase
 
         return $frame;
     }
+
+    /**
+     * S-tunnel-11 (finding hub-tunnel-012): once the aggregate pending-count cap
+     * is reached, further requests are refused 503 at admission WITHOUT creating
+     * any entry, sending any tunnel frame, or touching either map.
+     */
+    public function testAdmissionRefusesWhenPendingCountCapReached(): void
+    {
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-cap', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+            null,
+            RelayProxyManager::DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
+            1,
+        );
+        // activeTunnel() already captured the HELLO_ACK on this connection double.
+        $baseSent = count($sent);
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-first',
+            'reply_event' => 'reply.first',
+            'server_id' => 'srv-cap',
+        ]));
+        self::assertCount($baseSent + 1, $sent, 'the admitted request sends its HTTP_REQUEST frame');
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-second',
+            'reply_event' => 'reply.second',
+            'server_id' => 'srv-cap',
+        ]));
+
+        self::assertCount(1, $this->published, 'the refused request gets exactly one 503 reply');
+        $reply = $this->published[0];
+        self::assertSame('reply.second', $reply['event']);
+        self::assertSame(503, $reply['data']['status']);
+        $body = $reply['data']['body'];
+        self::assertIsString($body);
+        /** @var array<string, mixed> $decodedBody */
+        $decodedBody = json_decode($body, true, 8, JSON_THROW_ON_ERROR);
+        self::assertSame('provider_unavailable', $decodedBody['code'] ?? null, 'registered code — no minting');
+
+        self::assertCount($baseSent + 1, $sent, 'refusal sends NO extra frame down the tunnel');
+
+        $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
+        $pendingProp->setAccessible(true);
+        $pending = $pendingProp->getValue($manager);
+        self::assertIsArray($pending);
+        self::assertCount(1, $pending, 'only the admitted entry is pending');
+        $clientMapProp = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
+        $clientMapProp->setAccessible(true);
+        $clientMap = $clientMapProp->getValue($manager);
+        self::assertIsArray($clientMap);
+        self::assertArrayNotHasKey('req-second', $clientMap);
+    }
+
+    /**
+     * S-tunnel-11: the aggregate buffered-bytes ceiling refuses admission once
+     * resident bytes reach the cap (count gate deliberately disabled via 0).
+     */
+    public function testAdmissionRefusesWhenAggregateBytesCapReached(): void
+    {
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-bytes', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+            null,
+            RelayProxyManager::DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
+            0,
+            100,
+        );
+        // activeTunnel() already captured the HELLO_ACK on this connection double.
+        $baseSent = count($sent);
+
+        $bytes = new ReflectionProperty(RelayProxyManager::class, 'pendingBufferedBytes');
+        $bytes->setAccessible(true);
+        $bytes->setValue($manager, 100);
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-over',
+            'reply_event' => 'reply.over',
+            'server_id' => 'srv-bytes',
+        ]));
+
+        self::assertCount(1, $this->published);
+        $reply = $this->published[0];
+        self::assertSame(503, $reply['data']['status']);
+        $body = $reply['data']['body'];
+        self::assertIsString($body);
+        /** @var array<string, mixed> $decodedBody */
+        $decodedBody = json_decode($body, true, 8, JSON_THROW_ON_ERROR);
+        self::assertSame('provider_unavailable', $decodedBody['code'] ?? null);
+        self::assertSame($baseSent, count($sent), 'refusal happens before any tunnel frame is sent');
+
+        $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
+        $pending->setAccessible(true);
+        self::assertSame([], $pending->getValue($manager));
+    }
+
+    /**
+     * S-tunnel-11: buffered BODY appends count toward the AGGREGATE ceiling, so
+     * trickle that never trips the per-request H-3 cap still fails (502 + cancel
+     * frame) and releases the tracked bytes on teardown.
+     */
+    public function testAggregateBytesCapFailsBufferedRequestOnAppend(): void
+    {
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-agg', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+            null,
+            1000, // per-entry cap generous: ONLY the aggregate can trip here
+            0,
+            100,
+        );
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-agg',
+            'reply_event' => 'reply.agg',
+            'server_id' => 'srv-agg',
+        ]));
+        $requestId = self::lastSentFrame($sent)->seq;
+
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $requestId,
+            RelayHttpResponseCodec::encodeHead(new RelayHttpResponseHead(200, [], 5000)),
+        ), 'srv-agg');
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $requestId,
+            RelayHttpResponseCodec::encodeBody(str_repeat('A', 60)),
+        ), 'srv-agg');
+        self::assertCount(0, $this->published, '60 bytes is under BOTH caps');
+
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $requestId,
+            RelayHttpResponseCodec::encodeBody(str_repeat('B', 60)),
+        ), 'srv-agg');
+
+        self::assertCount(1, $this->published, 'aggregate breach fails with exactly one reply');
+        $reply = $this->published[0];
+        self::assertSame(502, $reply['data']['status']);
+        $body = $reply['data']['body'];
+        self::assertIsString($body);
+        /** @var array<string, mixed> $decodedBody */
+        $decodedBody = json_decode($body, true, 8, JSON_THROW_ON_ERROR);
+        self::assertSame('server.relay_unavailable', $decodedBody['code'] ?? null);
+
+        $cancelSeen = false;
+        foreach ($sent as $bytes) {
+            try {
+                $frame = (new FrameDecoder())->decode($bytes);
+            } catch (\Phlix\Hub\Relay\InvalidFrameTypeException) {
+                continue;
+            }
+            if ($frame !== null && $frame->type === RelayFrameType::HTTP_CANCEL && $frame->seq === $requestId) {
+                $cancelSeen = true;
+            }
+        }
+        self::assertTrue($cancelSeen, 'the paired server is told to stop transferring');
+
+        $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
+        $pending->setAccessible(true);
+        self::assertSame([], $pending->getValue($manager));
+        $tracked = new ReflectionProperty(RelayProxyManager::class, 'pendingBufferedBytes');
+        $tracked->setAccessible(true);
+        self::assertSame(0, $tracked->getValue($manager), 'failed entry releases its tracked bytes');
+    }
+
+    /**
+     * S-tunnel-11 (finding hub-tunnel-012): the per-user in-flight ceiling is
+     * enforced inside the relay worker from the stamped header alone — no
+     * relay_user_quotas row can exist or be consulted here. Header key matching
+     * is case-insensitive; a different user is unaffected.
+     */
+    public function testAdmissionPerUserCapRefusesSameUserIndependentlyOfQuotaRows(): void
+    {
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-user', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+            null,
+            RelayProxyManager::DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
+            0,
+            0,
+            1,
+        );
+        // activeTunnel() already captured the HELLO_ACK on this connection double.
+        $baseSent = count($sent);
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-user-a1',
+            'reply_event' => 'reply.a1',
+            'server_id' => 'srv-user',
+            'headers' => ['X-Phlix-Relay-User' => 'user-aaa'],
+        ]));
+        self::assertCount($baseSent + 1, $sent, 'first request for the user is admitted');
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-user-a2',
+            'reply_event' => 'reply.a2',
+            'server_id' => 'srv-user',
+            'headers' => ['x-phlix-relay-user' => 'user-aaa'],
+        ]));
+        self::assertCount(1, $this->published, 'second same-user request is refused');
+        $reply = $this->published[0];
+        self::assertSame(503, $reply['data']['status']);
+        $body = $reply['data']['body'];
+        self::assertIsString($body);
+        /** @var array<string, mixed> $decodedBody */
+        $decodedBody = json_decode($body, true, 8, JSON_THROW_ON_ERROR);
+        self::assertSame('provider_unavailable', $decodedBody['code'] ?? null);
+        self::assertCount($baseSent + 1, $sent, 'refusal sends no extra tunnel frame');
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-user-b1',
+            'reply_event' => 'reply.b1',
+            'server_id' => 'srv-user',
+            'headers' => ['X-Phlix-Relay-User' => 'user-bbb'],
+        ]));
+        self::assertCount($baseSent + 2, $sent, 'a different user is not punished for user-aaa');
+        self::assertCount(1, $this->published);
+
+        $perUser = new ReflectionProperty(RelayProxyManager::class, 'pendingPerUser');
+        $perUser->setAccessible(true);
+        self::assertSame(['user-aaa' => 1, 'user-bbb' => 1], $perUser->getValue($manager));
+    }
+
+    /**
+     * S-tunnel-11 (finding hub-tunnel-012): the absolute duration ceiling now
+     * bounds BUFFERED entries too — a fresh inactivity clock (frames still
+     * trickling) must not keep an over-aged buffered entry alive through sweep.
+     */
+    public function testBufferedEntryTerminatedByAbsoluteDurationCeiling(): void
+    {
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-aged', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+        );
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-aged',
+            'reply_event' => 'reply.aged',
+            'server_id' => 'srv-aged',
+        ]));
+        $requestId = self::lastSentFrame($sent)->seq;
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $requestId,
+            RelayHttpResponseCodec::encodeHead(new RelayHttpResponseHead(200, [], 10)),
+        ), 'srv-aged');
+
+        $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
+        $pending->setAccessible(true);
+        /** @var array<int, array<string, mixed>> $entries */
+        $entries = $pending->getValue($manager);
+        // Over-aged only in the ABSOLUTE sense: lastActivityAt stays fresh, so
+        // only the duration ceiling (not the inactivity check) can fire here.
+        $entries[$requestId]['stream_opened_at'] = microtime(true) - 3600.0;
+        $pending->setValue($manager, $entries);
+
+        $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
+        $sweep->invoke($manager);
+
+        self::assertCount(1, $this->published, 'the buffered entry is terminated');
+        $reply = $this->published[0];
+        self::assertSame(504, $reply['data']['status']);
+        $body = $reply['data']['body'];
+        self::assertIsString($body);
+        /** @var array<string, mixed> $decodedBody */
+        $decodedBody = json_decode($body, true, 8, JSON_THROW_ON_ERROR);
+        self::assertSame('gateway.timeout', $decodedBody['code'] ?? null);
+        self::assertSame([], $pending->getValue($manager));
+        $clientMap = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
+        $clientMap->setAccessible(true);
+        self::assertSame([], $clientMap->getValue($manager));
+    }
+
+    /**
+     * S-tunnel-11 (finding hub-tunnel-036): cancelRequest() itself must drop
+     * BOTH maps (previously only $pending — the stale reverse-map row survived
+     * any direct caller that did not pre-unset it). Acceptance-shape probe.
+     */
+    public function testCancelRequestDropsBothMapsDirectly(): void
+    {
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-036', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+        );
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-036',
+            'reply_event' => 'reply.036',
+            'server_id' => 'srv-036',
+        ]));
+        $requestId = self::lastSentFrame($sent)->seq;
+
+        $manager->cancelRequest($requestId);
+
+        $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
+        $pending->setAccessible(true);
+        self::assertSame([], $pending->getValue($manager));
+        $clientMap = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
+        $clientMap->setAccessible(true);
+        self::assertSame([], $clientMap->getValue($manager), 'the reverse entry leaves with the request');
+
+        $cancelSeen = false;
+        foreach ($sent as $bytes) {
+            try {
+                $frame = (new FrameDecoder())->decode($bytes);
+            } catch (\Phlix\Hub\Relay\InvalidFrameTypeException) {
+                continue;
+            }
+            if ($frame !== null && $frame->type === RelayFrameType::HTTP_CANCEL && $frame->seq === $requestId) {
+                $cancelSeen = true;
+            }
+        }
+        self::assertTrue($cancelSeen);
+        self::assertSame([], $this->published, 'a cancel answers nothing');
+    }
+
+    /**
+     * S-tunnel-11: every terminal path (END, failServer, timeout) restores the
+     * aggregate byte/per-user counters exactly.
+     */
+    public function testTeardownsRestoreAggregateCounters(): void
+    {
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-tear', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+        );
+        $bytesProp = new ReflectionProperty(RelayProxyManager::class, 'pendingBufferedBytes');
+        $bytesProp->setAccessible(true);
+        $usersProp = new ReflectionProperty(RelayProxyManager::class, 'pendingPerUser');
+        $usersProp->setAccessible(true);
+        $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
+        $pending->setAccessible(true);
+
+        $userHeader = ['X-Phlix-Relay-User' => 'user-tear'];
+
+        // (a) clean END path.
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-end',
+            'reply_event' => 'reply.end',
+            'server_id' => 'srv-tear',
+            'headers' => $userHeader,
+        ]));
+        $id = self::lastSentFrame($sent)->seq;
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $id,
+            RelayHttpResponseCodec::encodeHead(new RelayHttpResponseHead(200, [], 10)),
+        ), 'srv-tear');
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $id,
+            RelayHttpResponseCodec::encodeBody('0123456789'),
+        ), 'srv-tear');
+        self::assertSame(10, $bytesProp->getValue($manager));
+        self::assertSame(['user-tear' => 1], $usersProp->getValue($manager));
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $id,
+            RelayHttpResponseCodec::encodeEnd(),
+        ), 'srv-tear');
+        self::assertSame(0, $bytesProp->getValue($manager), 'END releases tracked bytes');
+        self::assertSame([], $usersProp->getValue($manager), 'END releases the per-user slot');
+
+        // (b) failServer path (entry carrying buffered bytes).
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-drop',
+            'reply_event' => 'reply.drop',
+            'server_id' => 'srv-tear',
+            'headers' => $userHeader,
+        ]));
+        $id = self::lastSentFrame($sent)->seq;
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $id,
+            RelayHttpResponseCodec::encodeHead(new RelayHttpResponseHead(200, [], 10)),
+        ), 'srv-tear');
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $id,
+            RelayHttpResponseCodec::encodeBody('0123456789'),
+        ), 'srv-tear');
+        self::assertSame(10, $bytesProp->getValue($manager));
+        $manager->failServer('srv-tear');
+        self::assertSame(0, $bytesProp->getValue($manager), 'failServer releases tracked bytes');
+        self::assertSame([], $usersProp->getValue($manager));
+        self::assertSame([], $pending->getValue($manager));
+
+        // (c) onTimeout path.
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-to',
+            'reply_event' => 'reply.to',
+            'server_id' => 'srv-tear',
+            'headers' => $userHeader,
+        ]));
+        $id = self::lastSentFrame($sent)->seq;
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $id,
+            RelayHttpResponseCodec::encodeBody('abc'),
+        ), 'srv-tear');
+        self::assertSame(3, $bytesProp->getValue($manager));
+        $timeout = new ReflectionMethod(RelayProxyManager::class, 'onTimeout');
+        $timeout->invoke($manager, $id);
+        self::assertSame(0, $bytesProp->getValue($manager), 'timeout releases tracked bytes');
+        self::assertSame([], $usersProp->getValue($manager));
+        self::assertSame([], $pending->getValue($manager));
+    }
+
+    /**
+     * S-tunnel-11 anti-regression: legacy-style reflection-injected pending
+     * entries (fixture shape from before this change, without the accounting
+     * keys) must not drive the counters negative when torn down — the maps are
+     * still dropped, the counters stay zero.
+     */
+    public function testUntrackedInjectedEntriesLeaveCountersUndisturbed(): void
+    {
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-inj', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+        );
+        $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
+        $pending->setAccessible(true);
+        $bytesProp = new ReflectionProperty(RelayProxyManager::class, 'pendingBufferedBytes');
+        $bytesProp->setAccessible(true);
+        $usersProp = new ReflectionProperty(RelayProxyManager::class, 'pendingPerUser');
+        $usersProp->setAccessible(true);
+
+        $legacy = [
+            'reply_event' => 'reply.legacy',
+            'request_id' => 'req-legacy',
+            'server_id' => 'srv-inj',
+            'head' => null,
+            'body' => str_repeat('x', 4096),
+            'stream' => false,
+            'stream_started' => false,
+            'timeout' => 30.0,
+            'stream_opened_at' => microtime(true),
+        ];
+        $legacyId = 0x800000FF;
+        $pending->setValue($manager, [$legacyId => $legacy]);
+
+        $manager->cancelRequest($legacyId);
+        self::assertSame([], $pending->getValue($manager), 'maps still drop symmetrically');
+        $clientMap = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
+        $clientMap->setAccessible(true);
+        self::assertSame([], $clientMap->getValue($manager));
+        self::assertSame(0, $bytesProp->getValue($manager), 'untracked bytes are not subtracted');
+        self::assertSame([], $usersProp->getValue($manager));
+    }
 }

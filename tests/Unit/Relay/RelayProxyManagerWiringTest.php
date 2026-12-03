@@ -128,4 +128,33 @@ final class RelayProxyManagerWiringTest extends TestCase
         self::assertSame($c->get(MetricsRegistry::class), $proxyCollector->registry());
         self::assertInstanceOf(MetricsFlushService::class, $c->get(MetricsFlushService::class));
     }
+
+    /**
+     * S-tunnel-11: the production DI wiring must carry the aggregate admission
+     * ceilings — pin the constructor defaults as they land on the real built
+     * instance (0 would mean a silently-disabled gate; drift here re-opens
+     * finding hub-tunnel-012).
+     */
+    public function testDiConstructedProxyManagerCarriesTheAggregateCeilingDefaults(): void
+    {
+        $c = $this->buildContainer();
+
+        $proxyManager = $c->get(RelayProxyManager::class);
+        self::assertInstanceOf(RelayProxyManager::class, $proxyManager);
+
+        $count = new ReflectionProperty(RelayProxyManager::class, 'maxPendingRequests');
+        $count->setAccessible(true);
+        self::assertSame(RelayProxyManager::DEFAULT_MAX_PENDING_REQUESTS, $count->getValue($proxyManager));
+        self::assertSame(256, $count->getValue($proxyManager));
+
+        $bytes = new ReflectionProperty(RelayProxyManager::class, 'maxPendingBytes');
+        $bytes->setAccessible(true);
+        self::assertSame(RelayProxyManager::DEFAULT_MAX_PENDING_BYTES, $bytes->getValue($proxyManager));
+        self::assertSame(100 * 1024 * 1024, $bytes->getValue($proxyManager));
+
+        $perUser = new ReflectionProperty(RelayProxyManager::class, 'maxPendingRequestsPerUser');
+        $perUser->setAccessible(true);
+        self::assertSame(RelayProxyManager::DEFAULT_MAX_PENDING_REQUESTS_PER_USER, $perUser->getValue($proxyManager));
+        self::assertSame(64, $perUser->getValue($proxyManager));
+    }
 }
