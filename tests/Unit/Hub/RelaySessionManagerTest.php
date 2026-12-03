@@ -61,17 +61,23 @@ final class RelaySessionManagerTest extends TestCase
 
         self::assertNotSame('', $sessionId);
 
-        // Expect: [0] existence SELECT, [1] supersede UPDATE, [2] INSERT.
+        // Expect: [0] existence SELECT, [1] supersede mark UPDATE, [2] INSERT.
         self::assertGreaterThanOrEqual(3, count($calls));
 
         self::assertStringContainsString('SELECT id FROM servers', $calls[0]['sql']);
 
         $supersede = $calls[1];
-        self::assertStringContainsString('UPDATE relay_sessions SET closed_at = NOW()', $supersede['sql']);
-        self::assertStringContainsString("close_reason = :reason", $supersede['sql']);
+        // S-tunnel-26: promotion marks prior rows 'superseding' WITHOUT closing
+        // them. closed_at honestly stays NULL until the real close
+        // (end-of-drain/disconnect/backstop), so the dashboard's active-relay
+        // COUNT (WHERE closed_at IS NULL) does not drop during the H-R6 drain
+        // window, and supersede provenance survives instead of being
+        // re-stamped away by the later closeSession() (tunnel-016).
+        self::assertStringContainsString("UPDATE relay_sessions SET close_reason = 'superseding'", $supersede['sql']);
         self::assertStringContainsString('server_id = :server_id AND closed_at IS NULL', $supersede['sql']);
+        self::assertStringNotContainsString('closed_at = NOW()', $supersede['sql']);
         self::assertSame(
-            ['reason' => 'superseded', 'server_id' => 'server-1'],
+            ['server_id' => 'server-1'],
             $supersede['params'],
         );
 
@@ -141,12 +147,15 @@ final class RelaySessionManagerTest extends TestCase
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
 
-        $capturedSql = '';
-        $capturedParams = null;
+        /** @var list<array{sql: string, params: mixed}> $calls */
+        $calls = [];
         $db->method('query')->willReturnCallback(
-            function (string $sql, $params = null) use (&$capturedSql, &$capturedParams): int {
-                $capturedSql = $sql;
-                $capturedParams = $params;
+            function (string $sql, $params = null) use (&$calls) {
+                $calls[] = ['sql' => $sql, 'params' => $params];
+                if (str_contains($sql, 'SELECT id FROM relay_sessions')) {
+                    // Nothing past the retention window this tick.
+                    return [];
+                }
                 return 5;
             },
         );
@@ -155,12 +164,33 @@ final class RelaySessionManagerTest extends TestCase
         $closed = $manager->reapStaleSessions(180);
 
         self::assertSame(5, $closed);
-        self::assertStringContainsString('UPDATE relay_sessions SET closed_at = NOW()', $capturedSql);
-        self::assertStringContainsString("close_reason = 'stale'", $capturedSql);
-        self::assertStringContainsString('closed_at IS NULL', $capturedSql);
-        self::assertStringContainsString('COALESCE(last_frame_at, UNIX_TIMESTAMP(opened_at))', $capturedSql);
-        self::assertStringContainsString('(UNIX_TIMESTAMP() - :threshold)', $capturedSql);
-        self::assertSame(['threshold' => 180], $capturedParams);
+
+        // The stale close must finalize 'superseding' rows to 'superseded' via
+        // the shared CASE — technical staleness must not erase supersede
+        // provenance (tunnel-016).
+        $update = $calls[0];
+        self::assertStringContainsString('UPDATE relay_sessions SET closed_at = NOW()', $update['sql']);
+        self::assertStringContainsString(
+            "close_reason = CASE WHEN close_reason = 'superseding' THEN 'superseded' ELSE 'stale' END",
+            $update['sql'],
+        );
+        self::assertStringContainsString('closed_at IS NULL', $update['sql']);
+        self::assertStringContainsString('COALESCE(last_frame_at, UNIX_TIMESTAMP(opened_at))', $update['sql']);
+        self::assertStringContainsString('(UNIX_TIMESTAMP() - :threshold)', $update['sql']);
+        self::assertSame(['threshold' => 180], $update['params']);
+
+        // The reap tick also carries the retention prune (tunnel-029): the
+        // expired-PK SELECT rides idx_relay_sessions_closed_at (migration 057).
+        $select = $calls[1];
+        self::assertStringContainsString('SELECT id FROM relay_sessions', $select['sql']);
+        self::assertStringContainsString('closed_at IS NOT NULL', $select['sql']);
+        self::assertStringContainsString('NOW() - INTERVAL :retention DAY', $select['sql']);
+        self::assertStringContainsString('ORDER BY id', $select['sql']);
+        self::assertStringContainsString('LIMIT 1000', $select['sql']);
+        self::assertSame(['retention' => 7], $select['params']);
+
+        // Empty batch → no lock-taking DELETE is issued at all.
+        self::assertCount(2, $calls);
     }
 
     public function testReapStaleSessionsUsesDefaultThreshold(): void
@@ -170,9 +200,12 @@ final class RelaySessionManagerTest extends TestCase
 
         $capturedParams = null;
         $db->method('query')->willReturnCallback(
-            function (string $sql, $params = null) use (&$capturedParams): int {
-                $capturedParams = $params;
-                return 0;
+            function (string $sql, $params = null) use (&$capturedParams) {
+                if (str_contains($sql, 'UPDATE relay_sessions')) {
+                    $capturedParams = $params;
+                    return 0;
+                }
+                return [];
             },
         );
 
@@ -183,15 +216,46 @@ final class RelaySessionManagerTest extends TestCase
         self::assertSame(['threshold' => 180], $capturedParams);
     }
 
-    public function testReapStaleSessionsReturnsZeroWhenCountNotNumeric(): void
+    public function testReapStaleSessionsPrunesClosedSessionsPastRetentionWindow(): void
     {
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
 
-        $db->method('query')->willReturn(null);
+        /** @var list<array{sql: string, params: mixed}> $calls */
+        $calls = [];
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use (&$calls) {
+                $calls[] = ['sql' => $sql, 'params' => $params];
+                if (str_contains($sql, 'SELECT id FROM relay_sessions')) {
+                    return [['id' => 'row-a'], ['id' => 'row-b']];
+                }
+                if (str_contains($sql, 'UPDATE relay_sessions')) {
+                    return 1;
+                }
+                return 2; // the keyed DELETE removes both picked rows
+            },
+        );
 
         $manager = new RelaySessionManager($db, $logger);
-        self::assertSame(0, $manager->reapStaleSessions(90));
+        $closed = $manager->reapStaleSessions(180, 30);
+
+        // Return contract unchanged: reaped count only; prune is logged, not folded.
+        self::assertSame(1, $closed);
+
+        // The prune deletes by PRIMARY KEY in PK order (two-phase keyed delete
+        // mirroring the heartbeat pruner — deadlock avoidance), with colon-free
+        // named placeholders (workerman/mysql prepends `:`).
+        self::assertCount(3, $calls);
+        $delete = $calls[2];
+        self::assertStringContainsString('DELETE FROM relay_sessions WHERE id IN (:id_0, :id_1)', $delete['sql']);
+        self::assertSame(
+            ['id_0' => 'row-a', 'id_1' => 'row-b'],
+            $delete['params'],
+        );
+
+        // The retention window threads through to the SELECT (30-day override;
+        // the default stays DEFAULT_RELAY_SESSION_RETENTION_DAYS = 7).
+        self::assertSame(['retention' => 30], $calls[1]['params']);
     }
 
     public function testCloseOrphanedSessionsWithEmptyLiveSetClosesAllOpen(): void
@@ -215,7 +279,13 @@ final class RelaySessionManagerTest extends TestCase
 
         self::assertSame(3, $closed);
         self::assertStringContainsString('UPDATE relay_sessions SET closed_at = NOW()', $capturedSql);
-        self::assertStringContainsString('close_reason = :reason', $capturedSql);
+        // Orphan reconcile finalizes superseding provenance too (tunnel-016):
+        // a row caught here while 'superseding' lands on 'superseded', any
+        // other open row takes the caller's reason verbatim.
+        self::assertStringContainsString(
+            "close_reason = CASE WHEN close_reason = 'superseding' THEN 'superseded' ELSE :reason END",
+            $capturedSql,
+        );
         self::assertStringContainsString('closed_at IS NULL', $capturedSql);
         // Empty live set → no exclusion clause; every open session is closed.
         self::assertStringNotContainsString('NOT IN', $capturedSql);
@@ -446,7 +516,13 @@ final class RelaySessionManagerTest extends TestCase
 
         // Second call should be the close UPDATE.
         self::assertStringContainsString('UPDATE relay_sessions SET closed_at = NOW()', $calls[1]['sql']);
-        self::assertStringContainsString("close_reason = :reason", $calls[1]['sql']);
+        // tunnel-016: the close finalizes 'superseding' rows to 'superseded'
+        // atomically (single CASE — no read-then-write window); an unmarked row
+        // takes the caller's reason verbatim via :reason.
+        self::assertStringContainsString(
+            "close_reason = CASE WHEN close_reason = 'superseding' THEN 'superseded' ELSE :reason END",
+            $calls[1]['sql'],
+        );
         self::assertSame('normal', $calls[1]['params']['reason']);
     }
 
@@ -1062,6 +1138,13 @@ final class RelaySessionManagerTest extends TestCase
         self::assertStringContainsString('UNIX_TIMESTAMP(opened_at) AS opened_at', $capturedSql);
         self::assertStringContainsString('last_frame_at', $capturedSql);
         self::assertStringContainsString('closed_at IS NULL', $capturedSql);
+        // S-tunnel-26: superseding rows stay open during the drain window but
+        // are never CURRENT — the active-session read excludes them so callers
+        // still see the one non-superseding open row per server.
+        self::assertStringContainsString(
+            "(close_reason IS NULL OR close_reason <> 'superseding')",
+            $capturedSql,
+        );
     }
 
     public function testGetActiveSessionKeepsEveryKeyTheDetailControllerReads(): void

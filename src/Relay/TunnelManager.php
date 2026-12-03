@@ -503,6 +503,15 @@ final class TunnelManager implements TunnelManagerInterface
                 'new_tunnel_id' => $pending->tunnelId,
                 'grace_seconds' => $graceSeconds,
             ]);
+            // S-tunnel-26 lifecycle note: RelaySessionManager::registerServer()
+            // already marked the incumbent's relay_sessions row 'superseding'
+            // (honestly open, closed_at NULL) at HELLO validation. This drain is
+            // the other half: whenever it ends — here, on server disconnect, or
+            // on crash — Tunnel::close() reaches closeSession() with the
+            // technical reason, which stamps the honest closed_at and finalizes
+            // the row's provenance to 'superseded' via the shared CASE in
+            // RelaySessionManager. reapStaleSessions()/closeOrphanedSessions()
+            // backstop a drain whose process died before any close landed.
             $incumbent->beginDrain($graceSeconds, 'server_replaced');
         }
     }

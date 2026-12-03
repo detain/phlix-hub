@@ -26,6 +26,9 @@ use Phlix\Shared\Database\RowMap;
  *   - Register a new relay session when a server connects
  *   - Track bytes sent/received per session (batched in-memory, flushed on timer or close)
  *   - Close a relay session when the server disconnects
+ *   - Mark superseded-at-promotion sessions 'superseding' and stamp their
+ *     closed_at only at the true close, finalizing provenance to 'superseded'
+ *   - Prune closed session history beyond the retention window (idle-reaper tick)
  *
  * @package Phlix\Hub\Hub
  */
@@ -40,6 +43,57 @@ class RelaySessionManager
      * envelopes independently of this class).
      */
     public const string ROW_GONE_SENTINEL = 'SERVER_NOT_FOUND';
+
+    /**
+     * close_reason marker a prior session row carries while its tunnel is still
+     * legitimately draining after a newer session for the same server was
+     * promoted (S-tunnel-26). The row stays OPEN — closed_at is honestly NULL —
+     * until {@see closeSession()} stamps it at the true end-of-drain, at which
+     * point the marker finalizes to {@see CLOSE_REASON_SUPERSEDED}. Current-
+     * session reads exclude superseding rows ({@see getActiveSession()}).
+     */
+    public const string CLOSE_REASON_SUPERSEDING = 'superseding';
+
+    /**
+     * Final provenance of a row that carried {@see CLOSE_REASON_SUPERSEDING}
+     * when any close path (drain completion, stale reap, orphan reconcile)
+     * stamped its closed_at: the supersede intent survives even though the
+     * close itself arrives with a technical reason (tunnel-016).
+     */
+    public const string CLOSE_REASON_SUPERSEDED = 'superseded';
+
+    /**
+     * close_reason assignment shared by every session-close write. A row marked
+     * 'superseding' finalizes to 'superseded'; any other row takes the caller's
+     * reason verbatim. Single atomic SQL — no read-then-write window. The `%s`
+     * hole is filled with the reason expression: a `:reason` placeholder or the
+     * literal `'stale'`.
+     */
+    private const string CLOSE_REASON_FINALIZE_SQL =
+        "close_reason = CASE WHEN close_reason = '" . self::CLOSE_REASON_SUPERSEDING
+        . "' THEN '" . self::CLOSE_REASON_SUPERSEDED . "' ELSE %s END";
+
+    /**
+     * Retention window for CLOSED relay-session history rows (tunnel-029): the
+     * owner-policy question migration 057 deferred, defaulted per the plan to
+     * mirror heartbeat retention
+     * ({@see \Phlix\Hub\ServerReaper::DEFAULT_HEARTBEAT_RETENTION_DAYS}) —
+     * 7 days. Closed rows are pruned in bounded batches on every
+     * {@see reapStaleSessions()} tick; the range scan rides migration 057's
+     * `idx_relay_sessions_closed_at` index, which exists for exactly this.
+     */
+    public const int DEFAULT_RELAY_SESSION_RETENTION_DAYS = 7;
+
+    /**
+     * Maximum expired closed rows pruned per {@see reapStaleSessions()} call.
+     * Two-phase keyed delete mirrors the heartbeat pruner
+     * ({@see \Phlix\Hub\ServerReaper::sweepHeartbeats()}): a non-locking SELECT
+     * picks the expired PKs in primary-key order, then a `DELETE ... WHERE id
+     * IN (...)` locks exactly those rows by PK — avoiding the next-key/gap
+     * locks a range `DELETE ... WHERE closed_at < cutoff LIMIT n` would take on
+     * `idx_relay_sessions_closed_at` against concurrent session-close writes.
+     */
+    private const int RELAY_SESSION_PRUNE_BATCH_SIZE = 1000;
 
     /**
      * Default per-user relay throttle in bits/sec (3 Mbps) — the value a user
@@ -101,6 +155,9 @@ class RelaySessionManager
     /**
      * Register a new relay session for a connected server.
      *
+     * Any prior open session(s) for the server are marked superseding — they
+     * stay open until their own close path runs (see the invariant note below).
+     *
      * @param string $serverId Hub-assigned server UUID.
      * @param string $workerNode Identifier of the Workerman worker handling this connection.
      *
@@ -125,21 +182,29 @@ class RelaySessionManager
 
         // Wrap UPDATE + INSERT in an explicit transaction so they are atomic.
         // Without it, a crash after the UPDATE but before the INSERT would leave
-        // the server with no open session (the UPDATE already closed the old one
-        // and the INSERT never happened), causing the relay to be unreachable.
+        // the server with no current session (the UPDATE had already marked the
+        // old ones superseding and the INSERT never happened), causing the relay
+        // to be unreachable.
         $this->db->beginTrans();
         try {
-            // Supersede any prior open session(s) for this server before opening a
-            // new one. closeSession() is not always reached (worker restart, dropped
-            // connection), which left orphaned open rows accumulating in
-            // relay_sessions. Enforcing <= 1 open session per server keeps the
-            // dashboard's "active relays" count converged on the number of
-            // connected servers.
+            // Mark any prior open session(s) for this server 'superseding'
+            // before opening a new one — WITHOUT stamping closed_at. The prior
+            // tunnel may legitimately still be draining frames (H-R6 grace
+            // window, TunnelManager::beginDrain); stamping it closed at
+            // promotion made the closed_at a lie and dropped the dashboard's
+            // active-relay count mid-drain, and a later closeSession() then
+            // re-stamped the row, erasing the supersede provenance
+            // (tunnel-016). The honest closed_at now arrives at the true
+            // close: closeSession() at end-of-drain/disconnect, backstopped by
+            // reapStaleSessions()/closeOrphanedSessions() on crash — every one
+            // of which finalizes 'superseding' to 'superseded' via the shared
+            // CASE in CLOSE_REASON_FINALIZE_SQL. Invariant: at most one open,
+            // NON-superseding row per server — its current session (reads that
+            // want "the" session filter the marker; see getActiveSession()).
             $this->db->query(
-                'UPDATE relay_sessions SET closed_at = NOW(), close_reason = :reason
-                 WHERE server_id = :server_id AND closed_at IS NULL',
+                "UPDATE relay_sessions SET close_reason = '" . self::CLOSE_REASON_SUPERSEDING . "'
+                 WHERE server_id = :server_id AND closed_at IS NULL",
                 [
-                    'reason' => 'superseded',
                     'server_id' => $serverId,
                 ],
             );
@@ -195,7 +260,11 @@ class RelaySessionManager
      * Close a relay session.
      *
      * Flushes any pending byte counts for this session before closing so that
-     * final accounting is not lost.
+     * final accounting is not lost. This is where an honest closed_at lands:
+     * a row left open by registerServer()'s supersede marking stays open until
+     * its tunnel actually ends, and if it carried the 'superseding' marker the
+     * shared finalize CASE settles its close_reason to 'superseded' — the
+     * supersede provenance survives the technical drain/disconnect reason.
      *
      * @param string $sessionId   Relay session UUID.
      * @param string $reason       Human-readable close reason.
@@ -208,7 +277,8 @@ class RelaySessionManager
         $this->flushSession($sessionId);
 
         $this->db->query(
-            'UPDATE relay_sessions SET closed_at = NOW(), close_reason = :reason
+            'UPDATE relay_sessions SET closed_at = NOW(),
+                    ' . sprintf(self::CLOSE_REASON_FINALIZE_SQL, ':reason') . '
              WHERE id = :id',
             [
                 'reason' => $reason,
@@ -223,7 +293,8 @@ class RelaySessionManager
     }
 
     /**
-     * Close open relay sessions that have had no recent frame activity.
+     * Close open relay sessions that have had no recent frame activity, then
+     * prune closed rows past the retention window.
      *
      * A live tunnel refreshes `last_frame_at` (via touchLastFrame, recordBytesIn/recordBytesOut,
      * and the 30s heartbeat timer) well within this threshold,
@@ -231,20 +302,34 @@ class RelaySessionManager
      * open rows left behind when closeSession() was not reached (worker
      * restart, dropped connection), keeping the dashboard's "active relays"
      * count accurate. Multi-worker-safe: the single relay worker owns sessions
-     * and the UPDATE is idempotent.
+     * and the UPDATE is idempotent. Sessions carrying the 'superseding' marker
+     * are finalized to 'superseded' by the shared CASE (tunnel-016) rather than
+     * being mislabeled stale.
      *
      * `last_frame_at` is stored as unix seconds; `opened_at` is a DATETIME, so
      * it is wrapped in UNIX_TIMESTAMP() for sessions that never sent a frame.
      *
+     * The retention prune (tunnel-029) runs every tick after the reap: closed
+     * rows older than `$retentionDays` are deleted in one bounded batch,
+     * mirroring the heartbeat pruner's two-phase keyed delete
+     * ({@see \Phlix\Hub\ServerReaper::sweepHeartbeats()}). The idle-reaper cadence
+     * drains any backlog across successive ticks; open rows (including
+     * superseding ones) are never deleted.
+     *
      * @param int $thresholdSeconds Sessions idle longer than this are closed.
+     * @param int $retentionDays    Closed rows older than this many days are pruned.
      *
      * @return int Number of sessions closed (best-effort; 0 if not obtainable).
+     *             The prune count is logged separately, not folded in.
      */
-    public function reapStaleSessions(int $thresholdSeconds = 180): int
-    {
+    public function reapStaleSessions(
+        int $thresholdSeconds = 180,
+        int $retentionDays = self::DEFAULT_RELAY_SESSION_RETENTION_DAYS,
+    ): int {
         /** @var mixed $result */
         $result = $this->db->query(
-            "UPDATE relay_sessions SET closed_at = NOW(), close_reason = 'stale'
+            "UPDATE relay_sessions SET closed_at = NOW(),
+                    " . sprintf(self::CLOSE_REASON_FINALIZE_SQL, "'stale'") . "
              WHERE closed_at IS NULL
                AND COALESCE(last_frame_at, UNIX_TIMESTAMP(opened_at)) < (UNIX_TIMESTAMP() - :threshold)",
             ['threshold' => $thresholdSeconds],
@@ -259,7 +344,83 @@ class RelaySessionManager
             ]);
         }
 
+        $this->pruneClosedSessions($retentionDays);
+
         return $closed;
+    }
+
+    /**
+     * Delete closed relay-session rows older than the retention window.
+     *
+     * Two-phase keyed delete (deadlock avoidance), mirroring
+     * {@see \Phlix\Hub\ServerReaper::sweepHeartbeats()}:
+     *
+     *  1. A plain, non-locking consistent SELECT picks the primary keys of up
+     *     to {@see RELAY_SESSION_PRUNE_BATCH_SIZE} expired rows, ordered by
+     *     `id`. The `idx_relay_sessions_closed_at` index (migration 057) —
+     *     added for exactly this range scan — keeps it tight.
+     *  2. `DELETE ... WHERE id IN (:id_0, …)` removes exactly those rows by
+     *     PRIMARY KEY (colon-free named placeholders; workerman/mysql prepends
+     *     `:`), locking only the specific PK rows in PK order instead of
+     *     next-key/gap-locking the whole expired range against concurrent
+     *     session-close writes.
+     *
+     * @param int $retentionDays Age past which closed rows are removed.
+     *
+     * @return int Number of rows deleted.
+     */
+    private function pruneClosedSessions(int $retentionDays): int
+    {
+        /** @var mixed $rows */
+        $rows = $this->db->query(
+            'SELECT id FROM relay_sessions
+             WHERE closed_at IS NOT NULL
+               AND closed_at < NOW() - INTERVAL :retention DAY
+             ORDER BY id
+             LIMIT ' . self::RELAY_SESSION_PRUNE_BATCH_SIZE,
+            ['retention' => $retentionDays],
+        );
+
+        $ids = [];
+        if (is_array($rows)) {
+            /** @var list<array<string, mixed>> $rows */
+            foreach ($rows as $row) {
+                /** @var mixed $rawId */
+                $rawId = $row['id'] ?? null;
+                if (is_string($rawId) && $rawId !== '') {
+                    $ids[] = $rawId;
+                }
+            }
+        }
+
+        // Nothing expired — no lock-taking DELETE needed.
+        if ($ids === []) {
+            return 0;
+        }
+
+        $placeholders = [];
+        $params = [];
+        foreach ($ids as $i => $id) {
+            $key = 'id_' . $i;
+            $placeholders[] = ':' . $key;
+            $params[$key] = $id;
+        }
+
+        /** @var mixed $result */
+        $result = $this->db->query(
+            'DELETE FROM relay_sessions WHERE id IN (' . implode(', ', $placeholders) . ')',
+            $params,
+        );
+        $deleted = is_numeric($result) ? (int) $result : 0;
+
+        if ($deleted > 0) {
+            $this->logger->info('Relay: pruned closed relay sessions', [
+                'deleted' => $deleted,
+                'retention_days' => $retentionDays,
+            ]);
+        }
+
+        return $deleted;
     }
 
     /**
@@ -278,8 +439,9 @@ class RelaySessionManager
      * `$liveServerIds` is the set of server UUIDs with a live tunnel right now
      * (empty at a fresh worker start, where every open row is therefore an
      * orphan). The DELETE-free UPDATE marks rows closed with `close_reason`,
-     * preserving byte-accounting history. Colon-free named placeholders are used
-     * for the IN-list (workerman/mysql prepends `:`).
+     * preserving byte-accounting history; rows still carrying the 'superseding'
+     * marker finalize to 'superseded' via the shared CASE. Colon-free named
+     * placeholders are used for the IN-list (workerman/mysql prepends `:`).
      *
      * @param list<string> $liveServerIds Server UUIDs with a live tunnel.
      * @param string       $reason        Close reason recorded on each orphan.
@@ -303,7 +465,8 @@ class RelaySessionManager
 
         /** @var mixed $result */
         $result = $this->db->query(
-            'UPDATE relay_sessions SET closed_at = NOW(), close_reason = :reason
+            'UPDATE relay_sessions SET closed_at = NOW(),
+                    ' . sprintf(self::CLOSE_REASON_FINALIZE_SQL, ':reason') . '
              WHERE closed_at IS NULL' . $exclusion,
             $params,
         );
@@ -333,6 +496,10 @@ class RelaySessionManager
      * for completeness but is always NULL: the WHERE filter admits only
      * open sessions.
      *
+     * S-tunnel-26: superseding rows are excluded as well. During the H-R6
+     * drain window a prior session is open but no longer CURRENT — the caller
+     * wants the one non-superseding open row (registerServer()'s invariant).
+     *
      * @param string $serverId Server UUID.
      *
      * @return array<string, mixed>|null Session record or null.
@@ -342,12 +509,13 @@ class RelaySessionManager
     {
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
-            'SELECT id, server_id, worker_node,
+            "SELECT id, server_id, worker_node,
                     UNIX_TIMESTAMP(opened_at) AS opened_at,
                     closed_at, bytes_in, bytes_out, close_reason, last_frame_at
              FROM relay_sessions
              WHERE server_id = :server_id AND closed_at IS NULL
-             LIMIT 1',
+               AND (close_reason IS NULL OR close_reason <> '" . self::CLOSE_REASON_SUPERSEDING . "')
+             LIMIT 1",
             ['server_id' => $serverId],
         );
 

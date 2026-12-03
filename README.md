@@ -1587,7 +1587,7 @@ A deployment running a non-default sql_mode must re-verify both paths.
 | `library_shares` | Per-library shares with read-only / read-write levels |
 | `dns_challenges` | DNS-01 challenge records for subdomain TLS |
 | **Relay** | |
-| `relay_sessions` | One row per open WebSocket relay session |
+| `relay_sessions` | One row per WebSocket relay session. A superseded connection marks the prior open row `close_reason='superseding'` and leaves it open; `closed_at` is stamped only at the real close (end-of-drain, disconnect, or the stale/orphan backstops), which finalizes such rows to `'superseded'`. Closed rows are pruned in bounded batches on every idle-reaper tick once older than a 7-day retention window (mirrors heartbeat retention; migration 057's `idx_relay_sessions_closed_at` backs the prune range scan) |
 | `relay_user_quotas` | Per-user relay byte usage + download/upload caps + `max_concurrent_streams` |
 | `relay_user_settings` | Durable per-user relay settings — the operator-configured bandwidth throttle (`throttle_bps`), which survives the monthly quota rollover |
 | `client_relay_tokens` | Short-lived per-user, server-scoped relay bearer tokens — SHA-256 hash only at rest; the plaintext is returned exactly once at mint |
