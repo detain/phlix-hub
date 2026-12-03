@@ -69,6 +69,7 @@ use Phlix\Hub\Http\Controllers\SubdomainController;
 use Phlix\Hub\Http\Controllers\ThemesController;
 use Phlix\Hub\Http\Controllers\UserPasswordController;
 use Phlix\Hub\Http\Controllers\UserQuotaController;
+use Phlix\Hub\Http\HeaderPhaseGuard;
 use Phlix\Hub\Http\Middleware\AdminMiddleware;
 use Phlix\Hub\Http\Middleware\AlexaSignatureMiddleware;
 use Phlix\Hub\Http\Middleware\AuthMiddleware;
@@ -2528,8 +2529,33 @@ final class Application
         // bound). The protocol refuses (with its own 413) any request whose
         // headers+body exceed the cap BEFORE the body is ever parsed, so the
         // bound lives at the boundary, not inside a handler's memory.
-        $worker->onConnect = static function (TcpConnection $connection): void {
-            $connection->maxPackageSize = self::MAX_REQUEST_BODY_BYTES;
+        //
+        // S-hub-edge-15 (phlix-hub-edge-017): the cap bounds SIZE; the
+        // HeaderPhaseGuard below bounds TIME on the same socket — a client
+        // that connects and trickles (or never speaks) used to hold the
+        // connection + reassembly buffer indefinitely. The guard composes
+        // OVER the cap pin (inner runs first, every connection keeps the
+        // declared bound whatever the deadline config parses to) — the WS
+        // trio's HOST-3 deadline family, applied to the HTTP front door.
+        $httpHeaderTimeoutSeconds = HeaderPhaseGuard::resolveTimeoutSeconds(
+            $this->config['http_header_timeout_seconds'] ?? null,
+        );
+        $worker->onConnect = HeaderPhaseGuard::compose(
+            static function (TcpConnection $connection): void {
+                $connection->maxPackageSize = self::MAX_REQUEST_BODY_BYTES;
+            },
+            $httpHeaderTimeoutSeconds,
+            sprintf('http :%d', $port),
+        );
+
+        // S-hub-edge-15 belt: the armed map must not outlive the connection
+        // (spl_object_id reuse after destroy could otherwise let a stale slot
+        // mask a new connection's deadline bookkeeping). Cancelling an
+        // already-released connection is a no-op, so the guard's own
+        // close-on-timeout path (which fires this handler via destroy) is
+        // safe by identity, never by ordering.
+        $worker->onClose = static function (TcpConnection $connection): void {
+            HeaderPhaseGuard::cancel($connection);
         };
 
         // Close DB connections in onWorkerStop (still in coroutine context) so
@@ -2692,6 +2718,12 @@ final class Application
             $maintenanceGate,
             &$sharedCollector,
         ): void {
+            // S-hub-edge-15: a complete request has now landed — release the
+            // header-phase deadline BEFORE anything else runs (wire law: the
+            // guard is invisible to clients that spoke correctly; body-cap
+            // 413s and every later path are the dispatch boundary's own
+            // behavior, unaffected by the guard).
+            HeaderPhaseGuard::cancel($connection);
             /** @var MetricsCollector|null $collector */
             $collector = $sharedCollector;
             $startTime = $collector !== null ? self::latencyNowSeconds() : 0.0;

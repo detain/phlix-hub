@@ -1371,6 +1371,7 @@ the `PHLIX_HUB_RATELIMIT_*` envs below, so when it is set the env defaults are N
 | `HUB_RELAY_BIND` | `0.0.0.0` | Bind address for the `:8802` relay listener (`WsTlsContext::listenString()` at `RelayWorker.php:331`). The direct-dial law — enrolled phlix-servers dial this port across the network — is why the default stays all-interfaces; pin to loopback only when every server reaches the hub through a local proxy. `:8802` also carries each server's durable enrollment JWT, so restrict via firewall before pinning |
 | `HUB_FEDERATION_BIND` | `0.0.0.0` | Bind address for the `:8805` federation listener (`WsTlsContext::listenString()` at `FederationWorker.php:329`), the master-side sibling of `HUB_RELAY_BIND` above: leaf hubs dial it across the network, so the default stays all-interfaces; pin only for a proxied topology |
 | `HUB_RELAY_WS_HANDSHAKE_TIMEOUT_SECONDS` | `30.0` | Pre-upgrade HTTP-`Upgrade` deadline in seconds for the `:8802`/`:8803`/`:8804`/`:8805` listeners (the TLS handshake leg counts): a connection that completes transport but never sends `Upgrade` is closed with `reason=handshake_timeout` instead of holding a worker slot forever (HUB-S32; consumer `src/Relay/InboundHandshakeGuard.php`). `0` disables the guard, a negative value falls back to the default |
+| `HUB_HTTP_HEADER_TIMEOUT_SECONDS` | `30.0` | Header-phase (slow-loris) deadline in seconds for `:8800` HTTP worker connections: a socket that is accepted but never delivers a complete request head is force-closed at the deadline with `reason=header_phase_timeout` instead of holding a worker slot and the reassembly buffer indefinitely (S-hub-edge-15; consumer `src/Http/HeaderPhaseGuard.php` — the TIME-domain twin of the M-HUB-30 size cap; the body cap stays the dispatch-boundary 413). `0` disables the guard, a negative value falls back to the default |
 | `HUB_COOKIE_INSECURE` | unset | Drops `Secure` from cookies set through `Response::cookie()`, and is the env twin of the stored `auth.cookie.insecure` override: since the CP-011 cookie-session contract the hub DOES set session cookies on browser-class issuance paths (gated by `auth.cookie.enabled`, §2.4 scheme law of that contract), and this opt-in is how a plain-HTTP deployment makes them usable — never a silent Secure downgrade (CD-3a). The CP-012 CSRF Origin guard applies to cookie-authenticated state-changing requests regardless of this flag |
 | `XDEBUG_MODE` | `off` | Xdebug mode inside the container (`docker/php.ini` §[xdebug] block; formerly also cited as an installer-generated bare-metal ini — that path was REMOVED 2026-11-05: after the swoole coroutine-teardown GPF evidence the installer no longer installs php-xdebug or writes any xdebug ini, and `--update` DISARMS an enablement an older recipe left (`phlix_disarm_xdebug`; HOST-5 Q6/Q8, owner ruling)). **Never set `debug` or `trace` in production**: `start_with_request = trigger` means any request carrying the trigger value arms step-debugging/tracing, and traces land in `/tmp/xdebug` — pre-created inside the container's shared world-writable `/tmp` (`docker-entrypoint.sh` boot mkdir; `xdebug.trace_output_dir` in the same `docker/php.ini` block). On today's bare metal the installer ships no xdebug at all, so the trace directory is a container-surface concern |
 | `XDEBUG_TRIGGER` | `devdebug` | Trigger value for the mode above (`docker/php.ini` §[xdebug] block). Treat it as a secret if you ever enable a debug/trace mode on a reachable host; the former `.env.example` carried it as plain text and was deleted because nothing in this repo loads `.env` files (no dotenv in the lock) |
@@ -1460,6 +1461,15 @@ WebSocket handshakes (:8802/:8803/:8804/:8805) reject with WS close code **1013*
 > answers an over-cap body with **413** and the registered `invalid_payload` code — before the
 > maintenance gate and before any route handler reads it. Relay (:8802/:8803), SyncPlay (:8804)
 > and federation (:8805) frames carry their own smaller documented bounds (`docs/websockets.md`).
+
+> **Header-phase deadline (S15 slow-loris guard).** The size cap above bounds HOW MUCH a
+> connection may materialize; `src/Http/HeaderPhaseGuard.php` bounds HOW LONG one may stay
+> undelivered: every HTTP connection arms a one-shot deadline at TCP-accept
+> (`HUB_HTTP_HEADER_TIMEOUT_SECONDS`, default 30.0 — the `InboundHandshakeGuard` family value),
+> and a client that trickles headers or falls silent after connect is force-closed with
+> `reason=header_phase_timeout` (transport counters only, never payload). The first complete
+> request dispatch cancels the deadline, so keep-alive idle between requests is legitimate and
+> untouched; `0` disables the guard.
 
 #### Update checks ([`config/updates.php`](config/updates.php))
 

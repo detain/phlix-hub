@@ -26,6 +26,23 @@ return [
     'port'          => $hubPort,
     'workers'       => $envInt('HUB_WORKERS', 2),
 
+    // S-hub-edge-15 (phlix-hub-edge-017): deadline (seconds) the HTTP front
+    // door waits, per accepted connection, for a COMPLETE first request
+    // after TCP-accept. The 1 MiB body cap (M-HUB-30) bounds size, not
+    // time — a client that trickles request bytes or falls silent after
+    // connect used to hold the connection + vendor reassembly buffer
+    // indefinitely (slow-loris). Default 30 s carries the WS family's
+    // HOST-3 math: healthy accept→complete-request lands <1 s, the worst
+    // LEGITIMATE class (retransmit storm, ≈ 9-11 s, REVIEW-HUB-GUARD §5)
+    // stays fully covered, while the defended stall class holds sockets for
+    // MINUTES; `0` disables the deadline (the family's "`0` = off" law) and
+    // a negative value is a typo, not a policy → parsed to the default.
+    // The window runs accept → first dispatch only; idle time between two
+    // complete requests on a healthy HAProxy keepalive connection is a
+    // legitimate state and is deliberately NOT governed.
+    // Consumer: \Phlix\Hub\Http\HeaderPhaseGuard via Application.
+    'http_header_timeout_seconds' => $envFloat('HUB_HTTP_HEADER_TIMEOUT_SECONDS', 30.0),
+
     // R14-15 — auxiliary listener ports. Before this block these keys were
     // read at their call sites ONLY through `?? <default>` fallbacks that no
     // config ever set — configurability theater. Each is now wired through
