@@ -127,12 +127,15 @@ final class CommonServicesProvider implements ServiceProviderInterface
                 // ConnectionPool::getConnection('mysql') in CoreServicesProvider),
                 // NOT the dedicated 'txn' connection: these are single-statement
                 // reads/writes, not a multi-statement transaction. The other
-                // twelve surfaces stay worker-local in-memory below — server_claims
+                // fourteen surfaces stay worker-local in-memory below — server_claims
                 // among them deliberately (its guesser is an authenticated,
                 // account-metered user against a ~2^40/600s space; see the
                 // SERVER_CLAIMS const docblock for the full alexa-posture law).
                 // invite_redeem joins the server_claims class when it landed
                 // (minors campaign M-HUB-21): authenticated, member-keyed.
+                // oauth_token (S-hub-identity-11) stays worker-local by the same
+                // FEDERATION_CONNECT law: its guard must not route through the
+                // DB it exists to protect.
                 $definitions[$id] = factory(
                     static function (Connection $db) use ($spec, $rateLimit, $rateLimitOverride): DbRateLimiter {
                         /** @var array{max: int, window: int} $eff */

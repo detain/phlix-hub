@@ -11,9 +11,12 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Http\Controllers;
 
+use Phlix\Hub\Auth\RateLimitException;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
+use Phlix\Hub\Common\RateLimit\RateLimitProfiles;
 use Phlix\Hub\Http\ControllerRequests;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
@@ -46,7 +49,7 @@ use function substr;
  * |-------------------------|----------------|---------------|
  * | `GET  /oauth/authorize` | AuthMiddleware | **No**        |
  * | `POST /oauth/authorize` | AuthMiddleware | Yes           |
- * | `POST /oauth/token`     | none (client authenticates itself) | No |
+ * | `POST /oauth/token`     | none (own budget) | No           |
  *
  * ## Consent is enforced, not merely displayed
  *
@@ -104,6 +107,18 @@ final class OAuthController
     public const string AUTHORIZE_PATH = '/oauth/authorize';
 
     /**
+     * Bucket-key prefix for the token endpoint's failure budget
+     * (S-hub-identity-11, finding phlix-hub-identity-009). The IP leg is this
+     * prefix + the trusted client ip (`?: 'unknown'`, the sibling-limiter
+     * law); the account leg is
+     * {@see RateLimitProfiles::OAUTH_ACCOUNT_KEY_PREFIX} + the fingerprint of
+     * the SUBMITTED client id. Posture, budget and reasoning:
+     * {@see RateLimitProfiles::OAUTH_TOKEN}; key shapes:
+     * {@see checkRateLimit()}.
+     */
+    private const string RATE_LIMIT_KEY_PREFIX = 'oauth:token:';
+
+    /**
      * ⚠ The logger is INJECTED, not fetched from {@see LoggerFactory} inside the
      * constructor. A static factory call there needs the application's logger
      * configuration to have been loaded, which makes the controller impossible
@@ -117,6 +132,17 @@ final class OAuthController
      * @param OAuthTokenService        $tokens  Access/refresh token store.
      * @param AuditLogger              $audit   Audit trail for grants and refusals.
      * @param StructuredLogger         $log     Auth-channel log for operator-only detail.
+     * @param ?RateLimiterInterface    $limiter Token-endpoint failure budget —
+     *                                          container id
+     *                                          {@see RateLimitProfiles::OAUTH_TOKEN}.
+     *                                          The container ALWAYS supplies it
+     *                                          (pinned by
+     *                                          OAuthTokenRateLimitWiringTest);
+     *                                          the nullable seam exists only so
+     *                                          hand-constructed harnesses keep
+     *                                          compiling — unset, the endpoint
+     *                                          behaves exactly as it did
+     *                                          pre-cure, never worse.
      */
     public function __construct(
         private readonly OAuthClientRegistry $clients,
@@ -126,6 +152,7 @@ final class OAuthController
         private readonly AuditLogger $audit,
         private readonly StructuredLogger $log,
         private readonly UserRepository $users,
+        private readonly ?RateLimiterInterface $limiter = null,
     ) {
     }
 
@@ -370,7 +397,31 @@ final class OAuthController
      *
      * Ungated by route middleware: the caller is a CLIENT, not a hub user, and
      * authenticates itself here with `client_id` (+ `client_secret` when
-     * confidential) plus, for the code grant, proof of the PKCE verifier.
+     * confidential) plus, for the code grant, proof of the PKCE verifier. The
+     * middleware-free law stays literally true — what guards this surface is
+     * the in-controller OAUTH_TOKEN budget below, so adding a limiter never
+     * moved the route into a gated group (ApplicationRouteCompositionTest
+     * pins the ungated registration and this budget in the same file).
+     *
+     * The budget (finding phlix-hub-identity-009, S-hub-identity-11): before
+     * this existed every attempt cost a client-registry read and, on failure,
+     * an audit row — a write amplifier on the only credential surface that
+     * needs no hub account at all. Now each attempt first PEEKS the
+     * failure-counted {@see RateLimitProfiles::OAUTH_TOKEN} budget on two legs
+     * (per-IP and per-submitted-client-id, the S-hub-identity-01 login shape);
+     * a refused attempt is FREE — no registry read, no code or token
+     * consumption, no audit write. Only FAILED attempts spend budget: a
+     * healthy client's routine rotation never touches it, and a success never
+     * CLEARS a spent window either (the laundering law). A spent window is
+     * answered with the hub's standard `rate_limited` 429 envelope —
+     * `Retry-After` plus the human sentence — the same machine shape
+     * login/MCP/signup use for operational refusals, deliberately not the
+     * RFC 6749 `{error, error_description}` token-error shape: a throttle is
+     * not an OAuth protocol error. Requests that never reach an
+     * authentication check (an unsupported `grant_type` answers with a cheap
+     * 400 that does no DB work) spend nothing — the McpController
+     * credential-less law that a flood may not mint buckets through the
+     * counting path.
      *
      * @param Request               $request Incoming request.
      * @param array<string, string> $params  Path parameters (unused).
@@ -382,8 +433,20 @@ final class OAuthController
         $body      = $request->body;
         $grantType = ControllerRequests::stringOrEmpty($body, 'grant_type');
 
+        // Peek BEFORE any work: inside a spent window the registry is not
+        // queried at all, which is the whole point of the guard.
+        $ipKey     = self::RATE_LIMIT_KEY_PREFIX . (($ip = $request->getTrustedClientIp()) !== '' ? $ip : 'unknown');
+        $clientKey = self::accountRateLimitKey($this->submittedClientId($request));
+        try {
+            $this->checkRateLimit($ipKey, $clientKey);
+        } catch (RateLimitException $e) {
+            return self::rateLimited($e);
+        }
+
         $client = $this->authenticateClient($request);
         if ($client === null) {
+            $this->recordFailedAttempt($ipKey, $clientKey);
+
             return $this->tokenError(
                 401,
                 OAuthError::INVALID_CLIENT,
@@ -392,11 +455,17 @@ final class OAuthController
         }
 
         if (hash_equals(self::GRANT_AUTHORIZATION_CODE, $grantType)) {
-            return $this->exchangeAuthorizationCode($request, $client);
+            $response = $this->exchangeAuthorizationCode($request, $client);
+            $this->recordFailedGrant($response, $ipKey, $clientKey);
+
+            return $response;
         }
 
         if (hash_equals(self::GRANT_REFRESH_TOKEN, $grantType)) {
-            return $this->exchangeRefreshToken($request, $client);
+            $response = $this->exchangeRefreshToken($request, $client);
+            $this->recordFailedGrant($response, $ipKey, $clientKey);
+
+            return $response;
         }
 
         return $this->tokenError(
@@ -404,6 +473,126 @@ final class OAuthController
             OAuthError::UNSUPPORTED_GRANT_TYPE,
             'Supported grant types are authorization_code and refresh_token.',
         );
+    }
+
+    /**
+     * Peek the two OAUTH_TOKEN bucket legs and refuse when either window is
+     * spent.
+     *
+     * Both legs throw the SAME exception, so both refusals share one
+     * envelope — a client-leg refusal leaks nothing about whether the
+     * submitted id is registered (no enumeration oracle; the identical posture
+     * to the login two-leg budget).
+     *
+     * @param string $ipKey     The per-IP bucket key (never empty).
+     * @param string $clientKey The per-submitted-client bucket key, or '' when
+     *                          no client id was submitted.
+     *
+     * @throws RateLimitException When either leg's window is spent.
+     */
+    private function checkRateLimit(string $ipKey, string $clientKey): void
+    {
+        $limiter = $this->limiter;
+        if ($limiter === null) {
+            return;
+        }
+
+        foreach ([$ipKey, $clientKey] as $key) {
+            if ($key === '') {
+                continue;
+            }
+
+            $state = $limiter->peek($key);
+            if ($state->limited) {
+                throw new RateLimitException(resetAt: $state->resetAt, remaining: 0);
+            }
+        }
+    }
+
+    /**
+     * The client-shaped leg of the OAUTH_TOKEN budget: the prefix plus the
+     * fingerprint of the SUBMITTED client id, or '' when nothing was
+     * submitted.
+     *
+     * Exactly the shape {@see RateLimitProfiles::OAUTH_ACCOUNT_KEY_PREFIX}
+     * documents — unknown ids collapse (a grind against a nonexistent id
+     * spends that fingerprint's own bucket, so guessing wrong never mints a
+     * fresh one), and the bucket is keyed by data the attacker submits, never
+     * by anything the server has to look up.
+     */
+    private static function accountRateLimitKey(string $clientId): string
+    {
+        return $clientId === ''
+            ? ''
+            : RateLimitProfiles::OAUTH_ACCOUNT_KEY_PREFIX . AuditLogger::identifierFingerprint($clientId);
+    }
+
+    /**
+     * The `client_id` this request PRESENTS, before any validation — the same
+     * extraction {@see authenticateClient()} performs, so the bucket being
+     * charged is exactly the identity the credential check is about to be
+     * made against (basic auth first, then the body field).
+     */
+    private function submittedClientId(Request $request): string
+    {
+        $basic = self::basicCredentials($request);
+
+        return $basic['id'] ?? ControllerRequests::stringOrEmpty($request->body, 'client_id');
+    }
+
+    /**
+     * Count one failed attempt against both legs.
+     *
+     * Failures ONLY: routine successful traffic — the legitimate refresh
+     * rotation of healthy clients — must never spend this budget (the
+     * login/MCP law). A success never RESETS either: a spent window surviving
+     * the attacker's own success is the S-hub-identity-01 laundering law.
+     */
+    private function recordFailedAttempt(string $ipKey, string $clientKey): void
+    {
+        $limiter = $this->limiter;
+        if ($limiter === null) {
+            return;
+        }
+
+        $limiter->hit($ipKey);
+        if ($clientKey !== '') {
+            $limiter->hit($clientKey);
+        }
+    }
+
+    /**
+     * Count a failed grant exchange (any 4xx the grant paths return) against
+     * the same budget — those attempts already spent the registry read,
+     * consumed or burned the code/token, and wrote the audit row. A 2xx
+     * spends nothing.
+     *
+     * @param Response $response  The grant path's response.
+     * @param string   $ipKey     The per-IP bucket key.
+     * @param string   $clientKey The per-submitted-client bucket key, or ''.
+     */
+    private function recordFailedGrant(Response $response, string $ipKey, string $clientKey): void
+    {
+        if ($response->statusCode < 400) {
+            return;
+        }
+
+        $this->recordFailedAttempt($ipKey, $clientKey);
+    }
+
+    /**
+     * Map the throttle refusal onto the hub's standard 429 frame — the same
+     * shape {@see \Phlix\Hub\Http\Controllers\AuthController} uses: a throttle
+     * in front of a live client is a human sentence and a `Retry-After`, not
+     * a bare machine frame; wire-ADDITIVE.
+     */
+    private static function rateLimited(RateLimitException $e): Response
+    {
+        $retryAfter = $e->retryAfterSeconds();
+
+        return Response::rateLimited($retryAfter, [
+            'message' => RateLimitException::retryAfterMessage($retryAfter),
+        ]);
     }
 
     /**

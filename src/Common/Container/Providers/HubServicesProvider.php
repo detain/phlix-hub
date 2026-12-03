@@ -410,6 +410,7 @@ final class HubServicesProvider implements ServiceProviderInterface
                 OAuthTokenService $tokens,
                 AuditLogger $audit,
                 UserRepository $users,
+                RateLimiterInterface $limiter,
             ): OAuthController {
                 return new OAuthController(
                     $clients,
@@ -419,13 +420,18 @@ final class HubServicesProvider implements ServiceProviderInterface
                     $audit,
                     LoggerFactory::get(LogChannels::AUTH),
                     $users,
+                    $limiter,
                 );
             })->parameter('clients', get(OAuthClientRegistry::class))
                 ->parameter('tickets', get(ConsentTicketService::class))
                 ->parameter('codes', get(AuthorizationCodeService::class))
                 ->parameter('tokens', get(OAuthTokenService::class))
                 ->parameter('audit', get(AuditLogger::class))
-                ->parameter('users', get(UserRepository::class)),
+                ->parameter('users', get(UserRepository::class))
+                // S-hub-identity-11: the token endpoint's failure budget
+                // (RateLimitProfiles::OAUTH_TOKEN, per-worker like its
+                // mint/ceremony siblings).
+                ->parameter('limiter', get(RateLimitProfiles::OAUTH_TOKEN)),
 
             // --- OAuth resource server (S286) -------------------------------
             // The consumer S92 never had. Until this binding existed an OAuth

@@ -4981,6 +4981,12 @@ paths:
         Error codes are deliberately coarse: `invalid_grant` covers an unknown code, an expired code, a
         replayed code, a code belonging to another client, a redirect-URI mismatch and a failed PKCE
         check, so a holder of a stolen code cannot learn which binding still defeats them.
+
+        The endpoint is budgeted IN THE CONTROLLER (S-hub-identity-11): a failure-counted
+        `oauth_token` limiter (per worker, keyed by the trusted client IP and the fingerprint of the
+        submitted `client_id`) is consulted before any client lookup, so a spent window answers with
+        the hub-wide 429 `rate_limited` envelope — not an RFC 6749 error document — and the refused
+        request performs no database work at all.
       x-phlix-middleware: []
       security:
         # A confidential client authenticates with HTTP Basic (or the equivalent
@@ -5019,6 +5025,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OAuthErrorResponse"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
   "/oauth/userinfo":
     get:
       operationId: "get_oauth_userinfo"

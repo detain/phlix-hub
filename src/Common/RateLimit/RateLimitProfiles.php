@@ -17,7 +17,8 @@ namespace Phlix\Hub\Common\RateLimit;
  *
  * Each surface (login / proxy / heartbeat / JWKS / relay-connect / client-mount /
  * mcp / alexa / signup / server-claims / federation-connect / federation-frame /
- * invite-redeem / syncplay-mount / client-relay-token / client-request-create)
+ * invite-redeem / syncplay-mount / client-relay-token / client-request-create /
+ * oauth-token)
  * gets its OWN limiter instance registered
  * under the matching `rate_limiter.<surface>` container id — a single shared
  * login-grade limiter is wrong for everything but login (HB-4.6).
@@ -30,10 +31,10 @@ namespace Phlix\Hub\Common\RateLimit;
  * — a profile added without a matching header update goes red the same commit
  * (this prose rotted silently twice before the pin existed).
  *
- * Thresholds are PER-WORKER for thirteen of the sixteen surfaces (count rotated
- * by M-HUB-23, which added `client_request_create`). `proxy`, `heartbeat`,
- * `jwks`, `alexa`, `server_claims`, `invite_redeem`, `client_relay_token` and
- * `client_request_create` are enforced on the
+ * Thresholds are PER-WORKER for fourteen of the seventeen surfaces (count rotated
+ * by S-hub-identity-11, which added `oauth_token`). `proxy`, `heartbeat`,
+ * `jwks`, `alexa`, `server_claims`, `invite_redeem`, `client_relay_token`,
+ * `client_request_create` and `oauth_token` are enforced on the
  * `HUB_WORKERS` HTTP
  * workers, so each keeps an INDEPENDENT per-worker counter and the effective
  * soft-global limit is roughly `max × HUB_WORKERS` (mirrors HB-3.4);
@@ -327,12 +328,48 @@ final class RateLimitProfiles
     public const string CLIENT_REQUEST_CREATE = 'rate_limiter.client_request_create';
 
     /**
+     * Container id for the `POST /oauth/token` credential-exchange limiter
+     * (S-hub-identity-11, finding phlix-hub-identity-009).
+     *
+     * PER-WORKER (soft-global), the {@see ALEXA} posture — and deliberately NOT
+     * the DB-backed login/mcp/signup posture, for the {@see FEDERATION_CONNECT}
+     * reason restated: the guard must not route through the database it exists
+     * to protect. Pre-cure EVERY unauthenticated attempt — garbage included —
+     * ran an `oauth_clients` registry SELECT, and every failure wrote an
+     * `audit_logs` row plus an auth-channel log line: an unauthenticated
+     * write-amplifier in front of the hub's one credential-taking endpoint
+     * that carried no budget at all, the exact flood class {@see ALEXA} and
+     * {@see SYNCPLAY_MOUNT} exist to stop (RFC 9700 §4.7.3 asks for the same
+     * bound on token endpoints).
+     *
+     * The secret guarded here is a client id + client secret, not a
+     * user-chosen password: a 64-hex secret cannot be ground at line rate, so
+     * the ×HUB_WORKERS multiplier of a worker-local counter does not reopen a
+     * credential-guess path the way a per-worker {@see LOGIN} would. What the
+     * budget bounds is the per-attempt DB/audit cost and the account leg below.
+     *
+     * Counted FAILURES ONLY (the login/MCP law, via
+     * {@see \Phlix\Hub\Http\Controllers\OAuthController::token()}): a rotating
+     * refresh-token client succeeding thousands of times never consumes
+     * budget, and a success NEVER clears a spent window either
+     * (S-hub-identity-01's laundering law — a legitimate exchange must not
+     * launder a grinding window). 10 / 60s mirrors the
+     * {@see FEDERATION_CONNECT} ceremony budget: a misconfigured client fails
+     * a handful of times a minute at worst before its operator looks, while a
+     * grind is capped at ten registry-read-and-audit-row attempts per minute
+     * per bucket per worker before the refusals go free (peek-gated BEFORE
+     * any DB work).
+     */
+    public const string OAUTH_TOKEN = 'rate_limiter.oauth_token';
+
+    /**
      * S-hub-identity-01 (finding phlix-hub-identity-001) — the per-account
      * key prefix of the LOGIN budget's second leg.
      *
      * LOGIN carries TWO bucket dimensions on ONE shared limiter instance
      * (the same 5 / 900 budget governs both legs; this is a key namespace,
-     * not a seventeenth profile — defaults() stays 16):
+     * not an extra profile — defaults() counts surfaces, and login is one
+     * surface):
      *
      *  - per-IP leg:      `auth:login:<client-ip>` (the historical shape);
      *  - per-account leg: this prefix + the 16-char hex
@@ -345,11 +382,44 @@ final class RateLimitProfiles
      * IP clear it) and the budget is worth nothing against targeted
      * credential stuffing. The account leg trips independently of source IP.
      *
-     * Future account-shaped dimensions — S11's OAUTH_TOKEN account leg
-     * follows exactly this shape — reuse the const-plus-fingerprint pattern
-     * rather than inventing new key layouts.
+     * The pattern S11's OAUTH_TOKEN account leg was planted here for —
+     * {@see OAUTH_ACCOUNT_KEY_PREFIX} reuses this exact const-plus-fingerprint
+     * shape rather than inventing a new key layout; any further account-shaped
+     * dimension should do the same.
      */
     public const string LOGIN_ACCOUNT_KEY_PREFIX = 'auth:login:acct:';
+
+    /**
+     * S-hub-identity-11 (finding phlix-hub-identity-009) — the per-client key
+     * prefix of the OAUTH_TOKEN budget's second leg, planted by
+     * {@see LOGIN_ACCOUNT_KEY_PREFIX} and following exactly its shape.
+     *
+     * OAUTH_TOKEN carries TWO bucket dimensions on ONE shared limiter
+     * instance (the same 10 / 60 budget governs both legs; this is a key
+     * namespace, not an extra profile — defaults() counts surfaces, and the
+     * token endpoint is one surface):
+     *
+     *  - per-IP leg:      `oauth:token:<client-ip>` (the flood-cost leg, the
+     *    sibling-limiter trusted-proxy law: `getTrustedClientIp() ?: 'unknown'`);
+     *  - per-client leg:  this prefix + the 16-char hex
+     *    {@see \Phlix\Hub\Common\Logger\AuditLogger::identifierFingerprint()}
+     *    of the SUBMITTED client id — never the plaintext id, and never the
+     *    secret (nothing fingerprints a credential; the id is the only stable
+     *    account-shaped handle in the request).
+     *
+     * Why the second leg exists: a leaked-or-guessed client id can be ground
+     * from a botnet — one failed exchange per IP refills every IP bucket
+     * instantly, so the IP leg alone is worth nothing against a targeted
+     * secret check on ONE client. The client leg trips independently of
+     * source address, closing the same hole the account leg closed for
+     * login. Unknown ids collapse onto their own fingerprint and absent ids
+     * mint no client-leg bucket at all (the McpController no-bucket-without-
+     * credential law, restated where a credential IS required: an empty
+     * submission has no account to guard), and the refusal envelope is
+     * identical for every leg and every key — the budget exposes nothing
+     * about which leg tripped, or whether the id exists.
+     */
+    public const string OAUTH_ACCOUNT_KEY_PREFIX = 'oauth:token:acct:';
 
     /**
      * Map of `container id => {config key, default max, default window}`.
@@ -379,6 +449,7 @@ final class RateLimitProfiles
             self::INVITE_REDEEM       => ['key' => 'invite_redeem',       'max' => 20,  'window' => 60],
             self::CLIENT_RELAY_TOKEN  => ['key' => 'client_relay_token',  'max' => 10,  'window' => 60],
             self::CLIENT_REQUEST_CREATE => ['key' => 'client_request_create', 'max' => 20, 'window' => 60],
+            self::OAUTH_TOKEN           => ['key' => 'oauth_token',           'max' => 10,  'window' => 60],
         ];
     }
 }

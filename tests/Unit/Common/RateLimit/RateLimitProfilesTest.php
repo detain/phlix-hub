@@ -65,10 +65,12 @@ final class RateLimitProfilesTest extends TestCase
         self::assertSame('rate_limiter.signup', RateLimitProfiles::SIGNUP);
     }
 
-    public function testDefaultsReturnsAllSixteenProfiles(): void
+    public function testDefaultsReturnsAllSeventeenProfiles(): void
     {
         $defaults = RateLimitProfiles::defaults();
 
+        // Seventeen since S-hub-identity-11 added `oauth_token` (the
+        // POST /oauth/token credential-grind budget).
         // Sixteen since the minors campaign M-HUB-23 added
         // `client_request_create` (the media-request create budget).
         // Fifteen since the minors campaign M-HUB-22 added
@@ -86,7 +88,7 @@ final class RateLimitProfilesTest extends TestCase
         // "a profile was added but never given a config key or a default"
         // into a red, so bumping the number without adding the matching
         // `testDefaultsContains…Profile` below defeats it.
-        self::assertCount(16, $defaults);
+        self::assertCount(17, $defaults);
     }
 
     /**
@@ -211,6 +213,57 @@ final class RateLimitProfilesTest extends TestCase
         self::assertSame('client_request_create', $defaults[RateLimitProfiles::CLIENT_REQUEST_CREATE]['key']);
         self::assertSame(20, $defaults[RateLimitProfiles::CLIENT_REQUEST_CREATE]['max']);
         self::assertSame(60, $defaults[RateLimitProfiles::CLIENT_REQUEST_CREATE]['window']);
+    }
+
+    /**
+     * S-hub-identity-11 (finding phlix-hub-identity-009): the `POST
+     * /oauth/token` credential exchange gets its own failure-counted
+     * budget — 10 / 60s, config key `oauth_token`, IP + submitted-client
+     * legs.
+     */
+    public function testDefaultsContainsOAuthTokenProfile(): void
+    {
+        $defaults = RateLimitProfiles::defaults();
+
+        self::assertArrayHasKey(RateLimitProfiles::OAUTH_TOKEN, $defaults);
+        self::assertSame('rate_limiter.oauth_token', RateLimitProfiles::OAUTH_TOKEN);
+        self::assertSame('oauth_token', $defaults[RateLimitProfiles::OAUTH_TOKEN]['key']);
+        self::assertSame(10, $defaults[RateLimitProfiles::OAUTH_TOKEN]['max']);
+        self::assertSame(60, $defaults[RateLimitProfiles::OAUTH_TOKEN]['window']);
+    }
+
+    /**
+     * S-hub-identity-11: the OAuth-token budget must stay CEREMONY-GRADE —
+     * the same {10, 60} shape as the other credential-grind-class surfaces
+     * (relay_connect, federation_connect), and materially tighter than the
+     * proxy budget that is sized for HLS burst traffic. A success costs a
+     * token issuance, a failure costs a registry read + audit row: nobody
+     * legitimately grinds this endpoint at proxy rates, so anyone widening it
+     * toward them is defeating the guard, not tuning it.
+     */
+    public function testTheOAuthTokenBudgetIsCeremonyGradeNotProxyGrade(): void
+    {
+        $defaults = RateLimitProfiles::defaults();
+
+        $oauth = $defaults[RateLimitProfiles::OAUTH_TOKEN];
+        $proxy = $defaults[RateLimitProfiles::PROXY];
+
+        self::assertSame(
+            60,
+            $oauth['window'],
+            'the oauth-token budget is per-minute by design (ceremony/rotation cadence).',
+        );
+        self::assertSame(
+            $defaults[RateLimitProfiles::FEDERATION_CONNECT]['max'],
+            $oauth['max'],
+            'the credential-grind ceremony surfaces move together; solo-widening one reopens the other.',
+        );
+        self::assertLessThan(
+            $proxy['max'],
+            $oauth['max'],
+            'the oauth-token budget is as generous as the PROXY budget, which is sized for HLS segment '
+            . 'bursts, not for credential guessing.',
+        );
     }
 
     /**

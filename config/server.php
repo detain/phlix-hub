@@ -366,8 +366,9 @@ return [
     // Per-surface rate limiting (HB-4.6). Each surface gets its OWN RateLimiter
     // (see Phlix\Hub\Common\RateLimit\RateLimitProfiles); a single login-grade
     // 5/900 limiter is wrong for everything but login. Thresholds are PER-WORKER
-    // for eleven surfaces: proxy/heartbeat/jwks/alexa/server_claims/invite_redeem
-    // run across the HUB_WORKERS HTTP workers, so each keeps an independent
+    // for fourteen surfaces: proxy/heartbeat/jwks/alexa/server_claims/
+    // invite_redeem/client_relay_token/client_request_create/oauth_token run
+    // across the HUB_WORKERS HTTP workers, so each keeps an independent
     // per-worker counter
     // and the soft-global limit is ~max × HUB_WORKERS (mirrors HB-3.4);
     // relay_connect (:8802), client_mount (:8803), syncplay_mount (:8804) and
@@ -518,6 +519,19 @@ return [
             'syncplay_mount'     => [
                 'max'    => $envInt('PHLIX_HUB_RATELIMIT_SYNCPLAY_MOUNT_MAX', 30),
                 'window' => $envInt('PHLIX_HUB_RATELIMIT_SYNCPLAY_MOUNT_WINDOW', 60),
+            ],
+            // POST /oauth/token credential-exchange budget (S-hub-identity-11,
+            // finding phlix-hub-identity-009): 10 / 60s PER-WORKER, keyed
+            // `oauth:token:<trusted ip>` and, on the account leg,
+            // `oauth:token:acct:<fingerprint of the submitted client_id>` in
+            // OAuthController::token() — failures only (login/MCP law). The
+            // pre-cure endpoint ran a registry SELECT + audit write per
+            // anonymous attempt with NO budget: the syncplay_mount
+            // write-amplifier class on the hub's credential surface. Full
+            // reasoning: RateLimitProfiles::OAUTH_TOKEN.
+            'oauth_token'        => [
+                'max'    => $envInt('PHLIX_HUB_RATELIMIT_OAUTH_TOKEN_MAX', 10),
+                'window' => $envInt('PHLIX_HUB_RATELIMIT_OAUTH_TOKEN_WINDOW', 60),
             ],
         ];
     })(),

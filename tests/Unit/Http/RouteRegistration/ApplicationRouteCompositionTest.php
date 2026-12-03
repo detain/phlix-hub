@@ -56,6 +56,11 @@ final class ApplicationRouteCompositionTest extends RouteRegistrationTestCase
      *    so `AuthMiddleware` would 302 it to `/app/login`. `OAuthController`
      *    authenticates it with `client_id` (+ `client_secret` when the client is
      *    confidential) and, for the code grant, a mandatory PKCE `code_verifier`.
+     *    Since S-hub-identity-11 the endpoint ALSO carries a failure-counted
+     *    OAUTH_TOKEN budget inside the controller (finding phlix-hub-identity-009)
+     *    — the route itself stays middleware-free, and
+     *    testOAuthTokenRateLimitLawStaysWithTheMiddlewareFreeRoute below pins
+     *    both facts together.
      *    ⚠ Note what is NOT on this list: `GET`/`POST /oauth/authorize` ARE
      *    gated by `AuthMiddleware`, because those two are the surface a HUMAN
      *    reaches, and a code may only be minted for an authenticated user. If
@@ -280,6 +285,61 @@ final class ApplicationRouteCompositionTest extends RouteRegistrationTestCase
             . "]\nNo longer ungated: ["
             . implode(', ', array_diff($expected, $ungated))
             . ']',
+        );
+    }
+
+    /**
+     * S-hub-identity-11 (finding phlix-hub-identity-009) — BOTH facts about the
+     * token endpoint, pinned in the same place the gate set lives:
+     *  1. `POST /oauth/token` is STILL middleware-free: the cure deliberately
+     *     did NOT bolt a throttle middleware onto the route; the S92 law that
+     *     the caller is a client, not a session, stands unchanged;
+     *  2. the budget now lives IN the controller: the OAUTH_TOKEN limiter is
+     *     consulted before any client authentication work (peek-before-work),
+     *     failures-only recording across the client-secret, refresh and code
+     *     grant arms, and the container boundary wires the dedicated profile.
+     * A regression that moves the gate onto the route (fact 1) or quietly
+     * deletes the in-controller budget (fact 2) reddens here.
+     */
+    public function testOAuthTokenRateLimitLawStaysWithTheMiddlewareFreeRoute(): void
+    {
+        $router = $this->runRegistrar('registerRoutes');
+        $table  = $this->routeMiddlewareByKey($router);
+
+        self::assertArrayHasKey('POST /oauth/token', $table);
+        self::assertSame(
+            [],
+            $table['POST /oauth/token'],
+            'POST /oauth/token must stay registered WITHOUT route middleware — the credential budget '
+            . 'belongs to the controller (S-hub-identity-11); a middleware here would re-gate the client surface',
+        );
+
+        $controllerSource = (string) file_get_contents(
+            __DIR__ . '/../../../../src/Http/Controllers/OAuthController.php',
+        );
+        $budgetPieces = [
+            'self::RATE_LIMIT_KEY_PREFIX',
+            '$this->checkRateLimit($ipKey, $clientKey)',
+            '$this->recordFailedAttempt($ipKey, $clientKey)',
+            '$this->recordFailedGrant($response, $ipKey, $clientKey)',
+            'RateLimitException',
+        ];
+        foreach ($budgetPieces as $token) {
+            self::assertStringContainsString(
+                $token,
+                $controllerSource,
+                'OAuthController::token() lost the in-controller OAUTH_TOKEN budget piece "' . $token . '" '
+                . '(the middleware-free route is NOT middleware-free of a budget — it carries its own)',
+            );
+        }
+
+        $providerSource = (string) file_get_contents(
+            __DIR__ . '/../../../../src/Common/Container/Providers/HubServicesProvider.php',
+        );
+        self::assertStringContainsString(
+            "->parameter('limiter', get(RateLimitProfiles::OAUTH_TOKEN))",
+            $providerSource,
+            'the container must hand OAuthController the dedicated OAUTH_TOKEN limiter (S-hub-identity-11)',
         );
     }
 
