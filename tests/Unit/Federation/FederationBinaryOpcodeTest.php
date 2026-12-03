@@ -164,6 +164,84 @@ final class FederationBinaryOpcodeTest extends TestCase
         }
     }
 
+    /**
+     * S-tunnel-06 at the controller seam over the FULL worker upgrade path:
+     * while the incumbent holds a live H-4 stamp, a second socket dialing the
+     * same route hub_id is refused — closed with the machine reason, the
+     * incumbent and stamp survive, and the refused connection leaves NO
+     * controller map state behind (its onClose is a no-op, and the worker's
+     * own close cleanup must not touch the incumbent's registration).
+     */
+    public function testWorkerUpgradeRefusesEvictionOfVerifiedIncumbent(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturnCallback(
+            static fn (string $id): array => ['id' => $id]
+        );
+
+        $connMgr = new FederationConnectionManager();
+        $controller = $this->controller($hubRepo, $connMgr);
+        $worker = $this->worker($controller, $hubRepo);
+
+        $incumbent = $this->connection('198.51.100.31');
+        $incumbent->expects(self::never())->method('close');
+        $worker->onWebSocketConnect($incumbent, $this->upgradeRequest());
+        self::assertSame($incumbent, $connMgr->getConnection(self::HUB_ID));
+        self::assertTrue($connMgr->markVerified(self::HUB_ID, $incumbent));
+
+        $newcomer = $this->connection('198.51.100.32');
+        $newcomer->expects(self::once())->method('close')->with('verified_incumbent_present');
+        $worker->onWebSocketConnect($newcomer, $this->upgradeRequest());
+
+        self::assertSame($incumbent, $connMgr->getConnection(self::HUB_ID), 'incumbent keeps the slot');
+        self::assertTrue($connMgr->isVerified(self::HUB_ID), 'stamp survives');
+        self::assertSame(1, $connMgr->connectionCount());
+        self::assertSame(1, $connMgr->getEvictionRefusals());
+
+        // The refused socket's worker-side teardown must be inert on state:
+        // no controller map entry was ever written for it (registration-first
+        // ordering), so its onClose cannot unmap or de-stamp the incumbent.
+        $worker->onClose($newcomer);
+
+        self::assertSame($incumbent, $connMgr->getConnection(self::HUB_ID));
+        self::assertTrue($connMgr->isVerified(self::HUB_ID));
+        $maps = (new ReflectionProperty(FederationRelayController::class, 'connHubIds'))->getValue(null);
+        self::assertSame([spl_object_id($incumbent) => self::HUB_ID], $maps);
+        self::assertSame(
+            1,
+            count((new ReflectionProperty(FederationRelayController::class, 'connDecoders'))->getValue(null)),
+        );
+    }
+
+    /**
+     * S-tunnel-06 boundary at the same seam: with NO verified stamp the
+     * replace-close rule is unchanged — a reconnecting leaf supersedes its
+     * own still-unproven older socket, both registrations flow through.
+     */
+    public function testWorkerUpgradeStillReplacesUnverifiedIncumbent(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturnCallback(
+            static fn (string $id): array => ['id' => $id]
+        );
+
+        $connMgr = new FederationConnectionManager();
+        $controller = $this->controller($hubRepo, $connMgr);
+        $worker = $this->worker($controller, $hubRepo);
+
+        $first = $this->connection('198.51.100.41');
+        $first->expects(self::once())->method('close'); // replaced (pre-proof, allowed)
+        $worker->onWebSocketConnect($first, $this->upgradeRequest());
+
+        $second = $this->connection('198.51.100.42');
+        $second->expects(self::never())->method('close');
+        $worker->onWebSocketConnect($second, $this->upgradeRequest());
+
+        self::assertSame($second, $connMgr->getConnection(self::HUB_ID));
+        self::assertFalse($connMgr->isVerified(self::HUB_ID));
+        self::assertSame(0, $connMgr->getEvictionRefusals());
+    }
+
     // -------------------------------------------------- leaf-side seam
 
     /**
@@ -297,9 +375,11 @@ final class FederationBinaryOpcodeTest extends TestCase
     }
 
     /** REAL controller over a REAL frame handler (final classes — composition). */
-    private function controller(FederationHubRepository $hubRepo): FederationRelayController
-    {
-        $connMgr = new FederationConnectionManager();
+    private function controller(
+        FederationHubRepository $hubRepo,
+        ?FederationConnectionManager $connMgr = null,
+    ): FederationRelayController {
+        $connMgr ??= new FederationConnectionManager();
         $keyDir = $this->tmpDir . '/keys';
         mkdir($keyDir, 0700, true);
 

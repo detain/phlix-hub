@@ -29,7 +29,12 @@ use Workerman\Connection\ConnectionInterface;
  * traffic MUST consult {@see isVerified()} before acting. The stamp is bound
  * to the connection OBJECT, not just the hubId: when a hub reconnects the new
  * socket starts unverified, and any removal of the verified socket drops the
- * stamp with it.
+ * stamp with it. Since S-tunnel-06 the converse is law as well: while a stamp
+ * is live, an unverified newcomer presenting the same hubId is REFUSED
+ * registration outright ({@see addConnection()} returns false and the caller
+ * closes the newcomer) — a route hub_id is public information, so the old
+ * replace-close rule let anyone flap the legitimate verified link and strip
+ * its proof as collateral.
  *
  * PROCESS-LOCAL: this manager lives in the DI container of ONE Workerman
  * process. The HTTP worker (:8800) and the FederationWorker (:8805) each
@@ -106,27 +111,87 @@ final class FederationConnectionManager
     }
 
     /**
+     * S-tunnel-06: total registrations REFUSED because a verified-live
+     * incumbent held the hubId. Process-local like the maps above; the count
+     * makes a flap-DoS attempt observable in aggregate the way M-HUB-01's
+     * drop counter does.
+     */
+    private int $evictionRefusals = 0;
+
+    /**
+     * S-tunnel-06: total evictions of a verified connection that this process
+     * refused.
+     */
+    public function getEvictionRefusals(): int
+    {
+        return $this->evictionRefusals;
+    }
+
+    /**
+     * Count one refused eviction and attribute it in the log. Throttled to
+     * first + every 20th like the other hot-path warnings (M-HUB-11
+     * amplification law): an attacker driving this path at the connect-limit
+     * must not amplify into a log flood. NO audit-DB write — the newcomer
+     * here is unauthenticated (pre-proof), so the file log is the honest
+     * venue; audit rows belong to identities, and this socket has none.
+     */
+    private function noteEvictionRefusal(string $hubId): void
+    {
+        ++$this->evictionRefusals;
+
+        if ($this->evictionRefusals === 1 || $this->evictionRefusals % 20 === 0) {
+            LoggerFactory::get(LogChannels::RELAY)->warning(
+                'FederationConnectionManager: unverified newcomer refused displacement of verified connection',
+                [
+                    'hub_id' => $hubId,
+                    'total_refused' => $this->evictionRefusals,
+                ],
+            );
+        }
+    }
+
+    /**
      * Register a new leaf hub connection.
      *
-     * @param string             $hubId  Leaf hub UUID.
+     * S-tunnel-06 eviction law: a newcomer presenting the same hubId as a
+     * VERIFIED-live incumbent is refused — the incumbent socket and its
+     * handshake proof survive untouched and the caller MUST close the
+     * newcomer. Replacing a still-UNVERIFIED incumbent stays allowed: a
+     * reconnect of a hub whose proof has not landed yet is normal traffic,
+     * and the successor must complete the H-4 ceremony itself either way.
+     *
+     * @param string              $hubId Leaf hub UUID.
      * @param ConnectionInterface $conn  Workerman WS connection.
      *
-     * @return void
+     * @return bool True when the connection is now registered (including a
+     *              re-add of the already-registered object); false when a
+     *              verified incumbent refused displacement — in that case
+     *              nothing in any map changed.
      */
-    public function addConnection(string $hubId, ConnectionInterface $conn): void
+    public function addConnection(string $hubId, ConnectionInterface $conn): bool
     {
-        // Close and clean up any prior connection for this hubId before
-        // overwriting. Guard against re-adding the same connection object
-        // (e.g. the same WS object that was just closed and hasn't been
-        // garbage-collected yet).
+        // Close and clean up any prior unverified connection for this hubId
+        // before overwriting. Guard against re-adding the same connection
+        // object (e.g. the same WS object that was just closed and hasn't
+        // been garbage-collected yet).
         if (isset($this->connections[$hubId])) {
             $existing = $this->connections[$hubId];
             $existingId = spl_object_id($existing);
             if ($existingId !== spl_object_id($conn)) {
+                if ($this->isVerified($hubId)) {
+                    // The registered socket holds a live H-4 proof: an
+                    // unverified newcomer cannot take this slot. Refuse
+                    // without touching incumbent, stamp or maps.
+                    $this->noteEvictionRefusal($hubId);
+                    return false;
+                }
+
                 $existing->close();
                 unset($this->reverseMap[$existingId]);
-                // A replacement socket never inherits the old socket's
-                // handshake proof — it must complete the ceremony itself.
+                // Defensive belt: a verified incumbent always refuses above,
+                // so a stamp surviving to this line would be stale state —
+                // clearing preserves the map invariant (a stamp exists only
+                // for the currently-registered socket).
                 unset($this->verifiedConns[$hubId]);
             }
         }
@@ -134,6 +199,8 @@ final class FederationConnectionManager
         $connId = spl_object_id($conn);
         $this->connections[$hubId] = $conn;
         $this->reverseMap[$connId] = $hubId;
+
+        return true;
     }
 
     /**

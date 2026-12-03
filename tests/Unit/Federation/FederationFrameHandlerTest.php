@@ -1033,10 +1033,14 @@ final class FederationFrameHandlerTest extends TestCase
     }
 
     /**
-     * H-4: the verified stamp is bound to the connection object — a socket
-     * replaced under the same hub id starts unverified again.
+     * S-tunnel-06: a VERIFIED-live incumbent cannot be displaced by a new
+     * socket presenting the same hub id — the replacement attempt is refused
+     * and changes NOTHING (incumbent registered, stamp intact). The "a fresh
+     * socket starts unverified" law survives on the legitimate path: after the
+     * incumbent's own departure (identity-safe removal), a successor registers
+     * unverified and must complete the ceremony itself.
      */
-    public function testReplacedConnectionStartsUnverified(): void
+    public function testReplacedConnectionCannotEvictVerifiedIncumbent(): void
     {
         $old = $this->recordingConnection();
         $this->realConnMgr->addConnection('leaf-hub-1', $old);
@@ -1044,8 +1048,17 @@ final class FederationFrameHandlerTest extends TestCase
         self::assertTrue($this->realConnMgr->isVerified('leaf-hub-1'));
 
         $new = $this->recordingConnection();
-        $this->realConnMgr->addConnection('leaf-hub-1', $new);
+        self::assertFalse(
+            $this->realConnMgr->addConnection('leaf-hub-1', $new),
+            'An unverified newcomer must not displace a verified incumbent',
+        );
 
+        self::assertTrue($this->realConnMgr->isVerified('leaf-hub-1'), 'Stamp survives the refused eviction');
+        self::assertSame($old, $this->realConnMgr->getConnection('leaf-hub-1'));
+
+        // Legitimate departure → successor registers, unverified (old law kept).
+        self::assertTrue($this->realConnMgr->removeConnectionByConn($old));
+        self::assertTrue($this->realConnMgr->addConnection('leaf-hub-1', $new));
         self::assertFalse($this->realConnMgr->isVerified('leaf-hub-1'));
     }
 

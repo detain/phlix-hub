@@ -15,6 +15,7 @@ use function file_get_contents;
 use function file_put_contents;
 use function mkdir;
 use function random_bytes;
+use function substr_count;
 use function sys_get_temp_dir;
 
 /**
@@ -43,8 +44,11 @@ final class FederationConnectionManagerTest extends TestCase
 
         $conn1->expects(self::once())->method('close');
 
-        $manager->addConnection('hub-1', $conn1);
-        $manager->addConnection('hub-1', $conn2);
+        self::assertTrue($manager->addConnection('hub-1', $conn1));
+        self::assertTrue(
+            $manager->addConnection('hub-1', $conn2),
+            'Replacing an UNVERIFIED incumbent stays allowed (S-tunnel-06 boundary)',
+        );
 
         self::assertTrue($manager->isConnected('hub-1'));
         self::assertSame($conn2, $manager->getConnection('hub-1'));
@@ -255,18 +259,105 @@ final class FederationConnectionManagerTest extends TestCase
         self::assertFalse($manager->isVerified('hub-1'));
     }
 
-    public function testReplacementConnectionResetsVerifiedStamp(): void
+    /**
+     * S-tunnel-06 eviction law: a newcomer presenting the same hub id as a
+     * VERIFIED-live incumbent is REFUSED outright — the incumbent socket, its
+     * registration and the verified stamp all survive untouched, the
+     * incumbent is never closed, and the refusal is observable via the
+     * counter. Pre-cure this scenario closed the incumbent and stripped the
+     * stamp, letting anyone who knew a route hub_id flap the verified link.
+     */
+    public function testVerifiedIncumbentRefusesEvictionByUnverifiedNewcomer(): void
+    {
+        $this->withFileLogger();
+        $manager = new FederationConnectionManager();
+        $incumbent = $this->createMockConnection(1);
+        $incumbent->expects(self::never())->method('close');
+        $newcomer = $this->createMockConnection(2);
+
+        self::assertTrue($manager->addConnection('hub-1', $incumbent));
+        self::assertTrue($manager->markVerified('hub-1', $incumbent));
+
+        self::assertFalse(
+            $manager->addConnection('hub-1', $newcomer),
+            'An unverified newcomer cannot displace a verified incumbent (S-tunnel-06)',
+        );
+
+        self::assertSame($incumbent, $manager->getConnection('hub-1'));
+        self::assertTrue($manager->isVerified('hub-1'), 'The verified stamp must survive');
+        self::assertSame(1, $manager->connectionCount());
+        self::assertFalse($manager->removeConnectionByConn($newcomer), 'refused newcomer was never registered');
+        self::assertSame(1, $manager->getEvictionRefusals());
+    }
+
+    /**
+     * The successor law from the pre-S-tunnel-06 world survives on the
+     * legitimate path: once the verified incumbent is gone (identity-safe
+     * removal = the socket-closed case), a fresh registration under the same
+     * hub id starts UNVERIFIED and must re-run the H-4 ceremony itself.
+     */
+    public function testSuccessorAfterLegitimateDepartureStartsUnverified(): void
     {
         $manager = new FederationConnectionManager();
-        $old = $this->createMock(ConnectionInterface::class);
-        $old->method('close');
-        $manager->addConnection('hub-1', $old);
-        $manager->markVerified('hub-1', $old);
-
+        $old = $this->createMockConnection(1);
         $new = $this->createMockConnection(2);
-        $manager->addConnection('hub-1', $new);
 
+        self::assertTrue($manager->addConnection('hub-1', $old));
+        self::assertTrue($manager->markVerified('hub-1', $old));
+        self::assertTrue($manager->removeConnectionByConn($old));
+
+        self::assertTrue($manager->addConnection('hub-1', $new));
         self::assertFalse($manager->isVerified('hub-1'), 'Successor socket must re-run the ceremony');
+        self::assertSame(0, $manager->getEvictionRefusals());
+    }
+
+    /**
+     * S-tunnel-06 boundary: re-adding the SAME verified object is a no-op
+     * registration (not an eviction) — accepted, stamp intact, never closed.
+     */
+    public function testReAddOfSameVerifiedConnectionIsAcceptedAndKeepsStamp(): void
+    {
+        $manager = new FederationConnectionManager();
+        $conn = $this->createMockConnection(1);
+        $conn->expects(self::never())->method('close');
+
+        self::assertTrue($manager->addConnection('hub-1', $conn));
+        self::assertTrue($manager->markVerified('hub-1', $conn));
+        self::assertTrue($manager->addConnection('hub-1', $conn));
+        self::assertTrue($manager->isVerified('hub-1'));
+        self::assertSame(0, $manager->getEvictionRefusals());
+    }
+
+    /**
+     * S-tunnel-06 observability with M-HUB-11 throttle: the refusal counter
+     * counts EVERY attempt, the warning fires first + every 20th only — a
+     * flap-DoS at the connect limit must not amplify into a log flood.
+     */
+    public function testEvictionRefusalsCountEveryAttemptAndThrottleTheLog(): void
+    {
+        $dir = $this->withFileLogger();
+
+        $manager = new FederationConnectionManager();
+        $incumbent = $this->createMockConnection(1);
+        self::assertTrue($manager->addConnection('hub-1', $incumbent));
+        self::assertTrue($manager->markVerified('hub-1', $incumbent));
+
+        for ($attempt = 0; $attempt < 21; $attempt++) {
+            $newcomer = $this->createMockConnection(2 + $attempt);
+            self::assertFalse($manager->addConnection('hub-1', $newcomer));
+        }
+
+        self::assertSame(21, $manager->getEvictionRefusals());
+        self::assertTrue($manager->isVerified('hub-1'));
+
+        $log = (string) file_get_contents($dir . '/relay.log');
+        self::assertSame(
+            2,
+            substr_count($log, 'refused displacement'),
+            'warning logged on the first refusal and the 20th only',
+        );
+        self::assertStringContainsString('"total_refused":1', $log);
+        self::assertStringContainsString('"total_refused":20', $log);
     }
 
     public function testRemoveConnectionDropsVerifiedStamp(): void

@@ -91,14 +91,23 @@ final class FederationRelayController
         /** @psalm-suppress UndefinedPropertyAssignment */
         $connection->websocketType = Websocket::BINARY_TYPE_ARRAYBUFFER;
 
+        // S-tunnel-06: registration goes through the manager FIRST because it
+        // can REFUSE a newcomer that presents the same hub_id as a
+        // verified-live incumbent (flap-DoS law: an unverified socket must
+        // never evict proven state). Refusing BEFORE the static maps are
+        // touched means a rejected connection leaves no per-connection state
+        // behind — its later onClose finds no entry here and is a no-op, and
+        // the worker's own map cleanup is its onClose's unwritten routine.
+        if (!$this->connMgr->addConnection($hubId, $connection)) {
+            $connection->close('verified_incumbent_present');
+            return;
+        }
+
         $connId = spl_object_id($connection);
 
         // Store hubId → connection mapping
         self::$connHubIds[$connId] = $hubId;
         self::$connDecoders[$connId] = new FrameDecoder();
-
-        // Register in the connection manager
-        $this->connMgr->addConnection($hubId, $connection);
     }
 
     /**
