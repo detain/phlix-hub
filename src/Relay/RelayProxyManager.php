@@ -193,6 +193,7 @@ final class RelayProxyManager
      *     stream: bool,
      *     stream_started: bool,
      *     first_byte_recorded: bool,
+     *     ttfb_ms?: float,
      *     timeout: float,
      *     stream_opened_at: float,
      *     sent_at: float,
@@ -653,13 +654,17 @@ final class RelayProxyManager
         // on every normal playback and fire spurious latency alerts.
         if (!$this->pending[$requestId]['first_byte_recorded']) {
             $this->pending[$requestId]['first_byte_recorded'] = true;
-            // max() clamp is a law, not decoration: samples feed the
-            // migration-036 relay-latency histogram, and a negative TTFB there
-            // is a clock regression. MonotonicClock cannot step behind a stamp
-            // it produced; if a future refactor re-introduces a steppable
-            // clock, the clamp holds and
-            // RelayProxyManagerTest::testTimeToFirstByteIsNeverNegative pins it.
             $firstByteMs = max(0.0, (MonotonicClock::now() - $this->pending[$requestId]['sent_at']) * 1000.0);
+            // S-tunnel-13: the max() clamp is a law, not decoration — samples
+            // feed the migration-036 relay-latency histogram, and a negative
+            // TTFB there is a clock regression. MonotonicClock cannot step
+            // behind a stamp it produced; the clamp bounds the pathological
+            // case (e.g. a future steppable refactor) anyway. The clamped
+            // sample is RETAINED on the entry so
+            // RelayProxyManagerTest::testTimeToFirstByteIsNeverNegative pins
+            // it at the VALUE level — the histogram alone cannot distinguish
+            // a clamped 0.0 from a raw negative (both match the 10ms bound).
+            $this->pending[$requestId]['ttfb_ms'] = $firstByteMs;
             $this->metrics?->recordRelayLatency($firstByteMs);
         }
 

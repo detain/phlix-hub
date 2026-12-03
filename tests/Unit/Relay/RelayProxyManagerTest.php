@@ -2736,10 +2736,13 @@ final class RelayProxyManagerTest extends TestCase
      * decoded BEFORE the clock reaches the request's `sent_at` stamp, the raw
      * (now - sent_at) sample is negative — the wall-clock default made that
      * reachable via an NTP step between seed and first byte. The max() clamp in
-     * onResponseFrame makes the histogram immune to the whole clock-regression
-     * class; this pin forces the pathological ordering directly by future-
-     * dating `sent_at`, so removing the clamp (or a steppable default clock)
-     * reddens here instead of poisoning the migration-036 ">5s" alerting.
+     * onResponseFrame keeps such samples out of the migration-036 histogram;
+     * this pin forces the pathological ordering by future-dating `sent_at` and
+     * asserts the EXACT clamped sample retained on the pending entry
+     * (ttfb_ms === 0.0). Removing the clamp reddens here: the histogram alone
+     * could not detect it (a raw negative and a clamped 0.0 both satisfy the
+     * 10ms first bound), which is why the value-level pin is the enforcement
+     * point — the bucket assertions below are supporting evidence only.
      */
     public function testTimeToFirstByteIsNeverNegative(): void
     {
@@ -2782,10 +2785,27 @@ final class RelayProxyManagerTest extends TestCase
             RelayHttpResponseCodec::encodeHead(new RelayHttpResponseHead(200, [], 3)),
         ), 'srv-1');
 
-        // Exactly one observation, and it is the CLAMPED zero: a negative
-        // elapsed matches no bucket bound and would land in the index -1
-        // overflow bucket instead, so these three assertions together prove
-        // the recorded sample is >= 0.0 (and, from the 10ms bucket, == 0.0).
+        // VALUE-LEVEL PIN (S-tunnel-13 r1): the histogram cannot distinguish a
+        // clamped 0.0 from a raw negative — recordRelayLatency scans bounds
+        // ascending with `$elapsed <= $bound`, so ANY negative satisfies the
+        // first (10ms) bound, exactly where 0.0 lands. The enforcement point is
+        // therefore the exact sample the manager retained on the entry.
+        /** @var array<int|string, array<string, mixed>> $pendingNow */
+        $pendingNow = $p->getValue($manager);
+        $this->assertArrayHasKey('ttfb_ms', $pendingNow[$requestId]);
+        $sample = $pendingNow[$requestId]['ttfb_ms'];
+        $this->assertIsFloat($sample);
+        $this->assertGreaterThanOrEqual(0.0, $sample, 'the TTFB sample fed to metrics must never be negative');
+        $this->assertSame(
+            0.0,
+            $sample,
+            'a future-dated sent_at must clamp the TTFB sample to exactly 0.0',
+        );
+
+        // Supporting evidence: exactly one observation reached the metrics
+        // seam and it did not overflow — the clamped 0.0 lands in the 10ms
+        // bucket. (These cannot by themselves detect clamp removal — the
+        // value pin above is what convicts.)
         $this->assertSame(1, $this->relayLatencyObservationCount($registry));
         $this->assertSame(0, $this->relayLatencyOverflowCount($registry));
 
@@ -2800,7 +2820,7 @@ final class RelayProxyManagerTest extends TestCase
         $this->assertSame(
             1,
             $tenMsBucket,
-            'a future-dated sent_at must clamp the TTFB sample to 0.0, never go negative',
+            'the clamped zero sample must be recorded exactly once in the 10ms bucket',
         );
     }
 
