@@ -29,9 +29,12 @@ use Workerman\MySQL\Connection;
  * bound stays where the hub always had it: the carrier layer — the `jti`
  * revocation registry written by logout ({@see RefreshTokenRevocationService})
  * and the users FK CASCADE that sweeps both tables on account deletion. The
- * hub has no per-user token watermark, so user deletion remains the ONLY
- * account-wide revocation trigger — but since S-hub-identity-03b it no
- * longer rests on the CASCADE alone: the deletion transaction runs
+ * hub has no per-user token watermark, so the ONLY account-wide revocation
+ * triggers are exactly two: user deletion and the member's own password
+ * change (S-hub-identity-21 — {@see AuthManager::changePassword()} cuts
+ * every family of the account, acting device included, through
+ * {@see self::revokeAllForUser()}). User deletion since S-hub-identity-03b
+ * no longer rests on the CASCADE alone: the deletion transaction runs
  * {@see self::revokeAllForUser()} as its service-leg first cut, and the FK
  * CASCADE stays as the storage-level belt (the adjudication that minted this
  * primitive — and the census law it satisfies — is recorded on the method).
@@ -482,12 +485,14 @@ class TokenSessionRepository
      *
      * Named to mirror the server twin's
      * `Phlix\Auth\TokenSessionRepository::revokeAllForUser()`, with two
-     * honest hub differences: the hub carries no per-user watermark, so this
-     * has exactly one production caller (the user-deletion seam in
-     * {@see UserRepository::deleteGuardingLastAdmin()}, pinned by the family
-     * suite's census test), and it reports the affected-row count so the
-     * teardown leg speaks the same `int` vocabulary as its OAuth and MCP
-     * siblings instead of vanishing silently.
+     * honest hub differences: the hub carries no per-user watermark, so
+     * this has exactly two production callers — the user-deletion seam in
+     * {@see UserRepository::deleteGuardingLastAdmin()} and
+     * {@see AuthManager::changePassword()} (S-hub-identity-21; caller
+     * existence is pinned by the family suite's census test, this door's
+     * cut by the password-change suite) — and it reports the affected-row
+     * count so the teardown leg speaks the same `int` vocabulary as its
+     * OAuth and MCP siblings instead of vanishing silently.
      *
      * Why the service leg exists even though 055's FK CASCADE already sweeps
      * `auth_token_sessions` on user deletion: CASCADE physically removes the
@@ -504,8 +509,9 @@ class TokenSessionRepository
      *
      * @param string $userId Owner whose families all die.
      * @param string $reason Audit context carried into `revoke_reason`
-     *                       ('user_deleted' from the delete seam) —
-     *                       free-form, never a wire code.
+     *                       ('user_deleted' from the delete seam,
+     *                       'password_changed' from the self-service
+     *                       rotation) — free-form, never a wire code.
      *
      * @return int Rows revoked.
      */

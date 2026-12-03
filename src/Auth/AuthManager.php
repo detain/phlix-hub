@@ -754,11 +754,18 @@ class AuthManager
      * hashing path (Argon2ID minted inside the repository), so this method
      * never touches a hash itself.
      *
-     * Scope note (deliberate, matches the admin reset today): existing
-     * sessions are NOT revoked — access tokens ride out their TTL and
-     * refresh jti revocation has no per-user bulk API in
-     * {@see RefreshTokenRevocationService}. Rotating the secret stops
-     * FUTURE logins, which is what the self-service contract promises.
+     * Scope note (S-hub-identity-21): a successful change cuts EVERY
+     * device family of the account through the bulk primitive
+     * {@see TokenSessionRepository::revokeAllForUser()} (reason
+     * 'password_changed') — the acting device's family included. Full-cut
+     * posture, deliberately: the self-service door carries no acting
+     * session id that could be spared, and sparing the caller's own
+     * family would let a stolen-token caller keep the device that issued
+     * the change. The reset-token path cuts the same account-wide scope
+     * (reason 'password_reset'); the ADMIN reset stays the one rotation
+     * that touches no sessions — an imposed secret is a different trust
+     * model. Honest scope limit unchanged: already-minted access JWTs
+     * ride out their short TTL (no per-user carrier watermark).
      *
      * Audit: the failure rides `logFailedAuth` with reason
      * 'password_change_current_invalid' (auth-failure family, like logins);
@@ -799,6 +806,16 @@ class AuthManager
         self::assertPasswordPolicy($newPassword);
 
         $this->userRepository->update($userId, ['password' => $newPassword]);
+
+        // S-hub-identity-21: the rotation takes every surviving family with
+        // it — one bulk cut, account-wide, acting device included (full-cut
+        // posture, documented on the scope note above). Ordered AFTER the
+        // credential write: a write failure must never sign anyone out.
+        // Unwired store is the honest no-capability case (the complete-
+        // reset door's null-guard idiom): the write stands, the sweep no-ops.
+        if ($this->tokenSessions !== null) {
+            $this->tokenSessions->revokeAllForUser($userId, 'password_changed');
+        }
 
         $this->auditLogger->logAdminAction($userId, 'user.password_changed', $userId, [
             'self_service' => true,
@@ -900,13 +917,14 @@ class AuthManager
      *     the Argon2id SSOT hashes it (this manager never touches hashes);
      *  6. retirement sweep — every OTHER outstanding token of the account is
      *     spent and every active device session is revoked (reason
-     *     'password_reset'). This is deliberately STRICTER than both sibling
-     *     paths (changePassword and the admin reset touch no sessions): the
-     *     caller of this door has just proved the old secret is lost, so a
-     *     stolen logged-in session must die with the rotation. In-flight
-     *     access JWTs ride their short TTL — the revocation service has no
-     *     per-user bulk cut, the same honest scope limit changePassword
-     *     documents;
+     *     'password_reset'). changePassword now performs the same
+     *     account-wide cut (reason 'password_changed', S-hub-identity-21),
+     *     so this door is stricter only than the admin reset, which still
+     *     touches no sessions: the caller of this door has just proved the
+     *     old secret is lost, so a stolen logged-in session must die with
+     *     the rotation. In-flight access JWTs ride their short TTL — the
+     *     hub has no per-user bulk carrier cut, the same honest scope
+     *     limit both member-facing rotation doors document;
      *  7. audit 'user.reset_password' marked self_service/reset_token, then
      *     the logger line (changePassword's idiom).
      *
