@@ -297,7 +297,8 @@ final class HookEnforcementGuardTest extends TestCase
         self::assertNotFalse($httpTry, 'the HTTP worker closure must contain its best-effort try');
         self::assertLessThan($httpTry, $apply, 'the HTTP apply must sit OUTSIDE (before) the try that '
             . 'swallows — enforcement failure must escape to Workerman, not idle the worker');
-        self::assertLessThan($httpTry, $firstBody, 'sanity: the broker-boot seam call sits between the apply and the metrics try');
+        self::assertLessThan($httpTry, $firstBody, 'sanity: the broker-boot seam call sits between the '
+            . 'apply and the metrics try');
 
         // Maintenance worker: apply precedes the 'failed to start' warning
         // catch by a bounded gap — the delivery throw must sit OUTSIDE the
