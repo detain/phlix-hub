@@ -279,6 +279,14 @@ return [
     // mandate flip moves both sides of a link in one wave, never one alone —
     // and the managed install's proxy-terminated :8805 is the documented
     // common production shape a default-on mandate would break).
+    // S-tunnel-08 (findings phlix-hub-tunnel-042/-028): HUB_FEDERATION_REQUIRE_TLS
+    // is now that single both-ends mandate — the leaf's own dial of an
+    // http:// or ws:// master refuses before the socket opens under it
+    // (FederationPeerManager::outboundDialPosture), and without it each
+    // cleartext dial posture logs a rate-limited relay-channel advisory. The
+    // dial side reads the env directly (like PHLIX_FEDERATION_CA_BUNDLE — the
+    // three dial escape sites carry no config array), mirroring this exact
+    // truth table, so no new key: one env, both ends of every link.
     'federation_tls' => filter_var(($v = getenv('HUB_FEDERATION_TLS')) !== false && $v !== '' ? $v : 'false', FILTER_VALIDATE_BOOLEAN),
     'federation_tls_cert' => ($v = getenv('HUB_FEDERATION_TLS_CERT')) !== false && $v !== '' ? $v : null,
     'federation_tls_key' => ($v = getenv('HUB_FEDERATION_TLS_KEY')) !== false && $v !== '' ? $v : null,

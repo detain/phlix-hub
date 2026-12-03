@@ -48,6 +48,22 @@ use function strtolower;
  * column, which has always been an operator-supplied string — see
  * {@see normalizePublicKey()} for the accepted encodings.
  *
+ * Channel binding — deliberately NOT bound, deferred by design (finding
+ * phlix-hub-tunnel-028, S-tunnel-08). The canonical strings above bind
+ * session ids and nonces, never TLS channel material (no RFC 5929
+ * channel-binding fingerprint): an active on-path adversary on a PLAINTEXT
+ * :8805 link can relay the ceremony untouched and complete it for both
+ * ends. That gap is what the M22 posture family (dial- and listen-side
+ * advisories and the HUB_FEDERATION_REQUIRE_TLS mandate, fail-closed on
+ * both ends) exists to make an operator decision instead of a silent
+ * property of the link. Binding the channel INTO these canonicals is the
+ * stronger cure and stays on the books: it is a hub↔hub wire change — the
+ * material each side signs differs, so old and new builds cannot complete a
+ * handshake across the line — and must ride a PROTOCOL_VERSION bump under
+ * the M-HUB-11 negotiation law above (a version disagreement is refused,
+ * never half-spoken). Until it is funded with that compatibility path, the
+ * wire stays exactly as defined here.
+ *
  * @package Phlix\Hub\Federation
  */
 final class FederationHandshake

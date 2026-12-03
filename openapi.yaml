@@ -5453,6 +5453,19 @@ x-phlix-websockets:
     port: 8805
     portSource: "config/server.php `federation_port` (default 8805, env HUB_FEDERATION_PORT); HubServicesProvider falls back to FederationWorker::DEFAULT_PORT"
     url: "ws://master-hub.example.com:8805/relay/federation/{hub_id}"
+    tls: >-
+      Both ends of this link answer to one operator mandate. Listen side
+      (`FederationWorker`, M22): `HUB_FEDERATION_TLS=true` with
+      `HUB_FEDERATION_TLS_CERT`/`HUB_FEDERATION_TLS_KEY` binds the listener as native `wss://`
+      (same hardened context as the relay trio); unset stays plaintext `ws://` with a
+      once-per-boot security advisory; `HUB_FEDERATION_REQUIRE_TLS=true` turns a plaintext bind
+      into a boot refusal. Dial side (`FederationPeerManager::buildMasterDialPlan`, S-tunnel-08):
+      an `https://`/`wss://` (or bare-host) master URL dials with `transport = 'ssl'` and strict
+      verification — `verify_peer`/`verify_peer_name`/SNI always on, no escape hatch; a private
+      CA anchors via `PHLIX_FEDERATION_CA_BUNDLE` (unreadable bundle aborts the dial loudly,
+      never degrades); a plaintext `http://`/`ws://` master logs a rate-limited advisory (once
+      per 300s) and, under `HUB_FEDERATION_REQUIRE_TLS`, is refused before the socket opens —
+      one mandate moves both ends. Real-TLS loopback E2E: tests/Unit/Federation/FederationMasterTlsDialTest.php.
     path: "/relay/federation/{hub_id}"
     pathPattern: "~^/relay/federation/([^/?#]+)/?(?:[?#].*)?$~"
     worker: "Phlix\\Hub\\Relay\\FederationWorker"

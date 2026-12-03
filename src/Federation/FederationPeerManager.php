@@ -907,6 +907,19 @@ class FederationPeerManager
      * review named, bounded by the H-4/H-5 proof-of-key ceremony (session-
      * and nonce-bound signatures), NOT by any hard-coded reachability rule.
      *
+     * The plaintext pair is no longer silent (S-tunnel-08, findings
+     * phlix-hub-tunnel-042/-028). `HUB_FEDERATION_REQUIRE_TLS` — the SAME
+     * operator mandate the :8805 listener honours (M22) — now also refuses a
+     * plaintext leaf→master DIAL before the socket opens: one mandate moves
+     * both ends of the link, never one alone. Without the mandate the default
+     * stays warn-only (the proxy-terminated master is the documented common
+     * shape): a rate-limited advisory rides the relay channel at most once
+     * per {@see self::PLAINTEXT_DIAL_ADVISORY_WINDOW_SECONDS}, because the
+     * reconnect ladder re-plans every 5..60s. The risk the advisory names is
+     * the channel-binding gap {@see FederationHandshake}'s docblock records:
+     * the H-4 canonical strings bind no TLS material, so an on-path adversary
+     * on a plaintext link completes the ceremony for both ends.
+     *
      * @param string $masterUrl Configured peer URL (e.g. https://host:port).
      * @param string $leafHubId This hub's own federation_hubs.id.
      *
@@ -946,6 +959,23 @@ class FederationPeerManager
             . '/relay/federation/' . rawurlencode($leafHubId);
 
         if ($scheme === 'http' || $scheme === 'ws') {
+            // S-tunnel-08 (finding phlix-hub-tunnel-042): the plaintext pair
+            // used to return SILENTLY — an operator-written http:// (or a
+            // peer row migrated down from https://) walked the leaf→master
+            // link into cleartext with nothing said, while the inbound :8805
+            // bind announces the same posture since M22. Now the posture is
+            // decided explicitly. The mandate's throw rides the three dial
+            // escape sites' existing Throwable catch — loud in the OPERATOR
+            // log, ladder re-armed, cleartext never dialed.
+            $posture = self::outboundDialPosture($scheme, self::requireTlsForDial());
+            if ($posture === 'refused') {
+                throw new RuntimeException(self::plaintextDialRefusal($masterUrl));
+            }
+
+            if ($posture === 'advisory') {
+                self::advisoryPlaintextDial($masterUrl);
+            }
+
             return ['uri' => $uri, 'transport' => '', 'socket_context' => []];
         }
 
@@ -981,6 +1011,130 @@ class FederationPeerManager
             'transport' => 'ssl',
             'socket_context' => ['ssl' => $ssl],
         ];
+    }
+
+    /**
+     * Advisory window for plaintext leaf→master dials (S-tunnel-08).
+     *
+     * The reconnect ladder re-plans every 5..60s; warning on every dial
+     * would drown the relay log, so the advisory is said at most once per
+     * window per process — loud enough to notice, not wallpaper.
+     */
+    public const PLAINTEXT_DIAL_ADVISORY_WINDOW_SECONDS = 300;
+
+    /**
+     * When the last plaintext-dial advisory was emitted (null = never this
+     * process). Static by design: the advisory is a per-process posture
+     * statement, not per-manager-instance state — the three dial escape
+     * sites may build plans through different paths, the window is one clock.
+     *
+     * @var float|null
+     */
+    private static ?float $lastPlaintextDialAdvisoryAt = null;
+
+    /**
+     * The dial-side TLS tri-state — pure machine function (S-tunnel-08).
+     *
+     * Mirrors {@see \Phlix\Hub\Relay\FederationWorker::tlsBootPosture()} for
+     * the LEAF end of the same link. Exactly the plaintext pair answers for
+     * anything but 'secure': it is the same condition buildMasterDialPlan
+     * routes to its plaintext branch — the bare-host legacy fallback and
+     * every other scheme mean TLS and stay secure regardless of the mandate.
+     * 'secure' dials as planned; 'advisory' dials cleartext but says so
+     * (rate-limited); 'refused' never dials at all.
+     *
+     * @param string $scheme     Lowercased configured scheme ('' = bare host).
+     * @param bool   $requireTls HUB_FEDERATION_REQUIRE_TLS mandate posture.
+     */
+    public static function outboundDialPosture(string $scheme, bool $requireTls): string
+    {
+        if ($scheme !== 'http' && $scheme !== 'ws') {
+            return 'secure';
+        }
+
+        return $requireTls ? 'refused' : 'advisory';
+    }
+
+    /**
+     * Read the dial-side mandate with the EXACT truth table
+     * `config/server.php` uses for `federation_require_tls` (S-tunnel-08):
+     * unset/empty = false; filter_var truthiness otherwise. The SAME env
+     * governs both ends — setting it is a statement that federation must
+     * ride TLS wherever this hub touches the link. Read directly via getenv,
+     * like every other dial-side knob in this file
+     * (PHLIX_FEDERATION_CA_BUNDLE, PHLIX_FEDERATION_ALLOWED_HOSTS): the dial
+     * plan runs on three different call paths that all lack a config array.
+     */
+    public static function requireTlsForDial(): bool
+    {
+        $value = getenv('HUB_FEDERATION_REQUIRE_TLS');
+
+        return filter_var($value !== false && $value !== '' ? $value : 'false', FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /**
+     * The cleartext-dial advisory (S-tunnel-08, finding
+     * phlix-hub-tunnel-042's silent-downgrade half). Wording duty mirrors
+     * the listener-side {@see \Phlix\Hub\Relay\FederationWorker::plaintextAdvisory()}:
+     * name the posture, the risk, the topology where it is intended, and
+     * every way out — in one line, embedded raw URL included like the
+     * refuseDial idiom, because the operator has to know WHICH peer row.
+     */
+    public static function plaintextDialAdvisory(string $masterUrl): string
+    {
+        return 'SECURITY — federation leaf→master dial of "' . $masterUrl . '" is PLAINTEXT ws:// '
+            . '(the configured scheme is http/ws — no TLS transport). The H-4 ceremony completes over '
+            . 'it, but nothing in its canonical strings binds the TLS channel: an on-path adversary on '
+            . 'this link can complete the handshake for both hubs and read/mutate every federation '
+            . 'payload afterwards. Intended when the master is proxy-fronted with TLS terminated '
+            . 'upstream (the managed-install shape); otherwise point the peer URL at https:// (native '
+            . 'TLS dial, strict verification is law). HUB_FEDERATION_REQUIRE_TLS=1 turns this advisory '
+            . 'into a fail-closed refusal on BOTH ends of the link — this dial included.';
+    }
+
+    /**
+     * The fail-closed cleartext-dial refusal (S-tunnel-08, finding
+     * phlix-hub-tunnel-042's mandate half — the leaf-dial mirror of
+     * {@see \Phlix\Hub\Relay\FederationWorker::plaintextRefusal()}). Thrown
+     * from buildMasterDialPlan, so it rides the boot log and every reconnect
+     * tick's Throwable catch: the consequence is stated where operators read.
+     */
+    public static function plaintextDialRefusal(string $masterUrl): string
+    {
+        return 'Refusing to dial federation master "' . $masterUrl . '" as PLAINTEXT ws:// because '
+            . 'HUB_FEDERATION_REQUIRE_TLS is enabled — the mandate the :8805 listener already honours '
+            . 'now covers the leaf side too (one mandate, both ends of the link). Federation outbound '
+            . 'is NOT started for this peer; the backoff chain re-arms. Point the peer URL at https:// '
+            . '(native TLS, strict verification) or — only if this master is proxy-fronted with TLS '
+            . 'terminated upstream, which this dial cannot verify from inside — unset '
+            . 'HUB_FEDERATION_REQUIRE_TLS to return to warn-only behaviour.';
+    }
+
+    /**
+     * Emit the plaintext-dial advisory at most once per window (S-tunnel-08).
+     */
+    private static function advisoryPlaintextDial(string $masterUrl): void
+    {
+        $now = microtime(true);
+        if (
+            self::$lastPlaintextDialAdvisoryAt !== null
+            && $now - self::$lastPlaintextDialAdvisoryAt < self::PLAINTEXT_DIAL_ADVISORY_WINDOW_SECONDS
+        ) {
+            return;
+        }
+
+        self::$lastPlaintextDialAdvisoryAt = $now;
+        LoggerFactory::get(LogChannels::RELAY)->warning(self::plaintextDialAdvisory($masterUrl));
+    }
+
+    /**
+     * @internal Test seam (S-tunnel-08): forget the last advisory moment so
+     * the once-per-window law is observable per test without waiting 300s
+     * between plaintext dials.
+     */
+    public static function resetPlaintextDialAdvisory(): void
+    {
+        self::$lastPlaintextDialAdvisoryAt = null;
     }
 
     /**

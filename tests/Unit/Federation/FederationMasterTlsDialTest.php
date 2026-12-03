@@ -30,6 +30,14 @@
  * must die at the handshake — before any application byte flows — and the
  * backoff chain must survive it (reconnect re-armed, nothing half-verified).
  *
+ * S-tunnel-08 rides the DIAL-SIDE TLS POSTURE law in this same class (the
+ * leaf end of the link these tests already speak over): the outboundDial
+ * posture truth table, both wording duties, the mandate's fail-closed refusal
+ * and the rate-limited advisory at the REAL buildMasterDialPlan seam, the
+ * config-truth mirror, and the wiring pins. Those legs are plan-level — no
+ * child process, no socket — and lean on the same env hygiene this class
+ * already runs.
+ *
  * @copyright 2026 Phlix
  * @license   MPL-2.0
  */
@@ -39,7 +47,9 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Federation;
 
 use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Federation\FederationAdminDelegationRepository;
 use Phlix\Hub\Federation\FederationHubRepository;
 use Phlix\Hub\Federation\FederationLibraryShareRepository;
@@ -48,7 +58,9 @@ use Phlix\Hub\Federation\FederationSessionManager;
 use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Tests\Support\Federation\FederationTlsMaterial;
 use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
 use Workerman\Events\Select;
@@ -79,6 +91,15 @@ final class FederationMasterTlsDialTest extends TestCase
     private string $masterKeyPem = '';
 
     private ?string $origCaBundle = null;
+
+    private ?string $origRequireTls = null;
+
+    /**
+     * Warnings recorded by the seeded relay logger (S-tunnel-08 posture legs).
+     *
+     * @var array<int, string>
+     */
+    private array $recordedWarnings = [];
 
     /** @var resource|null */
     private $childProcess = null;
@@ -119,6 +140,13 @@ final class FederationMasterTlsDialTest extends TestCase
         LoggerFactory::init($this->dir . '/logger.php');
 
         $this->origCaBundle = getenv('PHLIX_FEDERATION_CA_BUNDLE') ?: null;
+        $this->origRequireTls = getenv('HUB_FEDERATION_REQUIRE_TLS') ?: null;
+
+        // S-tunnel-08: the plaintext-dial advisory window is process-static;
+        // reset it (and the recorder) so each test observes its own
+        // once-per-window law.
+        FederationPeerManager::resetPlaintextDialAdvisory();
+        $this->recordedWarnings = [];
 
         // Workerman prints handshake/echo noise via Worker::safeEcho onto
         // STDOUT mid-test — route it into the test dir instead.
@@ -156,6 +184,12 @@ final class FederationMasterTlsDialTest extends TestCase
             putenv('PHLIX_FEDERATION_CA_BUNDLE');
         } else {
             putenv('PHLIX_FEDERATION_CA_BUNDLE=' . $this->origCaBundle);
+        }
+
+        if ($this->origRequireTls === null) {
+            putenv('HUB_FEDERATION_REQUIRE_TLS');
+        } else {
+            putenv('HUB_FEDERATION_REQUIRE_TLS=' . $this->origRequireTls);
         }
 
         LoggerFactory::reset();
@@ -389,6 +423,287 @@ final class FederationMasterTlsDialTest extends TestCase
         self::assertFileDoesNotExist($this->dir . '/offer-pushed');
 
         $manager->disconnectFromMaster();
+    }
+
+    // ---- S-tunnel-08: DIAL-SIDE TLS POSTURE (leaf end of the link) --------
+    //
+    // Findings phlix-hub-tunnel-042/-028. These legs are plan-level — they
+    // exercise the REAL FederationPeerManager::buildMasterDialPlan seam via
+    // reflection (the same idiom FederationMasterDialConstructionTest uses);
+    // the posture law is decided before any socket, so no child is needed.
+
+    /**
+     * @return array<string, array{string, bool, string}>
+     */
+    public static function outboundPostureProvider(): array
+    {
+        return [
+            'https, no mandate -> secure' => ['https', false, 'secure'],
+            'https, mandate -> secure' => ['https', true, 'secure'],
+            'wss, mandate -> secure' => ['wss', true, 'secure'],
+            'bare host (legacy secure-by-default), mandate -> secure' => ['', true, 'secure'],
+            'http, no mandate -> advisory (DEFAULT, warn-only)' => ['http', false, 'advisory'],
+            'http, mandate -> refused' => ['http', true, 'refused'],
+            'ws, no mandate -> advisory (DEFAULT, warn-only)' => ['ws', false, 'advisory'],
+            'ws, mandate -> refused' => ['ws', true, 'refused'],
+        ];
+    }
+
+    #[DataProvider('outboundPostureProvider')]
+    public function testOutboundDialPostureTruthTable(string $scheme, bool $requireTls, string $expected): void
+    {
+        self::assertSame(
+            $expected,
+            FederationPeerManager::outboundDialPosture($scheme, $requireTls),
+            "posture of scheme '{$scheme}' under mandate " . var_export($requireTls, true),
+        );
+    }
+
+    public function testPlaintextDialAdvisoryNamesTheRiskTheTopologyAndBothWaysOut(): void
+    {
+        $text = FederationPeerManager::plaintextDialAdvisory('http://master.example:8805');
+
+        $needles = [
+            'PLAINTEXT ws://',
+            'http://master.example:8805',
+            'H-4',
+            'nothing in its canonical strings binds the TLS channel',
+            'proxy-fronted',
+            'https://',
+            'HUB_FEDERATION_REQUIRE_TLS',
+        ];
+        foreach ($needles as $needle) {
+            self::assertStringContainsString(
+                $needle,
+                $text,
+                "advisory must carry '{$needle}' — operators need the risk, the topology where "
+                    . 'plaintext is intended, AND every way out in one line (leaf-dial mirror of '
+                    . 'the M22 listener duty)',
+            );
+        }
+    }
+
+    public function testPlaintextDialRefusalNamesTheMandateTheConsequenceAndTheWayBack(): void
+    {
+        $text = FederationPeerManager::plaintextDialRefusal('ws://master.example:8805');
+
+        $needles = [
+            'Refusing to dial',
+            'ws://master.example:8805',
+            'HUB_FEDERATION_REQUIRE_TLS',
+            'Federation outbound is NOT started',
+            'backoff chain re-arms',
+            'warn-only behaviour',
+        ];
+        foreach ($needles as $needle) {
+            self::assertStringContainsString(
+                $needle,
+                $text,
+                "refusal must carry '{$needle}' — the throw rides the dial catch sites, so it has "
+                    . 'to explain itself in the operator log',
+            );
+        }
+    }
+
+    /**
+     * The mandate env must parse EXACTLY like config/server.php's
+     * federation_require_tls — one env, both ends, no truth-table drift.
+     * (Also pins the estate default-off law: unset/empty/falsey MUST stay
+     * warn-only — the managed install's proxy-terminated master would break
+     * on a default-on mandate.)
+     */
+    public function testRequireTlsForDialMirrorsTheConfigTruthTable(): void
+    {
+        /** @var array<int, array{string, bool}> $table */
+        $table = [
+            ['1', true],
+            ['true', true],
+            ['TRUE', true],
+            ['yes', true],
+            ['on', true],
+            ['false', false],
+            ['0', false],
+            ['', false],
+        ];
+
+        foreach ($table as [$raw, $expected]) {
+            putenv('HUB_FEDERATION_REQUIRE_TLS=' . $raw);
+            /** @var array<string, mixed> $config */
+            $config = require dirname(__DIR__, 3) . '/config/server.php';
+            self::assertSame(
+                $expected,
+                $config['federation_require_tls'],
+                "config key must read HUB_FEDERATION_REQUIRE_TLS='{$raw}' as this bool (pin the shared truth table)",
+            );
+            self::assertSame(
+                $expected,
+                FederationPeerManager::requireTlsForDial(),
+                "dial-side read of HUB_FEDERATION_REQUIRE_TLS='{$raw}' must MIRROR the config key",
+            );
+        }
+
+        putenv('HUB_FEDERATION_REQUIRE_TLS');
+        self::assertFalse(
+            FederationPeerManager::requireTlsForDial(),
+            'the unset mandate default MUST stay warn-only (default-off estate law)',
+        );
+    }
+
+    public function testMandateRefusesThePlaintextDialAtTheRealSeamBeforeAnySocket(): void
+    {
+        putenv('HUB_FEDERATION_REQUIRE_TLS=1');
+        $this->seedRecordingLogger();
+
+        // No advisory is owed once the mandate is on — the throw IS the voice
+        // (and the dial escape sites log it); warn + refuse would double-talk.
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage(
+            FederationPeerManager::plaintextDialRefusal('http://master.example:8805'),
+        );
+
+        $this->buildPlan('http://master.example:8805');
+    }
+
+    public function testMandateRefusesTheWsSchemeVariantToo(): void
+    {
+        putenv('HUB_FEDERATION_REQUIRE_TLS=true');
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage(
+            FederationPeerManager::plaintextDialRefusal('ws://master.example'),
+        );
+
+        $this->buildPlan('ws://master.example');
+    }
+
+    public function testDefaultWarnsExactlyOncePerWindowAndStillBuildsThePlaintextPlan(): void
+    {
+        putenv('HUB_FEDERATION_REQUIRE_TLS');
+        $this->seedRecordingLogger();
+
+        $plan = $this->buildPlan('http://master.example:8805');
+        self::assertSame('', $plan['transport'], 'warn-only default still dials — the mandate owns refusal');
+        self::assertSame([], $plan['socket_context']);
+        self::assertCount(1, $this->recordedWarnings, 'the silent-downgrade defect: a plaintext plan spoke nothing');
+        self::assertStringContainsString(
+            'PLAINTEXT ws://',
+            $this->recordedWarnings[0],
+            'the logged warning must be the posture advisory',
+        );
+
+        // The ladder re-plans every 5..60s — second and third dials inside
+        // the window stay silent (advisory, not wallpaper).
+        $this->buildPlan('ws://master.example');
+        $this->buildPlan('http://master.example:8806');
+        self::assertCount(1, $this->recordedWarnings, 'inside the window the advisory is said once');
+
+        // Past the window the posture speaks again (proves the limiter is a
+        // WINDOW, not a one-per-process mute — directly observable, no 300s
+        // sleep: shift the clock marker older than the window instead).
+        (new ReflectionProperty(FederationPeerManager::class, 'lastPlaintextDialAdvisoryAt'))
+            ->setValue(null, microtime(true) - FederationPeerManager::PLAINTEXT_DIAL_ADVISORY_WINDOW_SECONDS - 1);
+
+        $this->buildPlan('http://master.example:8805');
+        self::assertCount(2, $this->recordedWarnings, 'past the window the advisory re-arms');
+    }
+
+    public function testTlsAndBareHostMastersAreUntouchedByTheMandateAndSpeakNoAdvisory(): void
+    {
+        putenv('HUB_FEDERATION_REQUIRE_TLS=1');
+        $this->seedRecordingLogger();
+
+        $tls = $this->buildPlan('https://127.0.0.1:8805');
+        self::assertSame('ssl', $tls['transport']);
+        self::assertArrayHasKey('ssl', $tls['socket_context']);
+
+        $bare = $this->buildPlan('master.example');
+        self::assertSame('ssl', $bare['transport'], 'the legacy bare-host fallback is secure-by-default');
+
+        self::assertSame(
+            [],
+            $this->recordedWarnings,
+            'TLS masters never carry the cleartext advisory — posture decides, mandate does not punish',
+        );
+    }
+
+    /**
+     * Wiring law (mirrors FederationWorkerTlsPostureTest §8): the posture is
+     * not a decorative API — buildMasterDialPlan's plaintext branch must
+     * actually consult it, refuse through it, and advise through it, so a
+     * future refactor that drops the branch back to silence reddens here.
+     */
+    public function testDialPlanBranchActuallyConsultsThePostureMachine(): void
+    {
+        $src = (string) file_get_contents(dirname(__DIR__, 3) . '/src/Federation/FederationPeerManager.php');
+
+        $needles = [
+            'self::outboundDialPosture($scheme, self::requireTlsForDial())',
+            'throw new RuntimeException(self::plaintextDialRefusal($masterUrl))',
+            'self::advisoryPlaintextDial($masterUrl)',
+        ];
+
+        foreach ($needles as $needle) {
+            self::assertStringContainsString(
+                $needle,
+                $src,
+                "buildMasterDialPlan's plaintext branch must carry `{$needle}` — silence at the "
+                    . 'dial plan was the reviewed defect (phlix-hub-tunnel-042)',
+            );
+        }
+    }
+
+    /**
+     * Pre-memoize a warning-recording StructuredLogger into LoggerFactory
+     * (same seed idiom as FederationWorkerTlsPostureTest::seedRecordingLogger):
+     * the advisory rides LogChannels::RELAY — the channel every dial escape
+     * site already logs on. setUp's LoggerFactory::reset() bounds the seed
+     * to the current test.
+     */
+    private function seedRecordingLogger(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->method('warning')->willReturnCallback(
+            /**
+             * @param string               $message
+             * @param array<string, mixed> $context
+             */
+            function (string $message, array $context = []): void {
+                $this->recordedWarnings[] = $message;
+            },
+        );
+
+        $cache = new ReflectionProperty(LoggerFactory::class, 'loggers');
+        /** @var array<string, StructuredLogger> $current */
+        $current = $cache->getValue(null);
+        $current[LogChannels::RELAY] = $logger;
+        $cache->setValue(null, $current);
+    }
+
+    /**
+     * REAL private seam (the same reflection FederationMasterDialConstructionTest
+     * uses): 6-arg manager — the settings-liveness closure is optional and the
+     * dial plan never touches the repos.
+     *
+     * @return array{uri: string, transport: string, socket_context: array<string, mixed>}
+     */
+    private function buildPlan(string $configured): array
+    {
+        $manager = new FederationPeerManager(
+            $this->createMock(FederationHubRepository::class),
+            $this->createMock(FederationSessionManager::class),
+            $this->createMock(FederationLibraryShareRepository::class),
+            $this->createMock(FederationAdminDelegationRepository::class),
+            $this->createMock(AuditLogger::class),
+            new Ed25519KeyManager(
+                (string) (sys_get_temp_dir() . '/phlix-hub-tls-dial-posture-' . bin2hex(random_bytes(4)) . '.pem'),
+            ),
+        );
+
+        $method = new ReflectionMethod($manager, 'buildMasterDialPlan');
+        $method->setAccessible(true);
+
+        /** @var array{uri: string, transport: string, socket_context: array<string, mixed>} */
+        return $method->invoke($manager, $configured, self::LEAF_HUB_ID);
     }
 
     // ------------------------------------------------------------------ harness

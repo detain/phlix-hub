@@ -801,6 +801,23 @@ the master advertises an `https://` / `wss://` URL, termination happens at its
 upstream proxy — a shape nothing in the repo can verify from the listen side,
 which is why the plaintext bind now announces itself.
 
+**Dial-side TLS posture (leaf end, S-tunnel-08, findings phlix-hub-tunnel-042/-028).** The leaf's
+own dial of a `http://` / `ws://` master used to walk into cleartext
+*silently* while the bind announced the same posture. Now the leaf end
+decides it explicitly: with `HUB_FEDERATION_REQUIRE_TLS` set, a plaintext
+dial is **refused before the socket opens** — the same mandate the listener
+honours now moves BOTH ends of the link (one mandate, both ends, never one
+alone; the throw rides the boot log and every reconnect tick, and the
+backoff chain re-arms — the peer simply never dials cleartext). Without the
+mandate the default stays warn-only — the proxy-terminated master is the
+documented common shape — and each cleartext dial posture then logs a
+rate-limited `SECURITY` advisory on the relay channel at most once every
+300 seconds (the reconnect ladder re-plans every 5..60s; the advisory says
+the posture, it does not become wallpaper). What the advisory guards is the
+channel-binding gap recorded in `FederationHandshake`: the H-4 canonical
+strings bind no TLS material, so an on-path adversary on a plaintext link
+completes the ceremony for both ends.
+
 **Listener-side TLS posture (master accept end, M-HUB-22, federation listener TLS).** The `:8805`
 worker mirrors the `:8802` law (c32bb524): `federation_tls`
 (`HUB_FEDERATION_TLS`, with `HUB_FEDERATION_TLS_CERT` / `HUB_FEDERATION_TLS_KEY`)
