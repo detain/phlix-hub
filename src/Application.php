@@ -2043,6 +2043,15 @@ final class Application
      * Wire the admin log-viewer API (admin-only): list the hub log files, tail
      * one, or tail all of them merged into one chronological stream. Mounted
      * under /api/v1/me alongside /audit-logs and gated by auth + admin.
+     *
+     * MOUNT LAW (S-hub-edge-23): the /api/v1/me prefix here is a documented
+     * me-admin carve-out, NOT a scope signal — AdminMiddleware gates every
+     * route exactly like /api/v1/admin/*. The shared @phlix/ui console reaches
+     * the same LogController through the canonical /api/v1/admin/logs* mirror
+     * (registerAdminLogRoutes()); this original stays mounted for callers that
+     * cite the historical path (zero-404 law). Do not relocate either mount:
+     * a move must carry openapi.yaml, the RouteManifest golden, and the
+     * committed SPA bundle atomically — see docs/admin-mount-carve-out.md.
      */
     private function registerLogRoutes(): void
     {
@@ -2300,6 +2309,16 @@ final class Application
      * Register federation management REST routes.
      *
      * All routes require authMiddleware + adminMiddleware.
+     *
+     * MOUNT LAW (S-hub-edge-23): the whole group lives under
+     * /api/v1/me/federation as a documented me-admin carve-out — the /me
+     * prefix does NOT make these member-scoped; AdminMiddleware gates every
+     * route. Deliberately NOT relocated to /api/v1/admin/*: the committed hub
+     * SPA bundle (public/assets/app) ships these exact literals compiled in
+     * (the vendored @phlix/ui FederationPage / FederationSharesPage fetch
+     * them and have no /admin twin), so a move must land atomically with
+     * openapi.yaml, the RouteManifest golden, and a bundle rebuild. Law and
+     * move preconditions: docs/admin-mount-carve-out.md.
      *
      * Endpoints:
      *  - GET    /api/v1/me/federation/hub-config
