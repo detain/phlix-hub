@@ -33,7 +33,8 @@ class Router
      * @var array<string, array<string, array{
      *     handler: callable|array{0: class-string|object, 1: string},
      *     middleware: array<int, callable>,
-     *     path: string
+     *     path: string,
+     *     template: string
      * }>>
      */
     private array $routes = [];
@@ -172,13 +173,42 @@ class Router
         );
         $pattern = '#^' . ($pattern ?? $fullPath) . '$#';
 
+        // S-hub-edge-24 (finding hub-edge-029): the metrics route template is
+        // derived ONCE HERE, at registration, instead of re-collapsing every
+        // live path through Application::routeTemplate()'s segment scan on
+        // each request. Placeholders collapse to `{id}` under exactly the
+        // grammar the pattern builder above recognizes, so the registered
+        // route id IS the bounded metrics key.
         $this->routes[$method][$pattern] = [
             'handler' => $handler,
             'middleware' => $this->groupMiddleware,
             'path' => $fullPath,
+            'template' => self::routeMetricsTemplate($fullPath),
         ];
 
         return $this;
+    }
+
+    /**
+     * Collapse every `{param}` / `{param:regex}` placeholder of a registered
+     * route path to `{id}` — the per-route metrics template (S-hub-edge-24).
+     *
+     * Kept grammar-identical to {@see self::addRoute()}'s placeholder regex
+     * so a segment the router treats as a parameter is exactly a segment the
+     * template marks variable; stable path words are copied verbatim with no
+     * per-value heuristic (the old scan mis-collapsed real ids shorter than
+     * 8 chars and leaked high-cardinality names past it — the registered
+     * route id is the honest cardinality bound).
+     */
+    private static function routeMetricsTemplate(string $fullPath): string
+    {
+        $template = preg_replace(
+            '/\{([a-zA-Z_]+)(?::([^{}]+))?\}/',
+            '{id}',
+            $fullPath
+        );
+
+        return $template ?? $fullPath;
     }
 
     /**
@@ -259,6 +289,11 @@ class Router
                 // boundary — after the match, before anyone downstream sees it.
                 $params = $this->decodePathParams($params);
                 $request->pathParams = $params;
+                // S-hub-edge-24: publish the registration-time template BEFORE
+                // the chain runs, so a middleware short-circuit (401/403) is
+                // still recorded against its route, not re-derived from the
+                // raw high-cardinality path.
+                $request->routeTemplate = $route['template'];
 
                 foreach ($route['middleware'] as $middleware) {
                     /** @var mixed $result */
@@ -324,6 +359,9 @@ class Router
         // ($matched is non-empty here — the [] case returned above.)
         foreach ($matched as $match) {
             $request->pathParams = $match['params'];
+            // S-hub-edge-24: same pre-chain stash law as dispatch() — the
+            // OPTIONS record lands on its route template, never a re-scan.
+            $request->routeTemplate = $match['route']['template'];
             break;
         }
 
@@ -344,7 +382,7 @@ class Router
      * reports separately — and which no hub route ever registers).
      *
      * @return array<string, array{
-     *     route: array{middleware: array<int, callable>, path: string},
+     *     route: array{middleware: array<int, callable>, path: string, template: string},
      *     params: array<string, string>
      * }>
      *         verb (excluding `OPTIONS`) => matching route + captures
@@ -367,8 +405,12 @@ class Router
                     // so a gate inspecting `{param}` segments must see the same
                     // decoded shape the eventual dispatched request will.
                     $params = $this->decodePathParams($params);
-                    /** @var array{middleware: array<int, callable>, path: string} $shape */
-                    $shape = ['middleware' => $route['middleware'], 'path' => $route['path']];
+                    /** @var array{middleware: array<int, callable>, path: string, template: string} $shape */
+                    $shape = [
+                        'middleware' => $route['middleware'],
+                        'path' => $route['path'],
+                        'template' => $route['template'],
+                    ];
                     $matched[$verb] = ['route' => $shape, 'params' => $params];
                     break;
                 }
@@ -388,7 +430,7 @@ class Router
      * pure gates, so repeats are cheap and order-stable).
      *
      * @param array<string, array{
-     *     route: array{middleware: array<int, callable>, path: string},
+     *     route: array{middleware: array<int, callable>, path: string, template: string},
      *     params: array<string, string>
      * }> $matched
      *
@@ -577,7 +619,8 @@ class Router
      * @return array<string, array<string, array{
      *     handler: callable|array{0: class-string|object, 1: string},
      *     middleware: array<int, callable>,
-     *     path: string
+     *     path: string,
+     *     template: string
      * }>>
      */
     public function getRoutes(): array

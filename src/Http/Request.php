@@ -122,6 +122,18 @@ class Request
     public array $pathParams = [];
 
     /**
+     * Metrics route template derived ONCE at route registration
+     * ({@see \Phlix\Hub\Http\Router::routeMetricsTemplate()}) and stashed by
+     * {@see \Phlix\Hub\Http\Router::dispatch()} / dispatchPreflight() BEFORE
+     * the middleware chain runs, so even a short-circuit reply (401/403)
+     * records against its route (S-hub-edge-24, finding hub-edge-029 — the
+     * per-request segment scan is gone from the matched path). Null when no
+     * route matched: the metrics recorder then falls back to its path
+     * heuristic for unmatched/static requests.
+     */
+    public ?string $routeTemplate = null;
+
+    /**
      * Server UUID set by {@see \Phlix\Hub\Http\Middleware\EnrollmentJwtMiddleware}
      * when a server-facing route with enrollment JWT auth is dispatched.
      */

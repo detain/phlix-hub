@@ -2749,6 +2749,10 @@ final class Application
             $startBytesRead = $collector !== null ? $connection->bytesRead : 0;
             $startBytesWritten = $collector !== null ? $connection->bytesWritten : 0;
             $status = 200;
+            // S-hub-edge-24: the router stashes the registration-time metrics
+            // template on the hub Request at dispatch; capture it here so the
+            // finally-block recorder never re-scans a matched route's path.
+            $recordedRouteTemplate = null;
             // HUB-4: HSTS rides only responses whose browser-visible scheme is
             // https. HAProxy is this hub's only TLS terminator, so the https
             // first-hop limb of the hub's CookiePolicy scheme law is exactly
@@ -2842,6 +2846,10 @@ final class Application
                 //    to key the login/jwks rate limiters on the real client IP.
                 $hubRequest = Request::fromWorkerman($request, $connection);
                 $response = $router->dispatch($hubRequest);
+                // S-hub-edge-24: take the template the router stashed at
+                // registration time (null when no route matched) — the
+                // recorder below never re-scans a matched route's path.
+                $recordedRouteTemplate = $hubRequest->routeTemplate;
                 $status = $response->statusCode;
                 // Captured ONCE: the null-check below and the invocation inside
                 // its arm must provably speak of the same producer value.
@@ -2957,7 +2965,10 @@ final class Application
                     $elapsedMs = self::latencyElapsedMs($startTime);
                     $collector->recordRequest(
                         $request->method(),
-                        self::routeTemplate($request->path()),
+                        // S-hub-edge-24: stashed registration-time template when
+                        // a route matched; the path heuristic remains only for
+                        // static/unmatched replies (routeTemplate stays null).
+                        self::metricsRouteTemplate($recordedRouteTemplate, $request->path()),
                         $status,
                         $elapsedMs,
                         $bytesIn,
@@ -3171,9 +3182,56 @@ final class Application
     }
 
     /**
+     * S-hub-edge-24 (finding hub-edge-029): every scan of the path heuristic
+     * below bumps this counter — the observable seam that lets the pin prove
+     * matched routes never re-derive their template per request. Test seam
+     * per the {@see self::setLatencyClockForTests()} precedent.
+     */
+    private static int $routeTemplateScanCount = 0;
+
+    /**
+     * S-hub-edge-24 (finding hub-edge-029): reads the scan counter.
+     */
+    public static function routeTemplateScanCount(): int
+    {
+        return self::$routeTemplateScanCount;
+    }
+
+    /**
+     * S-hub-edge-24 (finding hub-edge-029): zeroes the scan counter.
+     */
+    public static function resetRouteTemplateScanCountForTests(): void
+    {
+        self::$routeTemplateScanCount = 0;
+    }
+
+    /**
+     * Metrics template for one recorded request (S-hub-edge-24). A matched
+     * route carries its registration-time template (Router stashed it on the
+     * hub Request), so the hot path is a zero-cost passthrough; the legacy
+     * per-request segment scan below remains ONLY as the fallback for static
+     * files and unmatched paths, where no route id exists to key on.
+     *
+     * @param string|null $stashed Template stashed by the router, or null.
+     * @param string $path Raw request path (fallback input).
+     *
+     * @return string Route template with variable segments collapsed.
+     */
+    private static function metricsRouteTemplate(?string $stashed, string $path): string
+    {
+        return $stashed ?? self::routeTemplate($path);
+    }
+
+    /**
      * Collapse high-cardinality path segments (numeric ids, UUIDs, long tokens
      * mixing letters and digits) to `{id}` so the per-route metrics table stays
      * bounded. Mirrors the server's HttpHandler::routeTemplate().
+     *
+     * S-hub-edge-24: matched routes NO LONGER flow through this scan — they
+     * ride the registration-time template stashed by
+     * {@see \Phlix\Hub\Http\Router::routeMetricsTemplate()} via
+     * {@see self::metricsRouteTemplate()}. This remains the fallback for
+     * unmatched/static paths only.
      *
      * @param string $path Raw request path.
      *
@@ -3186,6 +3244,7 @@ final class Application
         }
 
         $segments = explode('/', $path);
+        ++self::$routeTemplateScanCount;
         foreach ($segments as $i => $segment) {
             if ($segment !== '' && self::isVariableSegment($segment)) {
                 $segments[$i] = '{id}';
