@@ -1166,21 +1166,36 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
         // The new access token works...
         self::assertNotNull($this->tokens->validateAccess(self::stringNode($second['access_token'])));
 
-        // ...and the old refresh token is dead. Presenting it again is the
-        // signature of a stolen token, so it cuts the whole lineage.
+        // ...and the old refresh token is dead AS A CONSUME: the atomic
+        // rotation arbiter never answers for it again. Re-presenting it
+        // immediately lands in the grace window (S-hub-identity-10, JWT arm
+        // (g) parity): the request is served as the benign lost-response race
+        // it indistinguishably is — a head is re-issued onto the SAME lineage,
+        // nothing is revoked. The theft cut for this token now lives beyond
+        // the window, pinned by OAuthRefreshGraceParityTest.
         $replay = $this->controller->token($this->postRequest('/oauth/token', [
             'grant_type'    => 'refresh_token',
             'client_id'     => self::CLIENT_ID,
             'client_secret' => self::SECRET,
             'refresh_token' => self::stringNode($first['refresh_token']),
         ], null));
-        self::assertSame(400, $replay->statusCode);
-        self::assertSame(OAuthError::INVALID_GRANT, self::json($replay)['error']);
-
-        self::assertNull(
-            $this->tokens->validateAccess(self::stringNode($second['access_token'])),
-            'a replayed refresh token did not revoke the lineage',
+        self::assertSame(200, $replay->statusCode);
+        $third = self::json($replay);
+        self::assertNotSame(
+            $first['refresh_token'],
+            $third['refresh_token'],
+            'the grace re-issue must mint a fresh head',
         );
+        self::assertNotSame($second['refresh_token'], $third['refresh_token']);
+
+        // The lineage survived the race: the rotation's access token still
+        // validates, and the raced token is still not itself consumable.
+        self::assertNotNull(
+            $this->tokens->validateAccess(self::stringNode($second['access_token'])),
+            'a within-grace refresh replay must not revoke the lineage',
+        );
+        self::assertNull($this->tokens->consumeRefresh(self::stringNode($first['refresh_token'])));
+        self::assertNotNull($this->tokens->validateAccess(self::stringNode($third['access_token'])));
     }
 
     public function testARefreshMayNarrowTheGrantButNotWidenIt(): void

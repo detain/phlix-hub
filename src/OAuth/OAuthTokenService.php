@@ -13,6 +13,7 @@ namespace Phlix\Hub\OAuth;
 
 use Phlix\Hub\Common\Database\KeySweeper;
 use Phlix\Hub\Common\Support\Ids;
+use Phlix\Shared\Auth\SessionFamily;
 use Workerman\MySQL\Connection;
 
 use function count;
@@ -52,6 +53,17 @@ use function time;
  * present the token the thief already burned, {@see consumeRefresh()} will
  * refuse it, and {@see revokedLineageFor()} identifies the whole lineage to cut.
  *
+ * The cut is gated by the same grace window the JWT refresh arm applies
+ * ({@see \Phlix\Hub\Auth\AuthManager}, arms (g)/(f) — single-sourced to
+ * {@see SessionFamily::ROTATION_GRACE_SECONDS}). A token re-presented within
+ * {@see REFRESH_REUSE_GRACE_SECONDS} of its rotation is indistinguishable from
+ * a lost-response retry or a double-tap, so {@see refreshReuseWithinGrace()}
+ * answers with the grant and the controller re-issues a head onto the same
+ * lineage; the theft cut only fires BEYOND the window, when a replay is no
+ * longer plausibly benign. Rotation itself never passes through the grace arm:
+ * the grace read consumes nothing, so the head a race re-issued stays the
+ * single live credential and the next legitimate rotation still consumes it.
+ *
  * @package Phlix\Hub\OAuth
  * @since   S92 (shared OAuth 2.0 Authorization Server)
  */
@@ -82,6 +94,18 @@ final class OAuthTokenService
 
     /** Refresh-token lifetime (30 days). */
     public const int REFRESH_TTL_SECONDS = 2592000;
+
+    /**
+     * Width of the refresh-reuse grace window (seconds).
+     *
+     * The OAuth arm reads the SAME seam as the JWT arm
+     * ({@see \Phlix\Hub\Auth\AuthManager::ROTATION_GRACE_SECONDS}, which
+     * delegates to {@see SessionFamily::ROTATION_GRACE_SECONDS}) — a rotation
+     * of the kernel value moves both ladders together. The reference is to the
+     * constant itself, never to a copied literal: the parity test
+     * (OAuthRefreshGraceParityTest) fails the drift.
+     */
+    private const int REFRESH_REUSE_GRACE_SECONDS = SessionFamily::ROTATION_GRACE_SECONDS;
 
     /**
      * Rows one sweep may delete, per arm — the same batch ceiling the MCP and
@@ -225,7 +249,9 @@ final class OAuthTokenService
      *
      * Refresh tokens ROTATE: the caller must issue a replacement pair. The
      * revocation and the authorisation decision are one conditional `UPDATE`,
-     * so two concurrent refreshes cannot both succeed.
+     * so two concurrent refreshes cannot both CONSUME the same token. A loser
+     * of that race is not stranded: the caller may still ask
+     * {@see refreshReuseWithinGrace()}, which is the JWT-path grace arm.
      *
      * @param string $token Presented plaintext refresh token.
      *
@@ -263,12 +289,65 @@ final class OAuthTokenService
     }
 
     /**
+     * Read the grant behind a refresh token that was rotated moments ago.
+     *
+     * The grace arm of rotation, mirroring the JWT ladder's arm (g) in
+     * {@see \Phlix\Hub\Auth\AuthManager} (S-hub-identity-10): a presented
+     * token whose revocation lands inside {@see REFRESH_REUSE_GRACE_SECONDS}
+     * is treated as a benign lost-response retry, not theft. The read is
+     * strictly side-effect-free — it consumes nothing and revokes nothing —
+     * so the head the caller re-issues from this grant becomes the one live
+     * credential of the family exactly as a normal rotation would, and the
+     * presented stale token stays dead.
+     *
+     * Deliberate parity with the JWT arm's grace read: the window is measured
+     * from `revoked_at` with an INCLUSIVE boundary, and the row's own expiry
+     * is NOT consulted here (a row pruned or expired past the window cannot
+     * answer anyway; mint-time expiry is enforced downstream).
+     *
+     * @param string $token Presented plaintext refresh token.
+     *
+     * @return OAuthGrant|null The grant behind the just-rotated token, or null
+     *         when it is unknown, never rotated, or rotated beyond the window.
+     */
+    public function refreshReuseWithinGrace(string $token): ?OAuthGrant
+    {
+        if ($token === '') {
+            return null;
+        }
+
+        // The grace width is inlined, not bound: `INTERVAL ? SECOND` is exactly
+        // the shape vendored bindMore has been bitten by before (see
+        // TokenSessionRepository::findGrant(), the JWT-arm twin), and an int
+        // that comes from a class constant rather than request data makes the
+        // interpolation injection-free by construction.
+        $graceSeconds = self::REFRESH_REUSE_GRACE_SECONDS;
+
+        /** @var mixed $rows */
+        $rows = $this->db->query(
+            'SELECT id, kind, client_id, user_id, scopes, code_id FROM oauth_tokens'
+                . ' WHERE token_hash = :token_hash AND kind = :kind'
+                . ' AND revoked_at IS NOT NULL'
+                . ' AND revoked_at >= DATE_SUB(NOW(), INTERVAL ' . $graceSeconds . ' SECOND)'
+                . ' LIMIT 1',
+            ['token_hash' => hash('sha256', $token), 'kind' => self::KIND_REFRESH],
+        );
+
+        return self::hydrate($rows);
+    }
+
+    /**
      * The lineage handle of a refresh token that EXISTS but is no longer usable
      * because it was already rotated or revoked.
      *
      * Returned so the caller can cut the whole family when a burned refresh
      * token reappears — the signature of a stolen one. Returns null for a token
      * that never existed (a typo is not a breach).
+     *
+     * Age-blind by design: the caller on the rotation path decides grace first
+     * ({@see refreshReuseWithinGrace()}) and only reaches this as the BEYOND-
+     * grace theft detector; any other caller (prune retention) is answering a
+     * different question entirely.
      *
      * @param string $token Presented plaintext refresh token.
      *

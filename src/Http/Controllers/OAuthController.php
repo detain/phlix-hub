@@ -498,6 +498,13 @@ final class OAuthController
     /**
      * The Refresh Token grant, with rotation.
      *
+     * A rotated token re-presented inside the shared grace window
+     * ({@see OAuthTokenService::refreshReuseWithinGrace()}) is answered as the
+     * benign race it most likely is — the JWT ladder's arm (g), S-hub-identity-10 —
+     * and a head is re-issued onto the same lineage instead of cutting the
+     * family. Beyond the window, a burned token coming back still triggers the
+     * OAuth 2.0 Security BCP §4.14.2 lineage revocation unchanged.
+     *
      * @param Request     $request Token request.
      * @param OAuthClient $client  Already-authenticated client.
      */
@@ -506,12 +513,24 @@ final class OAuthController
         $presented = ControllerRequests::stringOrEmpty($request->body, 'refresh_token');
 
         $grant = $this->tokens->consumeRefresh($presented);
+
+        $withinGrace = false;
+        if ($grant === null) {
+            // JWT arm (g) parity: the atomic UPDATE above already settled who
+            // WON this token; a loser presenting it moments after its own
+            // rotation lost the response, not the lineage. Read the grant
+            // without consuming anything and re-issue.
+            $grant       = $this->tokens->refreshReuseWithinGrace($presented);
+            $withinGrace = $grant !== null;
+        }
+
         if ($grant === null) {
             $lineage = $this->tokens->revokedLineageFor($presented);
             if ($lineage !== null) {
-                // An already-rotated refresh token has come back. Either the
-                // client replayed it or somebody else has a copy; both warrant
-                // cutting the whole family rather than guessing which.
+                // An already-rotated refresh token has come back OUTSIDE the
+                // grace window above. Either the client is persistently
+                // replaying an old token or somebody else has a copy; both
+                // warrant cutting the whole family rather than guessing which.
                 $revoked = $this->tokens->revokeForCode($lineage);
                 $this->refuse('oauth.token.refresh_replayed', [
                     'client_id'      => $client->clientId,
@@ -575,6 +594,17 @@ final class OAuthController
             ]);
 
             return $this->tokenError(400, OAuthError::INVALID_GRANT, 'The refresh token is not valid.');
+        }
+
+        if ($withinGrace) {
+            // Every grace re-issue is visible in the audit: a legitimate race
+            // produces one entry, a client replaying old tokens in a loop
+            // produces a trail — which is exactly the fingerprint the beyond-
+            // grace cut is reserved for.
+            $this->audit->logAdminAction($grant->userId, 'oauth.token_refresh_race_reissued', $client->clientId, [
+                'grant_type' => self::GRANT_REFRESH_TOKEN,
+                'code_id'    => $grant->codeId,
+            ]);
         }
 
         $issued = $this->tokens->issue($grant->clientId, $grant->userId, $scopes, $grant->codeId);

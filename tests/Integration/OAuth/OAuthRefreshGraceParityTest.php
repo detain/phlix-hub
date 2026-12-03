@@ -1,0 +1,438 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Phlix\Hub\Tests\Integration\OAuth;
+
+use Phlix\Hub\Auth\AuthManager;
+use Phlix\Hub\Auth\UserRepository;
+use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Http\Controllers\OAuthController;
+use Phlix\Hub\Http\Request;
+use Phlix\Hub\Http\Response;
+use Phlix\Hub\Mcp\McpScopes;
+use Phlix\Hub\OAuth\AuthorizationCodeService;
+use Phlix\Hub\OAuth\ConsentScreen;
+use Phlix\Hub\OAuth\ConsentTicketService;
+use Phlix\Hub\OAuth\OAuthClientRegistry;
+use Phlix\Hub\OAuth\OAuthError;
+use Phlix\Hub\OAuth\OAuthScopes;
+use Phlix\Hub\OAuth\OAuthTokenService;
+use Phlix\Hub\OAuth\Pkce;
+use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
+use Phlix\Hub\Tests\Support\Narrow;
+use Phlix\Hub\Tests\Support\RealDatabaseTestCase;
+use Phlix\Shared\Auth\SessionFamily;
+use PHPUnit\Framework\Attributes\Group;
+use ReflectionClass;
+
+use function hash;
+use function is_string;
+use function json_decode;
+use function parse_str;
+use function parse_url;
+
+use const PHP_URL_QUERY;
+
+/**
+ * The OAuth refresh arm shares the JWT arm's grace policy (S-hub-identity-10,
+ * finding phlix-hub-identity-008).
+ *
+ * Before this step, a rotated OAuth refresh token re-presented at ANY age cut
+ * the whole lineage, while the JWT ladder (AuthManager arms (g)/(f), built on
+ * SessionFamily in v0.56.0) treats a within-window replay as the benign race
+ * it usually is — lost response, double tab — and refuses with a lineage cut
+ * only beyond the window. Two ladders, two theft policies, one theft. The
+ * OAuth arm now reads the same seam.
+ *
+ * Like {@see AuthorizationCodeFlowTest}, every property here is a `WHERE`
+ * clause property (grace measured against the DB clock by `DATE_SUB(NOW(), ...)`)
+ * and therefore runs against a REAL MySQL database.
+ *
+ * ⚠ The exact WINDOW-SECOND boundary is not pinned: `revoked_at` is
+ * second-precision DATETIME and both product and test read the server clock,
+ * so a test at exactly +GRACE would flake on a single second of wall-clock
+ * drift. The arms are pinned one second INSIDE (9) and one second OUTSIDE
+ * (11) of the mirror value; mutation-runs of the seam (widen/collapse) are
+ * what prove those are the boundary cases, per the step's acceptance note.
+ *
+ * @package Phlix\Hub\Tests\Integration\OAuth
+ */
+#[Group('integration')]
+final class OAuthRefreshGraceParityTest extends RealDatabaseTestCase
+{
+    use DecodedJsonAssertions;
+
+    /**
+     * Mirrors the SessionFamily grace seam ON PURPOSE: a rotation of the
+     * kernel value must redden these window tests (TokenSessionFamilyMigration055RealDbTest
+     * precedent), so the aged fixtures below are derived from this literal,
+     * never from the live constant.
+     */
+    private const int GRACE_MIRROR_SECONDS = 10;
+
+    private const REDIRECT = 'https://layla.amazon.com/api/skill/link/M2ABCDEFG';
+
+    private const CLIENT_ID = 'alexa-skill';
+
+    private const SECRET = 'amazon-supplied-client-secret';
+
+    private const USER = 'user-0000-0000-0000-000000000001';
+
+    private const VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+
+    private OAuthController $controller;
+
+    private OAuthTokenService $tokens;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $loggerConfig = [
+            'handlers'   => ['stream' => ['type' => 'stream', 'path' => 'php://memory', 'level' => 'debug']],
+            'processors' => [],
+        ];
+
+        $log = new StructuredLogger('test-grace', $loggerConfig);
+
+        $this->tokens = new OAuthTokenService($this->db);
+
+        $this->db->query(
+            'INSERT INTO users (id, username, email, password_hash, display_name, is_admin)'
+                . ' VALUES (:id, :username, :email, :hash, :displayName, 0)',
+            [
+                'id'          => self::USER,
+                'username'    => 'grace-user',
+                'email'       => 'grace-user@example.test',
+                'hash'        => 'seeded-hash-not-authenticated-here',
+                'displayName' => 'Grace User',
+            ],
+        );
+
+        $clients = new OAuthClientRegistry($this->db, $log);
+
+        $this->controller = new OAuthController(
+            $clients,
+            new ConsentTicketService($this->db),
+            new AuthorizationCodeService($this->db),
+            $this->tokens,
+            new AuditLogger(new StructuredLogger('test-audit', $loggerConfig)),
+            $log,
+            new UserRepository($this->db),
+        );
+
+        $clients->register(
+            self::CLIENT_ID,
+            'Phlix for Alexa',
+            [self::REDIRECT],
+            [OAuthScopes::PROFILE_READ, McpScopes::LIBRARY_READ],
+            self::SECRET,
+        );
+    }
+
+    // =====================================================================
+    // The grace window, both sides
+    // =====================================================================
+
+    public function testADoubleSubmitInsideTheGraceWindowReIssuesInsteadOfCutting(): void
+    {
+        $first = self::json($this->controller->token($this->tokenRequest($this->obtainCode())));
+
+        $rotated = $this->controller->token($this->refreshRequest(self::stringNode($first['refresh_token'])));
+        self::assertSame(200, $rotated->statusCode);
+        $second = self::json($rotated);
+
+        // Immediate replay of the token that just rotated — the race, not the
+        // theft: served, with a fresh head on the SAME lineage.
+        $replay = $this->controller->token($this->refreshRequest(self::stringNode($first['refresh_token'])));
+        self::assertSame(200, $replay->statusCode, 'a within-grace replay was refused instead of raced');
+        $third = self::json($replay);
+        self::assertNotSame(
+            $first['refresh_token'],
+            $third['refresh_token'],
+            'the grace arm re-minted the presented token verbatim',
+        );
+        self::assertNotSame($second['refresh_token'], $third['refresh_token']);
+
+        // Nothing was revoked and nothing was consumed twice: exactly one dead
+        // refresh row exists (the original rotation), and both access tokens
+        // of the family still validate.
+        self::assertSame(1, $this->countRevokedRefreshRows());
+        self::assertNotNull($this->tokens->validateAccess(self::stringNode($second['access_token'])));
+        self::assertNotNull($this->tokens->validateAccess(self::stringNode($third['access_token'])));
+
+        // The raced token still can never CONSUME — the arbiter is intact.
+        self::assertNull($this->tokens->consumeRefresh(self::stringNode($first['refresh_token'])));
+
+        // The chain still rotates normally from the race's head.
+        $forward = $this->controller->token($this->refreshRequest(self::stringNode($third['refresh_token'])));
+        self::assertSame(200, $forward->statusCode);
+        self::assertSame(2, $this->countRevokedRefreshRows());
+    }
+
+    public function testReuseOneSecondInsideTheWindowIsStillRaced(): void
+    {
+        $first = self::json($this->controller->token($this->tokenRequest($this->obtainCode())));
+        $rotated = $this->controller->token($this->refreshRequest(self::stringNode($first['refresh_token'])));
+        $second = self::json($rotated);
+
+        $this->ageRefreshRow(self::stringNode($first['refresh_token']), self::GRACE_MIRROR_SECONDS - 1);
+
+        $replay = $this->controller->token($this->refreshRequest(self::stringNode($first['refresh_token'])));
+        self::assertSame(200, $replay->statusCode, 're-use aged to just inside the window must still be the race arm');
+
+        self::assertSame(1, $this->countRevokedRefreshRows());
+        self::assertNotNull(
+            $this->tokens->validateAccess(self::stringNode($second['access_token'])),
+            'the within-window replay cut the lineage',
+        );
+    }
+
+    public function testReuseBeyondTheWindowStillCutsTheLineage(): void
+    {
+        $first = self::json($this->controller->token($this->tokenRequest($this->obtainCode())));
+        $rotated = $this->controller->token($this->refreshRequest(self::stringNode($first['refresh_token'])));
+        $second = self::json($rotated);
+
+        $this->ageRefreshRow(self::stringNode($first['refresh_token']), self::GRACE_MIRROR_SECONDS + 1);
+
+        $replay = $this->controller->token($this->refreshRequest(self::stringNode($first['refresh_token'])));
+        self::assertSame(400, $replay->statusCode);
+        self::assertSame(OAuthError::INVALID_GRANT, self::json($replay)['error']);
+
+        // The theft signature: the whole family goes, head access token and
+        // the current live refresh head included.
+        self::assertNull(
+            $this->tokens->validateAccess(self::stringNode($second['access_token'])),
+            'a beyond-grace replay did not revoke the lineage',
+        );
+        self::assertNull($this->tokens->consumeRefresh(self::stringNode($second['refresh_token'])));
+        self::assertGreaterThanOrEqual(2, $this->countRevokedRefreshRows());
+    }
+
+    // =====================================================================
+    // Service-level shape of the grace arm
+    // =====================================================================
+
+    public function testTheGraceArmAnswersOnlyRotatedRefreshRows(): void
+    {
+        $first = self::json($this->controller->token($this->tokenRequest($this->obtainCode())));
+
+        $live    = self::stringNode($first['refresh_token']);
+        $access  = self::stringNode($first['access_token']);
+
+        // A live (never-rotated) refresh row is not the grace arm's answer.
+        self::assertNull($this->tokens->refreshReuseWithinGrace($live));
+        // The kind filter holds: an access token can never answer here.
+        self::assertNull($this->tokens->refreshReuseWithinGrace($access));
+        // A token that does not exist at all.
+        self::assertNull($this->tokens->refreshReuseWithinGrace('phlix-ort-not-a-real-token'));
+        // Empty input cannot reach the database at all.
+        self::assertNull($this->tokens->refreshReuseWithinGrace(''));
+
+        self::assertSame(200, $this->controller->token($this->refreshRequest($live))->statusCode);
+
+        // Now rotated: the grace arm answers, and it consumed nothing —
+        // a second grace read still answers.
+        self::assertNotNull($this->tokens->refreshReuseWithinGrace($live));
+        self::assertNotNull($this->tokens->refreshReuseWithinGrace($live));
+        // But consume is still dead for it — the arbiter was never re-armed.
+        self::assertNull($this->tokens->consumeRefresh($live));
+    }
+
+    // =====================================================================
+    // One seam, both ladders
+    // =====================================================================
+
+    public function testTheJwtAndOAuthArmsReadOneGraceConstant(): void
+    {
+        $authManager = new ReflectionClass(AuthManager::class);
+        $oauth       = new ReflectionClass(OAuthTokenService::class);
+
+        // Both arms equal the shared kernel...
+        self::assertSame(SessionFamily::ROTATION_GRACE_SECONDS, $authManager->getConstant('ROTATION_GRACE_SECONDS'));
+        self::assertSame(SessionFamily::ROTATION_GRACE_SECONDS, $oauth->getConstant('REFRESH_REUSE_GRACE_SECONDS'));
+
+        // ...by DELEGATION, not by copied literal: each const definition line
+        // must name the seam. Widening either to an inline number reddens this.
+        $authSource  = file_get_contents((string) $authManager->getFileName());
+        $tokenSource = file_get_contents((string) $oauth->getFileName());
+        self::assertIsString($authSource);
+        self::assertIsString($tokenSource);
+        self::assertMatchesRegularExpression(
+            '/ROTATION_GRACE_SECONDS\s*=\s*SessionFamily::ROTATION_GRACE_SECONDS/',
+            $authSource,
+            'the JWT arm no longer delegates its grace width to the shared seam',
+        );
+        self::assertMatchesRegularExpression(
+            '/REFRESH_REUSE_GRACE_SECONDS\s*=\s*SessionFamily::ROTATION_GRACE_SECONDS/',
+            $tokenSource,
+            'the OAuth arm no longer delegates its grace width to the shared seam',
+        );
+
+        // The aged fixtures above derive from the literal mirror; if the kernel
+        // value rotates, the mirror redds (and the window tests move with it).
+        self::assertSame(self::GRACE_MIRROR_SECONDS, SessionFamily::ROTATION_GRACE_SECONDS);
+    }
+
+    // =====================================================================
+    // Helpers
+    // =====================================================================
+
+    /**
+     * Full code + consent run, returning the issued code (harness mirrored
+     * from {@see AuthorizationCodeFlowTest}).
+     */
+    private function obtainCode(): string
+    {
+        $request         = new Request();
+        $request->method = 'GET';
+        $request->path   = '/oauth/authorize';
+        $request->query  = [
+            'response_type'         => 'code',
+            'client_id'             => self::CLIENT_ID,
+            'redirect_uri'          => self::REDIRECT,
+            'scope'                 => OAuthScopes::PROFILE_READ . ' ' . McpScopes::LIBRARY_READ,
+            'code_challenge'        => Pkce::challengeFor(self::VERIFIER),
+            'code_challenge_method' => 'S256',
+            'state'                 => 'opaque-state-123',
+        ];
+        $request->userId = self::USER;
+
+        $screen = $this->controller->authorize($request);
+        self::assertSame(200, $screen->statusCode, 'the consent screen did not render');
+
+        $pattern = '/name="' . ConsentScreen::FIELD_TICKET . '" value="([a-f0-9]{64})"/';
+        if (preg_match($pattern, $screen->body, $m) !== 1) {
+            self::fail('no consent ticket in the rendered screen');
+        }
+
+        $consent         = new Request();
+        $consent->method = 'POST';
+        $consent->path   = '/oauth/authorize';
+        $consent->body   = [
+            ConsentScreen::FIELD_TICKET   => $m[1],
+            ConsentScreen::FIELD_DECISION => ConsentScreen::DECISION_ALLOW,
+        ];
+        $consent->userId = self::USER;
+
+        $approved = $this->controller->consent($consent);
+        self::assertSame(302, $approved->statusCode);
+
+        $params = self::redirectParams($approved);
+        self::assertArrayHasKey('code', $params, 'the approval redirect carried no code');
+
+        return $params['code'];
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private static function redirectParams(Response $response): array
+    {
+        $location = $response->headers['Location'] ?? '';
+        $query    = parse_url($location, PHP_URL_QUERY);
+        if (!is_string($query)) {
+            return [];
+        }
+
+        $parsed = [];
+        parse_str($query, $parsed);
+
+        $out = [];
+        foreach ($parsed as $key => $value) {
+            if (is_string($value)) {
+                $out[(string) $key] = $value;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * The authorization-code redemption POST.
+     */
+    private function tokenRequest(string $code): Request
+    {
+        $request         = new Request();
+        $request->method = 'POST';
+        $request->path   = '/oauth/token';
+        $request->body   = [
+            'grant_type'    => 'authorization_code',
+            'client_id'     => self::CLIENT_ID,
+            'client_secret' => self::SECRET,
+            'code'          => $code,
+            'redirect_uri'  => self::REDIRECT,
+            'code_verifier' => self::VERIFIER,
+        ];
+        $request->userId = null;
+
+        return $request;
+    }
+
+    /**
+     * The refresh-grant POST (client-authenticated, no user session).
+     */
+    private function refreshRequest(string $refreshToken): Request
+    {
+        $request         = new Request();
+        $request->method = 'POST';
+        $request->path   = '/oauth/token';
+        $request->body   = [
+            'grant_type'    => 'refresh_token',
+            'client_id'     => self::CLIENT_ID,
+            'client_secret' => self::SECRET,
+            'refresh_token' => $refreshToken,
+        ];
+        $request->userId = null;
+
+        return $request;
+    }
+
+    /**
+     * Age a revoked refresh row's `revoked_at` back to the given number of
+     * seconds before the DB clock.
+     *
+     * The interval width is interpolated from a guarded test-side int —
+     * `INTERVAL ? SECOND` is the shape vendored bindMore has been bitten by
+     * before (see TokenSessionRepository::findGrant()); the token hash, which
+     * IS data, stays bound.
+     */
+    private function ageRefreshRow(string $token, int $secondsAgo): void
+    {
+        self::assertGreaterThan(0, $secondsAgo);
+        self::assertLessThan(86400, $secondsAgo);
+
+        $this->db->query(
+            'UPDATE oauth_tokens SET revoked_at = DATE_SUB(NOW(), INTERVAL ' . $secondsAgo . ' SECOND)'
+                . ' WHERE token_hash = :token_hash AND kind = :kind',
+            ['token_hash' => hash('sha256', $token), 'kind' => OAuthTokenService::KIND_REFRESH],
+        );
+    }
+
+    private function countRevokedRefreshRows(): int
+    {
+        /** @var mixed $rows */
+        $rows = $this->db->query(
+            'SELECT COUNT(*) AS c FROM oauth_tokens WHERE kind = :kind AND revoked_at IS NOT NULL',
+            ['kind' => OAuthTokenService::KIND_REFRESH],
+        );
+
+        return Narrow::castInt(Narrow::rows($rows)[0]['c']);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private static function json(Response $response): array
+    {
+        /** @var mixed $decoded */
+        $decoded = json_decode($response->body, true);
+        self::assertIsArray($decoded, 'the response body was not a JSON object');
+
+        /** @var array<string, mixed> $decoded */
+        return $decoded;
+    }
+}

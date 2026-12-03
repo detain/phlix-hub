@@ -59,6 +59,9 @@ class AuthManager
      * server, recorded in the twin register). Single-sourced to the shared
      * kernel at v0.56.0 ({@see SessionFamily::ROTATION_GRACE_SECONDS}) — the
      * same literal 10, now shared-side SSOT so the twin ladder cannot drift.
+     * The OAuth refresh arm joined that same seam in S-hub-identity-10
+     * ({@see \Phlix\Hub\OAuth\OAuthTokenService::REFRESH_REUSE_GRACE_SECONDS}),
+     * so one window governs rotation races for both credential ladders.
      */
     private const int ROTATION_GRACE_SECONDS = SessionFamily::ROTATION_GRACE_SECONDS;
 
