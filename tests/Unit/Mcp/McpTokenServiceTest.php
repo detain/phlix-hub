@@ -397,7 +397,6 @@ final class McpTokenServiceTest extends TestCase
             /** @param list<array<string, mixed>> $seeded */
             static function (string $sql, array $params) use ($seeded, &$lastSql): array {
                 $lastSql = $sql;
-                /** @var array<int, string> $cap */
                 if (preg_match('/LIMIT (\d+)$/', $sql, $cap) === 1) {
                     return array_slice($seeded, 0, (int) $cap[1]);
                 }
