@@ -39,6 +39,42 @@ class Router
      */
     private array $routes = [];
 
+    /**
+     * S-hub-edge-09 (finding hub-edge-011): dispatch used to `preg_match` every
+     * registered pattern of the verb on every request (~220 routes, and the
+     * OPTIONS preflight scanned the same table once per verb). These indexes
+     * narrow each scan to the patterns that CAN match a request's first path
+     * segment, holding pattern keys of {@see self::$routes} in that table's
+     * insertion order, so first-match semantics are byte-identical to the old
+     * unconditional scan.
+     *
+     * @var array<string, array<string, list<string>>>
+     *      HTTP verb => first-segment bucket => pattern keys, registration order
+     */
+    private array $dispatchBuckets = [];
+
+    /**
+     * @var array<string, list<string>>
+     *      HTTP verb => pattern keys with no indexable literal first segment
+     *      (placeholders or regex metacharacters in the opening segment); these
+     *      are scanned for EVERY request of the verb, so no match the old scan
+     *      made can ever be lost to bucketing.
+     */
+    private array $dispatchWildcards = [];
+
+    /**
+     * S-hub-edge-09 (finding hub-edge-031): class-string handlers were
+     * re-instantiated on every dispatch. The router is built once per resident
+     * worker, so caching here resolves each class exactly once per worker —
+     * the same lifetime an object handler (`[instance, 'method']`) has always
+     * had. Keyed by class-string; stateless-per-request controller contract
+     * makes the shared instance safe (all request state arrives via the
+     * handler's `$request`/`$params` arguments).
+     *
+     * @var array<string, object>
+     */
+    private array $classHandlerInstances = [];
+
     /** @var array<int, callable> */
     private array $groupMiddleware = [];
 
@@ -179,6 +215,14 @@ class Router
         // each request. Placeholders collapse to `{id}` under exactly the
         // grammar the pattern builder above recognizes, so the registered
         // route id IS the bounded metrics key.
+        // S-hub-edge-09: the dispatch index records each pattern key exactly
+        // once, in the table's insertion order. Re-registering a pattern that
+        // compiles to an existing key overwrites the table VALUE in place (PHP
+        // array semantics) and must not touch the index — the scan below reads
+        // the current value at the kept position, so the old behavior of the
+        // LATER handler winning (at the FIRST position) is preserved.
+        $isNew = !isset($this->routes[$method][$pattern]);
+
         $this->routes[$method][$pattern] = [
             'handler' => $handler,
             'middleware' => $this->groupMiddleware,
@@ -186,7 +230,104 @@ class Router
             'template' => self::routeMetricsTemplate($fullPath),
         ];
 
+        if ($isNew) {
+            $this->indexDispatchPattern($method, $pattern, $fullPath);
+        }
+
         return $this;
+    }
+
+    /**
+     * Record a newly registered pattern in the dispatch index (S-hub-edge-09).
+     *
+     * A pattern with no indexable first segment joins the verb's wildcard list
+     * AND every bucket that already exists (it can match paths inside any
+     * bucket); a new literal bucket seeds itself with the wildcards registered
+     * before it. Either way the bucket list is the table's insertion order
+     * restricted to patterns that can match a path in that bucket.
+     */
+    private function indexDispatchPattern(string $method, string $pattern, string $fullPath): void
+    {
+        $bucket = self::dispatchBucketKey($fullPath);
+
+        if ($bucket === null) {
+            $this->dispatchWildcards[$method][] = $pattern;
+            foreach (array_keys($this->dispatchBuckets[$method] ?? []) as $bucketName) {
+                $this->dispatchBuckets[$method][$bucketName][] = $pattern;
+            }
+
+            return;
+        }
+
+        if (!isset($this->dispatchBuckets[$method][$bucket])) {
+            $this->dispatchBuckets[$method][$bucket] = $this->dispatchWildcards[$method] ?? [];
+        }
+
+        $this->dispatchBuckets[$method][$bucket][] = $pattern;
+    }
+
+    /**
+     * The literal first path segment a route can serve, or null when the route
+     * has no fixed first segment to index by (S-hub-edge-09).
+     *
+     * The bucket key must be EXACTLY what the compiled pattern anchors, or
+     * narrowing the scan would drop matches the old full-table scan made. A
+     * segment qualifies only when (a) no `{param}` placeholder opens before the
+     * first segment boundary — a placeholder can span slashes (`{path:.*}`), so
+     * it may match paths of ANY bucket — and (b) every character is
+     * `[A-Za-z0-9_-]`, a set with no regex metacharacters, so the pattern can
+     * only match that literal text and any matching request must carry the same
+     * first segment. Anything looser ('.', ':' an unquoted bracket, a
+     * non-slash-prefixed path) is wildcarded: scanned for every request of the
+     * verb, which keeps the match table of the old scan intact.
+     */
+    private static function dispatchBucketKey(string $fullPath): ?string
+    {
+        if (!str_starts_with($fullPath, '/')) {
+            return null;
+        }
+
+        $body = substr($fullPath, 1);
+        $brace = strpos($body, '{');
+        $slash = strpos($body, '/');
+
+        if ($brace !== false && ($slash === false || $brace < $slash)) {
+            return null;
+        }
+
+        $segment = $slash === false ? $body : substr($body, 0, $slash);
+
+        return preg_match('/^[A-Za-z0-9_-]*$/', $segment) === 1 ? $segment : null;
+    }
+
+    /**
+     * The incoming request path's first segment (no leading slash), raw wire
+     * bytes — routing matches the RAW path exactly as before (decoding stays at
+     * the {@see self::decodePathParams()} boundary; an encoded `%2F` must not
+     * forge a bucket jump any more than it must not forge a route).
+     */
+    private static function firstSegmentKey(string $path): string
+    {
+        $body = str_starts_with($path, '/') ? substr($path, 1) : $path;
+        $slash = strpos($body, '/');
+
+        return $slash === false ? $body : substr($body, 0, $slash);
+    }
+
+    /**
+     * Pattern keys a request path is scanned against: the bucket for its first
+     * segment when one is registered, otherwise the verb's wildcard list —
+     * which is also the correct fallback for a bucket that has never been
+     * created, since bucket-only literals cannot match outside their own first
+     * segment (see {@see self::dispatchBucketKey()}).
+     *
+     * @return list<string>
+     */
+    private function dispatchCandidates(string $method, string $path): array
+    {
+        $bucket = $this->dispatchBuckets[$method][self::firstSegmentKey($path)] ?? null;
+
+        return $bucket ?? ($this->dispatchWildcards[$method] ?? []);
     }
 
     /**
@@ -280,8 +421,12 @@ class Router
             return $this->cors->decorate($request, $this->notFound($request));
         }
 
-        foreach ($this->routes[$method] as $pattern => $route) {
+        // S-hub-edge-09 (hub-edge-011): scan only the candidates for this
+        // request's first segment (in table insertion order) instead of every
+        // registered pattern of the verb.
+        foreach ($this->dispatchCandidates($method, $path) as $pattern) {
             /** @var non-empty-string $pattern */
+            $route = $this->routes[$method][$pattern];
             if (preg_match($pattern, $path, $matches) === 1) {
                 /** @var array<string, string> $params */
                 $params = array_filter($matches, 'is_string', ARRAY_FILTER_USE_KEY);
@@ -394,8 +539,11 @@ class Router
             if ($verb === 'OPTIONS') {
                 continue;
             }
-            foreach ($patterns as $pattern => $route) {
+            // S-hub-edge-09: same bucketed candidate scan as dispatch() — the
+            // preflight no longer walks every pattern of every verb.
+            foreach ($this->dispatchCandidates($verb, $path) as $pattern) {
                 /** @var non-empty-string $pattern */
+                $route = $patterns[$pattern];
                 if (preg_match($pattern, $path, $captures) === 1) {
                     /** @var array<string, string> $params */
                     $params = array_filter($captures, 'is_string', ARRAY_FILTER_USE_KEY);
@@ -475,11 +623,25 @@ class Router
                 if (!class_exists($rawClass)) {
                     throw new BadMethodCallException(sprintf('Handler class %s does not exist', $rawClass));
                 }
-                /**
-                 * @psalm-suppress MixedMethodCall
-                 * @var object $instance
-                 */
-                $instance = new $rawClass();
+                // S-hub-edge-09 (finding hub-edge-031): resolve the class once
+                // per worker instead of re-instantiating it on every request.
+                // The router is built once at worker boot, so this cache is
+                // worker-scoped; the cached instance is then shared across
+                // requests exactly as pre-constructed object handlers always
+                // were. A constructor throw happens BEFORE the cache write, so
+                // every request still sees the identical failure. The
+                // method_exists fail-fast below keeps its original position:
+                // first dispatch of a bad method throws exactly as before.
+                if (!isset($this->classHandlerInstances[$rawClass])) {
+                    /**
+                     * @psalm-suppress MixedMethodCall
+                     * @var object $instance
+                     */
+                    $instance = new $rawClass();
+                    $this->classHandlerInstances[$rawClass] = $instance;
+                }
+                /** @var object $instance */
+                $instance = $this->classHandlerInstances[$rawClass];
                 $classLabel = $rawClass;
             } elseif (is_object($rawClass)) {
                 $instance = $rawClass;

@@ -4,9 +4,13 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Http;
 
+use BadMethodCallException;
+use Phlix\Hub\Http\CorsPolicy;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
 use Phlix\Hub\Http\Router;
+use Phlix\Hub\Tests\Support\Http\RouterClassHandlerProbe;
+use Phlix\Hub\Tests\Unit\Http\RouteRegistration\RouteManifest;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -516,5 +520,256 @@ final class RouterTest extends TestCase
             'the OUTER middleware must be restored — not cleared to [], and not left with the inner one',
         );
         self::assertSame($outerGate, $routes['GET']['#^/outer/c$#']['middleware'][0]);
+    }
+
+    // --- S-hub-edge-09 (findings hub-edge-011 / hub-edge-031) ---
+
+    public function testBucketedScanKeepsFirstRegisteredPatternWinningOnOverlap(): void
+    {
+        $router = new Router();
+        // Both live in bucket `api`; the greedy wildcard is registered FIRST,
+        // so the registration-order scan (old and new alike) must let it win.
+        $router->get(
+            '/api/{x:.*}',
+            static fn (Request $r, array $p): Response => (new Response())->status(200)->json($p)
+        );
+        $router->get('/api/v1/y', static fn (): Response => (new Response())->status(418));
+
+        $hit = $router->dispatch($this->request('GET', '/api/v1/y'));
+        self::assertSame(200, $hit->statusCode);
+        $decoded = json_decode((string) $hit->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertSame('v1/y', $decoded['x']);
+    }
+
+    public function testWildcardBeforeBucketLiteralWinsAndOrderReversesWithRegistration(): void
+    {
+        // Wildcard `/{a}/y` registered BEFORE the literal `/x/y`: the wildcard
+        // pattern is seeded in front, so it answers — as the old full-table
+        // scan answered.
+        $first = new Router();
+        $first->get('/{a}/y', static fn (Request $r, array $p): Response => (new Response())->status(200)->json($p));
+        $first->get('/x/y', static fn (): Response => (new Response())->status(418));
+        $hit = $first->dispatch($this->request('GET', '/x/y'));
+        self::assertSame(200, $hit->statusCode, 'wildcard registered first keeps its first-match win');
+        $decoded = json_decode((string) $hit->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertSame('x', $decoded['a']);
+
+        // Reversed registration: bucket `/x/y` existed first, so the later
+        // wildcard is APPENDED after it — the literal keeps winning.
+        $second = new Router();
+        $second->get('/x/y', static fn (Request $r, array $p): Response => (new Response())
+            ->status(200)->json(['literal' => true]));
+        $second->get('/{a}/y', static fn (): Response => (new Response())->status(418));
+        $hit = $second->dispatch($this->request('GET', '/x/y'));
+        self::assertSame(200, $hit->statusCode, 'literal registered first keeps its first-match win');
+        $decoded = json_decode((string) $hit->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertSame(true, $decoded['literal']);
+    }
+
+    public function testMetacharacterFirstSegmentIsNeverStrandedByBucketing(): void
+    {
+        // '.' is a regex metacharacter and the pattern builder does not quote
+        // literals, so `/a.b` genuinely matches `/aXb` — exactly what the old
+        // scan answered. Such a route cannot be bucketed (its match set leaks
+        // outside its own first segment), so it must land on the always-scanned
+        // wildcard arm.
+        $router = new Router();
+        $router->get('/a.b', static fn (): Response => (new Response())->status(200)->json(['metachar' => true]));
+
+        $hit = $router->dispatch($this->request('GET', '/aXb'));
+        self::assertSame(200, $hit->statusCode, 'a bucket key must never drop a metacharacter match');
+        $miss = $router->dispatch($this->request('GET', '/ab'));
+        self::assertSame(404, $miss->statusCode);
+    }
+
+    public function testReRegisteringAPatternTakesTheNewHandlerAndKeepsTableOrder(): void
+    {
+        $router = new Router();
+        $router->get('/dup', static fn (): Response => (new Response())->status(200)->json(['who' => 'first']));
+        $router->get('/other', static fn (): Response => (new Response())->status(200)->json(['who' => 'between']));
+        $router->get('/dup', static fn (): Response => (new Response())->status(200)->json(['who' => 'again']));
+
+        $dupResponse = $router->dispatch($this->request('GET', '/dup'));
+        $decoded = json_decode((string) $dupResponse->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertSame('again', $decoded['who'], 'the LATER handler wins…');
+
+        $routeKeys = array_keys($router->getRoutes()['GET']);
+        self::assertSame(
+            ['#^/dup$#', '#^/other$#'],
+            $routeKeys,
+            '…at the ORIGINAL position — the index keeps insertion order',
+        );
+    }
+
+    public function testOptionsPreflightFindsVerbsAcrossBucketsAndWildcards(): void
+    {
+        $router = new Router(new CorsPolicy(['app://-']));
+        $router->get('/{w}/tail', static fn (): Response => (new Response())->status(200));
+        $router->put('/a/tail', static fn (): Response => (new Response())->status(200));
+
+        $preflight = $this->request('OPTIONS', '/a/tail');
+        $preflight->headers['Origin'] = 'app://-';
+        $response = $router->dispatch($preflight);
+        self::assertSame(204, $response->statusCode);
+        self::assertSame('GET, OPTIONS, PUT', $response->headers['Access-Control-Allow-Methods']);
+    }
+
+    public function testClassStringHandlerIsResolvedOncePerRouter(): void
+    {
+        RouterClassHandlerProbe::reset();
+
+        $router = new Router();
+        $router->get('/probe/{a}', [RouterClassHandlerProbe::class, 'handle']);
+        $router->post('/probe/{a}', [RouterClassHandlerProbe::class, 'handle']);
+
+        $requests = [['GET', '/probe/x'], ['GET', '/probe/y'], ['POST', '/probe/z']];
+        foreach ($requests as [$method, $path]) {
+            self::assertSame(200, $router->dispatch($this->request($method, $path))->statusCode);
+        }
+
+        self::assertSame(1, RouterClassHandlerProbe::$constructions, 'one instance for every route and request');
+        self::assertCount(3, RouterClassHandlerProbe::$seenIds);
+        $uniqueIds = array_values(array_unique(RouterClassHandlerProbe::$seenIds));
+        self::assertSame([RouterClassHandlerProbe::$seenIds[0]], $uniqueIds);
+
+        // The cache is per router instance — and the hub builds exactly one
+        // router per resident worker, which is what "once per worker" means.
+        $other = new Router();
+        $other->get('/probe/{a}', [RouterClassHandlerProbe::class, 'handle']);
+        self::assertSame(200, $other->dispatch($this->request('GET', '/probe/w'))->statusCode);
+        self::assertSame(2, RouterClassHandlerProbe::$constructions);
+    }
+
+    public function testClassStringHandlerKeepsItsFailFastExceptions(): void
+    {
+        RouterClassHandlerProbe::reset();
+        $router = new Router();
+        $router->get('/bad-method', [RouterClassHandlerProbe::class, 'noSuchMethod']);
+
+        $this->expectException(BadMethodCallException::class);
+        $this->expectExceptionMessage('Handler ' . RouterClassHandlerProbe::class . '::noSuchMethod not found');
+        $router->dispatch($this->request('GET', '/bad-method'));
+    }
+
+    public function testBucketedDispatchMatchesTheLegacyFullTableScanAcrossTheRouteCorpus(): void
+    {
+        // Characterization pin (acceptance clause: "identical match outcomes
+        // pinned by a characterization diff on the registered table"): replay
+        // the hub's real route surface (the S174 golden manifest) plus
+        // adversarial shapes onto ONE router, then require the new bucketed
+        // scan to return, for every probe path, exactly what the OLD
+        // unconditional full-table scan returned.
+        $router = new Router();
+        $marker = static function (string $path): callable {
+            return static fn (): Response => (new Response())->status(200)->json(['matched' => $path]);
+        };
+
+        $extras = [
+            ['GET', '/{wild}'],
+            ['GET', '/a.m'],
+            ['GET', '/x/{y:.*}/z'],
+            ['POST', '/x/{y:.*}/z'],
+            ['PUT', '/dup'],
+            ['GET', '/dup'],
+            ['GET', '/dup'], // re-registration of an existing key
+            ['DELETE', 'relative/path'],
+            ['GET', '/{p:.*}/q/r'],
+            ['GET', '/weird+seg/t'],
+        ];
+        foreach ($extras as [$method, $path]) {
+            $this->registerRoute($router, $method, $path, $marker($path));
+        }
+
+        foreach (RouteManifest::allRoutes() as $entry) {
+            /** @var array{method: string, path: string, url: string, gate: string} $entry */
+            $this->registerRoute($router, $entry['method'], $entry['path'], $marker($entry['path']));
+        }
+
+        $table = $router->getRoutes();
+
+        $probes = [
+            '/', '', '/zz-unknown/1/2', '/HEALTH', '/aXm',
+            '/weird%2Bseg/t', '/x/', '/x/a/b/z', '/dup/extra', '/q/r',
+        ];
+        foreach (RouteManifest::allRoutes() as $entry) {
+            $probes[] = $entry['url'];
+            $probes[] = $entry['path'] . '/extra';
+            $url = $entry['url'];
+            $slash = strlen($url) > 2 ? strpos($url, '/', 2) : false;
+            $probes[] = $slash === false ? $url : substr($url, 0, $slash);
+            $probes[] = preg_replace('/\{[a-zA-Z_]+(?::[^{}]+)?\}/', 'seg-1', $entry['path']) ?? $entry['path'];
+            $probes[] = preg_replace('/\{[a-zA-Z_]+(?::[^{}]+)?\}/', 'deep/one/two', $entry['path']) ?? $entry['path'];
+        }
+
+        foreach (array_keys($table) as $method) {
+            foreach ($probes as $path) {
+                $expected = self::legacyMatchedPath($table, $method, $path);
+
+                $response = $router->dispatch($this->request($method, $path));
+                $actual = null;
+                if ($response->statusCode === 200) {
+                    $decoded = json_decode((string) $response->body, true, 512, JSON_THROW_ON_ERROR);
+                    self::assertIsArray($decoded);
+                    $actual = $decoded['matched'];
+                }
+
+                self::assertSame(
+                    $expected,
+                    $actual,
+                    "bucketed dispatch diverged from the legacy scan for {$method} {$path}",
+                );
+            }
+        }
+    }
+
+    /**
+     * Reference oracle for the characterization test: the OLD dispatch loop —
+     * walk every registered pattern of the verb in table insertion order,
+     * first `preg_match` hit wins. Returns the matched route's registered path
+     * template, or null for a 404.
+     *
+     * @param array<string, array<string, array{
+     *     handler: callable|array{0: class-string|object, 1: string},
+     *     middleware: array<int, callable>,
+     *     path: string,
+     *     template: string
+     * }>> $table
+     */
+    private static function legacyMatchedPath(array $table, string $method, string $path): ?string
+    {
+        if (!isset($table[$method])) {
+            return null;
+        }
+
+        foreach ($table[$method] as $pattern => $route) {
+            if (preg_match((string) $pattern, $path) === 1) {
+                return $route['path'];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Register under an arbitrary verb (the characterization router replays the
+     * full manifest, which spans GET/POST/PUT/PATCH/DELETE/HEAD).
+     *
+     * @param callable|array{0: class-string|object, 1: string} $handler
+     */
+    private function registerRoute(Router $router, string $method, string $path, callable|array $handler): void
+    {
+        match ($method) {
+            'GET' => $router->get($path, $handler),
+            'POST' => $router->post($path, $handler),
+            'PUT' => $router->put($path, $handler),
+            'PATCH' => $router->patch($path, $handler),
+            'DELETE' => $router->delete($path, $handler),
+            'HEAD' => $router->head($path, $handler),
+            default => $this->fail("no verb helper for {$method}"),
+        };
     }
 }
