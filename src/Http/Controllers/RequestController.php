@@ -194,6 +194,13 @@ final class RequestController
     /**
      * `GET /api/v1/me/requests/{id}` — look up one of the current user's requests.
      *
+     * Unknown id and foreign-owned id answer with the SAME byte-identical
+     * 404 `request_not_found` frame (S-hub-edge-22, finding
+     * phlix-hub-edge-025): a distinguishable `not_request_owner` 403 made
+     * the surface an existence oracle over request UUIDs. The code stays
+     * registered in the contracts vocabulary; it is simply no longer
+     * emitted here (admin surfaces with a known owner keep their 4xx).
+     *
      * @param array<string, string> $params Path params; expects `id`.
      */
     public function getMyRequest(Request $request, array $params): Response
@@ -209,11 +216,8 @@ final class RequestController
         }
 
         $result = $this->manager->getRequestById($requestId);
-        if ($result === null) {
+        if ($result === null || $result['user_id'] !== $userId) {
             return (new Response())->error(404, 'request_not_found', 'Not Found');
-        }
-        if ($result['user_id'] !== $userId) {
-            return (new Response())->error(403, 'not_request_owner', 'Forbidden');
         }
 
         return (new Response())->json(['request' => $result]);
@@ -221,6 +225,9 @@ final class RequestController
 
     /**
      * `DELETE /api/v1/me/requests/{id}` — delete one of the current user's requests.
+     *
+     * Same byte-identical-404 law as GET above (S-hub-edge-22): a foreign
+     * row is indistinguishable from a missing one, and no delete happens.
      *
      * @param array<string, string> $params Path params; expects `id`.
      */
@@ -237,11 +244,8 @@ final class RequestController
         }
 
         $existing = $this->manager->getRequestById($requestId);
-        if ($existing === null) {
+        if ($existing === null || $existing['user_id'] !== $userId) {
             return (new Response())->error(404, 'request_not_found', 'Not Found');
-        }
-        if ($existing['user_id'] !== $userId) {
-            return (new Response())->error(403, 'not_request_owner', 'Forbidden');
         }
 
         $this->manager->deleteRequest($requestId);

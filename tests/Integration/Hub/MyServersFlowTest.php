@@ -138,8 +138,11 @@ final class MyServersFlowTest extends RealDatabaseTestCase
         self::assertSame([], $this->decodedServers($listResponse->body));
     }
 
-    public function testDeleteServerReturns403ForOtherUsersServer(): void
+    public function testDeleteServerReturns404ForOtherUsersServer(): void
     {
+        // S-hub-edge-22: foreign ownership is indistinguishable from a
+        // missing server on the wire — the old 403 `server.not_owned`
+        // split was an existence oracle over server ids. The row survives.
         $user1Result = $this->auth->register('dave', 'dave@example.com', 'password123');
         $user1Id = self::stringNode($user1Result['user']['id'] ?? '');
 
@@ -152,8 +155,16 @@ final class MyServersFlowTest extends RealDatabaseTestCase
         $request->userId = $user2Id;
 
         $response = $this->serverManageController->deleteServer($request, ['id' => $serverId]);
-        self::assertSame(403, $response->statusCode);
-        self::assertStringContainsString('server.not_owned', $response->body);
+        self::assertSame(404, $response->statusCode);
+        self::assertStringContainsString('server.not_found', $response->body);
+        self::assertStringNotContainsString('server.not_owned', $response->body);
+
+        // The foreign server row must still exist (no delete leaked past
+        // the ownership fold).
+        $mine = new Request();
+        $mine->userId = $user1Id;
+        $ownerResponse = $this->serverManageController->deleteServer($mine, ['id' => $serverId]);
+        self::assertSame(204, $ownerResponse->statusCode);
     }
 
     public function testUnauthenticatedRequestReturns401(): void

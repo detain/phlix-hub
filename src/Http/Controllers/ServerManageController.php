@@ -48,9 +48,15 @@ final class ServerManageController
     /**
      * `DELETE /api/v1/me/servers/{id}` — remove a claimed server.
      *
-     * Returns 204 No Content on success. Returns 403 when the server
-     * is not owned by the authenticated user. Returns 404 when the
-     * server does not exist.
+     * Returns 204 No Content on success. Returns 404 when the server
+     * does not exist OR is not owned by the authenticated user — the two
+     * answers are byte-identical by law (S-hub-edge-22, finding
+     * phlix-hub-edge-025): a distinguishable 403 for foreign-owned ids
+     * made every /me surface an existence oracle over server UUIDs. The
+     * precedent is ServerProxyController's owner check (M-HUB-27), which
+     * has always folded both answers into one frame. The
+     * `server.not_owned` code stays registered in the contracts
+     * vocabulary; it is simply no longer emitted here.
      *
      * @param array<string, string> $params Route parameters including `id`.
      */
@@ -64,12 +70,8 @@ final class ServerManageController
         $serverId = $params['id'] ?? '';
 
         $server = $this->serverInfo->getServerInfo($serverId);
-        if ($server === null) {
+        if ($server === null || $server->userId !== $userId) {
             return (new Response())->error(404, 'server.not_found', 'Not Found');
-        }
-
-        if ($server->userId !== $userId) {
-            return (new Response())->error(403, 'server.not_owned', 'Forbidden');
         }
 
         $this->db->query(
@@ -92,8 +94,9 @@ final class ServerManageController
      * (no operator-detail echo, no new wire vocabulary).
      *
      * Returns 200 with the server payload (ServerInfoDto::toPayload()) on
-     * success. 401 unauthenticated / 404 unknown id / 403 not owned, all
-     * identical to the DELETE surface.
+     * success. 401 unauthenticated / 404 unknown-or-not-owned (one
+     * byte-identical frame, S-hub-edge-22), all identical to the DELETE
+     * surface.
      *
      * @param array<string, string> $params Route parameters including `id`.
      */
@@ -106,13 +109,11 @@ final class ServerManageController
 
         $serverId = $params['id'] ?? '';
 
+        // S-hub-edge-22: unknown and foreign-owned fold into one
+        // byte-identical 404 (see deleteServer); no 403 existence oracle.
         $server = $this->serverInfo->getServerInfo($serverId);
-        if ($server === null) {
+        if ($server === null || $server->userId !== $userId) {
             return (new Response())->error(404, 'server.not_found', 'Not Found');
-        }
-
-        if ($server->userId !== $userId) {
-            return (new Response())->error(403, 'server.not_owned', 'Forbidden');
         }
 
         $serverName = ControllerRequests::stringField($request, 'serverName');

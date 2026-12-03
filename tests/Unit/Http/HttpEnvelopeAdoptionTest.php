@@ -369,22 +369,23 @@ final class HttpEnvelopeAdoptionTest extends TestCase
             // RequestController: create/approve/deny/delete id guards (x4)
             [400, 'missing_request_id', 'Bad Request',
                 '{"error":"Bad Request","code":"missing_request_id"}', 4],
-            // RequestController: lookups + approve/deny match-NotFound arms (x6)
+            // RequestController: get/delete lookups (ownership folded in by S-hub-edge-22:
+            // a foreign row is now this same frame, not a 403 oracle) + approve/deny
+            // pre-reads and match-NotFound arms (x6).
             [404, 'request_not_found', 'Not Found',
                 '{"error":"Not Found","code":"request_not_found"}', 6],
-            // RequestController: ownership guards on approve + delete (x2)
-            [403, 'not_request_owner', 'Forbidden',
-                '{"error":"Forbidden","code":"not_request_owner"}', 2],
             // RequestController/UserQuotaController/AdminUpdatesController requireAdmin (x3)
             [403, 'admin_required', 'Forbidden',
                 '{"error":"Forbidden","code":"admin_required"}', 3],
-            // ServerManageController x1, ClientRelayTokenController, ServerDetailController — 3 each;
-            // S-hub-once-11 ground-truth (grep): accessInfo() deletion removed one bare-frame site per
-            // code (this ledger is hand-summed, cannot self-redden — site-set proof stands).
+            // ServerManageController x2 (delete + rename), ServerDetailController,
+            // ClientRelayTokenController mint (x4). S-hub-edge-22 ground-truth (grep,
+            // bare-frame form; the ServerProxy/Subdomain sites carry extras and the
+            // S-hub-once-11 hand-sum of 3 under-counted ServerManage x2): the old
+            // 403 server.not_owned / not_request_owner rows are gone because the
+            // /me ownership arms now fold into these byte-identical 404 frames —
+            // both codes stay registered in contracts, simply no longer emitted here.
             [404, 'server.not_found', 'Not Found',
-                '{"error":"Not Found","code":"server.not_found"}', 3],
-            [403, 'server.not_owned', 'Forbidden',
-                '{"error":"Forbidden","code":"server.not_owned"}', 3],
+                '{"error":"Not Found","code":"server.not_found"}', 4],
             [400, 'missing_server_id', 'Bad Request',
                 '{"error":"Bad Request","code":"missing_server_id"}', 1],
             [403, 'not_server_owner', 'Forbidden',
@@ -408,7 +409,7 @@ final class HttpEnvelopeAdoptionTest extends TestCase
             );
             $sites += $count;
         }
-        self::assertSame(27, $sites, 'rest-sweep bare-frame site census moved');
+        self::assertSame(23, $sites, 'rest-sweep bare-frame site census moved');
     }
 
     public function testRestSweepMessageFramesAreByteIdentical(): void

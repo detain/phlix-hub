@@ -213,11 +213,52 @@ final class RequestControllerTest extends TestCase
         return new RequestController($manager, $this->notification, $this->users, $this->audit);
     }
 
-    public function testGetMyRequestReturns403WhenNotOwner(): void
+    public function testGetMyRequestReturns404WhenNotOwner(): void
     {
+        // S-hub-edge-22: a foreign row answers the same byte-identical
+        // 404 `request_not_found` frame as a missing one — the 403 split
+        // was an existence oracle over request UUIDs.
         $this->manager->method('getRequestById')->willReturn($this->row(['id' => 'r1', 'user_id' => 'other']));
         $req = $this->request('GET', '/api/v1/me/requests/r1', userId: 'u1');
-        self::assertSame(403, $this->controller->getMyRequest($req, ['id' => 'r1'])->statusCode);
+        $response = $this->controller->getMyRequest($req, ['id' => 'r1']);
+        self::assertSame(404, $response->statusCode);
+        self::assertStringContainsString('request_not_found', $response->body);
+        self::assertStringNotContainsString('not_request_owner', $response->body);
+    }
+
+    public function testGetMyRequestForeignRowIsByteIdenticalToMissing(): void
+    {
+        // Differential pin (S-hub-edge-22 acceptance), GET surface.
+        $this->manager->method('getRequestById')->willReturnCallback(
+            fn (string $id): ?array => $id === 'r1' ? $this->row(['id' => 'r1', 'user_id' => 'other']) : null,
+        );
+        $req = $this->request('GET', '/api/v1/me/requests', userId: 'u1');
+
+        $missing = $this->controller->getMyRequest($req, ['id' => 'r-nope']);
+        $foreign = $this->controller->getMyRequest($req, ['id' => 'r1']);
+
+        self::assertSame(404, $missing->statusCode);
+        self::assertSame($missing->statusCode, $foreign->statusCode);
+        self::assertSame($missing->body, $foreign->body);
+    }
+
+    public function testDeleteMyRequestForeignRowIsByteIdenticalToMissingAndNeverDeletes(): void
+    {
+        // Differential pin (S-hub-edge-22 acceptance), DELETE surface: the
+        // fold must also keep the row (deleteRequest never runs for a
+        // foreign id — the pre-existing 204-owner test pins the happy leg).
+        $this->manager->method('getRequestById')->willReturnCallback(
+            fn (string $id): ?array => $id === 'r1' ? $this->row(['id' => 'r1', 'user_id' => 'other']) : null,
+        );
+        $this->manager->expects(self::never())->method('deleteRequest');
+        $req = $this->request('DELETE', '/api/v1/me/requests', userId: 'u1');
+
+        $missing = $this->controller->deleteMyRequest($req, ['id' => 'r-nope']);
+        $foreign = $this->controller->deleteMyRequest($req, ['id' => 'r1']);
+
+        self::assertSame(404, $missing->statusCode);
+        self::assertSame($missing->statusCode, $foreign->statusCode);
+        self::assertSame($missing->body, $foreign->body);
     }
 
     public function testGetMyRequestReturns404WhenMissing(): void

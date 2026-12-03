@@ -32,8 +32,11 @@ use Phlix\Hub\Http\Response;
  *
  * Ownership is enforced exactly as the HTTP proxy does (see
  * {@see ServerProxyController::proxy()}): resolve the server via
- * {@see ServerInfoHandler} and require `server.userId === request.userId`,
- * returning 404 when the server is unknown and 403 when it is not owned.
+ * {@see ServerInfoHandler} and require `server.userId === request.userId`.
+ * Since S-hub-edge-22 unknown and foreign-owned servers answer with the
+ * SAME byte-identical 404 (no existence oracle over server UUIDs); the
+ * known-foreign case still records a `relay_token.mint` permission-denied
+ * audit entry, which never crosses the wire.
  *
  * @package Phlix\Hub\Http\Controllers
  * @since   S2a (per-user revocable hub relay token — mint endpoint)
@@ -87,14 +90,15 @@ final class ClientRelayTokenController
 
         $serverId = $params['id'] ?? '';
         $server = $this->serverInfo->getServerInfo($serverId);
-        if ($server === null) {
-            return (new Response())->error(404, 'server.not_found', 'Not Found');
-        }
-
-        if ($server->userId !== $userId) {
+        if ($server !== null && $server->userId !== $userId) {
+            // S-hub-edge-22: a foreign owner probe is forensically
+            // interesting but must NOT be wire-observable — the audit
+            // entry records it, the response below stays identical to the
+            // unknown-server frame.
             $this->audit->logPermissionDenied($userId, $serverId, 'relay_token.mint');
-
-            return (new Response())->error(403, 'server.not_owned', 'Forbidden');
+        }
+        if ($server === null || $server->userId !== $userId) {
+            return (new Response())->error(404, 'server.not_found', 'Not Found');
         }
 
         $minted = $this->tokens->mint($userId, $serverId);

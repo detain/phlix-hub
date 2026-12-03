@@ -164,4 +164,44 @@ final class ServerDetailControllerTest extends TestCase
         self::assertSame([], self::arrayNode($payload['heartbeat_history']));
         self::assertIsInt(self::arrayNode($payload['server'])['last_seen_at']);
     }
+
+    public function testForeignAndUnknownServersAnswerOneByteIdentical404(): void
+    {
+        // S-hub-edge-22 (finding phlix-hub-edge-025): the detail surface
+        // must not leak WHICH server ids exist under other accounts.
+        // Unknown id and foreign-owned id answer with the identical
+        // `server.not_found` 404 frame — the law ServerProxyController's
+        // owner check (M-HUB-27) has always carried.
+        $foreign = new ServerInfoDto(
+            serverId: self::SERVER_ID,
+            userId: 'someone-else',
+            serverName: 'living-room',
+            version: '0.11.0',
+            lastSeenAt: 1_762_081_234,
+            status: 'online',
+            hostnameCandidates: [],
+            relayActive: true,
+        );
+
+        $serverInfo = $this->createMock(ServerInfoHandler::class);
+        $serverInfo->method('getServerInfo')->willReturnCallback(
+            static fn (string $id): ?ServerInfoDto => $id === self::SERVER_ID ? $foreign : null,
+        );
+
+        $ctrl = new ServerDetailController(
+            $serverInfo,
+            $this->createMock(RelaySessionManager::class),
+            $this->createMock(HeartbeatHandler::class),
+            $this->createMock(TlsCertificateManager::class),
+        );
+
+        $unknown = $ctrl->getServerDetail($this->request(), ['id' => 'no-such-server']);
+        $isForeign = $ctrl->getServerDetail($this->request(), ['id' => self::SERVER_ID]);
+
+        self::assertSame(404, $unknown->statusCode);
+        self::assertStringContainsString('server.not_found', $unknown->body);
+        self::assertSame($unknown->statusCode, $isForeign->statusCode);
+        self::assertSame($unknown->body, $isForeign->body);
+        self::assertStringNotContainsString('server.not_owned', $isForeign->body);
+    }
 }

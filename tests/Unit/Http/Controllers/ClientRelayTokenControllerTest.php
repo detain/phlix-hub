@@ -89,8 +89,11 @@ final class ClientRelayTokenControllerTest extends TestCase
         $this->assertSame(404, $response->statusCode);
     }
 
-    public function testNotOwnedReturns403AndDoesNotMint(): void
+    public function testNotOwnedReturns404AndDoesNotMint(): void
     {
+        // S-hub-edge-22: foreign ownership answers the SAME 404 frame as an
+        // unknown server (existence oracle closed); the probe is still
+        // audited, and the token DB is never touched.
         $info = $this->createMock(ServerInfoHandler::class);
         $info->method('getServerInfo')->willReturn($this->dto('someone-else'));
 
@@ -99,13 +102,39 @@ final class ClientRelayTokenControllerTest extends TestCase
         $db->expects($this->never())->method('query');
         $tokens = new ClientRelayTokenService($db);
 
-        $controller = $this->controller($info, $tokens);
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->expects($this->once())
+            ->method('logPermissionDenied')
+            ->with('user-1', 'srv-1', 'relay_token.mint');
+
+        $controller = $this->controller($info, $tokens, $audit);
 
         $response = $controller->mint($this->request('user-1'), ['id' => 'srv-1']);
-        $this->assertSame(403, $response->statusCode);
+        $this->assertSame(404, $response->statusCode);
         /** @var array<string, mixed> $body */
         $body = json_decode($response->body, true, 8, JSON_THROW_ON_ERROR);
-        $this->assertSame('server.not_owned', $body['code'] ?? null);
+        $this->assertSame('server.not_found', $body['code'] ?? null);
+    }
+
+    public function testForeignMintProbeIsByteIdenticalToUnknownServer(): void
+    {
+        // Differential pin (S-hub-edge-22 acceptance): the wire cannot tell
+        // "not yours" from "does not exist" — same status, same body.
+        $info = $this->createMock(ServerInfoHandler::class);
+        $info->method('getServerInfo')->willReturnCallback(
+            fn (string $id): ?ServerInfoDto => $id === 'srv-1' ? $this->dto('someone-else') : null,
+        );
+
+        $db = $this->createMock(Connection::class);
+        $db->expects($this->never())->method('query');
+
+        $unknown = $this->controller($info, new ClientRelayTokenService($db))
+            ->mint($this->request('user-1'), ['id' => 'srv-nope']);
+        $foreign = $this->controller($info, new ClientRelayTokenService($db))
+            ->mint($this->request('user-1'), ['id' => 'srv-1']);
+
+        $this->assertSame($unknown->statusCode, $foreign->statusCode);
+        $this->assertSame($unknown->body, $foreign->body);
     }
 
     public function testOwnedServerMintsTokenAndReturns201(): void

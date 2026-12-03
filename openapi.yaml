@@ -3220,12 +3220,6 @@ paths:
                 $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
-        "403":
-          description: "The row belongs to another account (`not_request_owner`)."
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -3263,12 +3257,6 @@ paths:
                 $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
-        "403":
-          description: "The row belongs to another account (`not_request_owner`)."
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -3334,8 +3322,6 @@ paths:
           description: "Server unclaimed, enrollment revoked, tunnels torn down. No body."
         "401":
           $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/NotServerOwner"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -3388,8 +3374,6 @@ paths:
                 $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/NotServerOwner"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -5940,12 +5924,6 @@ components:
             code: rate_limited
     ServerMismatch:
       description: "The enrollment JWT's subject server is not the server named in the path (`auth.server_mismatch`)."
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/Error"
-    NotServerOwner:
-      description: "The caller's account does not own the server behind this resource (`server.not_owned`)."
       content:
         application/json:
           schema:

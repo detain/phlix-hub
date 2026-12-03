@@ -65,8 +65,10 @@ final class ServerDetailController
      * Status codes:
      * - 200: success
      * - 401: not authenticated
-     * - 403: server not owned by user
-     * - 404: server not found
+     * - 404: server not found — OR not owned by the caller. S-hub-edge-22
+     *   (finding phlix-hub-edge-025) folds both answers into one
+     *   byte-identical frame so the detail surface is not an existence
+     *   oracle over server UUIDs (ServerProxyController's M-HUB-27 law).
      */
     public function getServerDetail(Request $request, array $params): Response
     {
@@ -78,12 +80,8 @@ final class ServerDetailController
         $serverId = $params['id'] ?? '';
 
         $server = $this->serverInfo->getServerInfo($serverId);
-        if ($server === null) {
+        if ($server === null || $server->userId !== $userId) {
             return (new Response())->error(404, 'server.not_found', 'Not Found');
-        }
-
-        if ($server->userId !== $userId) {
-            return (new Response())->error(403, 'server.not_owned', 'Forbidden');
         }
 
         $relaySession = $this->relayManager->getActiveSession($serverId);

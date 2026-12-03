@@ -87,8 +87,10 @@ final class ServerManageControllerTest extends TestCase
         self::assertSame(204, $response->statusCode);
     }
 
-    public function testDeleteOtherUsersServerReturns403(): void
+    public function testDeleteOtherUsersServerReturns404(): void
     {
+        // S-hub-edge-22: foreign ownership folds into the same 404 as an
+        // unknown id — no existence oracle. The db write must never run.
         $dto = new ServerInfoDto(
             serverId: 'server-1',
             userId: 'other-user',
@@ -104,14 +106,51 @@ final class ServerManageControllerTest extends TestCase
         $serverInfo->method('getServerInfo')->with('server-1')->willReturn($dto);
 
         $db = $this->createMock(Connection::class);
+        $db->expects(self::never())->method('query');
         $ctrl = $this->controller($serverInfo, $db);
 
         $request = new Request();
         $request->userId = 'user-1';
 
         $response = $ctrl->deleteServer($request, ['id' => 'server-1']);
-        self::assertSame(403, $response->statusCode);
-        self::assertStringContainsString('server.not_owned', $response->body);
+        self::assertSame(404, $response->statusCode);
+        self::assertStringContainsString('server.not_found', $response->body);
+        self::assertStringNotContainsString('server.not_owned', $response->body);
+    }
+
+    public function testDeleteForeignServerIsByteIdenticalToUnknownServer(): void
+    {
+        // Differential pin (S-hub-edge-22 acceptance): unknown-uuid and
+        // foreign-owned-uuid answers are identical in status AND body —
+        // byte for byte, not merely "both 404".
+        $foreign = new ServerInfoDto(
+            serverId: 'server-1',
+            userId: 'other-user',
+            serverName: 'My NAS',
+            version: '0.11.0',
+            lastSeenAt: time(),
+            status: 'online',
+            hostnameCandidates: [],
+            relayActive: false,
+        );
+
+        $serverInfo = $this->createMock(ServerInfoHandler::class);
+        $serverInfo->method('getServerInfo')->willReturnCallback(
+            static fn (string $id): ?ServerInfoDto => $id === 'server-1' ? $foreign : null,
+        );
+
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::never())->method('query');
+        $ctrl = $this->controller($serverInfo, $db);
+
+        $request = new Request();
+        $request->userId = 'user-1';
+
+        $unknownResponse = $ctrl->deleteServer($request, ['id' => 'server-no']);
+        $foreignResponse = $ctrl->deleteServer($request, ['id' => 'server-1']);
+
+        self::assertSame($unknownResponse->statusCode, $foreignResponse->statusCode);
+        self::assertSame($unknownResponse->body, $foreignResponse->body);
     }
 
     // ---- S-hub-once-15 (finding 065): PATCH /me/servers/{id} rename ----
@@ -172,8 +211,10 @@ final class ServerManageControllerTest extends TestCase
         self::assertStringContainsString('server.not_found', $response->body);
     }
 
-    public function testRenameServerReturns403WhenNotOwned(): void
+    public function testRenameServerReturns404WhenNotOwned(): void
     {
+        // S-hub-edge-22: foreign ownership now answers the unknown-id 404
+        // frame; the write leg must never run.
         $serverInfo = $this->createMock(ServerInfoHandler::class);
         $serverInfo->method('getServerInfo')->willReturn($this->ownedDto('other-user'));
         $db = $this->createMock(Connection::class);
@@ -185,8 +226,33 @@ final class ServerManageControllerTest extends TestCase
             ['id' => 'server-1'],
         );
 
-        self::assertSame(403, $response->statusCode);
-        self::assertStringContainsString('server.not_owned', $response->body);
+        self::assertSame(404, $response->statusCode);
+        self::assertStringContainsString('server.not_found', $response->body);
+        self::assertStringNotContainsString('server.not_owned', $response->body);
+    }
+
+    public function testRenameForeignServerIsByteIdenticalToUnknownServer(): void
+    {
+        // Differential pin (S-hub-edge-22 acceptance), rename surface.
+        $serverInfo = $this->createMock(ServerInfoHandler::class);
+        $serverInfo->method('getServerInfo')->willReturnCallback(
+            fn (string $id): ?ServerInfoDto => $id === 'server-1' ? $this->ownedDto('other-user') : null,
+        );
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::never())->method('query');
+        $ctrl = $this->controller($serverInfo, $db);
+
+        $unknownResponse = $ctrl->renameServer(
+            $this->authenticatedRequest(['serverName' => 'New Name']),
+            ['id' => 'server-no'],
+        );
+        $foreignResponse = $ctrl->renameServer(
+            $this->authenticatedRequest(['serverName' => 'New Name']),
+            ['id' => 'server-1'],
+        );
+
+        self::assertSame($unknownResponse->statusCode, $foreignResponse->statusCode);
+        self::assertSame($unknownResponse->body, $foreignResponse->body);
     }
 
     public function testRenameServerReturns400WhenNameMissing(): void
