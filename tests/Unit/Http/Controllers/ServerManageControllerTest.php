@@ -130,6 +130,7 @@ final class ServerManageControllerTest extends TestCase
         );
     }
 
+    /** @param array<string, mixed> $body */
     private function authenticatedRequest(array $body): Request
     {
         $request = new Request();
