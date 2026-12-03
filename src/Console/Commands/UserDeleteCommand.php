@@ -12,6 +12,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Console\Commands;
 
 use Phlix\Hub\Auth\UserRepository;
+use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Console\Commands\Concerns\CliAudit;
 use Phlix\Hub\Console\Commands\Concerns\JsonOutput;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -58,6 +60,7 @@ use function is_string;
 final class UserDeleteCommand extends Command
 {
     use JsonOutput;
+    use CliAudit;
 
     /** @var \Closure(): UserRepository Lazy factory for the backing repository. */
     private \Closure $userRepositoryFactory;
@@ -66,10 +69,13 @@ final class UserDeleteCommand extends Command
      * @param callable(): UserRepository $userRepositoryFactory Lazy factory
      *        returning the backing {@see UserRepository}. Invoked only inside
      *        {@see execute()}, never at registration time.
+     * @param callable(): AuditLogger|null $auditFactory Lazy audit sink
+     *        (S-hub-identity-09); bound by `bin/phlix`, optional for test seams.
      */
-    public function __construct(callable $userRepositoryFactory)
+    public function __construct(callable $userRepositoryFactory, ?callable $auditFactory = null)
     {
         $this->userRepositoryFactory = \Closure::fromCallable($userRepositoryFactory);
+        $this->bindAuditFactory($auditFactory);
         parent::__construct();
     }
 
@@ -131,6 +137,11 @@ final class UserDeleteCommand extends Command
         } catch (Throwable $e) {
             return $this->fail($input, $output, 'User deletion failed: ' . $e->getMessage());
         }
+
+        // S-hub-identity-09: the account is irreversibly gone — record the
+        // removal keyed on the user UUID (the search identifier is
+        // deliberately not carried into the row).
+        $this->auditCli('user.deleted', $id);
 
         if ($this->isJsonMode($input)) {
             $this->emitJsonSuccess($output, [[

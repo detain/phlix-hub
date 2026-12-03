@@ -151,6 +151,44 @@ final class CliCommandRegistrationTest extends TestCase
     }
 
     /**
+     * S-hub-identity-09: the MUTATING commands now compose a real audit sink
+     * in bin/phlix. A wrong constructor shape would fatal (exit 255) at script
+     * boot or lose the lazy-socket law; the honest outcome on a dead database
+     * is the command's OWN failure render (exit 1, "User creation failed:") —
+     * the audit factory is behind the same lazy discipline as every other
+     * dependency and must never be what breaks.
+     */
+    public function testMutatingUserCreateComposesItsAuditSinkAndFailsHonestly(): void
+    {
+        $root = dirname(__DIR__, 3);
+
+        $command = sprintf(
+            'HUB_DB_HOST=127.0.0.1 HUB_DB_PORT=1 HUB_DB_USER=nobody HUB_DB_PASSWORD=nothing '
+            . 'HUB_DB_NAME=nothing %s %s user:create wiring_probe --email=wiring@probe.invalid '
+            . '--password=wiring-secret-1 2>&1',
+            escapeshellarg(PHP_BINARY),
+            escapeshellarg($root . '/bin/phlix'),
+        );
+
+        $lines = [];
+        exec($command, $lines, $exitCode);
+        $output = implode("\n", $lines);
+
+        self::assertNotSame(
+            255,
+            $exitCode,
+            "user:create died with a PHP fatal instead of the command's own exit path — "
+            . "the audit-sink composition in bin/phlix is broken:\n" . $output,
+        );
+        self::assertSame(
+            1,
+            $exitCode,
+            "expected the honest FAILURE render (exit 1), got {$exitCode}:\n" . $output,
+        );
+        self::assertStringContainsString('User creation failed:', $output);
+    }
+
+    /**
      * Run `php bin/phlix <args>` and return stdout+stderr.
      *
      * `HUB_DB_HOST` is pointed at an unroutable port so that ANY attempt to

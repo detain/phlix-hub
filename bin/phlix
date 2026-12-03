@@ -23,6 +23,7 @@ use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Database\ConnectionPool;
 use Phlix\Hub\Common\Database\MigrationRunner;
 use Phlix\Hub\Common\Http\CoroutineArrTransport;
+use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Console\Commands\MigrateCommand;
@@ -56,6 +57,18 @@ ConnectionPool::init(BASE_PATH . '/config/database.php');
 $cli = new Command();
 $cli->setName('Phlix Hub CLI');
 
+// S-hub-identity-09 — the lazy audit sink every MUTATING admin command emits
+// its admin_action row through (user:create / user:promote / user:delete /
+// oauth:client:register / oauth:client:disable). Same lazy law as every other
+// factory here: the closure is invoked only when a mutation actually
+// committed, so `php bin/phlix list` still opens no socket. The
+// AuditLogRepository is passed EXPLICITLY per the S269 lesson (a silently
+// absent sink is exactly the hole this step closes).
+$auditLoggerFactory = static fn(): AuditLogger => new AuditLogger(
+    LoggerFactory::get(LogChannels::AUDIT),
+    new AuditLogRepository(ConnectionPool::getConnection('mysql')),
+);
+
 // `migrate` — the runner factory (and thus getConnection()) is invoked only
 // inside MigrateCommand::execute(), so `list` opens no connection.
 $cli->add(new MigrateCommand(
@@ -83,11 +96,12 @@ $registryFactory = static fn(): OAuthClientRegistry => new OAuthClientRegistry(
     ConnectionPool::getConnection('mysql'),
 );
 
-$cli->add(new OAuthClientRegisterCommand($registryFactory));
+$cli->add(new OAuthClientRegisterCommand($registryFactory, $auditLoggerFactory));
 $cli->add(new OAuthClientListCommand($registryFactory));
 $cli->add(new OAuthClientDisableCommand(
     $registryFactory,
     static fn(): OAuthTokenService => new OAuthTokenService(ConnectionPool::getConnection('mysql')),
+    $auditLoggerFactory,
 ));
 
 // S61 — the user-management CLI. Same lazy-factory shape as `migrate` and the
@@ -98,9 +112,9 @@ $userRepositoryFactory = static fn(): UserRepository => new UserRepository(
 );
 
 $cli->add(new UserListCommand($userRepositoryFactory));
-$cli->add(new UserCreateCommand($userRepositoryFactory));
-$cli->add(new UserPromoteCommand($userRepositoryFactory));
-$cli->add(new UserDeleteCommand($userRepositoryFactory));
+$cli->add(new UserCreateCommand($userRepositoryFactory, $auditLoggerFactory));
+$cli->add(new UserPromoteCommand($userRepositoryFactory, $auditLoggerFactory));
+$cli->add(new UserDeleteCommand($userRepositoryFactory, $auditLoggerFactory));
 
 // S-hub-once-18 — the request availability sweep, for operator cron. Same
 // lazy-factory shape as everything above: `php bin/phlix list` opens no

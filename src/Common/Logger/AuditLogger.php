@@ -356,6 +356,69 @@ class AuditLogger
     }
 
     /**
+     * Audit actor identity for one-shot CLI mutations (S-hub-identity-09).
+     *
+     * A `bin/phlix` command has no session, no token and no HTTP request, so
+     * the only principal that can be named honestly is the OS user that ran
+     * the process. Resolution order: `cli:<name>` from posix_getpwuid of the
+     * effective uid; `cli:uid:<euid>` when the name is unavailable (account
+     * outside passwd, or the extension is absent); `cli:unknown` when even the
+     * euid is not — the same fail-loud-with-a-fallback posture as
+     * `Ed25519KeyManager`'s posix idiom, never a fabricated identity.
+     */
+    public static function cliActor(): string
+    {
+        if (!function_exists('posix_geteuid')) {
+            return 'cli:unknown';
+        }
+
+        $euid = posix_geteuid();
+        $entry = function_exists('posix_getpwuid') ? posix_getpwuid($euid) : false;
+        if (is_array($entry) && $entry['name'] !== '') {
+            return 'cli:' . $entry['name'];
+        }
+
+        return 'cli:uid:' . $euid;
+    }
+
+    /**
+     * Record a mutation performed by a one-shot CLI admin command
+     * (S-hub-identity-09).
+     *
+     * Same `admin_action` event vocabulary as {@see logAdminAction()} so the
+     * dashboards read one event family, but the actor is the process owner,
+     * not a hub user id: `user_id` stays NULL (audit_logs has no FK and the
+     * CLI has no session) and the identity rides in `context.actor` as
+     * {@see cliActor()}. Context passes through the same PII redaction net as
+     * the auth paths before EITHER sink sees it — a command that knows a
+     * plaintext username must fingerprint it at the call site; this guard is
+     * the belt beneath.
+     *
+     * @param string               $action   Machine-friendly action tag (e.g. "user.created").
+     * @param string               $resource Resource id the mutation targeted (user UUID, client_id).
+     * @param array<string, mixed> $context  Additional structured context (PII-free by law).
+     */
+    public function logCliAction(string $action, string $resource, array $context = []): void
+    {
+        $actor = self::cliActor();
+        $safeContext = self::redactPii($context);
+
+        $this->logger->info('CLI admin action', array_merge([
+            'event' => 'admin_action',
+            'actor' => $actor,
+            'action' => $action,
+            'resource' => $resource,
+        ], $safeContext));
+
+        $this->auditRepo?->log(
+            event: 'admin_action',
+            resource: $resource,
+            action: $action,
+            context: array_merge(['actor' => $actor], $safeContext),
+        );
+    }
+
+    /**
      * Record a hub federation connection attempt.
      *
      * @param string  $peerId   Peer UUID.

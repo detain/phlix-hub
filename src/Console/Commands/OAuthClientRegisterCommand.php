@@ -12,6 +12,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Console\Commands;
 
 use InvalidArgumentException;
+use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Console\Commands\Concerns\CliAudit;
 use Phlix\Hub\OAuth\OAuthClientRegistry;
 use Phlix\Hub\OAuth\OAuthScopes;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -99,6 +101,8 @@ use function trim;
 )]
 final class OAuthClientRegisterCommand extends Command
 {
+    use CliAudit;
+
     /**
      * Bytes of entropy in a generated client secret. 32 bytes → 64 hex chars.
      */
@@ -120,9 +124,12 @@ final class OAuthClientRegisterCommand extends Command
      * @param callable(): OAuthClientRegistry $registryFactory Resolved LAZILY, so
      *        `php bin/phlix list` opens no database connection. Mirrors
      *        {@see MigrateCommand}'s runner factory.
+     * @param callable(): AuditLogger|null $auditFactory Lazy audit sink
+     *        (S-hub-identity-09); bound by `bin/phlix`, optional for test seams.
      */
-    public function __construct(private $registryFactory)
+    public function __construct(private $registryFactory, ?callable $auditFactory = null)
     {
+        $this->bindAuditFactory($auditFactory);
         parent::__construct();
     }
 
@@ -223,6 +230,15 @@ final class OAuthClientRegisterCommand extends Command
 
             return Command::FAILURE;
         }
+
+        // S-hub-identity-09: the client row is committed — record it keyed on
+        // the public client_id with only the confidentiality shape. The
+        // plaintext secret ($secret) is deliberately NEVER touched here: the
+        // redaction law for this credential is that it must not even reach the
+        // audit boundary.
+        $this->auditCli('oauth_client.registered', $client->clientId, [
+            'confidential' => $client->requiresSecret(),
+        ]);
 
         $output->writeln('<info>Registered OAuth client</info>');
         $output->writeln('  client_id:       ' . $client->clientId);

@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Console\Commands;
 
+use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Console\Commands\Concerns\CliAudit;
 use Phlix\Hub\OAuth\OAuthClientRegistry;
 use Phlix\Hub\OAuth\OAuthTokenService;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -55,15 +57,21 @@ use function trim;
 )]
 final class OAuthClientDisableCommand extends Command
 {
+    use CliAudit;
+
     /**
      * @param callable(): OAuthClientRegistry $registryFactory Lazy registry.
      * @param callable(): OAuthTokenService   $tokenFactory    Lazy token store, used
      *        only when `--revoke-tokens` is passed.
+     * @param callable(): AuditLogger|null    $auditFactory    Lazy audit sink
+     *        (S-hub-identity-09); bound by `bin/phlix`, optional for test seams.
      */
     public function __construct(
         private $registryFactory,
         private $tokenFactory,
+        ?callable $auditFactory = null,
     ) {
+        $this->bindAuditFactory($auditFactory);
         parent::__construct();
     }
 
@@ -112,6 +120,14 @@ final class OAuthClientDisableCommand extends Command
 
             return Command::FAILURE;
         }
+
+        // S-hub-identity-09: the client is disabled (and any opted-in revoke
+        // committed) — record it keyed on the public client_id, carrying the
+        // observability fields the command itself prints.
+        $this->auditCli('oauth_client.disabled', $clientId, [
+            'was_resolvable' => $wasResolvable,
+            'revoked_tokens' => $revoked,
+        ]);
 
         $output->writeln('<info>Disabled OAuth client</info>');
         $output->writeln('  client_id: ' . $clientId);
