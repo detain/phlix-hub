@@ -441,6 +441,9 @@ class LibrarySharingHandler
      * @throws InvalidArgumentException When share not found (404), not owned
      *         (403), invalid permission (400), or the row changed concurrently
      *         under the write (409 — revoked, deleted, or its server moved).
+     *         A same-value write against a live, fully-authorized row is an
+     *         idempotent no-op and returns silently (see the zero-branch
+     *         liveness re-read below).
      */
     public function updateSharePermission(string $ownerId, string $shareId, string $permission): void
     {
@@ -483,6 +486,37 @@ class LibrarySharingHandler
         );
 
         if ((is_numeric($affected) ? (int) $affected : 0) !== 1) {
+            // MySQL counts CHANGED rows, not matched rows, so a zero here is
+            // ambiguous: no live authorized row matched (the race this guard
+            // refuses) OR the live row already carried the requested value
+            // (an idempotent client retry, which must converge). reactivateShare
+            // never faces the second reading — its SET flips
+            // revoked_at between NULL and NOT NULL, so a match always
+            // mutates. Resolve the ambiguity with a liveness re-read under
+            // the SAME authorization arms plus value equality: present means
+            // the state is already exactly what was asked for, so return
+            // silently — and no audit line, because no write landed (the
+            // tunnel-017 log law cuts both ways). Absent means the row moved
+            // out from under the write: keep the 409.
+            /** @var mixed $live */
+            $live = $this->db->query(
+                'SELECT ls.id FROM library_shares ls
+                    JOIN servers s ON s.id = ls.server_id AND s.user_id = :current_owner
+                  WHERE ls.id = :id
+                    AND ls.owner_user_id = :owner_id
+                    AND ls.revoked_at IS NULL
+                    AND ls.permission_level = :permission',
+                [
+                    'current_owner' => $ownerId,
+                    'id' => $shareId,
+                    'owner_id' => $ownerId,
+                    'permission' => $permission,
+                ],
+            );
+            if (is_array($live) && $live !== []) {
+                return;
+            }
+
             throw new InvalidArgumentException('Share changed concurrently — retry', 409);
         }
 

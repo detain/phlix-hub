@@ -835,6 +835,9 @@ final class LibrarySharingHandlerTest extends TestCase
             if (str_contains($sql, 'UPDATE library_shares')) {
                 return 0; // a concurrent revoke won the row
             }
+            if (str_contains($sql, 'permission_level = :permission')) {
+                return []; // liveness re-read: the revoke killed the live arm
+            }
             if (str_contains($sql, 'FROM library_shares')) {
                 return [$share->toPayload()];
             }
@@ -847,6 +850,58 @@ final class LibrarySharingHandlerTest extends TestCase
         $this->expectExceptionCode(409);
 
         $this->handler->updateSharePermission('owner-1', 'share-1', LibraryShare::PERMISSION_READWRITE);
+    }
+
+    /**
+     * MySQL counts CHANGED rows: a same-value write against a live, fully-
+     * authorized row is an idempotent no-op, not a race. The zero branch must
+     * tell the readings apart via the liveness re-read (the SAME authorization
+     * arms plus value equality) and return silently with no audit line — only
+     * when that re-read finds nothing does the 409 remain.
+     */
+    public function testUpdateSharePermissionSilentOnMatchedUnchanged(): void
+    {
+        $share = $this->activeShare();
+
+        /** @var list<string> $sqls */
+        $sqls = [];
+        /** @var array<string, mixed> $liveParams */
+        $liveParams = [];
+        $this->db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use ($share, &$sqls, &$liveParams) {
+                $sqls[] = $sql;
+                if (str_contains($sql, 'UPDATE library_shares')) {
+                    return 0; // changed-rows verdict: the value was already set
+                }
+                if (str_contains($sql, 'permission_level = :permission')) {
+                    $liveParams = is_array($params) ? $params : [];
+
+                    return [['id' => 'share-1']]; // live AND already at the request
+                }
+                if (str_contains($sql, 'FROM library_shares')) {
+                    return [$share->toPayload()];
+                }
+                return [];
+            },
+        );
+        $this->logger->expects(self::never())->method('info');
+
+        $this->handler->updateSharePermission('owner-1', 'share-1', LibraryShare::PERMISSION_READWRITE);
+
+        $liveness = array_values(array_filter(
+            $sqls,
+            static fn (string $s): bool => str_contains($s, 'SELECT')
+                && str_contains($s, 'permission_level = :permission'),
+        ));
+        self::assertCount(1, $liveness, 'exactly one liveness re-read after the zero verdict');
+        self::assertStringContainsString('JOIN servers s ON s.id = ls.server_id', $liveness[0]);
+        self::assertStringContainsString('AND s.user_id = :current_owner', $liveness[0]);
+        self::assertStringContainsString('AND ls.owner_user_id = :owner_id', $liveness[0]);
+        self::assertStringContainsString('AND ls.revoked_at IS NULL', $liveness[0]);
+        self::assertSame('owner-1', $liveParams['current_owner']);
+        self::assertSame('owner-1', $liveParams['owner_id']);
+        self::assertSame('share-1', $liveParams['id']);
+        self::assertSame(LibraryShare::PERMISSION_READWRITE, $liveParams['permission']);
     }
 
     /**
