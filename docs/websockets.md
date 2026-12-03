@@ -341,6 +341,23 @@ hook before any of that, so a mount flood never reaches token validation. This
 listener *is* fronted by HAProxy over loopback with `option forwardfor`, so the
 real client IP comes from `TrustedProxyResolver` and not from the loopback peer.
 
+The three checks above used to be connect-time-only. Since **S-tunnel-16** a
+~60-second sweep (`REVALIDATION_INTERVAL_SECONDS`, the `IdleReaper` cadence
+family) re-runs them for every authenticated mount: one batched `IN()` query
+(`ClientRelayTokenService::validateActiveHashes()`) re-validates the bound token
+hashes, and each survivor's server ownership is re-checked. A mount whose token
+rotated, was revoked, expired, drifted out of its bound scope, or whose server
+row vanished or changed hands is closed with the SAME bundled `4401` as the
+connect-time refusals — reasons are logged server-side only, so the wire stays
+silent as an enumeration oracle (the law M-HUB-17 wrote). The sweep is
+fail-OPEN: an unreachable token service or handler is not evidence of
+revocation and skips the tick. A revoked credential therefore stops working on
+live sockets within ~60 s instead of lasting the mount's lifetime. The
+metrics-disabled path is unaffected: the sweep's per-connection map is
+metrics-independent by construction. (Moot for *held* mounts in today's
+deployed topology — post-M2 nothing holds one — but the revocation-propagation
+law is armed for the surface as rebuilt.)
+
 ### Messages
 
 If a mount ever binds (see the M2 banner above — in the deployed topology
@@ -470,6 +487,20 @@ keying on it alone would collapse every household into one bucket). The worker i
 unauthenticated flood of `GET /syncplay/{server_id}` upgrades converted directly
 into two SQL queries per attempt (the token `SELECT` and the ownership probe),
 i.e. a cheap close was being made expensive on purpose.
+
+Connect-time validation used to be the whole story. Since **S-tunnel-16** a
+~60-second sweep (`REVALIDATION_INTERVAL_SECONDS`, the `IdleReaper` cadence
+family, mirroring the `:8803` law and constant) re-validates every live mount:
+one batched `IN()` query (`ClientRelayTokenService::validateActiveHashes()`)
+over the stored token hashes, plus a per-server ownership re-check. A mount
+whose token rotated, was revoked, expired, drifted out of its bound scope, or
+whose server row vanished or changed hands is closed with the SAME bundled
+`4401` row below — reasons stay server-side in the logs, so the wire gives no
+enumeration oracle (the same law M-HUB-17 wrote). The sweep is fail-OPEN: an
+unreachable token service or handler is not evidence of revocation and skips
+the tick. This closes the hole where an actively heartbeating client rode a
+revoked credential forever — the idle reaper below only ever reaches SILENT
+sockets, because heartbeat traffic resets the silence clock.
 
 > ⚠ Before S237 this surface read `$_GET['token']`. That was broken twice over:
 > the documented client URL put a live credential in a query string, **and**

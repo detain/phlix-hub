@@ -1380,6 +1380,126 @@ final class SyncPlayRelayWorkerTest extends TestCase
         self::assertNull($client->room);
     }
 
+    // ---- Live-mount revalidation sweep (S-tunnel-16 / phlix-hub-tunnel-009) ----
+
+    public function testRevalidationSweepClosesRevokedMountWithinOneTick(): void
+    {
+        $this->grantToken('tok-sweep-revoked', 'user-sweep', 'server-sweep');
+        $this->setServerOwner('server-sweep', 'user-sweep');
+        $worker = new SyncPlayRelayWorker(SyncPlayRelayWorker::DEFAULT_PORT, 1, $this->buildContainer());
+        $connection = $this->makeSweepConnection();
+        $connection->expects($this->never())->method('send');
+        $this->connect($worker, $connection, '/syncplay/server-sweep', 'tok-sweep-revoked');
+
+        // Revocation lands: the row vanishes from the active set.
+        unset($this->validTokens[hash('sha256', 'tok-sweep-revoked')]);
+
+        // One sweep closes it with the bundled auth code — the SAME reason-free
+        // 4401 the connect-time refusal uses (no-discriminating-oracle law) —
+        // as a REAL close frame post-upgrade: close(bytes(4401), true).
+        $connection->expects($this->once())
+            ->method('close')
+            ->with(WebSocketCloseFrame::bytes(4401), true);
+
+        self::assertSame(1, $worker->revalidationTick());
+
+        // Idempotent: the hash entry is gone, a second tick closes nothing.
+        self::assertSame(0, $worker->revalidationTick());
+    }
+
+    public function testRevalidationSweepKeepsMountWithValidTokenAndOwner(): void
+    {
+        $this->grantToken('tok-sweep-valid', 'user-sweep', 'server-sweep');
+        $this->setServerOwner('server-sweep', 'user-sweep');
+        $worker = new SyncPlayRelayWorker(SyncPlayRelayWorker::DEFAULT_PORT, 1, $this->buildContainer());
+        $connection = $this->makeSweepConnection();
+        $connection->expects($this->never())->method('close');
+        $this->connect($worker, $connection, '/syncplay/server-sweep', 'tok-sweep-valid');
+
+        self::assertSame(0, $worker->revalidationTick());
+    }
+
+    public function testRevalidationSweepClosesMountAfterOwnershipTransfer(): void
+    {
+        $this->grantToken('tok-sweep-sale', 'user-sweep', 'server-sweep');
+        $this->setServerOwner('server-sweep', 'user-sweep');
+        $worker = new SyncPlayRelayWorker(SyncPlayRelayWorker::DEFAULT_PORT, 1, $this->buildContainer());
+        $connection = $this->makeSweepConnection();
+        $connection->expects($this->never())->method('send');
+        $this->connect($worker, $connection, '/syncplay/server-sweep', 'tok-sweep-sale');
+
+        // The server changes hands; the token row itself never moved.
+        $this->setServerOwner('server-sweep', 'a-different-owner');
+
+        $connection->expects($this->once())
+            ->method('close')
+            ->with(WebSocketCloseFrame::bytes(4401), true);
+
+        self::assertSame(1, $worker->revalidationTick());
+    }
+
+    public function testRevalidationSweepFailsOpenWhenDatabaseUnavailable(): void
+    {
+        $this->grantToken('tok-sweep-db', 'user-sweep', 'server-sweep');
+        $this->setServerOwner('server-sweep', 'user-sweep');
+
+        // The batched read throws; the connect-path single lookup still passes.
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $params = []): array {
+                if (str_contains($sql, 'IN (')) {
+                    throw new \RuntimeException('db down');
+                }
+                $hash = $params['token_hash'] ?? null;
+                if (is_string($hash) && isset($this->validTokens[$hash])) {
+                    return [$this->validTokens[$hash]];
+                }
+                return [];
+            },
+        );
+        $tokenService = new ClientRelayTokenService($db);
+        $container = $this->buildContainerWithTokenService($tokenService);
+
+        $worker = new SyncPlayRelayWorker(SyncPlayRelayWorker::DEFAULT_PORT, 1, $container);
+        $connection = $this->makeSweepConnection();
+        $connection->expects($this->never())->method('close');
+        $this->connect($worker, $connection, '/syncplay/server-sweep', 'tok-sweep-db');
+
+        // An UNREACHABLE token service is not evidence of revocation: the
+        // sweep skips the tick (fail-open); the mount rides on.
+        self::assertSame(0, $worker->revalidationTick());
+        self::assertSame(1, SyncPlayRelayWorker::getActiveConnectionCount());
+    }
+
+    public function testRevalidationSweepIsArmedAtSixtySecondCadence(): void
+    {
+        // The Workerman runtime timer registry is process-global; this class
+        // deliberately does not install it. The arm + cadence are pinned at
+        // the source where they live.
+        $source = (string) file_get_contents(
+            dirname(__DIR__, 3) . '/src/SyncPlay/SyncPlayRelayWorker.php',
+        );
+
+        self::assertMatchesRegularExpression('/REVALIDATION_INTERVAL_SECONDS = 60\b/', $source);
+        self::assertSame(1, substr_count($source, 'Timer::add(self::REVALIDATION_INTERVAL_SECONDS'));
+        // The silent-client liveness law stays a separate timer, untouched.
+        self::assertStringContainsString('LIVENESS_PING_INTERVAL_SECONDS = 30', $source);
+    }
+
+    public function testRevalidationSweepStateIsDroppedOnCloseAndReset(): void
+    {
+        $source = (string) file_get_contents(
+            dirname(__DIR__, 3) . '/src/SyncPlay/SyncPlayRelayWorker.php',
+        );
+
+        self::assertSame(1, substr_count(
+            $source,
+            'unset(self::$clients[$connId], self::$connTokenHashes[$connId]);',
+        ));
+        self::assertSame(1, substr_count($source, 'self::$connTokenHashes = [];'));
+    }
+
+
     // ---- Helpers ---------------------------------------------------------
 
     private function connect(
@@ -1463,6 +1583,65 @@ final class SyncPlayRelayWorkerTest extends TestCase
     }
 
     /**
+     * buildContainer() with a swapped token service (everything else default):
+     * for the fail-open sweep case whose batched read must throw.
+     */
+    private function buildContainerWithTokenService(ClientRelayTokenService $tokenService): ContainerInterface
+    {
+        $serverInfo = $this->createMock(ServerInfoHandler::class);
+        $serverInfo->method('getOwnerAndStatus')->willReturnCallback(
+            function (string $serverId): ?array {
+                if (!isset($this->serverOwners[$serverId])) {
+                    return null;
+                }
+                return [
+                    'userId' => $this->serverOwners[$serverId],
+                    'status' => 'online',
+                    'relayActive' => true,
+                ];
+            },
+        );
+
+        return new class ($tokenService, $serverInfo) implements ContainerInterface {
+            public function __construct(
+                private readonly ClientRelayTokenService $tokenService,
+                private readonly ServerInfoHandler $serverInfo,
+            ) {
+            }
+
+            public function get(string $id): mixed
+            {
+                return match ($id) {
+                    ClientRelayTokenService::class => $this->tokenService,
+                    ServerInfoHandler::class => $this->serverInfo,
+                    default => throw new \RuntimeException("Unknown service: {$id}"),
+                };
+            }
+
+            public function has(string $id): bool
+            {
+                return $id === ClientRelayTokenService::class || $id === ServerInfoHandler::class;
+            }
+        };
+    }
+
+    /**
+     * Mock TcpConnection typed as TcpConnection&MockObject (the recording
+     * factory's TcpConnection return type hides the PHPUnit mock API from
+     * static analysis); its handshake context is pre-flipped so
+     * {@see WebSocketCloseFrame::reject()} takes its IMMEDIATE close arm —
+     * the state a revoked mount is really in when the sweep reaches it.
+     */
+    private function makeSweepConnection(): TcpConnection&MockObject
+    {
+        $connection = $this->createMock(TcpConnection::class);
+        $context = new stdClass();
+        $context->websocketHandshake = true;
+        $connection->context = $context;
+        return $connection;
+    }
+
+    /**
      * Build a mock TcpConnection whose send() appends every JSON frame it is
      * asked to write into $sink (by reference).
      *
@@ -1505,6 +1684,22 @@ final class SyncPlayRelayWorkerTest extends TestCase
             function (string $sql, array $params = []): array {
                 if (!str_contains($sql, 'SELECT')) {
                     return [];
+                }
+                // S-tunnel-16: the sweep reads the batched IN() shape — resolve
+                // every token_hash_N param against the same active map.
+                if (str_contains($sql, 'IN (')) {
+                    $rows = [];
+                    foreach ($params as $key => $hash) {
+                        if (
+                            is_string($key)
+                            && str_starts_with($key, 'token_hash_')
+                            && is_string($hash)
+                            && isset($this->validTokens[$hash])
+                        ) {
+                            $rows[] = ['token_hash' => $hash] + $this->validTokens[$hash];
+                        }
+                    }
+                    return $rows;
                 }
                 $hash = $params['token_hash'] ?? null;
                 if (is_string($hash) && isset($this->validTokens[$hash])) {

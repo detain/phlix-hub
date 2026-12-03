@@ -19,6 +19,9 @@ use function hash;
 use function is_array;
 use function is_string;
 use function time;
+use function array_chunk;
+use function array_keys;
+use function implode;
 
 /**
  * Mint, validate, and revoke per-user, server-scoped client relay tokens
@@ -357,6 +360,102 @@ final class ClientRelayTokenService
      */
     private function hashToken(string $token): string
     {
+        return self::tokenHash($token);
+    }
+
+    /**
+     * The ONE storage-hash primitive: SHA-256 hex of the plaintext token.
+     *
+     * Public so the live-mount revalidation sweep (S-tunnel-16) can record a
+     * connection's token HASH at authenticated-connect time and later compare
+     * against the active set WITHOUT ever storing (or re-deriving from) the
+     * plaintext credential on the resident worker. Delegates to the same digest
+     * {@see self::hashToken()} uses — one hash, one shape, mint and sweep
+     * cannot drift.
+     *
+     * @param string $token Plaintext token.
+     *
+     * @return string Lower-case SHA-256 hex digest (64 chars).
+     */
+    public static function tokenHash(string $token): string
+    {
         return hash('sha256', $token);
+    }
+
+    /**
+     * Batched active-set lookup for already-hashed tokens (S-tunnel-16).
+     *
+     * The live-mount revalidation sweep on :8803/:8804 re-checks every mount
+     * on its ~60s tick. Doing that with one {@see self::validate()} per
+     * connection would be a per-mount query storm on a count=1 worker and a
+     * slow-DB stall vector; this is the single batched read the sweep runs
+     * instead. Same active-row law as {@see self::validate()} — revoked and
+     * expired hashes simply do not appear in the result, so absence IS the
+     * revocation signal (rotation mints a new row and revokes the old one,
+     * which means the retired hash stops matching too).
+     *
+     * Absence vs presence is deliberately not split into finer reasons: the
+     * workers answer with one bundled 4401 for every auth-class loss (the
+     * no-discriminating-oracle law on both mounts' close-code docblocks).
+     *
+     * Bounded IN() lists: each batch carries at most
+     * {@see self::CAP_SWEEP_BATCH_SIZE} hashes (house idiom — numeric-indexed
+     * named placeholders, never string interpolation), so a pathological
+     * mount count drains over multiple bounded statements, never one unbounded
+     * query.
+     *
+     * @param list<string> $tokenHashes SHA-256 hex digests to check.
+     *
+     * @return array<string, array{user_id: string, server_id: string}> Map of
+     *         hash => bound identity for every hash with an ACTIVE row; a
+     *         missing key means the token is revoked/expired/unknown.
+     */
+    public function validateActiveHashes(array $tokenHashes): array
+    {
+        $unique = [];
+        foreach ($tokenHashes as $hash) {
+            if (is_string($hash) && $hash !== '') {
+                $unique[$hash] = true;
+            }
+        }
+
+        $active = [];
+        foreach (array_chunk(array_keys($unique), self::CAP_SWEEP_BATCH_SIZE) as $batch) {
+            $placeholders = [];
+            $params = [];
+            foreach ($batch as $i => $hash) {
+                $key = 'token_hash_' . $i;
+                $placeholders[] = ':' . $key;
+                $params[$key] = $hash;
+            }
+
+            /** @var mixed $rows */
+            $rows = $this->db->query(
+                'SELECT token_hash, user_id, server_id FROM client_relay_tokens'
+                    . ' WHERE token_hash IN (' . implode(', ', $placeholders) . ')'
+                    . ' AND revoked_at IS NULL'
+                    . ' AND expires_at > NOW()',
+                $params,
+            );
+
+            if (!is_array($rows)) {
+                continue;
+            }
+
+            /** @var list<array<string, mixed>> $rows */
+            foreach ($rows as $row) {
+                /** @var mixed $rowHash */
+                $rowHash = $row['token_hash'] ?? null;
+                /** @var mixed $userId */
+                $userId = $row['user_id'] ?? null;
+                /** @var mixed $serverId */
+                $serverId = $row['server_id'] ?? null;
+                if (is_string($rowHash) && is_string($userId) && is_string($serverId)) {
+                    $active[$rowHash] = ['user_id' => $userId, 'server_id' => $serverId];
+                }
+            }
+        }
+
+        return $active;
     }
 }

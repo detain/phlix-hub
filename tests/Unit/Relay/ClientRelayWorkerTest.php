@@ -33,10 +33,24 @@ use PHPUnit\Framework\Assert;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Container\ContainerInterface;
+use RuntimeException;
 use Workerman\Connection\TcpConnection;
+use Workerman\Events\Select;
 use Workerman\MySQL\Connection;
+use stdClass;
 use Workerman\Protocols\Http\Request as WorkermanRequest;
+use Closure;
 
+use function array_merge;
+use function in_array;
+use function is_string;
+use function random_int;
+use function str_contains;
+use function dirname;
+use function file_get_contents;
+use function is_resource;
+use function microtime;
+use function stream_socket_pair;
 use function hash;
 
 /**
@@ -963,6 +977,22 @@ final class ClientRelayWorkerTest extends TestCase
                 if (!str_contains($sql, 'SELECT')) {
                     return [];
                 }
+                // S-tunnel-16: the sweep reads the batched IN() shape — resolve
+                // every token_hash_N param against the same active map.
+                if (str_contains($sql, 'IN (')) {
+                    $rows = [];
+                    foreach ($params as $key => $hash) {
+                        if (
+                            is_string($key)
+                            && str_starts_with($key, 'token_hash_')
+                            && is_string($hash)
+                            && isset($this->activeTokens[$hash])
+                        ) {
+                            $rows[] = ['token_hash' => $hash] + $this->activeTokens[$hash];
+                        }
+                    }
+                    return $rows;
+                }
                 $hash = $params['token_hash'] ?? null;
                 if (is_string($hash) && isset($this->activeTokens[$hash])) {
                     return [$this->activeTokens[$hash]];
@@ -1124,6 +1154,257 @@ final class ClientRelayWorkerTest extends TestCase
         $raw = implode("\r\n", $lines) . "\r\n\r\n";
 
         return new WorkermanRequest($raw);
+    }
+
+    // ---- Live-mount revalidation sweep (S-tunnel-16 / phlix-hub-tunnel-009) ----
+
+    /**
+     * Authenticated-mount factory: a mock TcpConnection whose handshake is
+     * marked complete (the declared public `$context` property — a mock
+     * accepts declared properties even though the magic `__get` cannot be
+     * configured), driven through the REAL
+     * {@see ClientRelayWorker::onWebSocketConnect()} path so the sweep's
+     * bookkeeping is populated exactly as production populates it.
+     *
+     * A mock never receives the completed-handshake context back through
+     * `__get`, so the connect-time M2 refusal (ffb63d7d) only ARMS its 1011
+     * on `onWebSocketConnected` and never fires it. The sweep reaches the
+     * mount with the real declared property and closes with a REAL 4401
+     * close frame — the only close() the tests below observe.
+     *
+     * @param string $token Granted bearer credential.
+     */
+    private function connectRealMount(ClientRelayWorker $worker, string $token): TcpConnection&MockObject
+    {
+        $connection = $this->createMock(TcpConnection::class);
+        $connection->id = random_int(100000, 999999);
+        $handshake = new stdClass();
+        $handshake->websocketHandshake = true;
+        $connection->context = $handshake;
+
+        $worker->onWebSocketConnect(
+            $connection,
+            $this->makeUpgradeRequest(
+                '/client/server-uuid-sweep',
+                ['Authorization' => 'Bearer ' . $token],
+            ),
+        );
+        self::assertSame(
+            1,
+            ClientRelayWorker::getActiveConnectionCount(),
+            'fixture mount must complete the real authenticated connect path',
+        );
+
+        return $connection;
+    }
+
+    /**
+     * buildContainer() with a swapped token service (everything else default):
+     * for the fail-open sweep case whose batched read must throw.
+     */
+    private function buildContainerWithTokenService(ClientRelayTokenService $tokenService): ContainerInterface
+    {
+        $serverInfo = $this->buildServerInfoHandler();
+        $tunnelManager = $this->tunnelManager;
+        $controller = $this->controller;
+
+        return new class ($tokenService, $serverInfo, $tunnelManager, $controller) implements ContainerInterface {
+            public function __construct(
+                private readonly ClientRelayTokenService $tokenService,
+                private readonly ServerInfoHandler $serverInfo,
+                private readonly TunnelManager $tunnelManager,
+                private readonly ClientMountController $controller,
+            ) {
+            }
+
+            public function get(string $id): mixed
+            {
+                return match ($id) {
+                    ClientRelayTokenService::class => $this->tokenService,
+                    ServerInfoHandler::class => $this->serverInfo,
+                    TunnelManager::class, TunnelManagerInterface::class => $this->tunnelManager,
+                    ClientMountController::class => $this->controller,
+                    default => throw new \RuntimeException('Unknown service: ' . $id),
+                };
+            }
+
+            public function has(string $id): bool
+            {
+                return in_array($id, [
+                    ClientRelayTokenService::class,
+                    ServerInfoHandler::class,
+                    TunnelManager::class,
+                    TunnelManagerInterface::class,
+                    ClientMountController::class,
+                ], true);
+            }
+        };
+    }
+
+    public function testRevalidationSweepClosesRevokedMountWithinOneTick(): void
+    {
+        $this->grantToken('tok-sweep-revoked', self::OWNER_USER_ID, 'server-uuid-sweep');
+        $this->setServerOwner('server-uuid-sweep', self::OWNER_USER_ID);
+        $worker = new ClientRelayWorker($this->buildContainer());
+
+        $connection = $this->connectRealMount($worker, 'tok-sweep-revoked');
+        $connection->expects($this->once())
+            ->method('close')
+            ->with(WebSocketCloseFrame::bytes(4401), true);
+
+        // Revocation lands: the row vanishes from the active set.
+        unset($this->activeTokens[hash('sha256', 'tok-sweep-revoked')]);
+
+        // One sweep closes it with the bundled auth code — the SAME 4401 the
+        // connect-time refusal uses (no-discriminating-oracle law), no reason
+        // split on the wire.
+        self::assertSame(1, $worker->revalidationTick());
+
+        // Idempotent: the map entry is gone, a second tick closes nothing.
+        self::assertSame(0, $worker->revalidationTick());
+    }
+
+    public function testRevalidationSweepKeepsMountWithValidTokenAndOwner(): void
+    {
+        $this->grantToken('tok-sweep-valid', self::OWNER_USER_ID, 'server-uuid-sweep');
+        $this->setServerOwner('server-uuid-sweep', self::OWNER_USER_ID);
+        $worker = new ClientRelayWorker($this->buildContainer());
+
+        $connection = $this->connectRealMount($worker, 'tok-sweep-valid');
+        $connection->expects($this->never())->method('close');
+
+        self::assertSame(0, $worker->revalidationTick());
+        self::assertSame(1, ClientRelayWorker::getActiveConnectionCount());
+    }
+
+    public function testRevalidationSweepClosesMountAfterOwnershipTransfer(): void
+    {
+        $this->grantToken('tok-sweep-sale', self::OWNER_USER_ID, 'server-uuid-sweep');
+        $this->setServerOwner('server-uuid-sweep', self::OWNER_USER_ID);
+        $worker = new ClientRelayWorker($this->buildContainer());
+
+        $connection = $this->connectRealMount($worker, 'tok-sweep-sale');
+
+        // The server changes hands; the token row itself never moved.
+        $this->setServerOwner('server-uuid-sweep', 'a-different-owner');
+
+        $connection->expects($this->once())
+            ->method('close')
+            ->with(WebSocketCloseFrame::bytes(4401), true);
+
+        self::assertSame(1, $worker->revalidationTick());
+    }
+
+    public function testRevalidationSweepClosesMountWhenTokenBindingDrifts(): void
+    {
+        $this->grantToken('tok-sweep-drift', self::OWNER_USER_ID, 'server-uuid-sweep');
+        $this->setServerOwner('server-uuid-sweep', self::OWNER_USER_ID);
+        $worker = new ClientRelayWorker($this->buildContainer());
+
+        $connection = $this->connectRealMount($worker, 'tok-sweep-drift');
+
+        // A same-hash row re-pointed at a foreign server: the binding the
+        // mount authenticated under no longer exists.
+        $this->activeTokens[hash('sha256', 'tok-sweep-drift')]['server_id'] = 'server-uuid-other';
+
+        $connection->expects($this->once())
+            ->method('close')
+            ->with(WebSocketCloseFrame::bytes(4401), true);
+
+        self::assertSame(1, $worker->revalidationTick());
+    }
+
+    public function testRevalidationSweepClosesMountWhenServerRowVanishes(): void
+    {
+        $this->grantToken('tok-sweep-gone', self::OWNER_USER_ID, 'server-uuid-sweep');
+        $this->setServerOwner('server-uuid-sweep', self::OWNER_USER_ID);
+        $worker = new ClientRelayWorker($this->buildContainer());
+
+        $connection = $this->connectRealMount($worker, 'tok-sweep-gone');
+
+        unset($this->serverOwners['server-uuid-sweep']);
+
+        $connection->expects($this->once())
+            ->method('close')
+            ->with(WebSocketCloseFrame::bytes(4401), true);
+
+        self::assertSame(1, $worker->revalidationTick());
+    }
+
+    public function testRevalidationSweepFailsOpenWhenDatabaseUnavailable(): void
+    {
+        $this->grantToken('tok-sweep-db', self::OWNER_USER_ID, 'server-uuid-sweep');
+        $this->setServerOwner('server-uuid-sweep', self::OWNER_USER_ID);
+
+        // The batched read throws; the connect-path single lookup still passes.
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $params = []): array {
+                if (str_contains($sql, 'IN (')) {
+                    throw new \RuntimeException('db down');
+                }
+                $hash = $params['token_hash'] ?? null;
+                if (is_string($hash) && isset($this->activeTokens[$hash])) {
+                    return [$this->activeTokens[$hash]];
+                }
+                return [];
+            },
+        );
+        $container = $this->buildContainerWithTokenService(new ClientRelayTokenService($db));
+
+        $worker = new ClientRelayWorker($container);
+        $connection = $this->connectRealMount($worker, 'tok-sweep-db');
+        $connection->expects($this->never())->method('close');
+
+        // An UNREACHABLE token service is not evidence of revocation: the
+        // sweep skips the tick (fail-open); the mount rides on.
+        self::assertSame(0, $worker->revalidationTick());
+        self::assertSame(1, ClientRelayWorker::getActiveConnectionCount());
+    }
+
+    public function testRevalidationSweepTracksMountsWithoutMetricsEnabled(): void
+    {
+        // Metrics-disabled is the DEFAULT buildContainer() shape above: the
+        // sweep map is metrics-INDEPENDENT by construction (liveConnections
+        // only fills when metrics are on), so a revoked mount still closes
+        // even though the metrics touch-timer never saw it.
+        $this->grantToken('tok-sweep-nometric', self::OWNER_USER_ID, 'server-uuid-sweep');
+        $this->setServerOwner('server-uuid-sweep', self::OWNER_USER_ID);
+        $worker = new ClientRelayWorker($this->buildContainer());
+
+        $connection = $this->connectRealMount($worker, 'tok-sweep-nometric');
+
+        unset($this->activeTokens[hash('sha256', 'tok-sweep-nometric')]);
+
+        $connection->expects($this->once())
+            ->method('close')
+            ->with(WebSocketCloseFrame::bytes(4401), true);
+
+        self::assertSame(1, $worker->revalidationTick());
+    }
+
+    public function testRevalidationSweepIsArmedAtSixtySecondCadence(): void
+    {
+        // The Workerman runtime timer registry is process-global; firing real
+        // timers from a unit test is exactly the flake this pin avoids. The
+        // arm + cadence are pinned at the source where they live.
+        $source = (string) file_get_contents(dirname(__DIR__, 3) . '/src/Relay/ClientRelayWorker.php');
+
+        self::assertMatchesRegularExpression('/REVALIDATION_INTERVAL_SECONDS = 60\b/', $source);
+        self::assertSame(1, substr_count($source, 'Timer::add(self::REVALIDATION_INTERVAL_SECONDS'));
+        // The arm lives inside the worker-start init barrier, beside metrics.
+        self::assertStringContainsString('client mount revalidation timer init failed', $source);
+    }
+
+    public function testRevalidationSweepStateIsDroppedOnCloseAndReset(): void
+    {
+        $source = (string) file_get_contents(dirname(__DIR__, 3) . '/src/Relay/ClientRelayWorker.php');
+
+        self::assertSame(1, substr_count(
+            $source,
+            'unset(self::$connServerIds[$connId], self::$authMounts[$connId]);',
+        ));
+        self::assertSame(1, substr_count($source, 'self::$authMounts = [];'));
     }
 
     public function testFlushTickCatchIsALogBarrierWithoutCallerLevelRestore(): void

@@ -42,6 +42,11 @@ use function str_starts_with;
 use function substr;
 use function time;
 use function trim;
+use function array_column;
+use function array_key_exists;
+use function array_unique;
+use function array_values;
+use function implode;
 
 /**
  * WebSocket worker that handles inbound client relay connections.
@@ -106,6 +111,29 @@ final class ClientRelayWorker
     public const CLOSE_TRY_AGAIN_LATER = 1013;
 
     /**
+     * Live-mount revalidation cadence on :8803, in seconds (S-tunnel-16,
+     * finding phlix-hub-tunnel-009).
+     *
+     * Authentication here was CONNECT-TIME-ONLY: {@see validateClientAuth()}
+     * runs once in the upgrade hook, and the only existing eviction timer is
+     * the silent-client IdleReaper math — but heartbeat frames are traffic, so
+     * an actively-used mount whose token was rotated/revoked/expired (or whose
+     * server ownership was transferred) never ages out and keeps its access
+     * INDEFINITELY. This timer re-runs the same validation over every live
+     * mount in ONE batched read per tick and closes what has fallen out with
+     * the already-bundled {@see CLOSE_UNAUTHORIZED} (4401) — no finer reason
+     * ever reaches the wire, per the no-discriminating-oracle law both this
+     * surface's and :8804's close-code docblocks carry.
+     *
+     * 60s is the IdleReaper cadence family ({@see IdleReaper::DEFAULT_INTERVAL_SECONDS}),
+     * mirrored on the :8804 twin ({@see \Phlix\Hub\SyncPlay\SyncPlayRelayWorker::REVALIDATION_INTERVAL_SECONDS}):
+     * the bound it puts on revocation propagation is "at most one sweep", not
+     * "forever". The sweep is DB-driven and metrics-independent, so it works
+     * on mounts that predate/outside the optional metrics bookkeeping.
+     */
+    public const REVALIDATION_INTERVAL_SECONDS = 60;
+
+    /**
      * Map of connection ID => requested server_id, set at WS-connect time so
      * later message/close callbacks know which server the connection targets.
      *
@@ -138,6 +166,24 @@ final class ClientRelayWorker
      * @var array<int, string>
      */
     private static array $connMetricsIds = [];
+
+    /**
+     * Authenticated mounts keyed by connection ID ({@see spl_object_id()}) —
+     * the S-tunnel-16 revalidation sweep's working set.
+     *
+     * Deliberately NOT {@see $liveConnections}: that map exists only while
+     * metrics is enabled, and a security timer must not inherit an optional
+     * subsystem's population rules. Entry shape carries what the sweep needs
+     * to re-decide the SAME three-fold check the upgrade hook ran — the
+     * token's SHA-256 hash (never the plaintext), the path server_id, the
+     * authenticated user_id — plus the live connection to reject. Populated
+     * only after {@see validateClientAuth()} passes, dropped in
+     * {@see onClose()} (and directly on sever) so a closed socket is never
+     * reaped twice; cleared by {@see reset()} for test isolation.
+     *
+     * @var array<int, array{conn: TcpConnection, hash: string, server_id: string, user_id: string}>
+     */
+    private static array $authMounts = [];
 
     /**
      * This worker's metrics collector, resolved in {@see onWorkerStart()} when
@@ -401,6 +447,23 @@ final class ClientRelayWorker
         // still gets the mount limiter primed.
         $this->clientMountLimiter = $this->resolveClientMountLimiter();
 
+        // S-tunnel-16: arm the live-mount revalidation sweep for this worker's
+        // authenticated mounts. Its own try/catch (mirroring the metrics block
+        // below): a failure to arm must be logged loudly but must never eat
+        // the metrics subsystem's own boot, and the tick itself is a total
+        // log-barrier (S312/C07 law — nothing escapes to the resident count=1
+        // event loop).
+        try {
+            Timer::add(self::REVALIDATION_INTERVAL_SECONDS, function (): void {
+                $this->revalidationTick();
+            });
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'Relay: client mount revalidation timer init failed',
+                ['error' => $e->getMessage()],
+            );
+        }
+
         try {
             /** @var mixed $collector */
             $collector = $this->container->get(MetricsCollector::class);
@@ -558,6 +621,17 @@ final class ClientRelayWorker
 
             self::$connServerIds[$connId] = $serverId;
 
+            // S-tunnel-16: record the authenticated mount for the revalidation
+            // sweep — hash only, never the plaintext credential, and held
+            // outside the optional metrics bookkeeping so the security timer
+            // sees every live mount.
+            self::$authMounts[$connId] = [
+                'conn' => $connection,
+                'hash' => ClientRelayTokenService::tokenHash($token),
+                'server_id' => $serverId,
+                'user_id' => $userId,
+            ];
+
             // S4 metrics: register this client connection as a live connection so
             // the touch timer can push its cumulative byte counts into the
             // registry between flushes, and record the opening row now. Guarded on
@@ -608,6 +682,7 @@ final class ClientRelayWorker
                 self::$connServerIds[$connId],
                 self::$liveConnections[$connId],
                 self::$connMetricsIds[$connId],
+                self::$authMounts[$connId],
             );
             $connection->close('', true);
         }
@@ -662,7 +737,7 @@ final class ClientRelayWorker
         InboundHandshakeGuard::cancel($connection);
 
         $connId = spl_object_id($connection);
-        unset(self::$connServerIds[$connId]);
+        unset(self::$connServerIds[$connId], self::$authMounts[$connId]);
 
         // S4 metrics: record the FINAL cumulative byte counts. Deliberately NOT
         // closeConnection() — that would drop the registry row before the next
@@ -845,6 +920,125 @@ final class ClientRelayWorker
         self::$connServerIds = [];
         self::$liveConnections = [];
         self::$connMetricsIds = [];
+        self::$authMounts = [];
+    }
+
+    /**
+     * S-tunnel-16: the live-mount revalidation sweep tick for :8803.
+     *
+     * Total log-barrier (S312/C07 law): this runs on the count=1 client-relay
+     * worker's resident event loop, so NOTHING may escape it — every
+     * throwable is contained with one attributed warning line and a zero
+     * closed-count return. Fail-OPEN by design for infrastructure trouble:
+     * an unresolvable token service or a throwing DB read is not evidence of
+     * revocation, so the sweep skips the tick rather than mass-evicting live
+     * mounts; the genuine revocation signal is the ACTIVE SET the batched
+     * read returns (absent hash => rotated/revoked/expired, exactly what
+     * {@see ClientRelayTokenService::validate()} refuses at connect).
+     *
+     * Public for the unit harness (mirrors {@see \Phlix\Hub\SyncPlay\SyncPlayRelayWorker::livenessTick()}
+     * being callable with fake clocks); production invokes it only from the
+     * {@see self::REVALIDATION_INTERVAL_SECONDS} timer armed in
+     * {@see onWorkerStart()}.
+     *
+     * @return int Number of mounts closed by this tick (diagnostics/tests).
+     */
+    public function revalidationTick(): int
+    {
+        try {
+            return $this->runRevalidation();
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::RELAY)->warning(
+                'Relay: client mount revalidation tick failed',
+                ['error' => $e->getMessage()],
+            );
+
+            return 0;
+        }
+    }
+
+    /**
+     * Re-run the connect-time three-fold check over every authenticated
+     * mount in one batched read; close the fallen ones with 4401.
+     *
+     * The SAME law {@see validateClientAuth()} applies at the upgrade hook:
+     * the token hash must still have an ACTIVE row, that row's binding must
+     * still name this mount's server and user, and that user must STILL OWN
+     * the server (ownership transfer / server deletion cuts relay access,
+     * mirroring the ServerProxyController HTTP gate). The wire signal is one
+     * bundled code — {@see CLOSE_UNAUTHORIZED} — never a reason split
+     * (no-discriminating-oracle law); the discriminating detail is logged
+     * server-side only.
+     *
+     * @throws Throwable from the batched read on purpose: {@see revalidationTick()}
+     *                   contains it as the fail-open skip.
+     */
+    private function runRevalidation(): int
+    {
+        if (self::$authMounts === []) {
+            return 0;
+        }
+
+        $tokenService = $this->container->get(ClientRelayTokenService::class);
+        if (!$tokenService instanceof ClientRelayTokenService) {
+            return 0;
+        }
+
+        $serverInfo = $this->container->get(ServerInfoHandler::class);
+        if (!$serverInfo instanceof ServerInfoHandler) {
+            return 0;
+        }
+
+        /** @var list<string> $hashes */
+        $hashes = array_values(array_unique(array_column(self::$authMounts, 'hash')));
+        $active = $tokenService->validateActiveHashes($hashes);
+
+        // One ownership read per distinct server per tick (the same lean
+        // getOwnerAndStatus leg the connect path uses), cached tick-local.
+        /** @var array<string, array{userId: string, status: string, relayActive: bool}|null> $ownerCache */
+        $ownerCache = [];
+
+        $logger = LoggerFactory::get(LogChannels::RELAY);
+        $closed = 0;
+
+        foreach (self::$authMounts as $connId => $mount) {
+            $bound = $active[$mount['hash']] ?? null;
+
+            $reason = null;
+            if ($bound === null) {
+                $reason = 'token rotated, revoked or expired';
+            } elseif ($bound['server_id'] !== $mount['server_id'] || $bound['user_id'] !== $mount['user_id']) {
+                $reason = 'token binding drifted';
+            } else {
+                if (!array_key_exists($mount['server_id'], $ownerCache)) {
+                    $ownerCache[$mount['server_id']] = $serverInfo->getOwnerAndStatus($mount['server_id']);
+                }
+                $owner = $ownerCache[$mount['server_id']];
+                if ($owner === null) {
+                    $reason = 'server gone';
+                } elseif ($owner['userId'] !== $bound['user_id']) {
+                    $reason = 'ownership transferred';
+                }
+            }
+
+            if ($reason === null) {
+                continue;
+            }
+
+            // Server-side attribution is fine; the peer sees only 4401 via the
+            // two-phase real-close-frame path (reject()'s arms are themselves
+            // close-throw-contained — R3 law).
+            $logger->warning('Relay: closing live client mount at revalidation — ' . $reason, [
+                'server_id' => $mount['server_id'],
+                'user_id'   => $mount['user_id'],
+            ]);
+
+            unset(self::$authMounts[$connId]);
+            WebSocketCloseFrame::reject($mount['conn'], self::CLOSE_UNAUTHORIZED);
+            $closed++;
+        }
+
+        return $closed;
     }
 
     /**

@@ -330,9 +330,10 @@ final class RelayTimerArmDeterminismTest extends TestCase
         $worker->onWorkerStart();
 
         self::assertSame(
-            2,
+            3,
             $this->pendingTimerTaskCount(),
-            'onWorkerStart() must arm BOTH the flush timer and the live-connection touch timer',
+            'onWorkerStart() must arm the flush timer, the live-connection touch timer, '
+                . 'AND the S-tunnel-16 mount-revalidation timer',
         );
     }
 

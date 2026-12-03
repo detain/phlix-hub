@@ -39,7 +39,11 @@ use Workerman\Protocols\Http\Request as WorkermanRequest;
 use Workerman\Timer;
 use Workerman\Worker;
 
+use function array_column;
+use function array_key_exists;
 use function array_merge;
+use function array_unique;
+use function array_values;
 use function chr;
 use function count;
 use function explode;
@@ -225,6 +229,24 @@ final class SyncPlayRelayWorker
     public const CLOSE_LIVENESS_TIMEOUT = 1013;
 
     /**
+     * Live-mount revalidation cadence on :8804, in seconds (S-tunnel-16,
+     * finding phlix-hub-tunnel-009) — the exact twin of
+     * {@see \Phlix\Hub\Relay\ClientRelayWorker::REVALIDATION_INTERVAL_SECONDS}:
+     * authentication was connect-time-only ({@see self::validateClientAuth()}
+     * runs once in the upgrade hook), and the liveness sweep is a SILENCE
+     * timer — an actively-used revoked watch-party mount never ages out.
+     * This timer re-runs the same three-fold check over every live mount in
+     * ONE batched read per tick and closes fallen mounts with the bundled
+     * {@see self::CLOSE_UNAUTHORIZED} (4401) — one reason-free code for every
+     * auth-class loss, per the no-discriminating-oracle law its docblock
+     * carries. 60s = the IdleReaper cadence family; the bound on revocation
+     * propagation becomes "at most one sweep", not "forever". The liveness
+     * ping/reap path is untouched: silence and revocation stay separate laws
+     * on separate timers.
+     */
+    public const REVALIDATION_INTERVAL_SECONDS = 60;
+
+    /**
      * The liveness probe itself: a FIN-only server→client WebSocket ping
      * (opcode 0x9, empty payload, unmasked per RFC 6455 as required on the
      * server side). Sent raw ({@see TcpConnection::send()} second arg) because
@@ -396,6 +418,20 @@ final class SyncPlayRelayWorker
      * @var array<int, SyncPlayClient>
      */
     private static array $clients = [];
+
+    /**
+     * Authenticated mount token HASHES keyed by connection ID
+     * ({@see spl_object_id()}) — the S-tunnel-16 revalidation sweep's working
+     * set. The SHA-256 digest only, never the plaintext credential. Set at
+     * the same instant as {@see self::$clients} in the upgrade hook, dropped
+     * in {@see self::onClose()} alongside it, cleared by
+     * {@see self::reset()}. A client without a hash entry (e.g. one injected
+     * directly by a legacy test harness) is skipped by the sweep, never
+     * guessed about.
+     *
+     * @var array<int, string>
+     */
+    private static array $connTokenHashes = [];
 
     /**
      * Last playback anchor per scoped room — the distilled, bounded snapshot of
@@ -751,6 +787,21 @@ final class SyncPlayRelayWorker
         // own Timer namespace.
         Timer::add(self::LIVENESS_PING_INTERVAL_SECONDS, [$this, 'livenessTick']);
 
+        // S-tunnel-16 (finding phlix-hub-tunnel-009): live-mount revalidation sweep
+        // on the same 60s cadence family as the :8802 IdleReaper and the :8803 twin.
+        // Guarded arm: a Timer failure here must never take down the mount path, and
+        // the tick itself is contained per the S312 no-escape law.
+        try {
+            Timer::add(self::REVALIDATION_INTERVAL_SECONDS, function (): void {
+                $this->revalidationTick();
+            });
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'SyncPlay: mount revalidation timer init failed',
+                ['error' => $e->getMessage()],
+            );
+        }
+
         $logger = LoggerFactory::get(LogChannels::RELAY);
 
         try {
@@ -1005,6 +1056,10 @@ final class SyncPlayRelayWorker
         }
 
         self::$clients[$connId] = $client;
+        // S-tunnel-16: remember the token HASH (never the plaintext credential)
+        // so the revalidation sweep can re-check this exact mount without storing
+        // the bearer token itself.
+        self::$connTokenHashes[$connId] = ClientRelayTokenService::tokenHash($token);
 
         $logger->info('SyncPlay: client connected (authenticated)', [
             'client_id' => $clientId,
@@ -1216,6 +1271,127 @@ final class SyncPlayRelayWorker
         }
     }
 
+    /**
+     * One live-mount revalidation pass (S-tunnel-16, finding phlix-hub-tunnel-009).
+     *
+     * Public for the unit harness (same accommodation as {@see self::livenessTick()});
+     * production calls come ONLY from the timer armed in
+     * {@see self::onWorkerStart()}. Contained per the S312/C07 no-escape law: the
+     * :8804 worker is count=1 resident, a throw reaching the event loop would
+     * crash-cycle every watch-party member's mount at once.
+     *
+     * @return int Number of mounts severed by this pass (observability).
+     */
+    public function revalidationTick(): int
+    {
+        try {
+            return $this->runRevalidation();
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::RELAY)->warning(
+                'SyncPlay: mount revalidation tick failed',
+                ['error' => $e->getMessage()],
+            );
+            return 0;
+        }
+    }
+
+    /**
+     * Re-run the connect-time authentication law over every live :8804 mount.
+     *
+     * Finding phlix-hub-tunnel-009: {@see self::validateClientAuth()} fired only
+     * in the upgrade hook, and {@see self::livenessTick()} is a SILENCE timer —
+     * an actively-used revoked mount never ages out. This sweep re-checks each
+     * live mount's stored token hash and ownership against current truth in ONE
+     * batched read ({@see ClientRelayTokenService::validateActiveHashes()}), and
+     * severs every loss with the bundled {@see self::CLOSE_UNAUTHORIZED}:
+     * rotation, revocation, expiry, binding drift, a vanished server row, and
+     * an ownership transfer all close with the SAME reason-free code, per the
+     * no-discriminating-oracle law that constant's docblock carries. Server-side
+     * attribution lands in the log line, never on the wire.
+     *
+     * Fail-OPEN by design: an unresolvable auth service or a DB blip skips the
+     * tick (a token service that is DOWN is not evidence that any token was
+     * REVOKED). The connect path keeps failing CLOSED. Clients without a stored
+     * hash (legacy harness-injected) are skipped, never guessed about. The
+     * silent-client liveness/reap path is a separate law on a separate timer
+     * and is untouched by this sweep.
+     *
+     * @return int Number of mounts severed.
+     */
+    private function runRevalidation(): int
+    {
+        if (self::$clients === [] || self::$connTokenHashes === []) {
+            return 0;
+        }
+
+        /** @var ClientRelayTokenService $tokenService */
+        $tokenService = $this->container->get(ClientRelayTokenService::class);
+        if (!$tokenService instanceof ClientRelayTokenService) {
+            return 0;
+        }
+
+        $active = $tokenService->validateActiveHashes(
+            array_values(array_unique(array_values(self::$connTokenHashes))),
+        );
+
+        $logger = LoggerFactory::get(LogChannels::RELAY);
+        /** @var array<string, array{userId: string, status: string, relayActive: bool}|null> $ownerCache */
+        $ownerCache = [];
+        $closed = 0;
+
+        foreach (self::$clients as $connId => $client) {
+            $hash = self::$connTokenHashes[$connId] ?? null;
+            if ($hash === null) {
+                continue;
+            }
+
+            $bound = $active[$hash] ?? null;
+            $reason = null;
+            if ($bound === null) {
+                $reason = 'token rotated, revoked or expired';
+            } elseif ($bound['server_id'] !== $client->serverId || $bound['user_id'] !== $client->userId) {
+                $reason = 'token binding drifted';
+            } else {
+                /** @var ServerInfoHandler $serverInfo */
+                $serverInfo = $this->container->get(ServerInfoHandler::class);
+                if (!$serverInfo instanceof ServerInfoHandler) {
+                    // Ownership cannot be confirmed this tick — keep every mount
+                    // (fail-open); the next tick retries.
+                    return $closed;
+                }
+                if (!array_key_exists($client->serverId, $ownerCache)) {
+                    $ownerCache[$client->serverId] = $serverInfo->getOwnerAndStatus($client->serverId);
+                }
+                $owner = $ownerCache[$client->serverId];
+                if ($owner === null) {
+                    $reason = 'server gone';
+                } elseif ($owner['userId'] !== $bound['user_id']) {
+                    $reason = 'ownership transferred';
+                }
+            }
+
+            if ($reason === null) {
+                continue;
+            }
+
+            // Server-side attribution is fine; the peer sees only 4401 via the
+            // two-phase real-close-frame path (reject()'s arms are themselves
+            // close-throw-contained — R3 law). Dropping the hash entry before
+            // the close keeps the sweep idempotent even if onClose never fires
+            // on a dead socket.
+            $logger->warning('SyncPlay: closing live mount at revalidation — ' . $reason, [
+                'client_id' => $client->clientId,
+                'server_id' => $client->serverId,
+                'user_id'   => $client->userId,
+            ]);
+
+            unset(self::$connTokenHashes[$connId]);
+            WebSocketCloseFrame::reject($client->connection, self::CLOSE_UNAUTHORIZED);
+            $closed++;
+        }
+
+        return $closed;
+    }
     /**
      * Inbound WebSocket ping (opcode 0x9) — proof of life, then answer it.
      *
@@ -1672,7 +1848,7 @@ final class SyncPlayRelayWorker
             }
         }
 
-        unset(self::$clients[$connId]);
+        unset(self::$clients[$connId], self::$connTokenHashes[$connId]);
 
         $logger = LoggerFactory::get(LogChannels::RELAY);
         $logger->info('SyncPlay: client disconnected', [
@@ -3022,6 +3198,7 @@ final class SyncPlayRelayWorker
     public static function reset(): void
     {
         self::$clients = [];
+        self::$connTokenHashes = [];
         self::$rooms = [];
         self::$roomPlayback = [];
         self::$roomHosts = [];
