@@ -26,7 +26,7 @@
 openapi: 3.1.0
 info:
   title: "Phlix Hub API"
-  version: "1.0.0"
+  version: "0.5.0"
   summary: "Multi-server cloud directory and reverse-tunnel relay for Phlix media servers."
   description: |-
     `phlix-hub` is the central directory a Phlix media server enrolls with, and the reverse tunnel
@@ -1016,12 +1016,18 @@ paths:
                   type: boolean
                   default: false
       responses:
-        "200":
-          description: "Success."
+        "201":
+          description: "Created — body is `{user_id, message}`, not the User object."
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/User"
+                type: object
+                required: [user_id, message]
+                properties:
+                  user_id:
+                    $ref: "#/components/schemas/Uuid"
+                  message:
+                    type: string
         "400":
           description: "Validation failed — `field_errors` names every offending field in one response (SH-078)."
           content:
@@ -1995,8 +2001,8 @@ paths:
                   type: string
                   format: uuid
       responses:
-        "200":
-          description: "Success."
+        "201":
+          description: "Delegation registered and audited."
           content:
             application/json:
               schema:
@@ -2005,7 +2011,19 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Forbidden"
+          description: "Not an admin (`Forbidden`), or this hub is not the peer's master (`master_only`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: "Unknown peer (`peer_not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          $ref: "#/components/responses/ProviderNotConfigured"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/federation/admin-delegations/{id}":
@@ -2024,19 +2042,20 @@ paths:
       security:
         - bearerAuth: []
       responses:
-        "200":
-          description: "Success."
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
+        "204":
+          description: "Delegation deleted. No body."
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: "Unknown delegation (`delegation_not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          $ref: "#/components/responses/ProviderNotConfigured"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/federation/hub-config":
@@ -2140,7 +2159,7 @@ paths:
         - bearerAuth: []
       responses:
         "200":
-          description: "Success."
+          description: "Offer accepted; the share lands locally."
           content:
             application/json:
               schema:
@@ -2151,7 +2170,17 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: "Unknown offer (`offer_not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: "Offer already accepted or rejected (`offer_already_responded`), or federation is disabled (`provider.not_configured`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/federation/library-shares/incoming/{id}/reject":
@@ -2171,7 +2200,7 @@ paths:
         - bearerAuth: []
       responses:
         "200":
-          description: "Success."
+          description: "Offer rejected."
           content:
             application/json:
               schema:
@@ -2182,7 +2211,17 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: "Unknown offer (`offer_not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: "Offer already accepted or rejected (`offer_already_responded`), or federation is disabled (`provider.not_configured`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/federation/library-shares/outgoing":
@@ -2234,8 +2273,8 @@ paths:
                 library_name:
                   type: string
       responses:
-        "200":
-          description: "Success."
+        "201":
+          description: "Offer dispatched to the peer hub."
           content:
             application/json:
               schema:
@@ -2245,6 +2284,14 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "Unknown peer (`peer_not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          $ref: "#/components/responses/ProviderNotConfigured"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/federation/library-shares/outgoing/{id}":
@@ -2263,19 +2310,20 @@ paths:
       security:
         - bearerAuth: []
       responses:
-        "200":
-          description: "Success."
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
+        "204":
+          description: "Share revoked. No body."
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: "Unknown share (`share_not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          $ref: "#/components/responses/ProviderNotConfigured"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/federation/peers":
@@ -2325,8 +2373,8 @@ paths:
                 leaf_hub_id:
                   type: string
       responses:
-        "200":
-          description: "Success."
+        "201":
+          description: "Peer registered."
           content:
             application/json:
               schema:
@@ -2335,6 +2383,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: "Peer url or key already registered (`peer_url_exists` / `peer_key_exists`), or federation is disabled (`provider.not_configured`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/federation/peers/{id}":
@@ -2353,19 +2407,20 @@ paths:
       security:
         - bearerAuth: []
       responses:
-        "200":
-          description: "Success."
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
+        "204":
+          description: "Peer removed. No body."
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: "Unknown peer (`peer_not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          $ref: "#/components/responses/ProviderNotConfigured"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/federation/peers/{id}/leaf-hub-id":
@@ -2420,7 +2475,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: "Peer is already bound to a different leaf hub id."
+          description: "Peer is already bound to a different leaf hub id (`leaf_hub_id_already_bound`), or federation is disabled (`provider.not_configured`)."
           content:
             application/json:
               schema:
@@ -2465,7 +2520,13 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: "Unknown peer (`peer_not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          $ref: "#/components/responses/ProviderNotConfigured"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/federation/peers/{id}/relay":
@@ -2507,7 +2568,13 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: "Unknown peer (`peer_not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          $ref: "#/components/responses/ProviderNotConfigured"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/hub-settings":
@@ -2618,8 +2685,10 @@ paths:
                   type: integer
                   description: Seconds until expiry; omitted uses the hub policy default.
       responses:
-        "200":
-          description: "Success."
+        "201":
+          description: |-
+            Created — the link row `{id, token, url, expires_at, permission, max_uses, library_id}`;
+            the bearer `token` and `url` appear ONLY on this response (see the InviteLink schema).
           content:
             application/json:
               schema:
@@ -2683,8 +2752,10 @@ paths:
                   type: integer
                   description: Seconds until expiry; omitted uses the hub policy default.
       responses:
-        "200":
-          description: "Success."
+        "201":
+          description: |-
+            Created — the link row `{id, token, url, expires_at, permission, max_uses, library_id}`;
+            the bearer `token` and `url` appear ONLY on this response (see the InviteLink schema).
           content:
             application/json:
               schema:
@@ -2709,13 +2780,8 @@ paths:
       security:
         - bearerAuth: []
       responses:
-        "200":
-          description: "Success."
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
+        "204":
+          description: "Invite link revoked. No body."
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -3090,13 +3156,42 @@ paths:
                   type: integer
       responses:
         "200":
-          description: "Success."
+          description: |-
+            Duplicate landing: an identical request is already pending, so nothing is inserted. Body
+            is `{request, message}` with the canonical "Request already pending." sentence and the
+            EXISTING row behind `request`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MediaRequest"
+                type: object
+                required: [request, message]
+                properties:
+                  request:
+                    $ref: "#/components/schemas/MediaRequest"
+                  message:
+                    type: string
+        "201":
+          description: "Created. Body is `{request, message}` with the stored row."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [request, message]
+                properties:
+                  request:
+                    $ref: "#/components/schemas/MediaRequest"
+                  message:
+                    type: string
+        "400":
+          description: "Validation refusal, flat `{error, code, message}` frames: `invalid_type`, `invalid_tmdb_id`, `missing_title`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/QuotaExceeded"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/me/requests/{id}":
@@ -3115,15 +3210,22 @@ paths:
       security:
         - bearerAuth: []
       responses:
-        "200":
-          description: "Success."
+        "204":
+          description: "Request withdrawn. No body."
+        "400":
+          description: "`id` missing from the path (`missing_request_id`)."
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "The row belongs to another account (`not_request_owner`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -3144,13 +3246,29 @@ paths:
         - bearerAuth: []
       responses:
         "200":
-          description: "Success."
+          description: "Single row behind the `request` key: `{request}`."
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MediaRequest"
+                type: object
+                required: [request]
+                properties:
+                  request:
+                    $ref: "#/components/schemas/MediaRequest"
+        "400":
+          description: "`id` missing from the path (`missing_request_id`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: "The row belongs to another account (`not_request_owner`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -3212,15 +3330,12 @@ paths:
       security:
         - bearerAuth: []
       responses:
-        "200":
-          description: "Success."
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
+        "204":
+          description: "Server unclaimed, enrollment revoked, tunnels torn down. No body."
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/NotServerOwner"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -3283,7 +3398,9 @@ paths:
         - bearerAuth: []
       responses:
         "200":
-          description: "Success."
+          description: |-
+            Access frame `{server_id, direct_url, relay_url, relay_active}`. `relay_active` is the
+            live-tunnel presence signal (M-HUB-33), not an inference from heartbeats.
           content:
             application/json:
               schema:
@@ -3291,6 +3408,8 @@ paths:
                 additionalProperties: true
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/NotServerOwner"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -3315,8 +3434,8 @@ paths:
       security:
         - bearerAuth: []
       responses:
-        "200":
-          description: "Success."
+        "201":
+          description: "Minted. Body is `{token, expires_at, server_id}`."
           content:
             application/json:
               schema:
@@ -3543,18 +3662,35 @@ paths:
                   type: string
       responses:
         "200":
-          description: "Success."
+          description: |-
+            Claim redeemed. Body carries the enrollment arms `{enrollment_jwt, hub_jwks_url, server_id}`
+            (snake_case on this frame, single-consume).
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/ServerClaimStatus"
         "400":
           $ref: "#/components/responses/ProtocolRequired"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: "Unknown claim code (`claim.code_not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: "Code already claimed (`claim.code_already_claimed`) or the server cap is reached (`quota.exceeded`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "410":
+          description: "Claim code expired (`claim.code_expired`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/server-claims/new":
@@ -3570,7 +3706,8 @@ paths:
         `version` non-empty of ≤ 32 octets (`400 invalid_payload` — the two field bounds joined their
         own refusal arm at R-HUB-14; they used to answer 500), and a hub-wide pending-pairing floor of
         1000 rows answers over-floor inserts with the central `429 rate_limited` (+ `Retry-After`)
-        once expired rows have been reaped.
+        once expired rows have been reaped. Hitting the per-user server cap refuses with
+        `409 quota.exceeded` (discriminator fields `quota_kind`/`quota_reset`).
       x-phlix-middleware: [HubProtocolMiddleware]
       parameters:
         - $ref: "#/components/parameters/AcceptPhlixProtocol"
@@ -3584,8 +3721,8 @@ paths:
                 $ref: "#/components/schemas/ServerClaim"
         "400":
           $ref: "#/components/responses/ProtocolRequired"
-        "404":
-          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/QuotaExceeded"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/server-claims/{claimId}":
@@ -3594,8 +3731,9 @@ paths:
       tags: ["Server Enrollment"]
       summary: "Poll claim status"
       description: |-
-        The server polls until the claim is approved, at which point the response carries the enrollment
-        JWT.
+        The server polls until the claim is claimed; `status` is one of `pending`, `claimed`, `expired`.
+        An unknown or already-consumed claim id answers `expired` (200 — enrollment material is
+        single-consume, so re-polling a burned id is not a 404).
       x-phlix-middleware: [HubProtocolMiddleware]
       parameters:
         - name: "claimId"
@@ -3615,8 +3753,6 @@ paths:
                 $ref: "#/components/schemas/ServerClaimStatus"
         "400":
           $ref: "#/components/responses/ProtocolRequired"
-        "404":
-          $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/servers/{id}":
@@ -3638,17 +3774,14 @@ paths:
       security:
         - enrollmentJwt: []
       responses:
-        "200":
-          description: "Success."
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
+        "204":
+          description: "Disconnect accepted; the enrollment is retired. No body."
         "400":
           $ref: "#/components/responses/ProtocolRequired"
         "401":
           $ref: "#/components/responses/EnrollmentRequired"
+        "403":
+          $ref: "#/components/responses/ServerMismatch"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -3723,6 +3856,8 @@ paths:
           $ref: "#/components/responses/ProtocolRequired"
         "401":
           $ref: "#/components/responses/EnrollmentRequired"
+        "403":
+          $ref: "#/components/responses/ServerMismatch"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -3747,16 +3882,17 @@ paths:
         - enrollmentJwt: []
       responses:
         "200":
-          description: "Success."
+          description: "The server's own record — the ten-key `ServerInfoDto` payload (see the `Server` schema)."
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
+                $ref: "#/components/schemas/Server"
         "400":
           $ref: "#/components/responses/ProtocolRequired"
         "401":
           $ref: "#/components/responses/EnrollmentRequired"
+        "403":
+          $ref: "#/components/responses/ServerMismatch"
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
@@ -3805,7 +3941,13 @@ paths:
             '*/*':
               schema: {}
         "502":
-          description: "No live tunnel to that server, or the server did not answer in time."
+          description: "No live tunnel to that server, or the server itself answered 502."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "504":
+          description: "The tunnel was live but the server did not answer before the proxy deadline (`gateway.timeout`)."
           content:
             application/json:
               schema:
@@ -3850,7 +3992,13 @@ paths:
             '*/*':
               schema: {}
         "502":
-          description: "No live tunnel to that server, or the server did not answer in time."
+          description: "No live tunnel to that server, or the server itself answered 502."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "504":
+          description: "The tunnel was live but the server did not answer before the proxy deadline (`gateway.timeout`)."
           content:
             application/json:
               schema:
@@ -3900,7 +4048,9 @@ paths:
         "403":
           description: "The method/path is not exposed through the relay proxy (`proxy.scope_denied`)."
         "502":
-          description: "No live tunnel to that server, or the server did not answer in time."
+          description: "No live tunnel to that server, or the server itself answered 502."
+        "504":
+          description: "The tunnel was live but the server did not answer before the proxy deadline (`gateway.timeout`)."
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -3951,7 +4101,13 @@ paths:
             '*/*':
               schema: {}
         "502":
-          description: "No live tunnel to that server, or the server did not answer in time."
+          description: "No live tunnel to that server, or the server itself answered 502."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "504":
+          description: "The tunnel was live but the server did not answer before the proxy deadline (`gateway.timeout`)."
           content:
             application/json:
               schema:
@@ -4008,7 +4164,13 @@ paths:
             '*/*':
               schema: {}
         "502":
-          description: "No live tunnel to that server, or the server did not answer in time."
+          description: "No live tunnel to that server, or the server itself answered 502."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "504":
+          description: "The tunnel was live but the server did not answer before the proxy deadline (`gateway.timeout`)."
           content:
             application/json:
               schema:
@@ -4065,7 +4227,13 @@ paths:
             '*/*':
               schema: {}
         "502":
-          description: "No live tunnel to that server, or the server did not answer in time."
+          description: "No live tunnel to that server, or the server itself answered 502."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "504":
+          description: "The tunnel was live but the server did not answer before the proxy deadline (`gateway.timeout`)."
           content:
             application/json:
               schema:
@@ -4086,9 +4254,12 @@ paths:
       tags: ["Relay"]
       summary: "Relay tunnel signpost"
       description: |-
-        HTTP signpost only. The tunnel itself is a WebSocket on `:8802` — this endpoint answers 501
-        with an `X-WS-Endpoint` header naming it. phlix-server addresses this path from
-        `config/relay.php` `hub_wss_url`. Authenticates inside the controller.
+        HTTP signpost only. The tunnel itself is a WebSocket on `:8802`. Callers arriving without an
+        `Upgrade: websocket` header get 426 (`relay.ws_http_endpoint`) whose body names the endpoint
+        as the machine-readable `ws_endpoint` field; a genuine Upgrade request gets 501 with
+        `X-WS-Endpoint`, a `Link: rel="help"` header, and the same code. phlix-server addresses this
+        path from `config/relay.php` `hub_wss_url`. Authenticates inside the controller; there is no
+        404 and no rate-limiter 429 arm on this surface.
       x-phlix-middleware: []
       parameters:
         - name: "id"
@@ -4099,23 +4270,41 @@ paths:
             type: string
       security: []
       responses:
+        "400":
+          description: "`server_id` missing (`missing_server_id`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: |-
+            Credential refusals, flat `{error, code, message}` frames: `auth.required` (missing or
+            unparsable credentials), `auth.enrollment_expired` (JWT past its exp), `auth.server_mismatch`
+            (JWT subject is not the server named in the path).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "426":
+          $ref: "#/components/responses/WsUpgradeRequired"
         "501":
           description: |-
-            Always. The relay tunnel is not an HTTP endpoint; the response body and the `X-WS-Endpoint`
-            header name the `:8802` WebSocket to connect to instead.
+            The request carried `Upgrade: websocket` but the multiplex tunnel is not implemented in this
+            build (RFC 9110 §15.6.2). `X-WS-Endpoint` names the `:8802` WebSocket; the body is the flat
+            frame `{message, ws_endpoint, docs}` under `relay.ws_http_endpoint`.
           headers:
             X-WS-Endpoint:
               description: "WebSocket URL of the relay tunnel, e.g. `ws://hub.example.com:8802`."
+              schema:
+                type: string
+            Link:
+              description: 'Help pointer: `<docs URL>; rel="help"`.'
               schema:
                 type: string
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RelaySignpost"
-        "404":
-          $ref: "#/components/responses/NotFound"
-        "429":
-          $ref: "#/components/responses/TooManyRequests"
   "/api/v1/servers/{id}/renew":
     post:
       operationId: "post_api_v1_servers_id_renew"
@@ -4136,18 +4325,35 @@ paths:
         - enrollmentJwt: []
       responses:
         "200":
-          description: "Success."
+          description: |-
+            Rotated credential frame `{enrollment_jwt, expires_in}`; `expires_in` is 604800 (seven
+            days) as a JSON integer.
           content:
             application/json:
               schema:
                 type: object
-                additionalProperties: true
+                required: [enrollment_jwt, expires_in]
+                properties:
+                  enrollment_jwt:
+                    type: string
+                  expires_in:
+                    type: integer
         "400":
           $ref: "#/components/responses/ProtocolRequired"
         "401":
-          $ref: "#/components/responses/EnrollmentRequired"
+          description: "JWT past its validity window (`auth.enrollment_expired`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ServerMismatch"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: "No server record for the enrollment (`server.not_found`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/servers/{id}/subdomain":
@@ -4168,17 +4374,20 @@ paths:
             type: string
       security: []
       responses:
-        "200":
-          description: "Success."
+        "204":
+          description: "Subdomain released and the DNS alias removed. No body."
+        "400":
+          description: "`server_id` missing (`missing_server_id`)."
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: true
-        "404":
-          $ref: "#/components/responses/NotFound"
-        "429":
-          $ref: "#/components/responses/TooManyRequests"
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: "Enrollment credential missing or rejected (`auth.required`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
     post:
       operationId: "post_api_v1_servers_id_subdomain"
       tags: ["Server Enrollment"]
@@ -4198,16 +4407,35 @@ paths:
       security: []
       responses:
         "200":
-          description: "Success."
+          description: |-
+            Allocation frame `{subdomain, fqdn, tls_cert_path, tls_key_path}` — base label, resolved
+            FQDN, and the hub-side TLS material paths.
           content:
             application/json:
               schema:
                 type: object
-                additionalProperties: true
-        "404":
-          $ref: "#/components/responses/NotFound"
-        "429":
-          $ref: "#/components/responses/TooManyRequests"
+                required: [subdomain, fqdn, tls_cert_path, tls_key_path]
+                properties:
+                  subdomain:
+                    type: string
+                  fqdn:
+                    type: string
+                  tls_cert_path:
+                    type: string
+                  tls_key_path:
+                    type: string
+        "400":
+          description: "`server_id` missing (`missing_server_id`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: "Enrollment credential missing or rejected (`auth.required`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   "/app":
     get:
       operationId: "get_app"
@@ -5662,6 +5890,42 @@ components:
           example:
             error: Too Many Requests
             code: rate_limited
+    ServerMismatch:
+      description: "The enrollment JWT's subject server is not the server named in the path (`auth.server_mismatch`)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotServerOwner:
+      description: "The caller's account does not own the server behind this resource (`server.not_owned`)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ProviderNotConfigured:
+      description: "Federation is disabled for this hub; the mutation is refused (`provider.not_configured`)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    QuotaExceeded:
+      description: "A quota ceiling refused the write (`quota.exceeded`). Server-cap refusals carry discriminator fields `quota_kind`/`quota_reset`; request-cap refusals name kind `requests` with reset `on_release`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    WsUpgradeRequired:
+      description: "The caller must switch to the WebSocket channel (`relay.ws_http_endpoint`). Body frame `{message, upgrade, ws_endpoint}` names the endpoint twice — prose and machine-readable field."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: Upgrade Required
+            code: relay.ws_http_endpoint
+            message: This endpoint requires a WebSocket upgrade. Connect to ws://hub.example.com:8802.
+            upgrade: websocket
+            ws_endpoint: ws://hub.example.com:8802
     ProxyAdmissionDenied:
       description: >-
         The hub refused admission on the relay proxy (M-HUB-16). The flat
@@ -6128,22 +6392,36 @@ components:
       additionalProperties: true
     Server:
       type: object
-      description: "A claimed media server as the hub knows it."
+      description: "A claimed media server as the hub knows it. Fields mirror `ServerInfoDto::toPayload()` key-for-key."
       properties:
-        id:
+        serverId:
           $ref: "#/components/schemas/Uuid"
-        name:
+        userId:
+          $ref: "#/components/schemas/Uuid"
+        serverName:
           type: string
-        online:
-          type: boolean
-          description: "Derived from the last heartbeat, not from a live probe."
-        last_seen:
-          type: string
-        subdomain:
-          type: string
-          description: "Allocated <name>.<HUB_PUBLIC_DOMAIN> subdomain, if any."
         version:
           type: string
+        lastSeenAt:
+          type: [integer, 'null']
+          description: "Unix seconds of the last accepted heartbeat; null when no heartbeat has been recorded yet."
+        status:
+          type: string
+          description: "Store-reported lifecycle convention. Observed values are `online`, `offline`, `claiming`, and `disabled`; the hub does not gate any response on this value, so treat it as advisory."
+        hostnameCandidates:
+          type: array
+          items:
+            type: string
+          description: "Hostnames the server announced for direct client matching."
+        relayActive:
+          type: boolean
+          description: "True when a live relay tunnel exists for this server right now. This is the hub's presence signal: consumers read relayActive instead of inferring liveness from lastSeenAt (see docs/websockets.md, M-HUB-33)."
+        libraryCount:
+          type: [integer, 'null']
+          description: "Count of libraries the server reported; null when the server has never sent library metadata."
+        subdomain:
+          type: [string, 'null']
+          description: "Allocated <name>.<HUB_PUBLIC_DOMAIN> subdomain, if any."
       additionalProperties: true
     ServerList:
       type: object
@@ -6155,28 +6433,38 @@ components:
       additionalProperties: true
     ServerClaim:
       type: object
-      description: "Issued to a server that is starting a claim."
+      description: "Issued to a server that is starting a claim (`POST /api/v1/server-claims/new`, answered 200). Fields mirror `ClaimResponse::toPayload()` key-for-key."
       properties:
-        claim_id:
-          type: string
-          description: "Unguessable bearer secret the server polls with."
-        claim_code:
+        claimCode:
           type: string
           description: "Short code the operator pastes into the hub UI."
-        expires_at:
+        expiresIn:
+          type: integer
+          description: "Seconds until the claim code stops being accepted."
+        claimId:
           type: string
+          description: "Unguessable bearer secret the server polls with."
+        hubBaseUrl:
+          type: string
+          description: "Public hub base URL the server should dial back."
       additionalProperties: true
     ServerClaimStatus:
       type: object
+      description: "Poll view of a claim (`GET /api/v1/server-claims/{claimId}`) and, in its `claimed` arms, the success frame of `POST /api/v1/server-claims/claim`. An unknown or burned claim id polls as `expired` (200), never 404; enrollment material is single-consume."
       properties:
         status:
           type: string
-          description: "pending, approved, or expired."
+          enum: [pending, claimed, expired]
+          description: "`pending` while the code waits for its operator; `claimed` once redemption succeeds (carries the enrollment arms); `expired` after TTL or once the one-time enrollment material has been consumed."
         enrollment_jwt:
           type: string
-          description: "Present once approved: the Ed25519 JWT the server authenticates with."
+          description: "Present once claimed: the Ed25519 JWT the server authenticates with. Key name stays snake_case on this wire frame."
+        hub_jwks_url:
+          type: string
+          description: "Present once claimed: URL of the hub JWKS the server uses to verify hub-signed frames."
         server_id:
-          $ref: "#/components/schemas/Uuid"
+          type: string
+          description: "Present once claimed: id of the server record bound to this claim."
       additionalProperties: true
     Jwks:
       type: object
@@ -6210,8 +6498,6 @@ components:
           type: string
         server_id:
           $ref: "#/components/schemas/Uuid"
-        ws_url:
-          type: string
       additionalProperties: true
     McpScope:
       type: string

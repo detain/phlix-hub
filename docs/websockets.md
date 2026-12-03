@@ -48,10 +48,14 @@ sockets that completed the WS upgrade. BEFORE the upgrade, on `:8802`, `:8803`,
 `:8804` and `:8805`, `Phlix\Hub\Relay\InboundHandshakeGuard` closes a connection that
 completed TCP (and TLS, if configured) but never sent its HTTP upgrade request:
 after `relay.ws_handshake_timeout_seconds` (`HUB_RELAY_WS_HANDSHAKE_TIMEOUT_SECONDS`,
-default 30 s — healthy upgrades land <1 s and the worst legitimate case, a TCP
-retransmit storm, reaches only ≈ 9–11 s, while stall-class sockets have been
-observed held for MINUTES; `0` disables) one WARN line carries `reason: "handshake_timeout"`,
-the `listener`, `remote_ip` and the byte counts, and the socket is closed. No WS
+default 30 s; `0` disables) one WARN line carries `reason: "handshake_timeout"`,
+the `listener`, `remote_ip` and the byte counts, and the socket is closed.
+
+> Window math: healthy upgrades land <1 s and the worst legitimate case — a TCP
+> retransmit storm — reaches only ≈ 9–11 s, while stall-class sockets have been
+> observed held for MINUTES; 30 s sits deliberately between the two.
+
+No WS
 close frame is emitted — a pre-`101` close frame would be HTTP garbage on the
 wire (the L-4 two-phase law), so the plain transport close is the contract.
 `:8805` federation shares the same deadline and knob (listener label `federation-ws :8805`). On `:8803`, `:8804` and `:8805`
@@ -163,8 +167,9 @@ TLS. This is the listen-side mirror of the server's `PHLIX_RELAY_REQUIRE_TLS`
 dial-side knob (phlix-server `config/relay.php`); the warn-only default is
 deliberate estate posture — flip both sides in one wave, never one alone.
 Configured material gets a pre-bind boot decision (audit §3.2,
-wildcard-rotation cure): a **missing** PEM still fails fast: boot aborts
-loudly, naming the failing env var and both ways out; an exists-but-
+wildcard-rotation cure). A **missing** PEM still fails fast: boot aborts
+loudly, naming the failing env var and both ways out — supply a readable PEM
+at the configured path, or disable TLS for that listener. An exists-but-
 **unreadable** PEM now degrades to a loud boot WARNING instead, because
 OpenSSL re-reads the PEMs per connection and one bad rotation must not stop
 the whole hub from booting its other surfaces. From there a
@@ -217,15 +222,22 @@ limit.
 An authentication failure is a `HELLO`-time `ERROR` frame with code
 `unauthorized`, not a close code.
 
-`POST /api/v1/servers/{id}/relay` on the HTTP surface is a **signpost only**: it
-always answers `501` with an `X-WS-Endpoint` header pointing at this socket.
+`POST /api/v1/servers/{id}/relay` on the HTTP surface is a **signpost only**, and
+the answer depends on how you ask (SH-077/SH-081): a plain-HTTP call (no `Upgrade`
+header) gets `426` — a flat frame `{message, upgrade, ws_endpoint}` under
+`relay.ws_http_endpoint`, no extra headers — while a genuine `Upgrade: websocket`
+request gets `501 NOT_IMPLEMENTED_VIA_HTTP` with the same code, plus an
+`X-WS-Endpoint` header and a `Link: rel="help"` header pointing at the framing
+spec. Only the 501 carries the header; both bodies name the endpoint as the
+machine-readable `ws_endpoint` field. Credential refusals (`auth.required`,
+`auth.enrollment_expired`, `auth.server_mismatch`) run before either steer.
 The steer is built from `HUB_WS_HOST` (falling back to `HUB_PUBLIC_DOMAIN`,
 then the `your-hub-host` placeholder); the **scheme tracks the listener's TLS
 posture** — `wss://` when `HUB_RELAY_TLS` is on, the `ws://` default otherwise
 — while the **port stays the fixed default** `8802`; the steer tracks neither a
 TLS-terminating proxy nor a `HUB_RELAY_PORT` that has been env-moved. Behind
 either of those deployment
-shapes, read the header as a host hint only and set the server's
+shapes, read the steer as a host hint only and set the server's
 `config/relay.php` `hub_wss_url` explicitly; it is that URL `phlix-server`
 actually dials.
 
@@ -430,9 +442,18 @@ ws://hub.example.com:8804/syncplay/{server_id}
 Parsed by `SyncPlayRelayWorker::parseServerId()` with
 `~^/syncplay/([^/?#]+)/?(?:[?#].*)?$~`.
 
-**Getting there.** The managed installer routes `GET /syncplay/…` on the shared HAProxy
-frontend (80/443) straight to this listener, and — since R-HUB-13 — a domain-bound
-managed install also seeds the ui seam that dials it: `HUB_WS_URL`
+**Getting there.** The browser path to this listener depends on the install
+shape, not on the room protocol. The managed installer routes `GET /syncplay/…`
+on the shared HAProxy frontend (80/443) straight to this listener, and — since
+R-HUB-13 — a domain-bound managed install also seeds the ui seam that dials it.
+
+| Install shape | Browser path that works | Open `8804/tcp`? | Native-TLS knobs |
+|---|---|---|---|
+| Managed + domain | same-origin `wss://<hub-domain>/syncplay/…` (the `ws://` twin on a plain-HTTP frontend) via the seeded seam | never — on a TLS-served hub it is pure downside | `HUB_SYNCPLAY_TLS*` (serve wss natively), `HUB_SYNCPLAY_REQUIRE_TLS` (boot mandate), `HUB_WS_BIND` (pin bind) |
+| Managed, no domain / `--no-proxy` | hand-set `HUB_WS_URL`/`HUB_WS_PATH`, or the direct `ws://<host>:8804/…` form from plain-HTTP pages | `--no-proxy`: the installer already opened it; otherwise only for the direct form | same family |
+| Hand-rolled proxy | your own `/syncplay/` pass-through, same-origin rules as the managed row | your shape decides | your proxy terminates TLS |
+
+**Entry route — managed front end (`:80`/`:443`).** `HUB_WS_URL`
 (`wss://<hub-domain>` under TLS, `ws://<hub-domain>` on the plain-HTTP managed frontend —
 always the scheme of the frontend actually built) plus `HUB_WS_PATH=/syncplay` land in
 `/etc/phlix-hub.env`, `SharedUiController` grammar-validates both (invalid values fail
@@ -441,29 +462,31 @@ soft to unset; the `README.md` env tables state the grammar) into the shell's
 managed route with no operator step: the hub portal bundle consults the seam
 exactly like the pinned `@phlix/ui` — its `buildRelayUrl` reads
 `window.__PHLIX__.wsUrl/wsPath` (the bundle-wiring rider shipped with the
-portal's seam adoption) and, wherever the bootstrap is absent, falls back to
-`@phlix/ui`'s legacy hub-relay law: the direct form
-`ws(s)://<page-host>:8804/…` with the port fixed by
-`SyncPlayRelayWorker::DEFAULT_PORT`, never the origin's port. A seeded
-install therefore needs no `8804` opening for ANY browser path; `8804` is a
-plaintext listener by default (SH-064 added the opt-in family:
-`HUB_SYNCPLAY_TLS*` serves this listener natively as `wss://`,
-`HUB_SYNCPLAY_REQUIRE_TLS` makes that posture a boot mandate, and
-`HUB_WS_BIND` can pin the bind), so on the default shape an HTTPS-served page
-cannot complete a direct dial at all, and its only viable path — the same-origin
+portal's seam adoption). A seeded install therefore needs no `8804` opening for
+ANY browser path.
+
+**Entry route — direct dial (`:8804`).** Wherever the bootstrap is absent, both
+the portal bundle and `@phlix/ui` fall back to the legacy hub-relay law: the
+direct form `ws(s)://<page-host>:8804/…` with the port fixed by
+`SyncPlayRelayWorker::DEFAULT_PORT`, never the origin's port. `8804` is a
+plaintext listener by default (SH-064 added the opt-in family named in the
+table above), so on the default shape an HTTPS-served page cannot complete a
+direct dial at all, and its only viable path — the same-origin
 `wss://<hub-domain>/syncplay/…` route — is live for portal and ui clients
 alike. On a TLS-served hub with a plaintext listener the direct form never
-becomes viable, so there
-`ufw allow 8804/tcp` is pure downside — do NOT open it.
-Installs the installer never seeds — no-domain managed and
-`--no-proxy` boxes, where it cannot name an origin clients will actually reach — keep the
-hand-set door: the same two vars in `/etc/phlix-hub.env` and a restart (a non-empty
-operator value is never overwritten).
-On `--no-proxy` installs the installer opens `8804/tcp` in ufw (when
-ufw is active), which is what makes the plain `ws://<host>:8804/…` form above reachable.
-Behind any hand-rolled proxy, replicate the `/syncplay/` pass-through with HTTP/1.1
-upgrade headers and an hour-scale read timeout — the hub's managed HAProxy defaults carry
-`timeout tunnel 1h`.
+becomes viable, so `ufw allow 8804/tcp` is pure downside — do NOT open it.
+
+**Entry route — unseeded installs.** Installs the installer never seeds —
+no-domain managed and `--no-proxy` boxes, where it cannot name an origin
+clients will actually reach — keep the hand-set door: the same two vars in
+`/etc/phlix-hub.env` and a restart (a non-empty operator value is never
+overwritten). On `--no-proxy` installs the installer opens `8804/tcp` in ufw
+(when ufw is active), which is what makes the plain `ws://<host>:8804/…` form
+reachable.
+
+**Entry route — hand-rolled proxies.** Behind any hand-rolled proxy, replicate
+the `/syncplay/` pass-through with HTTP/1.1 upgrade headers and an hour-scale
+read timeout — the hub's managed HAProxy defaults carry `timeout tunnel 1h`.
 
 JSON text frames throughout — this surface does **not** use the binary frame
 format. Room state is held in the worker and messages are broadcast to every
@@ -528,7 +551,7 @@ code instead of collapsing into a bare transport-level `1006`.
 | Code | Emitted by | Meaning — the device's remedy |
 | --- | --- | --- |
 | `4401` (`SyncPlayRelayWorker::CLOSE_UNAUTHORIZED`) | `onWebSocketConnect` auth gate + both join-time guards | No token / bad / expired token, token bound to a foreign `server_id`, revoked owner — all bundled into ONE code by design (an enumeration oracle stays closed, same law the claim-code surface obeys). Remedy: re-login / re-mint via `POST /api/v1/me/servers/{id}/relay-token`. |
-| `1011` (`SyncPlayRelayWorker::CLOSE_DO_NOT_RETRY`) | path with no `server_id` segment | Malformed dial URL. Do **not** reconnect-loop: 1013 "Try Again Later" is deliberately not used here, for the reason `ClientMountController` records at its own 1011 site — waiting never cures a typo. |
+| `1011` (`SyncPlayRelayWorker::CLOSE_DO_NOT_RETRY`) | path with no `server_id` segment | Malformed dial URL. Do **not** reconnect-loop: 1013 "Try Again Later" is deliberately not used here — waiting never cures a typo. |
 | `1013` (`SyncPlayRelayWorker::CLOSE_TRY_AGAIN_LATER`) | pre-auth connect limiter `rate_limiter.syncplay_mount` (30/60 s per real IP, M-HUB-37) | Over the connect budget: the upgrade is refused BEFORE any token lookup or DB read. Transient by nature — back off and reconnect. **Not** an auth failure (that is `4401`), and the deliberate contrast with `1011`: waiting DOES cure this one. |
 | `1013` (`SyncPlayRelayWorker::CLOSE_LIVENESS_TIMEOUT`) | liveness reap: silence ≥ 90 s past the last inbound frame (M-HUB-18) | The hub gave up on a socket that stopped answering. Transient by nature (half-open path, dropped NAT mapping, sleeping device) — reconnecting IS the remedy, which is exactly why this is 1013 and not 1011. |
 
@@ -621,9 +644,9 @@ name gets `syncplay_error` `UNKNOWN_MESSAGE`, matching `:8097`'s strictness):
 | `type` | Meaning |
 | --- | --- |
 | `syncplay_group_create` | Open (or re-enter) the owner-scoped shadow room named by `group_name` (default `New Group`). First member is host. Answered with `syncplay_group_state` (`{group, your_id}`); other members get `syncplay_info`. A re-enter into a full room (M-HUB-28) → `syncplay.group_full`; `member_name` capped as on join (M-HUB-38), non-string → `Host`. |
-| `syncplay_group_join` | Same as create but keyed by `group_id` (must be a non-empty string, else `syncplay.group_not_found`). Join implies leave — moving rooms is one operation. A full room (M-HUB-28, 50 members) → `syncplay.group_full` / "Group is full" (the server's own refusal). `member_name` is control-char stripped and truncated to 128 codepoints (M-HUB-38); non-string → `User`. `password_hash` is accepted and **ignored** — authentication on this surface is the bearer subprotocol only (see the `:8804` *Authentication* section); the field is a pre-SPEC client artifact kept for shape compatibility, never consulted. |
+| `syncplay_group_join` | Same as create but keyed by `group_id` (must be a non-empty string, else `syncplay.group_not_found`). Join implies leave — moving rooms is one operation. A full room (M-HUB-28, 50 members) → `syncplay.group_full` / "Group is full" (the server's own refusal). `member_name` is control-char stripped and truncated to 128 codepoints (M-HUB-38); non-string → `User`. `password_hash` is accepted and **ignored** — a pre-SPEC client artifact kept for shape compatibility, never consulted; authentication here is the bearer subprotocol only (see *Authentication*). |
 | `syncplay_group_leave` | Leave the current group. The leaver gets an `syncplay_info` ack; remaining members get a fresh `syncplay_group_state` (and `syncplay_host_elect` first, if the host left). Roomless → `syncplay_error` `syncplay.leave_failed`. |
-| `syncplay_playback_play` / `_pause` / `_seek` | **Host-only** control (non-host → `syncplay_error` `NOT_HOST`). The host's `play` is acked to it and relayed to the others; `pause`/`seek` go to the others only — the `:8097` law, deliberately opposite the bare sender-included echo below. Outbound frames carry no `group_id` (server ECHO shape — cite `phlix-server` `SyncPlayManager::handlePlayback*`, which unicasts exactly `{member_id, position, server_time}`; do NOT grep-verify against the server's `Messages::playbackPlay/_pause/_seek` factories, which DO stamp `group_id` for the client-command outbound lanes, not for the echo this row mirrors; `phlix-syncplay` SPEC.md requires echoes be parsed by (type, fields-present), never by reusing the outbound request shape). |
+| `syncplay_playback_play` / `_pause` / `_seek` | **Host-only** control (non-host → `syncplay_error` `NOT_HOST`). The host's `play` is acked to it and relayed to the others; `pause`/`seek` go to the others only — the `:8097` law, deliberately opposite the bare sender-included echo below. Outbound frames carry no `group_id` (echo shape — Note a below). |
 | `syncplay_playback_sync` | State report relayed to **every** member including the reporter, carrying the room truth: the ADVANCED `position` (anchor + elapsed playing time while `is_playing`; the raw anchor otherwise — the playjump echo cure, mirroring `:8097`'s law), `current_media_id`, `is_playing`, `member_id` = the host, and the hub's `server_time` in **unix ms** — both values read from the SAME reference tick of the ingest (documented deviation: `:8097` answers this in seconds — SPEC §2's ms law governs here). |
 | `syncplay_playback_queue` | **Host-only** queue replacement, normalized all-or-nothing (string `media_id` required; `media_info` keeps only string keys) and capped at 1000. Over-cap → `syncplay_error` `syncplay.queue_limit_exceeded` with the stored queue **unchanged**; accepted → `syncplay_group_state`-independent `syncplay_playback_queue` broadcast to all. |
 | `syncplay_chat` | Relayed to every member including the sender, stamped with authoritative `member_id`/`member_name`; the message is control-char stripped and truncated to 2000 codepoints (M-HUB-38) before a blank message is silently dropped; roomless → `NOT_IN_GROUP`. |
@@ -637,12 +660,18 @@ Hub → client (outbound, only to canonical-latched sockets):
 
 | `type` | Meaning |
 | --- | --- |
-| `syncplay_group_state` | `{group, your_id}` to a joiner (your_id = hub-minted client id); broadcast to **all** members on host change or a member leaving (broadcasts carry no `your_id`). `group` follows the server's `GroupState::getState()` shape: `group_id`/`group_name`, `members` as a DICT keyed by client id (`{id, name, is_host, joined_at}`), `host_id`, `current_media_id`, `playback_position` (ms), `playback_state`, `queue`, `current_media_duration` (present like on the server, but on this carrier **always `0`** — media info lives on the server, not the hub, so never compute a progress percentage from it on `:8804`; the shared client clamps only when `duration > 0`, mirroring the server's own cross-process snapshot path which pins the same `0`), `created_at`/`last_activity_at` — and, like the server, `joined_at`/`created_at`/`last_activity_at` are **unix seconds** while `playback_position` is ms. |
+| `syncplay_group_state` | `{group, your_id}` to a joiner (your_id = hub-minted client id); broadcast to **all** members on host change or a member leaving (broadcasts carry no `your_id`). `group` follows the server's `GroupState::getState()` shape: `group_id`/`group_name`, `members` as a DICT keyed by client id (`{id, name, is_host, joined_at}`), `host_id`, `current_media_id`, `playback_position` (ms), `playback_state`, `queue`, `current_media_duration` (**always `0` on this carrier** — Note b below), `created_at`/`last_activity_at` — units per Note c below. |
 | `syncplay_info` | SPEC §6 membership announcements: `"{name} joined the group"` to the other members (top-level `member_id`/`member_name`, never echoed to the joiner) and `"{name} left the group"` as the leave ack to the leaver. |
 | `syncplay_host_elect` | `{elected_id, elected_by}` broadcast to all when the host leaves a non-empty room, immediately followed by the fresh `syncplay_group_state`. Election is oldest-membership (join order), ties broken by roster order. |
 | `syncplay_playback_play` / `_pause` / `_seek` / `_sync` / `_queue` / `_chat` / `_typing` | Canonical relay fan-outs — see each inbound row above for its audience law. |
 | `syncplay_time_pong` | Answer to `syncplay_time_ping`; `server_time` unix ms. |
 | `syncplay_error` | `{error_code, message}` for every refused canonical op. The canonical floor answers **loudly** — unlike the bare verbatim relay, no canonical refusal is silent unless the server's own shape is silent (blank chat, roomless typing). |
+
+**Notes (evidence behind cells).**
+
+- **a** — The no-`group_id` claim mirrors the server ECHO shape: `phlix-server` `SyncPlayManager::handlePlayback*` unicasts exactly `{member_id, position, server_time}`. Do NOT grep-verify against the server's `Messages::playbackPlay/_pause/_seek` factories — those DO stamp `group_id`, but for the client-command outbound lanes, not for the echo this row mirrors. `phlix-syncplay` SPEC.md requires echoes be parsed by (type, fields-present), never by reusing the outbound request shape.
+- **b** — `current_media_duration` is present like on the server but zero-filled because media info lives on the server, not the hub: never compute a progress percentage from it on `:8804`. The shared client clamps only when `duration > 0`, mirroring the server's own cross-process snapshot path which pins the same `0`.
+- **c** — Like the server, `joined_at`/`created_at`/`last_activity_at` are **unix seconds** while `playback_position` is ms.
 
 > **Deferrals, stated honestly.** The relay does not implement the server's
 > `:8097`-only `time_sync` *status* answer or the S446 out-of-sync **nudge**, and
@@ -708,9 +737,8 @@ carrying the contracts-registered `rate_limited` code (no new wire codes) —
 a client stuck behind the budget no longer has to guess
 between "throttled" and "lost"; bare sockets stay silent (no error-frame
 path), and the reply rides the log latch's edge, so a flood can never double
-its own wire volume.
-This bounds what one socket can force the
-worker — and, through the verbatim relay, its whole room — to process.
+its own wire volume; this bounds what one socket can force the worker — and,
+through the verbatim relay, its whole room — to process.
 
 ### Keepalive, idle sockets and client duties
 
@@ -807,7 +835,8 @@ it the dial is refused with a log line naming the extension. This listener
 itself stays plaintext unless the master enables native TLS (see below); when
 the master advertises an `https://` / `wss://` URL, termination happens at its
 upstream proxy — a shape nothing in the repo can verify from the listen side,
-which is why the plaintext bind now announces itself.
+which is why the plaintext bind announces its posture at boot (see
+*Listener-side TLS posture* below).
 
 **Dial-side TLS posture (leaf end, S-tunnel-08, findings phlix-hub-tunnel-042/-028).** The leaf's
 own dial of a `http://` / `ws://` master used to walk into cleartext
@@ -846,10 +875,9 @@ loud — the refusal text names the consequence and the exits). The warn-only
 default is deliberate estate posture: a mandate flip moves both ends of the
 link in one wave, never one alone, and the proxy-terminated topology must not
 be punished by default. Since audit §3.2 the federation boot also carries the
-:8802 material decision (it previously had none): a MISSING PEM now fails fast
-pre-bind, an UNREADABLE one warns loudly and hands off to the same
-per-accept/recovery watch, and enable_crypto failures on either hub listener
-reach an ERROR log line instead of closing silently.
+:8802 material decision above (it previously had none): missing/unreadable
+PEMs behave exactly per that boot rule, and enable_crypto failures on either
+hub listener reach an ERROR log line instead of closing silently.
 
 **Getting there.** The managed installer routes `GET /relay/federation/…` on the shared
 HAProxy frontend (80/443) to this listener, so a master installed with `scripts/install.sh`
