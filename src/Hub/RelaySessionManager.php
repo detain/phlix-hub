@@ -316,6 +316,14 @@ class RelaySessionManager
      * drains any backlog across successive ticks; open rows (including
      * superseding ones) are never deleted.
      *
+     * S-tunnel-26 r1: the prune tick is GUARDED. A failing prune (e.g. a lost
+     * 1213/1205 race against concurrent close stamps updating the secondary
+     * index) is logged and simply re-selects the same expired batch on the
+     * next reap tick — the tick cadence is the recovery, so ServerReaper's
+     * private in-tick deadlock-retry ladder is deliberately NOT duplicated
+     * here. The guard keeps a prune throw from swallowing the already-
+     * committed reap count from this method's return and its log line.
+     *
      * @param int $thresholdSeconds Sessions idle longer than this are closed.
      * @param int $retentionDays    Closed rows older than this many days are pruned.
      *
@@ -344,9 +352,36 @@ class RelaySessionManager
             ]);
         }
 
-        $this->pruneClosedSessions($retentionDays);
+        $this->pruneClosedSessionsGuarded($retentionDays);
 
         return $closed;
+    }
+
+    /**
+     * Prune wrapper owning the failure policy (S-tunnel-26 r1, review Minor 1).
+     *
+     * Mirrors the {@see \Phlix\Hub\ServerReaper} guard-catch belt around its
+     * sweep jobs: the prune is the only best-effort phase of the reap tick, so
+     * a throw there must not escape {@see reapStaleSessions()} — the stale-
+     * close UPDATE has already committed and its count is the method's
+     * documented return. Recovery is cadence, not retry: the next reap tick
+     * (~60s) re-runs the phase-1 SELECT and re-picks the same expired batch.
+     * Duplicating ServerReaper's private in-tick deadlock-retry ladder here
+     * was considered and rejected (it is private, and this caller context — a
+     * single relay/maintenance worker whose tick is itself guarded upstream —
+     * re-selects the batch anyway).
+     */
+    private function pruneClosedSessionsGuarded(int $retentionDays): void
+    {
+        try {
+            $this->pruneClosedSessions($retentionDays);
+        } catch (\Throwable $e) {
+            $this->logger->error('Relay: relay-session retention prune failed', [
+                'error' => $e->getMessage(),
+                'exception' => $e::class,
+                'retention_days' => $retentionDays,
+            ]);
+        }
     }
 
     /**

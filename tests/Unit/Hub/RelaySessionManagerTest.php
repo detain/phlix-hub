@@ -216,6 +216,69 @@ final class RelaySessionManagerTest extends TestCase
         self::assertSame(['threshold' => 180], $capturedParams);
     }
 
+    public function testReapStaleSessionsReturnsZeroWhenCountNotNumeric(): void
+    {
+        // The reap arm's `is_numeric() ? (int) : 0` coercion is part of the
+        // documented return contract ("0 if not obtainable"). Route the arms
+        // so the two phases stay separable: the UPDATE answers non-numeric
+        // while the prune SELECT answers a clean empty batch — mirroring the
+        // closeOrphanedSessions not-numeric pin's shape.
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) {
+                if (str_contains($sql, 'SELECT id FROM relay_sessions')) {
+                    return [];
+                }
+                return null; // UPDATE arm: count not obtainable
+            },
+        );
+
+        $manager = new RelaySessionManager($db, $logger);
+        self::assertSame(0, $manager->reapStaleSessions(180));
+    }
+
+    public function testReapStaleSessionsReturnsReapCountEvenWhenPruneThrows(): void
+    {
+        // S-tunnel-26 r1 (review Minor 1): the guarded prune arm. A lost
+        // 1213/1205 race on the keyed DELETE must never swallow the already-
+        // committed reap count — the tick logs the failure and the NEXT tick
+        // re-selects the batch. Stripping the guard around the prune call
+        // reddens exactly this test (the throw would escape the reap).
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        $logger->expects($this->once())->method('error')
+            ->with(
+                'Relay: relay-session retention prune failed',
+                $this->callback(
+                    static fn (array $context): bool => $context['retention_days'] === 7
+                        && $context['error'] === 'Deadlock found when trying to get lock'
+                        && $context['exception'] === \RuntimeException::class,
+                ),
+            );
+
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) {
+                if (str_contains($sql, 'UPDATE relay_sessions')) {
+                    return 4; // stale-close UPDATE committed, 4 rows closed
+                }
+                if (str_contains($sql, 'SELECT id FROM relay_sessions')) {
+                    return [['id' => 'row-x']];
+                }
+                if (str_contains($sql, 'DELETE FROM relay_sessions')) {
+                    throw new \RuntimeException('Deadlock found when trying to get lock');
+                }
+                return null;
+            },
+        );
+
+        $manager = new RelaySessionManager($db, $logger);
+
+        self::assertSame(4, $manager->reapStaleSessions(180));
+    }
+
     public function testReapStaleSessionsPrunesClosedSessionsPastRetentionWindow(): void
     {
         $db = $this->createMock(Connection::class);
