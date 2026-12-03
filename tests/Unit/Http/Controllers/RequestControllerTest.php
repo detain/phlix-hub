@@ -100,6 +100,119 @@ final class RequestControllerTest extends TestCase
         self::assertSame(200, $response->statusCode);
     }
 
+    // ------------------------------------------- S-hub-edge-04 user-scope law
+
+    /**
+     * The /me `available` arm used to dial the UNSCOPED queue — any member
+     * listing fulfilled requests saw every other member's titles. Contract
+     * pin: the member arm passes the authenticated id to the manager (the
+     * sibling `pending` arm's shape, mirrored).
+     */
+    public function testMemberAvailableArmPassesAuthenticatedScopeToManager(): void
+    {
+        $this->manager->expects(self::once())
+            ->method('listAvailableRequests')
+            ->with('u1')
+            ->willReturn([$this->row(['id' => 'r-a', 'user_id' => 'u1', 'status' => 'available'])]);
+
+        $req = $this->request('GET', '/api/v1/me/requests', userId: 'u1', query: ['status' => 'available']);
+        $response = $this->controller->listMyRequests($req, []);
+
+        self::assertSame(200, $response->statusCode);
+    }
+
+    /**
+     * End-to-end pin over the REAL manager on a fake requests table holding
+     * two members' available rows: member u1 listing ?status=available must
+     * never receive u2's row.
+     */
+    public function testMemberAvailableArmNeverReturnsOtherUsersRows(): void
+    {
+        $controller = $this->wiredAvailableListController();
+
+        $req = $this->request('GET', '/api/v1/me/requests', userId: 'u1', query: ['status' => 'available']);
+        $response = $controller->listMyRequests($req, []);
+
+        self::assertSame(200, $response->statusCode);
+        /** @var array{requests: list<array<string, mixed>>, count: int} $body */
+        $body = $this->decodeBody($response->body);
+        self::assertSame(['r-a'], array_column($body['requests'], 'id'), 'only the caller\'s fulfilled rows land');
+        self::assertSame(['u1'], array_column($body['requests'], 'user_id'), 'no foreign user_id in the frame');
+        self::assertSame(1, $body['count']);
+    }
+
+    /**
+     * The other side of the cure: the admin queue's `available` arm keeps the
+     * unscoped view — both members' rows are visible to an admin.
+     */
+    public function testAdminAvailableArmStillSeesAllUsersRows(): void
+    {
+        $controller = $this->wiredAvailableListController();
+        $this->users->method('findAdminById')->willReturn(['id' => 'u9', 'is_admin' => 1]);
+
+        $req = $this->request('GET', '/api/v1/admin/requests', userId: 'u9', query: ['status' => 'available']);
+        $response = $controller->listAdminRequests($req, []);
+
+        self::assertSame(200, $response->statusCode);
+        /** @var array{requests: list<array<string, mixed>>, count: int} $body */
+        $body = $this->decodeBody($response->body);
+        self::assertSame(['r-a', 'r-b'], array_column($body['requests'], 'id'), 'the admin queue stays unscoped');
+        self::assertSame(2, $body['count']);
+    }
+
+    /**
+     * Real controller over real RequestManager over a fake `requests` table
+     * with one available row per member (S-hub-edge-04). The fake answers a
+     * SELECT only with the predicate it actually carries: a scoped read gets
+     * the binding's rows, an unscoped read gets everything — so the test
+     * proves the SQL the controller drove, not a stub's wishes.
+     */
+    private function wiredAvailableListController(): RequestController
+    {
+        /** @var list<array<string, mixed>> $table */
+        $table = [
+            $this->row(['id' => 'r-a', 'user_id' => 'u1', 'title' => 'Mine', 'status' => 'available']),
+            $this->row(['id' => 'r-b', 'user_id' => 'u2', 'title' => 'Theirs', 'status' => 'available']),
+        ];
+
+        $db = $this->createMock(Connection::class);
+        $db->method('query')
+            ->willReturnCallback(
+                /** @param array<string, mixed>|null $params */
+                static function (string $sql, ?array $params) use ($table): array {
+                    if (!str_contains($sql, "status = 'available'")) {
+                        return [];
+                    }
+                    $matching = array_values(array_filter(
+                        $table,
+                        static fn (array $row): bool => $row['status'] === 'available',
+                    ));
+                    if (str_contains($sql, 'user_id = :user_id')) {
+                        $userId = is_array($params) ? ($params['user_id'] ?? null) : null;
+                        if (!is_string($userId)) {
+                            // A scoped predicate with no binding is a bug,
+                            // never a full-table answer.
+                            return [];
+                        }
+                        $matching = array_values(array_filter(
+                            $matching,
+                            static fn (array $row): bool => $row['user_id'] === $userId,
+                        ));
+                    }
+
+                    return $matching;
+                },
+            );
+
+        $manager = new RequestManager(
+            $db,
+            new ArrClientFactory([]),
+            $this->createMock(StructuredLogger::class),
+        );
+
+        return new RequestController($manager, $this->notification, $this->users, $this->audit);
+    }
+
     public function testGetMyRequestReturns403WhenNotOwner(): void
     {
         $this->manager->method('getRequestById')->willReturn($this->row(['id' => 'r1', 'user_id' => 'other']));
@@ -404,9 +517,15 @@ final class RequestControllerTest extends TestCase
 
     /**
      * @param array<string, mixed>|null $body
+     * @param array<string, mixed>|null $query
      */
-    private function request(string $method, string $path, ?string $userId = null, ?array $body = null): Request
-    {
+    private function request(
+        string $method,
+        string $path,
+        ?string $userId = null,
+        ?array $body = null,
+        ?array $query = null,
+    ): Request {
         $req = new Request();
         $req->method = $method;
         $req->path = $path;
@@ -415,6 +534,9 @@ final class RequestControllerTest extends TestCase
         }
         if ($body !== null) {
             $req->body = $body;
+        }
+        if ($query !== null) {
+            $req->query = $query;
         }
         return $req;
     }

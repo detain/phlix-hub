@@ -669,10 +669,31 @@ class RequestManager
     /**
      * List requests that have been fulfilled and are now available in a library.
      *
+     * S-hub-edge-04: same optional-scope shape as {@see listPendingRequests()}
+     * — the member surface (`GET /me/requests?status=available`) passes the
+     * authenticated user id so one member never sees another member's
+     * fulfilled titles; the admin queue keeps the unscoped view by calling
+     * with null.
+     *
+     * @param string|null $userId Optional user UUID filter.
+     *
      * @return list<RequestRow>
      */
-    public function listAvailableRequests(): array
+    public function listAvailableRequests(?string $userId = null): array
     {
+        if ($userId !== null) {
+            /** @var mixed $rows */
+            $rows = $this->db->query(
+                'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
+                 . 'rejection_reason, created_at, updated_at FROM requests'
+                 . "\n             WHERE user_id = :user_id AND status = 'available'"
+                 . "\n             ORDER BY updated_at DESC",
+                ['user_id' => $userId]
+            );
+
+            return $this->hydrateRequests($rows);
+        }
+
         /** @var mixed $rows */
         $rows = $this->db->query(
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '

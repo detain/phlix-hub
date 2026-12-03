@@ -161,7 +161,10 @@ final class RequestController
     /**
      * `GET /api/v1/me/requests` — list the current user's requests.
      *
-     * Supports `?status=pending|available` to filter.
+     * Supports `?status=pending|available` to filter. EVERY arm is scoped to
+     * the authenticated member (S-hub-edge-04): the `available` arm once
+     * dialed the unscoped queue, leaking every other member's fulfilled
+     * titles — it now passes the user id, the same posture as `pending`.
      *
      * @param array<string, string> $params Path params (unused).
      */
@@ -178,7 +181,7 @@ final class RequestController
 
         $requests = match ($status) {
             'pending'   => $this->manager->listPendingRequests($userId),
-            'available' => $this->manager->listAvailableRequests(),
+            'available' => $this->manager->listAvailableRequests($userId),
             default     => $this->manager->listUserRequests($userId),
         };
 
@@ -249,6 +252,9 @@ final class RequestController
      * `GET /api/v1/admin/requests` — admin queue. Defaults to pending-only.
      *
      * Supports `?status=pending|approved|available|rejected|all`.
+     * Every arm here is the ADMIN view and stays deliberately unscoped
+     * (S-hub-edge-04): the admin works the whole queue; the member-facing
+     * scope lives only on the `/me` routes.
      *
      * @param array<string, string> $params Path params (unused).
      */
