@@ -51,6 +51,12 @@ use const PHP_URL_QUERY;
  * dynamically (cut the family, then present its own just-killed head — the
  * family stays dead rather than rotating on).
  *
+ * The liveness gate is CORRELATED (`live.code_id = stale.code_id`), not a
+ * table-wide "does anyone hold a live head": the cross-family test below pins
+ * that an untouched second family's live head, present on the same table at
+ * the moment of the read, can never answer for a beheaded lineage — the one
+ * discriminating state no single-family test here reaches.
+ *
  * Like {@see AuthorizationCodeFlowTest}, every property here is a `WHERE`
  * clause property (grace measured against the DB clock by `DATE_SUB(NOW(), ...)`)
  * and therefore runs against a REAL MySQL database.
@@ -257,6 +263,82 @@ final class OAuthRefreshGraceParityTest extends RealDatabaseTestCase
         self::assertNull($this->tokens->validateAccess(self::stringNode($second['access_token'])));
         self::assertSame(0, $this->countLiveRefreshRows());
         self::assertNull($this->tokens->consumeRefresh($victim));
+    }
+
+    /**
+     * The correlation half of the liveness gate: `live.code_id = stale.code_id`
+     * is the whole difference between "MY lineage still has a head" and "some
+     * lineage somewhere does". A de-correlated EXISTS — same kind, same
+     * revoked/expires shape, no correlation — is invisible to every other test
+     * in this class: the kill-immunity test above executes its cut when the
+     * table holds ZERO live heads, so it refuses even against a broken oracle.
+     * This test is the one state that separates the two: a beheaded family
+     * A, and a live head on the table belonging to family B.
+     */
+    public function testALiveHeadOnAnotherFamilyNeverAnswersForTheBeheadedLineage(): void
+    {
+        // Family A: issue, then rotate — its birth row becomes the aged burn
+        // below, its head the victim the cut will behead INSIDE the window.
+        $firstA  = self::json($this->controller->token($this->tokenRequest($this->obtainCode())));
+        $rotatedA = $this->controller->token($this->refreshRequest(self::stringNode($firstA['refresh_token'])));
+        $secondA  = self::json($rotatedA);
+
+        // Family B: a fresh grant for the same client and user, never touched
+        // afterwards. Same user makes the hole sharpest — a cut family reading
+        // a sibling family's head is a privilege drift even before it is a
+        // resurrection — and the head predicate the EXISTS reads is table-wide,
+        // so one live row ANYWHERE is what a de-correlated oracle would find.
+        $familyB = self::json($this->controller->token($this->tokenRequest($this->obtainCode())));
+
+        // A's theft signature lands on its own: the aged burn replays beyond
+        // the window and the cut executes A's whole lineage.
+        $this->ageRefreshRow(self::stringNode($firstA['refresh_token']), self::GRACE_MIRROR_SECONDS + 1);
+        $cut = $this->controller->token($this->refreshRequest(self::stringNode($firstA['refresh_token'])));
+        self::assertSame(400, $cut->statusCode);
+        self::assertSame(OAuthError::INVALID_GRANT, self::json($cut)['error']);
+
+        // The discriminating state, asserted BEFORE the grace read so the null
+        // below cannot be bought for free from an empty table: A is beheaded
+        // while the table still holds a live refresh head — family B's.
+        self::assertGreaterThanOrEqual(
+            1,
+            $this->countLiveRefreshRows(),
+            'the witness requires family B to still hold a live head',
+        );
+
+        // A's just-killed head is itself revoked INSIDE the window (the cut's
+        // NOW()), so the stale-row half of the grace read matches it exactly;
+        // only the correlated liveness check can refuse it. Against the
+        // de-correlated EXISTS this is the red: the arm answers A's grant off
+        // B's living head.
+        $victim = self::stringNode($secondA['refresh_token']);
+        self::assertNull(
+            $this->tokens->refreshReuseWithinGrace($victim),
+            'the grace arm answered for a beheaded lineage from a live head on another family',
+        );
+
+        // End-to-end on the same token: the presentation is the refusal path
+        // (an idempotent re-cut of A), never a 200 minting a fresh pair onto
+        // the executed lineage off a neighbour's pulse.
+        $resurrect = $this->controller->token($this->refreshRequest($victim));
+        self::assertSame(
+            400,
+            $resurrect->statusCode,
+            'a beheaded lineage answered end-to-end from another family live head',
+        );
+        self::assertSame(OAuthError::INVALID_GRANT, self::json($resurrect)['error']);
+        self::assertNull($this->tokens->consumeRefresh($victim));
+
+        // And family B paid nothing for the cut: its access token still
+        // validates and its head still rotates — the liveness that must NOT
+        // be readable is still there to be misread by a broken oracle.
+        self::assertNotNull(
+            $this->tokens->validateAccess(self::stringNode($familyB['access_token'])),
+            'the theft cut of family A reached family B',
+        );
+        $bRotated = $this->controller->token($this->refreshRequest(self::stringNode($familyB['refresh_token'])));
+        self::assertSame(200, $bRotated->statusCode, 'a live family could not rotate after a sibling lineage was cut');
+        self::assertGreaterThanOrEqual(1, $this->countLiveRefreshRows());
     }
 
     // =====================================================================
