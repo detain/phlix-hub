@@ -259,6 +259,12 @@ final class LibrarySharingHandlerTest extends TestCase
         );
 
         $this->db->method('query')->willReturnCallback(function (string $sql) use ($share) {
+            if (str_contains($sql, 'UPDATE library_shares')) {
+                return 1; // affected-row verdict: one live row revoked by this caller
+            }
+            if (str_contains($sql, 'FROM servers')) {
+                return [['id' => 'server-1']]; // caller is STILL the current server owner
+            }
             if (str_contains($sql, 'FROM library_shares')) {
                 return [$share->toPayload()];
             }
@@ -579,11 +585,11 @@ final class LibrarySharingHandlerTest extends TestCase
         );
 
         $this->db->method('query')->willReturnCallback(function (string $sql) use ($share) {
+            if (str_contains($sql, 'UPDATE library_shares')) {
+                return 1;
+            }
             if (str_contains($sql, 'FROM library_shares')) {
                 return [$share->toPayload()];
-            }
-            if (str_contains($sql, 'UPDATE library_shares')) {
-                return [];
             }
             return [];
         });
@@ -795,5 +801,309 @@ final class LibrarySharingHandlerTest extends TestCase
         // past the guard, the unfed mock query would surface as an error long
         // before the expected exception, so this test cannot pass vacuously.
         $method->invoke($this->handler, $revoked, 'server-2', 'My Movies', 'read', null, 'owner-1', time());
+    }
+
+    /**
+     * A live, owner-matched grant for the shared law-pins below: every write
+     * path must authenticate share-1's owner on server-1.
+     */
+    private function activeShare(): LibraryShare
+    {
+        return new LibraryShare(
+            id: 'share-1',
+            ownerUserId: 'owner-1',
+            collaboratorUserId: 'collab-1',
+            serverId: 'server-1',
+            libraryId: 'lib-1',
+            libraryName: 'My Movies',
+            permissionLevel: 'read',
+            createdAt: time(),
+        );
+    }
+
+    /**
+     * phlix-hub-tunnel-017: the UPDATE's affected-row count is the verdict.
+     * A revoke landing between the snapshot read and this write makes the
+     * joined UPDATE match zero rows — the caller gets 409, never a 200
+     * backed by an audit-log line for a write that never happened.
+     */
+    public function testUpdateSharePermissionRefusesConcurrentRevoke(): void
+    {
+        $share = $this->activeShare();
+
+        $this->db->method('query')->willReturnCallback(function (string $sql) use ($share) {
+            if (str_contains($sql, 'UPDATE library_shares')) {
+                return 0; // a concurrent revoke won the row
+            }
+            if (str_contains($sql, 'FROM library_shares')) {
+                return [$share->toPayload()];
+            }
+            return [];
+        });
+        $this->logger->expects(self::never())->method('info');
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Share changed concurrently — retry');
+        $this->expectExceptionCode(409);
+
+        $this->handler->updateSharePermission('owner-1', 'share-1', LibraryShare::PERMISSION_READWRITE);
+    }
+
+    /**
+     * phlix-hub-tunnel-048 (update arm): the permission UPDATE itself carries
+     * the authorization — current server owner through the servers JOIN,
+     * grant owner, and revoked_at IS NULL — bound from the caller's identity.
+     */
+    public function testUpdateSharePermissionSqlAuthorizesCurrentServerOwner(): void
+    {
+        $share = $this->activeShare();
+
+        /** @var list<string> $sqls */
+        $sqls = [];
+        /** @var array<string, mixed> $updateParams */
+        $updateParams = [];
+        $this->db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use ($share, &$sqls, &$updateParams) {
+                $sqls[] = $sql;
+                if (str_contains($sql, 'UPDATE library_shares')) {
+                    $updateParams = is_array($params) ? $params : [];
+
+                    return 1;
+                }
+                if (str_contains($sql, 'FROM library_shares')) {
+                    return [$share->toPayload()];
+                }
+                return [];
+            },
+        );
+
+        $this->handler->updateSharePermission('owner-1', 'share-1', LibraryShare::PERMISSION_READWRITE);
+
+        $updates = array_values(array_filter(
+            $sqls,
+            static fn (string $s): bool => str_contains($s, 'UPDATE library_shares'),
+        ));
+        self::assertCount(1, $updates);
+        self::assertStringContainsString('JOIN servers s ON s.id = ls.server_id', $updates[0]);
+        self::assertStringContainsString('AND s.user_id = :current_owner', $updates[0]);
+        self::assertStringContainsString('AND ls.owner_user_id = :owner_id', $updates[0]);
+        self::assertStringContainsString('AND ls.revoked_at IS NULL', $updates[0]);
+        self::assertSame('owner-1', $updateParams['current_owner']);
+        self::assertSame('owner-1', $updateParams['owner_id']);
+        self::assertSame('share-1', $updateParams['id']);
+    }
+
+    /**
+     * phlix-hub-tunnel-048 (revoke fast path): once `servers.user_id` has
+     * moved, the ex-owner is refused BEFORE any write is attempted — the
+     * servers probe answers empty and the UPDATE must never run.
+     */
+    public function testRevokeShareRefusesAfterServerOwnershipMoved(): void
+    {
+        $share = $this->activeShare();
+
+        /** @var list<string> $sqls */
+        $sqls = [];
+        $this->db->method('query')->willReturnCallback(function (string $sql) use ($share, &$sqls) {
+            $sqls[] = $sql;
+            if (str_contains($sql, 'SELECT id FROM servers')) {
+                return []; // the server moved owners under this grant
+            }
+            if (str_contains($sql, 'FROM library_shares')) {
+                return [$share->toPayload()];
+            }
+            return [];
+        });
+        $this->logger->expects(self::never())->method('info');
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('You do not own this server');
+        $this->expectExceptionCode(403);
+
+        try {
+            $this->handler->revokeShare('owner-1', 'share-1');
+        } finally {
+            $writes = array_filter(
+                $sqls,
+                static fn (string $s): bool => str_contains($s, 'UPDATE library_shares'),
+            );
+            self::assertCount(0, $writes, 'a transferred server must never see the revoke write');
+        }
+    }
+
+    /**
+     * phlix-hub-tunnel-048 + -017 (revoke write arm): the revoke UPDATE
+     * carries the same current-owner JOIN; a transfer (or revoke) racing the
+     * probe window lands as a refused no-op with 409, not a false audit line.
+     */
+    public function testRevokeShareUpdateCarriesOwnerJoinAndRefusesLostRace(): void
+    {
+        $share = $this->activeShare();
+
+        /** @var list<string> $sqls */
+        $sqls = [];
+        $this->db->method('query')->willReturnCallback(function (string $sql) use ($share, &$sqls) {
+            $sqls[] = $sql;
+            if (str_contains($sql, 'UPDATE library_shares')) {
+                return 0; // ownership moved / row revoked inside the window
+            }
+            if (str_contains($sql, 'SELECT id FROM servers')) {
+                return [['id' => 'server-1']]; // probe passes; race wins after it
+            }
+            if (str_contains($sql, 'FROM library_shares')) {
+                return [$share->toPayload()];
+            }
+            return [];
+        });
+        $this->logger->expects(self::never())->method('info');
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Share changed concurrently — retry');
+        $this->expectExceptionCode(409);
+
+        try {
+            $this->handler->revokeShare('owner-1', 'share-1');
+        } finally {
+            $updates = array_values(array_filter(
+                $sqls,
+                static fn (string $s): bool => str_contains($s, 'UPDATE library_shares'),
+            ));
+            self::assertCount(1, $updates);
+            self::assertStringContainsString('JOIN servers s ON s.id = ls.server_id', $updates[0]);
+            self::assertStringContainsString('AND s.user_id = :current_owner', $updates[0]);
+            self::assertStringContainsString('AND ls.owner_user_id = :owner_id', $updates[0]);
+            self::assertStringContainsString('AND ls.revoked_at IS NULL', $updates[0]);
+        }
+    }
+
+    /**
+     * The sequential double-revoke stays silent-idempotent (audit law above):
+     * an already-revoked row returns void with no probe, no write, no log.
+     */
+    public function testRevokeShareAlreadyRevokedIsIdempotentSilent(): void
+    {
+        $revokedShare = new LibraryShare(
+            id: 'share-1',
+            ownerUserId: 'owner-1',
+            collaboratorUserId: 'collab-1',
+            serverId: 'server-1',
+            libraryId: 'lib-1',
+            libraryName: 'My Movies',
+            permissionLevel: 'read',
+            createdAt: time() - 86400,
+            revokedAt: time() - 10,
+        );
+
+        /** @var list<string> $sqls */
+        $sqls = [];
+        $this->db->method('query')->willReturnCallback(function (string $sql) use ($revokedShare, &$sqls) {
+            $sqls[] = $sql;
+            if (str_contains($sql, 'FROM library_shares')) {
+                return [$revokedShare->toPayload()];
+            }
+            return [];
+        });
+        $this->logger->expects(self::never())->method('info');
+
+        $this->handler->revokeShare('owner-1', 'share-1');
+
+        $writes = array_filter(
+            $sqls,
+            static fn (string $s): bool => str_contains($s, 'UPDATE library_shares'),
+        );
+        self::assertCount(0, $writes);
+        $probes = array_filter(
+            $sqls,
+            static fn (string $s): bool => str_contains($s, 'SELECT id FROM servers'),
+        );
+        self::assertCount(0, $probes, 'the revoked guard precedes the ownership probe');
+    }
+
+    /**
+     * phlix-hub-tunnel-025: the collaborator arm answers the INCOMING
+     * direction — rows bound by collaborator_user_id on this server, live
+     * only (unrevoked, unexpiry-passed, PHP-clock bound) — and the ''
+     * all-libraries wildcard never surfaces as a pair.
+     */
+    public function testGetDistinctLibrariesForServerNonOwnerArmReadsIncomingShares(): void
+    {
+        /** @var list<string> $sqls */
+        $sqls = [];
+        /** @var array<string, mixed> $shareParams */
+        $shareParams = [];
+        $this->db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use (&$sqls, &$shareParams) {
+                $sqls[] = $sql;
+                if (str_contains($sql, 'SELECT id FROM servers')) {
+                    return []; // requesting user is not the server owner
+                }
+                if (str_contains($sql, 'FROM library_shares')) {
+                    $shareParams = is_array($params) ? $params : [];
+
+                    return [
+                        ['library_id' => 'lib-x', 'library_name' => 'Shared X'],
+                        ['library_id' => '', 'library_name' => 'All Libraries'],
+                    ];
+                }
+                return [];
+            },
+        );
+
+        $result = $this->handler->getDistinctLibrariesForServer('collab-1', 'server-1');
+
+        self::assertSame([['library_id' => 'lib-x', 'library_name' => 'Shared X']], $result);
+
+        $lookups = array_values(array_filter(
+            $sqls,
+            static fn (string $s): bool => str_contains($s, 'FROM library_shares'),
+        ));
+        self::assertCount(1, $lookups);
+        $sql = $lookups[0];
+        self::assertStringContainsString('collaborator_user_id = :user_id', $sql);
+        self::assertStringContainsString('AND server_id = :server_id', $sql);
+        self::assertStringContainsString('AND revoked_at IS NULL', $sql);
+        self::assertStringContainsString('AND (expires_at IS NULL OR expires_at > :now)', $sql);
+        self::assertStringNotContainsString('owner_user_id = :', $sql);
+        self::assertSame('collab-1', $shareParams['user_id']);
+        self::assertSame('server-1', $shareParams['server_id']);
+        self::assertIsNumeric($shareParams['now']);
+    }
+
+    /**
+     * The owner arm keeps its exact prior contract: live `servers.user_id`
+     * read, then the `server_libraries` cache — the share table is never
+     * consulted for a server's own libraries.
+     */
+    public function testGetDistinctLibrariesForServerOwnerArmReadsServerLibrariesCache(): void
+    {
+        /** @var list<string> $sqls */
+        $sqls = [];
+        $this->db->method('query')->willReturnCallback(function (string $sql) use (&$sqls) {
+            $sqls[] = $sql;
+            if (str_contains($sql, 'SELECT id FROM servers')) {
+                return [['id' => 'server-1']];
+            }
+            if (str_contains($sql, 'FROM server_libraries')) {
+                return [
+                    ['library_id' => 'lib-x', 'library_name' => 'Shared X'],
+                    ['library_id' => '', 'library_name' => 'All Libraries'],
+                ];
+            }
+            return [];
+        });
+
+        $result = $this->handler->getDistinctLibrariesForServer('owner-1', 'server-1');
+
+        self::assertSame([['library_id' => 'lib-x', 'library_name' => 'Shared X']], $result);
+        self::assertNotEmpty(array_filter(
+            $sqls,
+            static fn (string $s): bool => str_contains($s, 'FROM server_libraries')
+                && str_contains($s, 'WHERE server_id = :server_id'),
+        ));
+        $leaks = array_filter(
+            $sqls,
+            static fn (string $s): bool => str_contains($s, 'FROM library_shares'),
+        );
+        self::assertCount(0, $leaks, 'the owner arm must not read the share table');
     }
 }
