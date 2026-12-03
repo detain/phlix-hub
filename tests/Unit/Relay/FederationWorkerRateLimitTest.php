@@ -530,6 +530,48 @@ final class FederationWorkerRateLimitTest extends TestCase
     }
 
     /**
+     * S-tunnel-07 fix round (r1 M1): the registry half of the identity law. A
+     * socket REGISTERED via the controller but not yet H-4-stamped (the exact
+     * pre-verification flood window phlix-hub-tunnel-041 targets) must pay
+     * its IP bucket: dropping the isVerified arm of frameBucketKey() must
+     * redden this pin, which the pre-041 shape could never observe.
+     */
+    public function testRegisteredButUnverifiedSocketChargesIpBucketNotIdentity(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')
+            ->willReturnCallback(fn (string $id): array => ['id' => $id]);
+
+        $connMgr = new FederationConnectionManager();
+        $recorder = new RecordingMountLimiter();
+        $worker = $this->worker([
+            FederationRelayController::class => $this->controller($connMgr),
+            FederationConnectionManager::class => $connMgr,
+            FederationHubRepository::class => $hubRepo,
+            RateLimitProfiles::FEDERATION_FRAME => $recorder,
+        ]);
+
+        $leaf = $this->connection('198.51.100.25');
+        $worker->onWebSocketConnect($leaf, $this->upgradeRequest());
+        // No markVerified: the ceremony has not completed — the socket is
+        // registered (getConnection(HUB_ID) === $leaf) yet unverified.
+        $leaf->context = $this->established();
+
+        $worker->onMessage($leaf, '[1,2]');
+
+        self::assertSame(
+            ['federation_frame_ip:198.51.100.25'],
+            $recorder->hits,
+            'the registered-but-unverified socket pays its IP bucket, never the identity bucket',
+        );
+        self::assertNotContains(
+            'federation_frame:' . self::HUB_ID,
+            $recorder->hits,
+            'no identity charge before the H-4 stamp',
+        );
+    }
+
+    /**
      * S-tunnel-07, superseded-socket law: a second socket claiming a
      * VERIFIED hub id is refused registration by the controller
      * ('verified_incumbent_present') but still lands in the worker maps
