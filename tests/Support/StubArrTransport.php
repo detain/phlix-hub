@@ -39,6 +39,14 @@ final class StubArrTransport implements ArrTransportInterface
     public bool $throwOnAddSeries = false;
 
     /**
+     * S-hub-edge-16 r1 pin arm: answer the movie add with a 2xx whose body
+     * cannot be decoded — the backend ACCEPTED the add but the item id is
+     * unreadable. The classifier must land the approval without persisting
+     * a dedup key (never a revert, never an unknown bank).
+     */
+    public bool $invalidJsonOnAddMovie = false;
+
+    /**
      * @param string                       $method HTTP verb.
      * @param string                       $url    Absolute URL.
      * @param array<string>                $headers Raw headers (ignored).
@@ -61,6 +69,10 @@ final class StubArrTransport implements ArrTransportInterface
 
             if ($this->failAddMovie) {
                 return ['status' => 500, 'body' => 'boom'];
+            }
+
+            if ($this->invalidJsonOnAddMovie) {
+                return ['status' => 201, 'body' => 'not-json{'];
             }
 
             return ['status' => 201, 'body' => '{"id":42,"title":"Added"}'];

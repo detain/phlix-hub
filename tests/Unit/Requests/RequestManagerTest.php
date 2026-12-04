@@ -781,6 +781,61 @@ final class RequestManagerTest extends TestCase
     }
 
     /**
+     * S-hub-edge-16 r1 MINOR cure (issues/S-hub-edge-16-r1.md): the single
+     * classifier leg no pin reached — a 2xx answer whose body json_decode
+     * cannot read. The add LANDED but the item id is unreadable: the
+     * approval must stand APPLIED with no revert to pending, no unknown
+     * bank, and no persist statement (there is nothing to write).
+     */
+    public function testApproveMovieRequestLandsAppliedWhenTheAcceptedAddBodyIsUndecodable(): void
+    {
+        $transport = new StubArrTransport();
+        $transport->invalidJsonOnAddMovie = true;
+        $factory = new ArrClientFactory(
+            ['radarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+        $manager = new RequestManager($this->db, $factory, $this->capturingLogger());
+
+        /** @var list<array{sql: string, params: array<string, mixed>}> $executed */
+        $executed = [];
+        $this->db->method('query')
+            ->willReturnCallback(static function (string $sql, mixed $params = []) use (&$executed): mixed {
+                $executed[] = ['sql' => $sql, 'params' => is_array($params) ? $params : []];
+                if (str_contains($sql, 'FROM requests WHERE id')) {
+                    return [self::row(['id' => 'test-id', 'status' => 'pending'])];
+                }
+                if (str_contains($sql, 'UPDATE requests SET status = :to')) {
+                    return 1;
+                }
+                if (str_contains($sql, 'UPDATE requests SET arr_item_id')) {
+                    self::fail('An undecodable add body carries no id — nothing may be persisted.');
+
+                    return 0;
+                }
+
+                return [];
+            });
+
+        self::assertSame(
+            RequestTransitionResult::Applied,
+            $manager->approveRequest('test-id'),
+            'A 2xx answer — unreadable or not — means the add landed; the row stays approved.',
+        );
+
+        $transitions = array_values(array_filter(
+            $executed,
+            static fn (array $entry): bool => str_contains($entry['sql'], 'UPDATE requests SET status = :to'),
+        ));
+        self::assertCount(1, $transitions, 'Only the claim fires: no revert to pending, no unknown bank.');
+        self::assertSame('approved', $transitions[0]['params']['to']);
+        self::assertSame('pending', $transitions[0]['params']['from']);
+        self::assertSame([], $this->warnings, 'An accepted add is not a failure — no addMovie-failed warning.');
+        self::assertSame([], $this->errors, 'An accepted add is not transport-uncertain — no banked-as-unknown error.');
+        self::assertCount(2, $executed, 'read + claim only: the undecodable body banks no dedup key.');
+    }
+
+    /**
      * Edge-016 acceptance (3): a row already carrying a stored arr item id
      * must never re-dial the add. Approval becomes an idempotent no-op —
      * zero transport calls of ANY kind (probe, listing, or add), the claim
