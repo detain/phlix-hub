@@ -90,7 +90,9 @@ final class MigrationFileTest extends TestCase
             '065_library_id_char36_normalize.sql',
             '066_invite_links_revoked_at.sql',
             '067_requests_arr_dedup.sql',
+            '068_auth_token_sessions_cleanup.sql',
         ];
+
         $files = array_map('basename', glob(self::MIGRATIONS_DIR . '/*.sql') ?: []);
         sort($files);
         self::assertSame($expected, $files);
