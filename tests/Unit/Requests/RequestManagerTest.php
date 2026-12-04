@@ -37,6 +37,9 @@ final class RequestManagerTest extends TestCase
     /** @var list<array{message: string, context: array<string, mixed>}> */
     private array $errors = [];
 
+    /** @var list<array{message: string, context: array<string, mixed>}> */
+    private array $info = [];
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -44,6 +47,7 @@ final class RequestManagerTest extends TestCase
         $this->logger = $this->createMock(StructuredLogger::class);
         $this->warnings = [];
         $this->errors = [];
+        $this->info = [];
         $this->manager = new RequestManager($this->db, new ArrClientFactory([]), $this->logger);
     }
 
@@ -832,6 +836,13 @@ final class RequestManagerTest extends TestCase
         self::assertSame('pending', $transitions[0]['params']['from']);
         self::assertSame([], $this->warnings, 'An accepted add is not a failure — no addMovie-failed warning.');
         self::assertSame([], $this->errors, 'An accepted add is not transport-uncertain — no banked-as-unknown error.');
+        self::assertCount(1, $this->info, 'The undecodable-2xx arm logs exactly one info line.');
+        self::assertSame(
+            'Radarr addMovie accepted with an unreadable body',
+            $this->info[0]['message'],
+            'The verdict names the accepted-with-unreadable-body info line as the witness of this arm.',
+        );
+        self::assertSame(['request_id' => 'test-id'], $this->info[0]['context']);
         self::assertCount(2, $executed, 'read + claim only: the undecodable body banks no dedup key.');
     }
 
@@ -1026,10 +1037,12 @@ final class RequestManagerTest extends TestCase
 
     /**
      * Captured-logger posture (mirrors RequestManagerArrPreferencesTest):
-     * warnings AND (edge-016) errors are recorded, nothing is silently
-     * tolerated — the silent-refusal pins assert the capture stays empty
-     * while the add-failure pin reads the exact warning name and the
-     * transport-uncertain pins read the exact error name.
+     * warnings, (edge-016) errors, and — for the S-hub-edge-16 fix1 pin — the
+     * info channel are all recorded; nothing is silently tolerated. The
+     * silent-refusal pins assert the capture stays empty while the
+     * add-failure pins read the exact warning name, the transport-uncertain
+     * pins the exact error name, and the undecodable-2xx pin the exact info
+     * line its classifier arm emits.
      */
     private function capturingLogger(): StructuredLogger
     {
@@ -1042,6 +1055,11 @@ final class RequestManagerTest extends TestCase
         $logger->method('error')->willReturnCallback(
             function (string $message, array $context = []): void {
                 $this->errors[] = ['message' => $message, 'context' => $context];
+            },
+        );
+        $logger->method('info')->willReturnCallback(
+            function (string $message, array $context = []): void {
+                $this->info[] = ['message' => $message, 'context' => $context];
             },
         );
 
