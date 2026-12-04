@@ -181,7 +181,8 @@ return [
     // SAFETY: this seam forwards ANY numeric verbatim (0, -5 included) — the
     // consumer clamps: RelaySessionManager normalizes the window through the
     // shared ServerReaper::normalizeRetentionDays() at construction AND before
-    // every prune, falling back to the default with a warning, so a mis-set 0
+    // every prune — non-positive falls back to the default, oversized caps at
+    // ServerReaper::RETENTION_DAYS_CAP — each with a warning, so a mis-set 0
     // can never arm the delete-everything sweep.
     'relay_session_retention_days' => $envInt('HUB_RELAY_SESSION_RETENTION_DAYS', 90),
 

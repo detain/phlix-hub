@@ -22,9 +22,10 @@ use Workerman\MySQL\Connection;
  * (S-hub-edge-29): the manager is the clamp point for the owner knob
  * (config/server.php['relay_session_retention_days'], env
  * HUB_RELAY_SESSION_RETENTION_DAYS), mirroring ServerReaper's retention
- * posture — raw dials arrive from the config seam, non-positive/oversized
- * values resolve to the documented keep-90-days default with a boot-time
- * warning, and the prune SELECT can never see a window ≤ 0.
+ * posture — raw dials arrive from the config seam, non-positive values
+ * resolve to the documented keep-90-days default and oversized ones clamp to
+ * ServerReaper::RETENTION_DAYS_CAP (either way with a boot-time warning),
+ * and the prune SELECT can never see a window ≤ 0.
  *
  * The SQL mechanics themselves (two-phase keyed delete, batch bound, index
  * ride) are pinned by RelaySessionManagerTest and
