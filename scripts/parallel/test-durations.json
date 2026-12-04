@@ -362,6 +362,7 @@
         "tests/Unit/Requests/RequestManagerAutoApproveTest.php": 0.006,
         "tests/Unit/Requests/RequestManagerTest.php": 0.032,
         "tests/Unit/Requests/RequestNotificationTest.php": 0.004,
+        "tests/Unit/Runtime/BootPostureTest.php": 0.003,
         "tests/Unit/Runtime/CoroutineHooksTest.php": 0.003,
         "tests/Unit/Runtime/CoroutineRuntimeTest.php": 0.002,
         "tests/Unit/Runtime/CuratedHookDeliveryProbeTest.php": 1.338,
