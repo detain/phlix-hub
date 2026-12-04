@@ -208,6 +208,193 @@ final class RequestControllerCreateGuardTest extends TestCase
         self::assertSame(201, $response->statusCode);
     }
 
+    // -----------------------------------------------------------------
+    // S-hub-edge-36 (finding phlix-hub-edge-045): poster_url admission —
+    // the VARCHAR(500) column truth (migrations/011:17) and the image
+    // renderer's http(s)-only scheme law are enforced at the boundary,
+    // riding the ALREADY-REGISTERED `invalid_url` code (zero new wire
+    // codes; the ErrorCodesContractTest scanner sees the literal). Each
+    // refusal pins that no budget was spent, no queue was read, and no
+    // INSERT was attempted — the cheap-check-first ordering law.
+    // -----------------------------------------------------------------
+
+    public function testPosterUrlOverColumnCapRefusesWithInvalidUrlFrame(): void
+    {
+        // 'https://example.com/' is 20 characters; +481 lands at 501 — one
+        // character past the column. mb_strlen proves the construction so the
+        // conviction is about the CAP, never about a typo'd fixture.
+        $overCap = 'https://example.com/' . str_repeat('a', 481);
+        self::assertSame(501, mb_strlen($overCap, 'UTF-8'));
+
+        $body = $this->validBody();
+        $body['poster_url'] = $overCap;
+
+        $limiter = $this->createMock(RateLimiterInterface::class);
+        $limiter->expects(self::never())->method('hit');
+        $this->manager->expects(self::never())->method('findPendingDuplicate');
+        $this->manager->expects(self::never())->method('countPendingForUser');
+        $this->manager->expects(self::never())->method('createRequest');
+        $this->notification->expects(self::never())->method('notifySubmitted');
+
+        $response = $this->controller($limiter)->createRequest($this->post($body), []);
+
+        self::assertSame(400, $response->statusCode);
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($response->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame('invalid_url', $decoded['code']);
+        self::assertSame('Bad Request', self::stringNode($decoded['error']));
+        self::assertSame(
+            'poster_url must be a valid http(s) URL of at most 500 characters',
+            self::stringNode($decoded['message']),
+        );
+    }
+
+    public function testPosterUrlAtExactlyColumnCapIsAdmittedVerbatim(): void
+    {
+        $atCap = 'https://example.com/' . str_repeat('a', 480);
+        self::assertSame(500, mb_strlen($atCap, 'UTF-8'));
+
+        $this->manager->method('findPendingDuplicate')->willReturn(null);
+        $this->manager->method('countPendingForUser')->willReturn(0);
+        $this->manager->expects(self::once())
+            ->method('createRequest')
+            ->with('u1', 'movie', 42, 'The Movie', $atCap, null, null)
+            ->willReturn($this->row([]));
+
+        $body = $this->validBody();
+        $body['poster_url'] = $atCap;
+        $response = $this->controller(null)->createRequest($this->post($body), []);
+
+        // Verbatim law: admission never mutates — the boundary value reaching
+        // the manager is the value that will land in the column.
+        self::assertSame(201, $response->statusCode);
+    }
+
+    public function testBareNonUrlPosterShapesRefuseWithInvalidUrlFrame(): void
+    {
+        // Shape arm convictions: filter_var itself dies on these (bare prose
+        // and the host-less single-slash `data:` spelling).
+        foreach (['not a url at all', 'data:text/html,<script>alert(1)</script>'] as $shape) {
+            $body = $this->validBody();
+            $body['poster_url'] = $shape;
+
+            $this->manager->expects(self::never())->method('createRequest');
+
+            $response = $this->controller(null)->createRequest($this->post($body), []);
+            self::assertSame(400, $response->statusCode, $shape);
+            /** @var array<string, mixed> $decoded */
+            $decoded = json_decode($response->body, true, 512, JSON_THROW_ON_ERROR);
+            self::assertSame('invalid_url', $decoded['code'], $shape);
+        }
+    }
+
+    public function testNonHttpPosterSchemesRefuseWithInvalidUrlFrame(): void
+    {
+        // Allowlist arm convictions: every value here IS a shape-valid URL
+        // (filter_var admits all four — proved, and the data:// case is the
+        // exact reason a bare filter check was never enough) but none is a
+        // loadable image source. `data:` reaching a renderer is an XSS sink;
+        // ftp/file are exfil and local-read probes.
+        $probeUrls = [
+            'data://text/html;base64,PHNjcmlwdD4=',
+            'javascript://cdn.example.com/%0aalert(1)',
+            'ftp://poster.example.com/x.jpg',
+            'file:///etc/passwd',
+        ];
+
+        foreach ($probeUrls as $poster) {
+            self::assertNotFalse(filter_var($poster, FILTER_VALIDATE_URL), $poster);
+
+            $body = $this->validBody();
+            $body['poster_url'] = $poster;
+
+            $this->manager->expects(self::never())->method('createRequest');
+            $this->notification->expects(self::never())->method('notifySubmitted');
+
+            $response = $this->controller(null)->createRequest($this->post($body), []);
+            self::assertSame(400, $response->statusCode, $poster);
+            /** @var array<string, mixed> $decoded */
+            $decoded = json_decode($response->body, true, 512, JSON_THROW_ON_ERROR);
+            self::assertSame('invalid_url', $decoded['code'], $poster);
+        }
+    }
+
+    public function testLegitWebSchemePosterUrlsAreAdmittedVerbatim(): void
+    {
+        $legit = [
+            'https://image.tmdb.org/t/p/w500/abc123.jpg',
+            'http://192.168.1.10:8096/posters/x.jpg',
+        ];
+
+        $this->manager->method('findPendingDuplicate')->willReturn(null);
+        $this->manager->method('countPendingForUser')->willReturn(0);
+
+        // Verbatim law: admission never mutates — every poster that reaches
+        // the manager is the exact boundary value, character-for-character.
+        // The mock callback compares the real fifth argument directly, so the
+        // whole map is checked across the two calls (once() would not stack).
+        $admitted = [];
+        $this->manager->expects(self::exactly(2))
+            ->method('createRequest')
+            ->willReturnCallback(
+                function (string $userId, string $type, int $tmdbId, string $title, ?string $posterUrl) use ($legit, &$admitted): array {
+                    self::assertSame('u1', $userId);
+                    self::assertSame('movie', $type);
+                    self::assertSame(42, $tmdbId);
+                    self::assertSame('The Movie', $title);
+                    self::assertContains($posterUrl, $legit);
+                    $admitted[] = $posterUrl;
+                    return $this->row([]);
+                },
+            );
+
+        foreach ($legit as $poster) {
+            $body = $this->validBody();
+            $body['poster_url'] = $poster;
+            $response = $this->controller(null)->createRequest($this->post($body), []);
+            self::assertSame(201, $response->statusCode, $poster);
+        }
+        self::assertSame($legit, $admitted);
+    }
+
+    public function testUppercaseSchemeIsMatchedButValueStoredVerbatim(): void
+    {
+        $mixedCase = 'HTTPS://example.com/a.jpg';
+
+        $this->manager->method('findPendingDuplicate')->willReturn(null);
+        $this->manager->method('countPendingForUser')->willReturn(0);
+        $this->manager->expects(self::once())
+            ->method('createRequest')
+            ->with('u1', 'movie', 42, 'The Movie', $mixedCase, null, null)
+            ->willReturn($this->row([]));
+
+        $body = $this->validBody();
+        $body['poster_url'] = $mixedCase;
+        $response = $this->controller(null)->createRequest($this->post($body), []);
+
+        self::assertSame(201, $response->statusCode);
+    }
+
+    public function testNonStringPosterValueKeepsThePreExistingNullCoercion(): void
+    {
+        // Scope pin: the admission law governs strings (the only values that
+        // can reach the column). Non-string poster values never did and
+        // still do not store anything — they stay coerced to null, refused
+        // neither here nor at the DB.
+        $this->manager->method('findPendingDuplicate')->willReturn(null);
+        $this->manager->method('countPendingForUser')->willReturn(0);
+        $this->manager->expects(self::once())
+            ->method('createRequest')
+            ->with('u1', 'movie', 42, 'The Movie', null, null, null)
+            ->willReturn($this->row([]));
+
+        $body = $this->validBody();
+        $body['poster_url'] = ['nested', 'array'];
+        $response = $this->controller(null)->createRequest($this->post($body), []);
+
+        self::assertSame(201, $response->statusCode);
+    }
+
     /**
      * @param array<string, mixed> $overrides
      *

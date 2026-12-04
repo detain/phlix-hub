@@ -405,7 +405,11 @@ class RequestManager
      * @param string      $type      Either 'movie' or 'series'.
      * @param int         $tmdbId    TMDB id of the requested media.
      * @param string      $title     Display title.
-     * @param string|null $posterUrl Optional poster URL.
+     * @param string|null $posterUrl Optional poster URL. RequestController is
+     *        the sole production writer and admits values against the column
+     *        truth before they reach here (S-hub-edge-36: valid http(s) URL,
+     *        at most 500 characters — poster_url is VARCHAR(500), see
+     *        migrations/011:17); direct callers must honour the same cap.
      * @param int|null    $season    Optional season number (series only).
      * @param int|null    $episode   Optional episode number (series only).
      *

@@ -68,6 +68,27 @@ final class RequestControllerTest extends TestCase
         self::assertSame(400, $this->controller->createRequest($req, [])->statusCode);
     }
 
+    public function testCreateRequestReturns400WhenPosterUrlInvalid(): void
+    {
+        // S-hub-edge-36 (finding phlix-hub-edge-045): poster_url admission —
+        // shape/scheme/cap refusals ride the registered `invalid_url` code.
+        // The full envelope and per-arm convictions are pinned in
+        // RequestControllerCreateGuardTest; this sibling keeps the family's
+        // status-code posture visible from the general controller suite.
+        $req = $this->request(
+            'POST',
+            '/api/v1/me/requests',
+            userId: 'u1',
+            body: [
+                'type' => 'movie',
+                'tmdb_id' => 1,
+                'title' => 't',
+                'poster_url' => 'ftp://poster.example.com/x.jpg',
+            ],
+        );
+        self::assertSame(400, $this->controller->createRequest($req, [])->statusCode);
+    }
+
     public function testCreateRequestReturns201OnSuccess(): void
     {
         $this->manager->expects(self::once())
