@@ -89,6 +89,7 @@ final class MigrationFileTest extends TestCase
             '064_library_shares_server_scoped_uk.sql',
             '065_library_id_char36_normalize.sql',
             '066_invite_links_revoked_at.sql',
+            '067_requests_arr_dedup.sql',
         ];
         $files = array_map('basename', glob(self::MIGRATIONS_DIR . '/*.sql') ?: []);
         sort($files);

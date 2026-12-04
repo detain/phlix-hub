@@ -34,12 +34,16 @@ final class RequestManagerTest extends TestCase
     /** @var list<array{message: string, context: array<string, mixed>}> */
     private array $warnings = [];
 
+    /** @var list<array{message: string, context: array<string, mixed>}> */
+    private array $errors = [];
+
     protected function setUp(): void
     {
         parent::setUp();
         $this->db = $this->createMock(Connection::class);
         $this->logger = $this->createMock(StructuredLogger::class);
         $this->warnings = [];
+        $this->errors = [];
         $this->manager = new RequestManager($this->db, new ArrClientFactory([]), $this->logger);
     }
 
@@ -543,9 +547,17 @@ final class RequestManagerTest extends TestCase
             ->willReturnCallback(static function (string $sql) use (&$executed) {
                 $executed[] = $sql;
                 if (str_contains($sql, 'FROM requests WHERE id')) {
-                    return [self::row(['id' => 'test-id', 'type' => 'series', 'tmdb_id' => 777, 'status' => 'pending'])];
+                    return [self::row([
+                        'id' => 'test-id',
+                        'type' => 'series',
+                        'tmdb_id' => 777,
+                        'status' => 'pending',
+                    ])];
                 }
                 if (str_contains($sql, 'UPDATE requests SET status = :to')) {
+                    return 1;
+                }
+                if (str_contains($sql, 'UPDATE requests SET arr_item_id')) {
                     return 1;
                 }
                 return [];
@@ -567,8 +579,17 @@ final class RequestManagerTest extends TestCase
         self::assertSame('all', self::arrayNode($add['addOptions'])['monitor'] ?? null);
         self::assertTrue(self::arrayNode($add['addOptions'])['searchForMissingEpisodes'] ?? null);
 
-        self::assertCount(2, $executed, 'A successful add leaves the claim standing: read + claim, no revert.');
+        self::assertCount(
+            3,
+            $executed,
+            'edge-016: read + claim + persist, no revert.',
+        );
         self::assertStringContainsString('UPDATE requests SET status = :to', $executed[1]);
+        self::assertStringContainsString(
+            'UPDATE requests SET arr_item_id',
+            $executed[2],
+            'edge-016: the accepted add response id is persisted as the dedup key.',
+        );
         self::assertSame([], $this->warnings, 'The Applied arm must not warn.');
     }
 
@@ -618,6 +639,235 @@ final class RequestManagerTest extends TestCase
             $this->warnings,
             'The add failure names the Sonarr backend (client-wrapped HTTP 500) and nothing else.',
         );
+    }
+
+    /**
+     * Edge-016 acceptance (2): a transport death AFTER the add was issued —
+     * the cURL-28 style throw carries no HTTP status anywhere, so the hub
+     * cannot know whether Radarr took the add. The row must bank 'unknown'
+     * (the claim never falls back to pending) instead of the historical
+     * approved->pending revert that let a re-click re-issue the add. The
+     * caller still receives the generic Failed frame — the wire gains no
+     * new response state.
+     */
+    public function testApproveMovieRequestBanksUnknownWhenTheTransportDiesMidFlight(): void
+    {
+        $transport = new StubArrTransport();
+        $transport->throwOnAddMovie = true;
+        $factory = new ArrClientFactory(
+            ['radarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+        $manager = new RequestManager($this->db, $factory, $this->capturingLogger());
+
+        /** @var list<array{sql: string, params: array<string, mixed>}> $executed */
+        $executed = [];
+        $this->db->method('query')
+            ->willReturnCallback(static function (string $sql, mixed $params = []) use (&$executed): mixed {
+                $executed[] = ['sql' => $sql, 'params' => is_array($params) ? $params : []];
+                if (str_contains($sql, 'FROM requests WHERE id')) {
+                    return [self::row(['id' => 'test-id', 'status' => 'pending'])];
+                }
+                if (str_contains($sql, 'UPDATE requests SET status = :to')) {
+                    return 1;
+                }
+                return [];
+            });
+
+        self::assertSame(
+            RequestTransitionResult::Failed,
+            $manager->approveRequest('test-id'),
+            'The caller still sees the generic Failed frame — unknown lives in the row, not the wire.',
+        );
+
+        $transitions = array_values(array_filter(
+            $executed,
+            static fn (array $write): bool => str_contains($write['sql'], 'UPDATE requests SET status = :to'),
+        ));
+        self::assertCount(2, $transitions, 'Exactly the claim and the unknown bank run — no third status write.');
+        self::assertSame('approved', $transitions[0]['params']['to']);
+        self::assertSame('pending', $transitions[0]['params']['from']);
+        self::assertSame(
+            'unknown',
+            $transitions[1]['params']['to'],
+            'edge-016: a dying transport banks unknown INSTEAD of reverting to pending.',
+        );
+        self::assertSame('approved', $transitions[1]['params']['from']);
+        foreach ($transitions as $write) {
+            self::assertFalse(
+                ($write['params']['from'] ?? null) === 'approved' && ($write['params']['to'] ?? null) === 'pending',
+                'The approved->pending revert must never run on the transport-uncertain path.',
+            );
+        }
+
+        $posts = array_filter(
+            $transport->calls,
+            static fn (array $call): bool => $call['method'] === 'POST' && str_contains($call['url'], '/api/v3/movie'),
+        );
+        self::assertCount(1, $posts, 'The add is dialed exactly once — the arm must not retry.');
+        self::assertSame([], $this->warnings, 'A transport death is not the definite addMovie-failed warning.');
+        self::assertSame(
+            [[
+                'message' => 'Radarr addMovie transport-uncertain; request banked as unknown',
+                'context' => [
+                    'request_id' => 'test-id',
+                    'error' => 'cURL error: Operation timed out after 5000 milliseconds',
+                ],
+            ]],
+            $this->errors,
+            'The only log is the one error naming the banked state.',
+        );
+        self::assertCount(3, $executed, 'read + claim + bank — no persist fires after a dead add.');
+    }
+
+    /**
+     * Edge-016 series twin: the Sonarr arm must bank unknown with the exact
+     * same protocol as the Radarr arm (the finding was symmetric; S19-era
+     * pins made the series path a first-class exercised surface).
+     */
+    public function testApproveSeriesRequestBanksUnknownWhenTheTransportDiesMidFlight(): void
+    {
+        $transport = new StubArrTransport();
+        $transport->throwOnAddSeries = true;
+        $factory = new ArrClientFactory(
+            ['sonarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+        $manager = new RequestManager($this->db, $factory, $this->capturingLogger());
+
+        /** @var list<array{sql: string, params: array<string, mixed>}> $executed */
+        $executed = [];
+        $this->db->method('query')
+            ->willReturnCallback(static function (string $sql, mixed $params = []) use (&$executed): mixed {
+                $executed[] = ['sql' => $sql, 'params' => is_array($params) ? $params : []];
+                if (str_contains($sql, 'FROM requests WHERE id')) {
+                    return [self::row([
+                        'id' => 'test-id',
+                        'type' => 'series',
+                        'tmdb_id' => 777,
+                        'status' => 'pending',
+                    ])];
+                }
+                if (str_contains($sql, 'UPDATE requests SET status = :to')) {
+                    return 1;
+                }
+                return [];
+            });
+
+        self::assertSame(RequestTransitionResult::Failed, $manager->approveRequest('test-id'));
+
+        $transitions = array_values(array_filter(
+            $executed,
+            static fn (array $write): bool => str_contains($write['sql'], 'UPDATE requests SET status = :to'),
+        ));
+        self::assertCount(2, $transitions);
+        self::assertSame('approved', $transitions[0]['params']['to']);
+        self::assertSame(
+            'unknown',
+            $transitions[1]['params']['to'],
+            'edge-016: the series arm banks unknown too — never a silent revert to pending.',
+        );
+        self::assertSame(
+            [[
+                'message' => 'Sonarr addSeries transport-uncertain; request banked as unknown',
+                'context' => [
+                    'request_id' => 'test-id',
+                    'error' => 'cURL error: Operation timed out after 5000 milliseconds',
+                ],
+            ]],
+            $this->errors,
+        );
+        self::assertSame([], $this->warnings);
+    }
+
+    /**
+     * Edge-016 acceptance (3): a row already carrying a stored arr item id
+     * must never re-dial the add. Approval becomes an idempotent no-op —
+     * zero transport calls of ANY kind (probe, listing, or add), the claim
+     * stands, and nothing is persisted twice.
+     */
+    public function testApproveRequestWithStoredArrItemIdIsAnIdempotentNoOp(): void
+    {
+        $transport = new StubArrTransport();
+        $factory = new ArrClientFactory(
+            ['radarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+        $manager = new RequestManager($this->db, $factory, $this->capturingLogger());
+
+        /** @var list<string> $executed */
+        $executed = [];
+        $this->db->method('query')
+            ->willReturnCallback(static function (string $sql) use (&$executed): mixed {
+                $executed[] = $sql;
+                if (str_contains($sql, 'FROM requests WHERE id')) {
+                    return [self::row(['id' => 'test-id', 'status' => 'pending', 'arr_item_id' => 42])];
+                }
+                if (str_contains($sql, 'UPDATE requests SET status = :to')) {
+                    return 1;
+                }
+                return [];
+            });
+
+        self::assertSame(RequestTransitionResult::Applied, $manager->approveRequest('test-id'));
+        self::assertSame([], $transport->calls, 'A row with a stored arr item id must never re-issue the Radarr add.');
+        self::assertCount(2, $executed, 'read + claim only — no probe, no add, no duplicate persist.');
+        self::assertSame([], $this->warnings);
+        self::assertSame([], $this->errors);
+    }
+
+    /**
+     * Edge-016 dedup series twin (finding symmetry: the Sonarr add is just as
+     * non-idempotent server-side as the Radarr one).
+     */
+    public function testApproveSeriesRequestWithStoredArrItemIdIsAnIdempotentNoOp(): void
+    {
+        $transport = new StubArrTransport();
+        $factory = new ArrClientFactory(
+            ['sonarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+        $manager = new RequestManager($this->db, $factory, $this->capturingLogger());
+
+        /** @var list<string> $executed */
+        $executed = [];
+        $this->db->method('query')
+            ->willReturnCallback(static function (string $sql) use (&$executed): mixed {
+                $executed[] = $sql;
+                if (str_contains($sql, 'FROM requests WHERE id')) {
+                    return [self::row([
+                        'id' => 'test-id',
+                        'type' => 'series',
+                        'tmdb_id' => 777,
+                        'status' => 'pending',
+                        'arr_item_id' => 42,
+                    ])];
+                }
+                if (str_contains($sql, 'UPDATE requests SET status = :to')) {
+                    return 1;
+                }
+                return [];
+            });
+
+        self::assertSame(RequestTransitionResult::Applied, $manager->approveRequest('test-id'));
+        self::assertSame([], $transport->calls, 'A row with a stored arr item id must never re-issue the Sonarr add.');
+        self::assertFalse($transport->addSeriesCalled());
+        self::assertCount(2, $executed);
+    }
+
+    /**
+     * Edge-016 banked-state door: a second approve click on an 'unknown' row
+     * answers with the historical NotPending frame (the controller's 409)
+     * and issues NO claim, NO add, and NO second write — the banked row is
+     * frozen for operator review until the backend truth is checked.
+     */
+    public function testApproveRequestReportsNotPendingForBankedUnknownRow(): void
+    {
+        $this->db->expects(self::once())
+            ->method('query')
+            ->willReturn([self::row(['id' => 'test-id', 'status' => 'unknown'])]);
+
+        self::assertSame(RequestTransitionResult::NotPending, $this->manager->approveRequest('test-id'));
     }
 
     /**
@@ -721,9 +971,10 @@ final class RequestManagerTest extends TestCase
 
     /**
      * Captured-logger posture (mirrors RequestManagerArrPreferencesTest):
-     * warnings are recorded, nothing is silently tolerated — the silent-
-     * refusal pins assert the capture stays empty while the add-failure pin
-     * reads the exact warning name.
+     * warnings AND (edge-016) errors are recorded, nothing is silently
+     * tolerated — the silent-refusal pins assert the capture stays empty
+     * while the add-failure pin reads the exact warning name and the
+     * transport-uncertain pins read the exact error name.
      */
     private function capturingLogger(): StructuredLogger
     {
@@ -731,6 +982,11 @@ final class RequestManagerTest extends TestCase
         $logger->method('warning')->willReturnCallback(
             function (string $message, array $context = []): void {
                 $this->warnings[] = ['message' => $message, 'context' => $context];
+            },
+        );
+        $logger->method('error')->willReturnCallback(
+            function (string $message, array $context = []): void {
+                $this->errors[] = ['message' => $message, 'context' => $context];
             },
         );
 
@@ -749,8 +1005,14 @@ final class RequestManagerTest extends TestCase
 
         self::assertSame([], $this->manager->listRequestsByStatus('rejected'));
         self::assertSame([], $this->manager->listRequestsByStatus('all'));
+        self::assertSame([], $this->manager->listRequestsByStatus('unknown'));
         self::assertStringContainsString("WHERE status = 'rejected'", $executed[0]);
         self::assertStringNotContainsString('WHERE', $executed[1]);
+        self::assertStringContainsString(
+            "WHERE status = 'unknown'",
+            $executed[2],
+            'edge-016: the banked transport-uncertain state is a first-class listable status.',
+        );
     }
 
     public function testListRequestsByStatusRejectsUnknownFilter(): void
@@ -1066,6 +1328,7 @@ final class RequestManagerTest extends TestCase
             'episode' => null,
             'status' => 'pending',
             'rejection_reason' => null,
+            'arr_item_id' => null,
             'created_at' => '2024-01-01 00:00:00',
             'updated_at' => '2024-01-01 00:00:00',
         ], $overrides);

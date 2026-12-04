@@ -72,10 +72,19 @@ final class RequestManagerAutoApproveTest extends TestCase
                     $selects++;
                     // Status flips to approved once the claim UPDATE has run.
                     $claimed = $this->saw('UPDATE requests SET status = :to', 'approved');
+                    // edge-016: once the approval banks the row as unknown, the row
+                    // reads unknown — whatever else the overrides scripted.
+                    if ($this->saw('UPDATE requests SET status = :to', 'unknown')) {
+                        return [self::row($overrides + ['status' => 'unknown'])];
+                    }
 
                     return [self::row($overrides + ['status' => $claimed && $selects >= 3 ? 'approved' : 'pending'])];
                 }
                 if (str_contains($sql, 'UPDATE requests SET status = :to')) {
+                    return 1;
+                }
+                if (str_contains($sql, 'UPDATE requests SET arr_item_id')) {
+                    // edge-016: the accepted add response id persists as the dedup key.
                     return 1;
                 }
 
@@ -113,6 +122,7 @@ final class RequestManagerAutoApproveTest extends TestCase
             'episode'          => null,
             'status'           => 'pending',
             'rejection_reason' => null,
+            'arr_item_id'      => null,
             'created_at'       => '2026-01-01 00:00:00',
             'updated_at'       => '2026-01-01 00:00:00',
         ], $overrides);
@@ -187,8 +197,9 @@ final class RequestManagerAutoApproveTest extends TestCase
         self::assertTrue($transport->addMovieCalled(), 'approve rode the real arr path');
         self::assertSame('approved', $result['status'], 're-read makes the create response honest');
 
-        // Statement set: INSERT, re-read(pending), getRequestById, claim UPDATE, final re-read.
-        self::assertSame(5, $this->statementCount());
+        // Statement set: INSERT, re-read(pending), getRequestById, claim UPDATE,
+        // persist arr_item_id (edge-016 banks the accepted add id), final re-read.
+        self::assertSame(6, $this->statementCount());
     }
 
     public function testApproveFailureLeavesRowPendingAndNeverThrows(): void
@@ -321,6 +332,64 @@ final class RequestManagerAutoApproveTest extends TestCase
             'the rebuild must dial the injected transport, never a fresh curl client',
         );
         self::assertSame('approved', $result['status']);
+        // edge-016: the rebuilt factory still dials the injected stub, whose accepted
+        // add id is persisted — six statements (the sixth banks the dedup key).
+        self::assertSame(6, $this->statementCount());
+    }
+
+    public function testAutoApproveWithDyingTransportBanksUnknownAndStillCreates(): void
+    {
+        // edge-016 (finding edge-018): when the add is issued and the transport dies
+        // before any answer, the approval banks the row as unknown INSTEAD of
+        // reverting it to pending — and creating still succeeds.
+        $this->scriptDb([]);
+        $transport = new StubArrTransport();
+        $transport->throwOnAddMovie = true;
+        $factory   = new ArrClientFactory(
+            ['radarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+
+        $result = $this->manager(static fn (): bool => true, factory: $factory)
+            ->createRequest('user-1', 'movie', 555, 'Auto Movie');
+
+        self::assertIsArray($result);
+        self::assertSame('req-1', $result['id'], 'a dying transport never loses the created row');
+        self::assertTrue($transport->addMovieCalled(), 'the add is issued exactly once');
+
+        $transitions = array_values(array_filter(
+            $this->statements,
+            static fn (array $e): bool => str_contains($e['sql'], 'UPDATE requests SET status = :to'),
+        ));
+        self::assertCount(2, $transitions);
+        self::assertSame('approved', $transitions[0]['params']['to']);
+        self::assertSame('unknown', $transitions[1]['params']['to'], 'edge-016: the row banks as unknown');
+        foreach ($transitions as $entry) {
+            self::assertFalse(
+                $entry['params']['from'] === 'approved' && $entry['params']['to'] === 'pending',
+                'edge-016: a transport-uncertain add must never revert the claim to pending',
+            );
+        }
+    }
+
+    public function testAutoApproveSkipsTheArrAddWhenTheRowAlreadyCarriesAnItem(): void
+    {
+        // edge-016 dedup door: a pending row that already carries an arr item id
+        // approves as an idempotent no-op — zero dials, no re-issued add.
+        $this->scriptDb(['arr_item_id' => 42]);
+        $transport = new StubArrTransport();
+        $factory   = new ArrClientFactory(
+            ['radarr' => ['enabled' => true, 'url' => 'http://stub.local', 'api_key' => 'k']],
+            $transport,
+        );
+
+        $result = $this->manager(static fn (): bool => true, factory: $factory)
+            ->createRequest('user-1', 'movie', 555, 'Auto Movie');
+
+        self::assertIsArray($result);
+        self::assertSame([], $transport->calls, 'the dedup door dials nothing at all');
+        // No add, so no id to bank: the statement set stays at five (INSERT,
+        // re-read, getRequestById, claim, final re-read) — the no-op issues none.
         self::assertSame(5, $this->statementCount());
     }
 
