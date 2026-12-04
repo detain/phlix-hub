@@ -98,6 +98,23 @@ final class MemberErrorProseTest extends TestCase
         return $request;
     }
 
+    /**
+     * S-hub-edge-22 fix2 rotation: the /me share and invite-link controllers
+     * fold a handler-thrown 403 into the byte-identical 404 frame (uniform
+     * -404 law, M-HUB-27 precedent; finding phlix-hub-edge-025) — the wire
+     * no longer answers 403 on these surfaces. 999 is this suite's marker
+     * for an unroutable throw, answered by the controller's 500 generic
+     * arm. Every other code passes through unchanged.
+     */
+    private static function wireStatus(int $throwCode): int
+    {
+        return match (true) {
+            $throwCode === 999 => 500,
+            $throwCode === 403 => 404,
+            default            => $throwCode,
+        };
+    }
+
     /** Valid createShare body; the thrown exception picks the arm.
      *
      * @return array<string, mixed>
@@ -179,7 +196,10 @@ final class MemberErrorProseTest extends TestCase
                 ['quota_kind' => 'collaborators', 'quota_reset' => 'on_release'],
             ],
             ['no such user', 404, 'user_not_found', 'No user found with that email address'],
-            ['not yours', 403, 'not_server_owner', 'You do not own this server'],
+            // S-hub-edge-22 fix1 fold: the handler's single 403 (unknown OR
+            // foreign server) now answers the uniform byte-identical 404 —
+            // no existence oracle; `not_server_owner` stays registered.
+            ['not yours', 403, 'server.not_found', 'That server no longer exists'],
             ['already shared', 409, 'share_exists', 'This library is already shared with that user'],
             [
                 'Permission must be read, write, or admin',
@@ -199,7 +219,7 @@ final class MemberErrorProseTest extends TestCase
 
             self::assertEnvelope(
                 $controller->createShare(self::request('POST', '/api/v1/me/shares', 'owner-1', self::shareBody())),
-                $throwCode === 999 ? 500 : $throwCode,
+                self::wireStatus($throwCode),
                 ['code' => $code, 'error' => $error],
                 $case[4] ?? [],
             );
@@ -253,7 +273,10 @@ final class MemberErrorProseTest extends TestCase
     {
         $cases = [
             ['gone share', 404, 'share_not_found', 'That share no longer exists'],
-            ['not yours', 403, 'not_share_owner', 'You do not own this share'],
+            // S-hub-edge-22 fix1 fold: the handler's 403 share-ownership arm
+            // now answers the same byte-identical 404 as an unknown share —
+            // `not_share_owner` stays registered, never emitted here.
+            ['not yours', 403, 'share_not_found', 'That share no longer exists'],
             ['unrouted boom', 999, 'unknown_error', self::GENERIC_PROBLEM],
         ];
 
@@ -268,7 +291,7 @@ final class MemberErrorProseTest extends TestCase
                     self::request('DELETE', '/api/v1/me/shares/s1', 'owner-1'),
                     ['id' => 's1'],
                 ),
-                $throwCode === 999 ? 500 : $throwCode,
+                self::wireStatus($throwCode),
                 ['code' => $code, 'error' => $error],
             );
         }
@@ -307,7 +330,10 @@ final class MemberErrorProseTest extends TestCase
     {
         $cases = [
             ['gone share', 404, 'share_not_found', 'That share no longer exists'],
-            ['not yours', 403, 'not_share_owner', 'You do not own this share'],
+            // S-hub-edge-22 fix1 fold: the handler's 403 share-ownership arm
+            // now answers the same byte-identical 404 as an unknown share —
+            // `not_share_owner` stays registered, never emitted here.
+            ['not yours', 403, 'share_not_found', 'That share no longer exists'],
             [
                 'Permission must be read, write, or admin',
                 400,
@@ -328,7 +354,7 @@ final class MemberErrorProseTest extends TestCase
                     self::request('PATCH', '/api/v1/me/shares/s1', 'owner-1', ['permission' => 'write']),
                     ['id' => 's1'],
                 ),
-                $throwCode === 999 ? 500 : $throwCode,
+                self::wireStatus($throwCode),
                 ['code' => $code, 'error' => $error],
             );
         }
@@ -360,7 +386,10 @@ final class MemberErrorProseTest extends TestCase
     public function testInviteCreateHandlerArmsSpeakHuman(): void
     {
         $cases = [
-            ['not yours', 403, 'not_server_owner', 'You do not own this server'],
+            // S-hub-edge-22 fix1 fold: the handler's single 403 (unknown OR
+            // foreign server) now answers the uniform byte-identical 404 —
+            // no existence oracle; `not_server_owner` stays registered.
+            ['not yours', 403, 'server.not_found', 'That server no longer exists'],
             ['Server id must be a UUID', 400, 'invalid_request', 'Server id must be a UUID'],
             ['unrouted boom', 999, 'unknown_error', self::GENERIC_PROBLEM],
         ];
@@ -375,7 +404,7 @@ final class MemberErrorProseTest extends TestCase
                 $controller->createInviteLink(
                     self::request('POST', '/api/v1/me/invite-links', 'owner-1', ['server_id' => 'server-1']),
                 ),
-                $throwCode === 999 ? 500 : $throwCode,
+                self::wireStatus($throwCode),
                 ['code' => $code, 'error' => $error],
             );
         }
@@ -413,7 +442,10 @@ final class MemberErrorProseTest extends TestCase
     {
         $cases = [
             ['gone link', 404, 'invite_link_not_found', 'That invite link no longer exists'],
-            ['not yours', 403, 'not_link_owner', 'You do not own this invite link'],
+            // S-hub-edge-22 fix1 fold: the handler still splits 404 unknown /
+            // 403 foreign internally, but both answer one byte-identical
+            // `invite_link_not_found` 404 — `not_link_owner` stays registered.
+            ['not yours', 403, 'invite_link_not_found', 'That invite link no longer exists'],
             ['unrouted boom', 999, 'unknown_error', self::GENERIC_PROBLEM],
         ];
 
@@ -428,7 +460,7 @@ final class MemberErrorProseTest extends TestCase
                     self::request('DELETE', '/api/v1/me/invite-links/l1', 'owner-1'),
                     ['id' => 'l1'],
                 ),
-                $throwCode === 999 ? 500 : $throwCode,
+                self::wireStatus($throwCode),
                 ['code' => $code, 'error' => $error],
             );
         }
