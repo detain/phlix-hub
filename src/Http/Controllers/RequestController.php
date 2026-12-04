@@ -24,6 +24,8 @@ use Phlix\Hub\Requests\RequestManager;
 use Phlix\Hub\Requests\RequestNotification;
 use Phlix\Hub\Requests\RequestTransitionResult;
 
+use function mb_strlen;
+
 /**
  * REST API for the Jellyseerr-class request UI on the hub.
  *
@@ -42,6 +44,32 @@ use Phlix\Hub\Requests\RequestTransitionResult;
  */
 final class RequestController
 {
+    /**
+     * Truth of the storage column this surface writes: `poster_url` is
+     * VARCHAR(500) over utf8mb4 (migrations/011:17), and InnoDB VARCHAR
+     * counts CHARACTERS, not bytes — so the cap is measured with
+     * `mb_strlen`, the established hub measurement law
+     * ({@see \Phlix\Hub\Hub\HeartbeatHandler}'s "not bytes" note). An
+     * over-column value would otherwise truncate or hard-error at the DB
+     * depending on sql_mode strictness (finding phlix-hub-edge-045); it is
+     * refused at admission instead.
+     */
+    private const MAX_POSTER_URL_CHARS = 500;
+
+    /**
+     * Scheme allowlist for the stored poster URL. Clients render this value
+     * as an image URL, so only the two web schemes are loadable; the
+     * allowlist — not filter_var()'s shape check — is what refuses the
+     * `data://host/path` spelling of data: URLs (filter_var admits it,
+     * pinned red-first) and other non-renderable transports. Same posture as
+     * the federation dial-admission sibling
+     * ({@see FederationController::ALLOWED_URL_SCHEMES}), narrowed to the
+     * image-render set.
+     *
+     * @var list<string>
+     */
+    private const ALLOWED_POSTER_URL_SCHEMES = ['http', 'https'];
+
     /**
      * @param RequestManager          $manager       Request lifecycle manager.
      * @param RequestNotification     $notification  Notification side-channel.
@@ -103,6 +131,24 @@ final class RequestController
         if (!is_string($titleRaw) || $titleRaw === '') {
             return (new Response())->error(400, 'missing_title', 'Bad Request', [
                 'message' => 'Title is required',
+            ]);
+        }
+
+        // S-hub-edge-36 (finding phlix-hub-edge-045): poster_url admission —
+        // shape, scheme and the VARCHAR(500) column budget are enforced HERE,
+        // before the create budget is spent or any queue read happens (the
+        // M-HUB-23 cheap-check-first ordering), so an abusive value costs
+        // nothing beyond the refusal. The frame rides the already-registered
+        // `invalid_url` code — zero new wire codes; the message names the
+        // full admission law so every refusing arm is explained truthfully.
+        // Non-string poster values keep the pre-existing null coercion: they
+        // never reach the column and cannot truncate (pinned).
+        if (is_string($posterRaw) && !self::isAdmissiblePosterUrl($posterRaw)) {
+            return (new Response())->error(400, 'invalid_url', 'Bad Request', [
+                'message' => sprintf(
+                    'poster_url must be a valid http(s) URL of at most %d characters',
+                    self::MAX_POSTER_URL_CHARS,
+                ),
             ]);
         }
 
@@ -436,6 +482,40 @@ final class RequestController
             return (new Response())->error(403, 'admin_required', 'Forbidden');
         }
         return null;
+    }
+
+    /**
+     * The S-hub-edge-36 poster_url admission law, arms in check order:
+     *  1. character cap ({@see self::MAX_POSTER_URL_CHARS} — column truth,
+     *     migrations/011:17) — cheapest arm first, so megabyte probes are
+     *     convicted before any parsing happens;
+     *  2. URL shape (filter_var — refuses bare prose and the single-slash
+     *     `data:` spelling; raw non-ASCII also dies here, which is why the
+     *     length arm only ever sees ASCII-clean measurements in practice);
+     *  3. scheme allowlist ({@see self::ALLOWED_POSTER_URL_SCHEMES}) — the
+     *     arm that convicts `data://…`, `ftp://…` and friends, which ARE
+     *     shape-valid URLs but not renderable image sources.
+     * Case is normalised for MATCHING only (an `HTTPS://` URL admits and is
+     * stored VERBATIM — admission never mutates the value). A parse_url
+     * failure or missing scheme denies from this defensive arm even though
+     * both are unreachable past filter_var, mirroring the sibling's posture.
+     */
+    private static function isAdmissiblePosterUrl(string $url): bool
+    {
+        if (mb_strlen($url, 'UTF-8') > self::MAX_POSTER_URL_CHARS) {
+            return false;
+        }
+
+        if (filter_var($url, FILTER_VALIDATE_URL) === false) {
+            return false;
+        }
+
+        $scheme = parse_url($url, PHP_URL_SCHEME);
+        if (!is_string($scheme)) {
+            return false;
+        }
+
+        return in_array(strtolower($scheme), self::ALLOWED_POSTER_URL_SCHEMES, true);
     }
 
 

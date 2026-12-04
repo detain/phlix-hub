@@ -67,6 +67,13 @@ require_once __DIR__ . '/../src/Common/Env/EnvConfig.php';
  * {@see \Phlix\Hub\Hub\HubSettingsRepository::ALLOWED_KEYS}. If a settings key
  * ever looks "orphaned", fix the ALLOW-LIST, never this file.
  */
+// S-hub-edge-34 (phlix-hub-edge-043): open signups are FIRST-BOOT UX, not a
+// steady state — the header above says how to close them (env deny-list, or
+// the live auth.signups_disabled settings row), and docs/operator-hardening.md
+// is the full operator checklist binding that choice into the rest of the
+// posture (binds, TLS mandates, JWT secret). While this default still reads
+// true, boot says so out loud in the consolidated [phlix-hub] BOOT-POSTURE
+// line (src/Runtime/BootPosture.php — advisory only).
 // HUB-2.1 (bug #5, fail-open): this read was `getenv(...) ?: 'true'` — and
 // `?:` treats the STRING "0" as falsy, so an explicit HUB_SIGNUPS_ENABLED=0
 // evaluated to 'true' and left self-service registration OPEN, exactly the

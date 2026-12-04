@@ -14,7 +14,7 @@ namespace Phlix\Hub\Tests\Unit\Migrations;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Static pins on migration `067_auth_token_sessions_cleanup.sql`
+ * Static pins on migration `068_auth_token_sessions_cleanup.sql`
  * (phlix-hub-edge-034 + phlix-hub-edge-037): 055's standalone `(user_id)`
  * key is a strict left-prefix of `(user_id, status)` and is dropped under the
  * 054/058 shape guard, and `auth_refresh_grants.jti` is widened from CHAR(32)
@@ -27,7 +27,7 @@ use PHPUnit\Framework\TestCase;
  */
 final class AuthTokenSessionsCleanupMigrationTest extends TestCase
 {
-    private const MIGRATION = __DIR__ . '/../../../migrations/067_auth_token_sessions_cleanup.sql';
+    private const MIGRATION = __DIR__ . '/../../../migrations/068_auth_token_sessions_cleanup.sql';
     private const BASE_TABLE = __DIR__ . '/../../../migrations/055_auth_token_sessions.sql';
     private const TWIN_WIDTH = __DIR__ . '/../../../migrations/047_auth_admin_election_and_refresh_revocation.sql';
 
@@ -64,7 +64,7 @@ final class AuthTokenSessionsCleanupMigrationTest extends TestCase
     {
         $sql = self::read(self::MIGRATION);
 
-        self::assertStringStartsWith('-- migration: 067_auth_token_sessions_cleanup', $sql);
+        self::assertStringStartsWith('-- migration: 068_auth_token_sessions_cleanup', $sql);
         self::assertStringContainsString("AND TABLE_NAME = 'auth_token_sessions'", $sql);
         self::assertStringContainsString('AND NON_UNIQUE = 1', $sql);
         self::assertStringContainsString(

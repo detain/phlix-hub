@@ -91,7 +91,9 @@ class RelaySessionManager
      * HUB_RELAY_SESSION_RETENTION_DAYS), forwarded verbatim through
      * HubServicesProvider into the constructor and clamped here via the
      * shared {@see \Phlix\Hub\ServerReaper::normalizeRetentionDays()} belt
-     * (non-positive/oversized → this default, never a zero-day mass-delete).
+     * (non-positive → this default; oversized → capped at
+     * {@see \Phlix\Hub\ServerReaper::RETENTION_DAYS_CAP} — never a zero-day
+     * mass-delete).
      *
      * Closed rows are pruned in bounded batches on every
      * {@see reapStaleSessions()} tick; the range scan rides migration 057's
@@ -163,9 +165,11 @@ class RelaySessionManager
      * Effective retention window (days) for closed relay-session history.
      *
      * Normalized ONCE at construction from the forwarded config dial
-     * (S-hub-edge-29): non-positive or oversized raw values fall back to
-     * {@see self::DEFAULT_RELAY_SESSION_RETENTION_DAYS} with a boot-time
-     * warning, mirroring the ServerReaper retention posture exactly.
+     * (S-hub-edge-29): non-positive raw values fall back to
+     * {@see self::DEFAULT_RELAY_SESSION_RETENTION_DAYS} and oversized ones
+     * clamp to {@see \Phlix\Hub\ServerReaper::RETENTION_DAYS_CAP}, each with
+     * a boot-time warning, mirroring the ServerReaper retention posture
+     * exactly.
      */
     private readonly int $relaySessionRetentionDays;
 

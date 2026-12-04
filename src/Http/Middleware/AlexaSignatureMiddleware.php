@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Http\Middleware;
 
 use Phlix\Hub\Alexa\AlexaRejectionAuditorInterface;
+use Phlix\Hub\Alexa\AsyncCertChainFetcherInterface;
 use Phlix\Hub\Alexa\CertChainFetcherInterface;
 use Phlix\Hub\Alexa\ChainVerification;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
@@ -36,7 +37,7 @@ use Phlix\Hub\Common\Logger\StructuredLogger;
  *  1. Both headers must be present and the body must be non-empty.
  *  2. **Validate `SignatureCertChainUrl` BEFORE fetching it.** See
  *     {@see rejectCertChainUrl()}.
- *  3. Fetch the chain — bounded and cached; see "Runtime cost" below.
+ *  3. Fetch the chain — async on the loop, cached; a cold cache defers.
  *  4. Split the PEM chain, check the leaf is currently valid, check its SAN, and
  *     verify the chain anchors to a trusted root.
  *  5. Verify the signature over the **raw** body bytes.
@@ -69,12 +70,25 @@ use Phlix\Hub\Common\Logger\StructuredLogger;
  *
  * ## Runtime cost: this runs inside a resident worker
  *
- * The cert-chain fetch is network I/O on a Workerman/Swoole worker, where a
- * blocking https call freezes every coroutine on the process. Two mitigations,
- * both required:
+ * The cert-chain fetch is network I/O on a Workerman/Swoole worker. It is kept
+ * off the worker's blocking path entirely (S-hub-edge-20, curing
+ * phlix-hub-edge-022): when the fetcher is async-capable
+ * ({@see AsyncCertChainFetcherInterface} — production's
+ * {@see \Phlix\Hub\Alexa\CurlCertChainFetcher}, workerman/http-client over the
+ * event loop), a cold-cache challenge does NOT wait on the socket. It DEFERS:
+ * the caller gets the already-shipped retry frame — a 429 with a bounded,
+ * jittered `Retry-After`, the same challenge-answer shape as the S91 limiter
+ * posture below — while the fetch completes on a later tick and populates the
+ * cache for the retry. While a URL's fetch is in flight it never launches a
+ * second one, and no more than {@see CACHE_CAPACITY} fetches may be in flight
+ * per worker. A fetcher that only implements the sync contract keeps the old
+ * bounded-inline behavior — the legacy path is pinned, not privileged.
+ *
+ * Mitigations still load-bearing:
  *
  *  - the fetch is bounded by {@see \Phlix\Hub\Alexa\CurlCertChainFetcher}'s
- *    explicit connect AND transfer timeouts;
+ *    explicit connect AND transfer timeouts (sync leg) and the client's socket
+ *    deadline (async leg);
  *  - a *verified* chain is cached per URL in this (singleton) instance, so the
  *    common path does no network I/O at all.
  *
@@ -82,7 +96,11 @@ use Phlix\Hub\Common\Logger\StructuredLogger;
  * eviction, because the cert URL is attacker-supplied: without a cap, a caller
  * could mint unlimited distinct `/echo.api/…` URLs and grow a resident worker's
  * memory without bound. Only SUCCESSFUL verifications are cached — a failure is
- * never cached, so a transient S3 outage cannot pin a rejection.
+ * never cached, so a transient S3 outage cannot pin a rejection. Cache
+ * lifetimes are jittered DOWNWARD ({@see $cacheJitterSeconds}): a worker trusts
+ * a chain for at most the configured TTL, and spread expiry instants keep a
+ * fleet of workers that cached the same chain from stampeding S3 on the same
+ * tick.
  *
  * ## The rate limiter and the auditor live INSIDE the gate (S91)
  *
@@ -161,6 +179,27 @@ final class AlexaSignatureMiddleware
     public const CACHE_TTL_SECONDS = 3600;
 
     /**
+     * Random seconds SUBTRACTED from each cache lifetime (≤). Jitter is
+     * downward-only: a worker never trusts a chain for longer than the
+     * configured TTL, and spread expiry instants keep every worker that cached
+     * the same chain from re-fetching on one tick. 60 against a 3600 TTL is
+     * <2 % extra fetch load, a full minute of de-synchronisation.
+     */
+    public const DEFAULT_CACHE_JITTER_SECONDS = 60;
+
+    /**
+     * Base `Retry-After` for a cold-cache async challenge: the transport's 5 s
+     * socket deadline plus a second of grace, so a retry arrives after the
+     * fetch could have settled. Jittered up to
+     * {@see DEFER_RETRY_AFTER_JITTER_SECONDS} so a storm against one cold URL
+     * does not retry in lockstep.
+     */
+    public const DEFER_RETRY_AFTER_SECONDS = 6;
+
+    /** Extra random seconds on a deferral's `Retry-After` (retry-storm spread). */
+    public const DEFER_RETRY_AFTER_JITTER_SECONDS = 2;
+
+    /**
      * Prefix of the rate-limit bucket key (S91). The remainder is the TRUSTED
      * client IP, so the surface has its own namespace inside a limiter store that
      * other surfaces may share.
@@ -231,6 +270,18 @@ final class AlexaSignatureMiddleware
     private array $verifiedChains = [];
 
     /**
+     * Cert URLs with an async fetch IN FLIGHT, keyed by URL. While a fetch for
+     * a URL is outstanding, further challenges for it DEFER (429 + jittered
+     * `Retry-After`) without starting a second one — collapse — and no more
+     * than {@see CACHE_CAPACITY} fetches may be outstanding at once, so an
+     * attacker varying the URL cannot pile unbounded sockets onto the worker.
+     * A completion callback (or a throwing `startFetch`) clears the entry.
+     *
+     * @var array<string, true>
+     */
+    private array $pendingFetches = [];
+
+    /**
      * ⚠ The two S91 parameters are inserted BEFORE the optional ones. Appending
      * them after `$caBundlePaths` would make a REQUIRED parameter follow an
      * OPTIONAL one, which PHP 8.3 deprecates.
@@ -264,6 +315,11 @@ final class AlexaSignatureMiddleware
      *        dev/test) rather than skip. The middleware's own default is false so
      *        every pre-existing construction keeps exact behaviour — the
      *        provider, not the default, carries the fail-closed law.
+     * @param int $cacheJitterSeconds Random seconds SUBTRACTED from each cached
+     *        chain's reuse window (S-hub-edge-20, "keep cache + jitter"): TTL
+     *        minus `random_int(0, min(ttl, jitter))`. Downward-only, so the TTL
+     *        stays an upper bound on trust; the point is de-synchronising expiry
+     *        instants across workers. 0 disables jitter (deterministic tests).
      */
     public function __construct(
         private readonly CertChainFetcherInterface $fetcher,
@@ -274,6 +330,7 @@ final class AlexaSignatureMiddleware
         private readonly int $cacheTtlSeconds = self::CACHE_TTL_SECONDS,
         private readonly ?string $applicationId = null,
         private readonly bool $unconfiguredIsRejection = false,
+        private readonly int $cacheJitterSeconds = self::DEFAULT_CACHE_JITTER_SECONDS,
     ) {
     }
 
@@ -329,8 +386,18 @@ final class AlexaSignatureMiddleware
             return $this->reject($request, 'ALEXA_CERT_URL_REJECTED', $urlProblem);
         }
 
-        // (3)+(4) Cached, verified leaf public key.
+        // (3)+(4) Cached, verified leaf public key. A null is the async
+        // deferral signal (S-hub-edge-20): the chain is being fetched on the
+        // event loop, so the challenge is answered with the ALREADY-SHIPPED
+        // retry frame — a 429 + jittered `Retry-After`, the same semantics the
+        // limiter below uses — instead of blocking the worker on the socket.
+        // It is deliberately NOT a reject(): it is not a security verdict, no
+        // new wire literal is minted, and nothing is audited (the limiter does
+        // not audit either).
         $verification = $this->cachedVerification($certChainUrl);
+        if ($verification === null) {
+            return Response::rateLimited($this->deferRetryAfterSeconds());
+        }
         if (!$verification->isVerified()) {
             return $this->reject($request, $verification->errorCode(), $verification->detail());
         }
@@ -472,8 +539,14 @@ final class AlexaSignatureMiddleware
     /**
      * Return the verification result for `$url`, fetching and verifying the
      * chain on a cache miss.
+     *
+     * `null` means DEFERRED: with an async-capable fetcher the chain is in
+     * flight on the event loop and the caller must answer the challenge with
+     * the retry frame rather than wait for I/O. A REJECTED result (non-null,
+     * not verified) remains a definitive security verdict and still produces
+     * the 400 path.
      */
-    private function cachedVerification(string $url): ChainVerification
+    private function cachedVerification(string $url): ?ChainVerification
     {
         $now = time();
 
@@ -487,7 +560,13 @@ final class AlexaSignatureMiddleware
             unset($this->verifiedChains[$url]);
         }
 
-        $pem = $this->fetcher->fetch($url);
+        $fetcher = $this->fetcher;
+        if ($fetcher instanceof AsyncCertChainFetcherInterface) {
+            // Production leg: never wait on the socket (S-hub-edge-20).
+            return $this->asyncVerification($fetcher, $url, $now);
+        }
+
+        $pem = $fetcher->fetch($url);
         if ($pem === null) {
             return ChainVerification::rejected('ALEXA_CERT_FETCH_FAILED', 'chain could not be retrieved');
         }
@@ -497,6 +576,87 @@ final class AlexaSignatureMiddleware
             return $verified;
         }
 
+        $this->storeVerified($url, $verified);
+
+        return $verified;
+    }
+
+    /**
+     * Cold-cache verification against an async-capable fetcher.
+     *
+     * Returns the verification result when the fetch completed inline — the
+     * documented seam every test double uses, and the shape a non-looping
+     * context can produce, including an immediate failure — and `null` (defer)
+     * when the fetch is still in flight at the moment the request is answered,
+     * which is the normal production case for a real network round-trip.
+     * Either way the worker performed ZERO blocking I/O to find out.
+     *
+     * Collapse and cap, per the `$pendingFetches` docblock: a URL already in
+     * flight never starts a second fetch, and a full pending set defers new
+     * URLs without fetching them. Deferral is NOT audited and mints no wire
+     * literal — it reuses the limiter's already-shipped 429 frame.
+     *
+     * A `startFetch()` that THROWS breaks its exactly-once contract, so the
+     * pending slot is cleared before the exception propagates to
+     * {@see __invoke()}'s fail-closed catch: a broken fetcher can neither strand
+     * the URL in permanent deferral nor hide behind a stale pending entry.
+     */
+    private function asyncVerification(
+        AsyncCertChainFetcherInterface $fetcher,
+        string $url,
+        int $now,
+    ): ?ChainVerification {
+        if (isset($this->pendingFetches[$url]) || count($this->pendingFetches) >= self::CACHE_CAPACITY) {
+            return null;
+        }
+
+        $settled = null;
+        $completed = false;
+
+        $onComplete = function (?string $pem) use ($url, $now, &$settled, &$completed): void {
+            // Single-shot by contract, but the pending-slot clear is guarded by
+            // isset so a (contract-breaking) second completion cannot corrupt
+            // a fresher entry that replaced this one.
+            if (isset($this->pendingFetches[$url])) {
+                unset($this->pendingFetches[$url]);
+            }
+            $completed = true;
+
+            if ($pem === null) {
+                $settled = ChainVerification::rejected(
+                    'ALEXA_CERT_FETCH_FAILED',
+                    'chain could not be retrieved',
+                );
+
+                return;
+            }
+
+            $verified = $this->verifyChain($pem, $now);
+            if ($verified->isVerified()) {
+                $this->storeVerified($url, $verified);
+            }
+            $settled = $verified;
+        };
+
+        $this->pendingFetches[$url] = true;
+        try {
+            $fetcher->startFetch($url, $onComplete);
+        } catch (\Throwable $e) {
+            unset($this->pendingFetches[$url]);
+            throw $e;
+        }
+
+        return $completed ? $settled : null;
+    }
+
+    /**
+     * Store a verified chain, enforcing the cache law: an insertion into a full
+     * cache evicts the oldest entry first, and only SUCCESSFUL verifications
+     * ever reach this method — a failure is never cached, so a transient S3
+     * outage cannot pin a rejection.
+     */
+    private function storeVerified(string $url, ChainVerification $verified): void
+    {
         while (count($this->verifiedChains) >= self::CACHE_CAPACITY) {
             $oldest = array_key_first($this->verifiedChains);
             if ($oldest === null) {
@@ -509,8 +669,35 @@ final class AlexaSignatureMiddleware
             'publicKeyPem' => $verified->publicKeyPem(),
             'validUntil' => $verified->validUntil(),
         ];
+    }
 
-        return $verified;
+    /**
+     * End of the cache window for a chain verified at `$now`: TTL minus jitter.
+     *
+     * The jitter is SUBTRACTED, never added — every worker keeps trusting a
+     * verified leaf for AT MOST the configured TTL (existing cache law intact),
+     * while the random component spreads re-fetch instants across workers and
+     * ticks so a shared chain does not expire everywhere at once.
+     */
+    private function cacheWindowEnd(int $now): int
+    {
+        if ($this->cacheJitterSeconds <= 0 || $this->cacheTtlSeconds <= 0) {
+            return $now + $this->cacheTtlSeconds;
+        }
+
+        $jitter = random_int(0, min($this->cacheTtlSeconds, $this->cacheJitterSeconds));
+
+        return $now + max(0, $this->cacheTtlSeconds - $jitter);
+    }
+
+    /**
+     * `Retry-After` for a deferred cold-cache challenge: bounded by the
+     * transport's own deadline plus jitter to spread retry storms.
+     */
+    private function deferRetryAfterSeconds(): int
+    {
+        return self::DEFER_RETRY_AFTER_SECONDS
+            + random_int(0, self::DEFER_RETRY_AFTER_JITTER_SECONDS);
     }
 
     /**
@@ -583,7 +770,7 @@ final class AlexaSignatureMiddleware
             );
         }
 
-        return ChainVerification::verified($exported['key'], min($validTo, $now + $this->cacheTtlSeconds));
+        return ChainVerification::verified($exported['key'], min($validTo, $this->cacheWindowEnd($now)));
     }
 
     /**

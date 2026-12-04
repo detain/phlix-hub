@@ -1,4 +1,4 @@
--- migration: 067_auth_token_sessions_cleanup
+-- migration: 068_auth_token_sessions_cleanup
 --
 -- phlix-hub-edge-034 + phlix-hub-edge-037. Two cleanups on the session-family
 -- store 055 introduced, shipped as one ALTER-only follow-on: both legs are

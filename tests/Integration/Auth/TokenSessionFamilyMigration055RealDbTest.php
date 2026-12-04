@@ -12,7 +12,7 @@
  *  - the DDL applies fresh through the full chain and matches the server
  *    twin's INFORMATION_SCHEMA fingerprint byte-for-shape on every shared
  *    leg (widths, ENUM domains, both CASCADE edges — post-061 the hub
- *    carries one extra session-listing composite, and post-067 the widened
+ *    carries one extra session-listing composite, and post-068 the widened
  *    jti plus the dropped standalone user key join it as named
  *    divergences; the fingerprint and inventory pins state every one);
  *  - replay idempotence BOTH ways: the runner skips a recorded chain, and
@@ -68,9 +68,9 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
      *  leg below, and this file's pin forces a conscious second look. */
     private const GRACE_SECONDS = 10;
 
-    /** 067 (phlix-hub-edge-034/037): the cleanup migration this file's
+    /** 068 (phlix-hub-edge-034/037): the cleanup migration this file's
      *  staged-shape arms replay through the REAL runner from BOTH eras. */
-    private const MIGRATION_067 = '067_auth_token_sessions_cleanup.sql';
+    private const MIGRATION_068 = '068_auth_token_sessions_cleanup.sql';
 
     private TokenSessionRepository $store;
 
@@ -106,7 +106,7 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
         // the comparison stays strict (assertSame) on both keys and columns.
         self::assertSame([
             'auth_refresh_grants' => [
-                // 067 (phlix-hub-edge-037): the hub's two refresh ledgers
+                // 068 (phlix-hub-edge-037): the hub's two refresh ledgers
                 // now share ONE declared jti width — the VARCHAR(64) 047
                 // gave auth_revoked_refresh_tokens. The server twin's 127
                 // era keeps the narrower CHAR(32): a named divergence.
@@ -148,7 +148,7 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
                 // 061 (phlix-hub-identity-018): the hub's session listing
                 // carries one composite the server twin's era predates —
                 // every SHARED fingerprint leg above still holds.
-                // 067 (phlix-hub-edge-034): the hub ALSO drops 055's
+                // 068 (phlix-hub-edge-034): the hub ALSO drops 055's
                 // standalone idx_ats_user — a strict left prefix of the
                 // composite. The server twin's 127 era keeps its copy: a
                 // named divergence. User-scoped reads ride the composites
@@ -214,11 +214,11 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
     }
 
     // ------------------------------------------------------------------
-    // Migration 067 (phlix-hub-edge-034/037) — both cleanup legs staged
+    // Migration 068 (phlix-hub-edge-034/037) — both cleanup legs staged
     // and replayed on the real engine, from either schema era.
     // ------------------------------------------------------------------
 
-    public function testMigration067WidensTheGrantLedgerJtiWithoutLosingTheMintShape(): void
+    public function testMigration068WidensTheGrantLedgerJtiWithoutLosingTheMintShape(): void
     {
         $user = $this->seedUser('cp055widen');
         $family = $this->store->createSession($user);
@@ -227,15 +227,15 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
         $this->store->recordGrant($jti, $family);
 
         try {
-            // Stage the pre-067 era: the ledger narrowed back to CHAR(32).
+            // Stage the pre-068 era: the ledger narrowed back to CHAR(32).
             $this->db->query('ALTER TABLE auth_refresh_grants MODIFY COLUMN jti CHAR(32) NOT NULL');
             self::assertSame(['char', 32], $this->jtiShape());
-            $this->forget067();
+            $this->forget068();
 
             $executed = (new MigrationRunner($this->db, self::migrationsDirectory()))->run();
 
-            self::assertSame([self::MIGRATION_067], $executed);
-            self::assertSame(['varchar', 64], $this->jtiShape(), '067 widens to the width 047 declares');
+            self::assertSame([self::MIGRATION_068], $executed);
+            self::assertSame(['varchar', 64], $this->jtiShape(), '068 widens to the width 047 declares');
             $survivor = $this->db->query(
                 'SELECT jti FROM auth_refresh_grants WHERE jti = :j',
                 ['j' => $jti],
@@ -248,25 +248,25 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
                 'the 32-hex value survives the widen byte-identical',
             );
         } finally {
-            $this->ensure067Applied();
+            $this->ensure068Applied();
         }
     }
 
-    public function testMigration067DropsTheRedundantStandaloneUserIndexAndReadsStillRangeTheComposite(): void
+    public function testMigration068DropsTheRedundantStandaloneUserIndexAndReadsStillRangeTheComposite(): void
     {
         try {
             $this->db->query('ALTER TABLE auth_token_sessions ADD INDEX idx_ats_user (user_id)');
             self::assertContains(
                 'idx_ats_user',
                 $this->sessionIndexNames(),
-                'the staged pre-067 era carries the standalone key',
+                'the staged pre-068 era carries the standalone key',
             );
-            $this->forget067();
+            $this->forget068();
 
             $executed = (new MigrationRunner($this->db, self::migrationsDirectory()))->run();
 
-            self::assertSame([self::MIGRATION_067], $executed);
-            self::assertNotContains('idx_ats_user', $this->sessionIndexNames(), '067 drops the standalone key');
+            self::assertSame([self::MIGRATION_068], $executed);
+            self::assertNotContains('idx_ats_user', $this->sessionIndexNames(), '068 drops the standalone key');
             self::assertSame([], $this->userOnlyStandaloneIndexNames(), 'the guard shape finds nothing left to drop');
 
             foreach (
@@ -286,11 +286,11 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
                 );
             }
         } finally {
-            $this->ensure067Applied();
+            $this->ensure068Applied();
         }
     }
 
-    public function testMigration067StagingTheFullPreCleanupShapeKeepsEveryLiveFamilyRow(): void
+    public function testMigration068StagingTheFullPreCleanupShapeKeepsEveryLiveFamilyRow(): void
     {
         $user = $this->seedUser('cp055arc');
         $family = $this->store->createSession($user);
@@ -298,13 +298,13 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
         try {
             $this->db->query('ALTER TABLE auth_refresh_grants MODIFY COLUMN jti CHAR(32) NOT NULL');
             $this->db->query('ALTER TABLE auth_token_sessions ADD INDEX idx_ats_user (user_id)');
-            $jti = 'jti-067arc-00000000000000000b7';
+            $jti = 'jti-068arc-00000000000000000b7';
             $this->store->recordGrant($jti, $family);
-            $this->forget067();
+            $this->forget068();
 
             $executed = (new MigrationRunner($this->db, self::migrationsDirectory()))->run();
 
-            self::assertSame([self::MIGRATION_067], $executed);
+            self::assertSame([self::MIGRATION_068], $executed);
             self::assertTrue(
                 $this->store->isSessionActive($family),
                 'the live family rides through the cleanup untouched',
@@ -313,35 +313,35 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
             self::assertNotContains('idx_ats_user', $this->sessionIndexNames());
             self::assertTrue($this->grantExists($jti), 'the grant row survives both legs');
         } finally {
-            $this->ensure067Applied();
+            $this->ensure068Applied();
         }
     }
 
-    public function testMigration067ReplayOverTheHealthyShapeIsANoOpForBothLegs(): void
+    public function testMigration068ReplayOverTheHealthyShapeIsANoOpForBothLegs(): void
     {
         $user = $this->seedUser('cp055noop');
         $family = $this->store->createSession($user);
-        $jti = 'jti-067noop-0000000000000000c3';
+        $jti = 'jti-068noop-0000000000000000c3';
         $this->store->recordGrant($jti, $family);
 
-        // Steady state: the full-chain migration already applied 067.
+        // Steady state: the full-chain migration already applied 068.
         self::assertNotContains('idx_ats_user', $this->sessionIndexNames());
         self::assertSame(['varchar', 64], $this->jtiShape());
 
-        $this->forget067();
+        $this->forget068();
         try {
             $executed = (new MigrationRunner($this->db, self::migrationsDirectory()))->run();
 
             // Re-apply over the healthy shapes: both legs land on their
             // `SELECT 0` arms — the cleanup can be replayed onto an
             // already-clean chain without touching a single object.
-            self::assertSame([self::MIGRATION_067], $executed);
+            self::assertSame([self::MIGRATION_068], $executed);
             self::assertNotContains('idx_ats_user', $this->sessionIndexNames());
             self::assertSame(['varchar', 64], $this->jtiShape());
             self::assertTrue($this->store->isSessionActive($family));
             self::assertTrue($this->grantExists($jti));
         } finally {
-            $this->ensure067Applied();
+            $this->ensure068Applied();
         }
     }
 
@@ -756,27 +756,27 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
         return Narrow::castInt($rows[0]['c']);
     }
 
-    /** Erase 067's ledger row so the runner treats it as never applied. */
-    private function forget067(): void
+    /** Erase 068's ledger row so the runner treats it as never applied. */
+    private function forget068(): void
     {
         $this->db->query(
             'DELETE FROM `' . MigrationRunner::TRACKING_TABLE . '` WHERE filename = :f',
-            ['f' => self::MIGRATION_067],
+            ['f' => self::MIGRATION_068],
         );
     }
 
     /**
-     * Red-path restore: forget + re-run puts the schema back on the post-067
+     * Red-path restore: forget + re-run puts the schema back on the post-068
      * census shape from EITHER staged era (both legs are shape-guarded, so a
-     * healthy chain re-applies through the no-op arms) and leaves 067
+     * healthy chain re-applies through the no-op arms) and leaves 068
      * recorded with its true checksum for every later test in the file.
      */
-    private function ensure067Applied(): void
+    private function ensure068Applied(): void
     {
-        $this->forget067();
+        $this->forget068();
         $executed = (new MigrationRunner($this->db, self::migrationsDirectory()))->run();
         self::assertSame(
-            [self::MIGRATION_067],
+            [self::MIGRATION_068],
             $executed,
             'the guard legs re-apply clean from either staged shape',
         );
@@ -821,7 +821,7 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
     }
 
     /**
-     * Indexes matching 067's own guard predicate: a non-unique,
+     * Indexes matching 068's own guard predicate: a non-unique,
      * single-column (user_id) key, under whatever name a chain carries it.
      *
      * @return list<string>

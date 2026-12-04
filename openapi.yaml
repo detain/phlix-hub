@@ -3150,6 +3150,8 @@ paths:
                 poster_url:
                   type: string
                   format: uri
+                  maxLength: 500
+                  description: "Optional poster image URL. Admission law (S-hub-edge-36): valid absolute http(s) URL, at most 500 characters (column truth VARCHAR(500), migrations/011). Other shapes and schemes refuse with `invalid_url`; admitted values are stored verbatim."
                 season:
                   type: integer
                 episode:
@@ -3183,7 +3185,7 @@ paths:
                   message:
                     type: string
         "400":
-          description: "Validation refusal, flat `{error, code, message}` frames: `invalid_type`, `invalid_tmdb_id`, `missing_title`."
+          description: "Validation refusal, flat `{error, code, message}` frames: `invalid_type`, `invalid_tmdb_id`, `missing_title`, `invalid_url` (poster_url admission: non-URL shape, non-http(s) scheme, or over the 500-character column cap)."
           content:
             application/json:
               schema:

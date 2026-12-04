@@ -22,6 +22,13 @@ $hubBaseUrl = ($v = getenv('HUB_BASE_URL')) !== false && $v !== ''
         : 'http://localhost:' . $hubPort);
 
 return [
+    // S-hub-edge-34 (phlix-hub-edge-043): 'host' defaults to 0.0.0.0 — the hub
+    // deliberately binds all interfaces so installers work out of the box.
+    // Public reach is exactly what docs/operator-hardening.md exists to make
+    // you decide ON PURPOSE: bind narrower (HUB_HOST / HUB_RELAY_BIND /
+    // HUB_FEDERATION_BIND / HUB_WS_BIND), or front with TLS + the *_require_tls
+    // mandates. Boot prints one consolidated [phlix-hub] BOOT-POSTURE line
+    // while any of these knobs is still at its open default.
     'host'          => $envStr('HUB_HOST', '0.0.0.0'),
     'port'          => $hubPort,
     'workers'       => $envInt('HUB_WORKERS', 2),
@@ -181,7 +188,8 @@ return [
     // SAFETY: this seam forwards ANY numeric verbatim (0, -5 included) — the
     // consumer clamps: RelaySessionManager normalizes the window through the
     // shared ServerReaper::normalizeRetentionDays() at construction AND before
-    // every prune, falling back to the default with a warning, so a mis-set 0
+    // every prune — non-positive falls back to the default, oversized caps at
+    // ServerReaper::RETENTION_DAYS_CAP — each with a warning, so a mis-set 0
     // can never arm the delete-everything sweep.
     'relay_session_retention_days' => $envInt('HUB_RELAY_SESSION_RETENTION_DAYS', 90),
 
@@ -305,6 +313,15 @@ return [
         'ws_handshake_timeout_seconds' => $envFloat('HUB_RELAY_WS_HANDSHAKE_TIMEOUT_SECONDS', 30.0),
     ],
 
+    // ── TLS posture family (S-hub-edge-34 / phlix-hub-edge-043) ──────────
+    // The four WS listeners below share one shape: an opt-in `*_tls` wss://
+    // trio (flag + cert + key), plus a `*_require_tls` mandate that refuses a
+    // plaintext bind outright. Each defaults OFF = warn-only (loud per-listener
+    // boot advisory, unchanged bind behavior). docs/operator-hardening.md is
+    // the operator checklist: which knob closes which surface, and the exact
+    // env lines to harden. While any surface sits at its open default, boot
+    // also folds the whole set into one consolidated [phlix-hub] BOOT-POSTURE
+    // line (src/Runtime/BootPosture.php — advisory only, enforces nothing).
     // Relay worker TLS (wss://) settings.
     // Enable TLS on port 8802 for secure WebSocket connections.
     'relay_tls' => filter_var(($v = getenv('HUB_RELAY_TLS')) !== false && $v !== '' ? $v : 'false', FILTER_VALIDATE_BOOLEAN),

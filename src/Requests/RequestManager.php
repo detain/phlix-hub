@@ -44,6 +44,7 @@ use Workerman\MySQL\Connection;
  *     episode: ?int,
  *     status: string,
  *     rejection_reason: ?string,
+ *     arr_item_id: ?int,
  *     created_at: string,
  *     updated_at: string
  * }
@@ -356,7 +357,7 @@ class RequestManager
         /** @var mixed $rows */
         $rows = $this->db->query(
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, rejection_reason, '
-             . 'created_at, updated_at FROM requests'
+             . 'arr_item_id, created_at, updated_at FROM requests'
              . "\n             WHERE user_id = :user_id"
              . "\n               AND type = :type"
              . "\n               AND tmdb_id = :tmdb_id"
@@ -404,7 +405,11 @@ class RequestManager
      * @param string      $type      Either 'movie' or 'series'.
      * @param int         $tmdbId    TMDB id of the requested media.
      * @param string      $title     Display title.
-     * @param string|null $posterUrl Optional poster URL.
+     * @param string|null $posterUrl Optional poster URL. RequestController is
+     *        the sole production writer and admits values against the column
+     *        truth before they reach here (S-hub-edge-36: valid http(s) URL,
+     *        at most 500 characters — poster_url is VARCHAR(500), see
+     *        migrations/011:17); direct callers must honour the same cap.
      * @param int|null    $season    Optional season number (series only).
      * @param int|null    $episode   Optional episode number (series only).
      *
@@ -442,7 +447,7 @@ class RequestManager
 
         $rows = $this->db->query(
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
-             . 'rejection_reason, created_at, updated_at FROM requests WHERE id = :id',
+             . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests WHERE id = :id',
             ['id' => $id],
         );
         if (!is_array($rows) || count($rows) === 0) {
@@ -472,7 +477,7 @@ class RequestManager
                     /** @var list<array<array-key, mixed>> $reread */
                     $reread = $this->db->query(
                         'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
-                         . 'rejection_reason, created_at, updated_at FROM requests WHERE id = :id',
+                         . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests WHERE id = :id',
                         ['id' => $request['id']],
                     );
                     $rereadRow = $reread[0] ?? null;
@@ -492,6 +497,42 @@ class RequestManager
     }
 
     /**
+     * Internal outcome of an arr add attempt (edge-018). The public wire never
+     * sees these values; they only decide which state the claimed row lands in.
+     */
+    private const ADD_APPLIED = 1;
+
+    private const ADD_FAILED = 2;
+
+    private const ADD_UNCERTAIN = 3;
+
+    /**
+     * Message grammar proving the vendor RESPONDED and refused (or that the
+     * failure happened strictly before any issue): reverting the claim is
+     * safe because no add is in flight. Keep in sync with the throw sites of
+     * phlix-shared AbstractArrClient and the hub/curl transport pair.
+     */
+    private const ADD_DEFINITE_REFUSALS = [
+        'API authentication failed',
+        'API resource not found',
+        'API error: HTTP ',
+        'API redirect not followed',
+    ];
+
+    /** Message grammar proving the request was never issued client-side. */
+    private const ADD_PRE_ISSUE_REFUSALS = [
+        'json_encode failed',
+        'empty request URL',
+        'empty request method',
+        'malformed request URL',
+        'missing URL scheme',
+        'unsupported URL scheme',
+        'refusing plaintext',
+        'curl_init() failed',
+        'requires the Swoole',
+    ];
+
+    /**
      * Approve a pending request. Triggers Sonarr/Radarr to start fetching.
      *
      * The `pending -> approved` transition is CLAIMED with a conditional
@@ -501,13 +542,19 @@ class RequestManager
      * {@see RequestTransitionResult::NotPending} (review SH-075: the loser is
      * NOT a backend failure — the row simply isn't pending for this caller
      * anymore). If the arr call then fails the claim is released by reverting
-     * the row to `pending` — best-effort, guarded on our own claim.
+     * the row to `pending` — best-effort, guarded on our own claim. An add
+     * whose answer the hub could not read banks `unknown` INSTEAD of
+     * reverting (edge-018): the revert is the duplicate-add vector.
      *
      * @param string $requestId Request UUID to approve.
      *
-     * @return RequestTransitionResult Applied only when the arr client accepted
-     *         the add and the row stayed `approved`; Failed only for a real
-     *         backend refusal (the caller keeps the arr blame frame for it).
+     * @return RequestTransitionResult Applied when the arr backend accepted the
+     *         add — including the dedup no-op on a row that already carries an
+     *         `arr_item_id` — and the row stayed `approved`; Failed for a
+     *         definite backend refusal (row reverted to `pending`, caller
+     *         keeps the arr blame frame) AND for a transport-uncertain add
+     *         (row banked `unknown`): the same wire frame, a different
+     *         operational truth.
      */
     public function approveRequest(string $requestId): RequestTransitionResult
     {
@@ -532,14 +579,25 @@ class RequestManager
             return RequestTransitionResult::NotPending;
         }
 
-        $success = match ($request['type']) {
+        $outcome = match ($request['type']) {
             'movie'  => $this->approveMovieRequest($request),
             'series' => $this->approveSeriesRequest($request),
-            default  => $this->rejectCorruptRequestType($request),
+            default  => $this->rejectCorruptRequestType($request) ? self::ADD_APPLIED : self::ADD_FAILED,
         };
 
-        if (!$success) {
+        if ($outcome === self::ADD_UNCERTAIN) {
+            // The add may have landed at the backend; the transport never
+            // answered. Reverting to 'pending' would let the next click
+            // re-issue it (edge-018), so the row banks 'unknown'. The caller
+            // still sees the generic Failed frame — the wire gains no state.
+            $this->transitionStatus($requestId, from: 'approved', to: 'unknown');
+
+            return RequestTransitionResult::Failed;
+        }
+
+        if ($outcome !== self::ADD_APPLIED) {
             $this->transitionStatus($requestId, from: 'approved', to: 'pending');
+
             return RequestTransitionResult::Failed;
         }
 
@@ -562,6 +620,96 @@ class RequestManager
         ]);
 
         return false;
+    }
+
+    /**
+     * Verdict for a throwable raised by the arr ADD call itself (edge-018).
+     *
+     * Three-way split, because "the add failed" was never one fact:
+     *  - the shared client maps received HTTP statuses to throws
+     *    ({@see self::ADD_DEFINITE_REFUSALS}) — the backend demonstrably
+     *    said no, so the caller may safely revert the row to 'pending';
+     *  - an undecodable 2xx body proves the backend ANSWERED after taking
+     *    the add — applied, item id simply unpersistable;
+     *  - a pre-flight local refusal ({@see self::ADD_PRE_ISSUE_REFUSALS})
+     *    never put the request on the wire — safe revert;
+     *  - anything else (a raw transport death, no status anywhere) is
+     *    TRANSPORT-UNCERTAIN: the add may well have landed, and reverting
+     *    to 'pending' would let the next approve click re-issue it — the
+     *    duplicate-write door this method exists to close. The caller banks
+     *    the row as 'unknown' instead.
+     *
+     * @param string $vendor    'Radarr' or 'Sonarr' — log grammar prefix.
+     * @param string $operation 'addMovie' or 'addSeries'.
+     * @param string $requestId The request row id, for log context.
+     */
+    private function classifyAddFailure(string $vendor, string $operation, string $requestId, \Throwable $e): int
+    {
+        $message = $e->getMessage();
+
+        foreach (self::ADD_DEFINITE_REFUSALS as $needle) {
+            if (str_contains($message, $needle)) {
+                $this->logger->warning($vendor . ' ' . $operation . ' failed', [
+                    'request_id' => $requestId,
+                    'error'      => $message,
+                ]);
+
+                return self::ADD_FAILED;
+            }
+        }
+
+        if (str_contains($message, 'Invalid JSON response from')) {
+            // The backend answered 2xx: the add landed, we simply cannot read
+            // the item id back. Approve without the dedup key rather than
+            // revert onto a duplicate re-issue.
+            $this->logger->info($vendor . ' ' . $operation . ' accepted with an unreadable body', [
+                'request_id' => $requestId,
+            ]);
+
+            return self::ADD_APPLIED;
+        }
+
+        foreach (self::ADD_PRE_ISSUE_REFUSALS as $needle) {
+            if (str_contains($message, $needle)) {
+                $this->logger->warning($vendor . ' ' . $operation . ' failed', [
+                    'request_id' => $requestId,
+                    'error'      => $message,
+                ]);
+
+                return self::ADD_FAILED;
+            }
+        }
+
+        // No HTTP status anywhere: the client never saw an answer.
+        $this->logger->error($vendor . ' ' . $operation . ' transport-uncertain; request banked as unknown', [
+            'request_id' => $requestId,
+            'error'      => $message,
+        ]);
+
+        return self::ADD_UNCERTAIN;
+    }
+
+    /**
+     * Persist the vendor item id returned by a successful add (dedup key).
+     *
+     * Best-effort by design: the add already landed, so losing the id must
+     * never revert or fail an approval — the row is genuinely approved. The
+     * `arr_item_id IS NULL` guard makes a racing persist idempotent.
+     */
+    private function persistArrItemId(string $requestId, int $itemId): void
+    {
+        /** @var mixed $result */
+        $result = $this->db->query(
+            'UPDATE requests SET arr_item_id = :arr_item_id WHERE id = :id AND arr_item_id IS NULL',
+            ['arr_item_id' => $itemId, 'id' => $requestId]
+        );
+
+        if (WriteResult::affectedRows($result) !== 1) {
+            $this->logger->warning('Could not persist arr item id on approved request', [
+                'request_id'  => $requestId,
+                'arr_item_id' => $itemId,
+            ]);
+        }
     }
 
     /**
@@ -627,7 +775,10 @@ class RequestManager
      * @param string $requestId Request UUID.
      *
      * @return string One of 'pending', 'approved', 'available', 'rejected',
-     *                or 'unknown' when not found.
+     *                or 'unknown' — 'unknown' is BOTH the not-found sentinel
+     *                and the banked transport-uncertain approval state from
+     *                edge-018; callers that must distinguish a missing row
+     *                use {@see getRequestById()} instead.
      */
     public function getRequestStatus(string $requestId): string
     {
@@ -651,7 +802,7 @@ class RequestManager
             /** @var mixed $rows */
             $rows = $this->db->query(
                 'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, rejection_reason, '
-                 . 'created_at, updated_at FROM requests WHERE user_id = :user_id AND status = \'pending\''
+                 . 'arr_item_id, created_at, updated_at FROM requests WHERE user_id = :user_id AND status = \'pending\''
                  . "\n                 ORDER BY created_at DESC",
                 ['user_id' => $userId]
             );
@@ -659,7 +810,8 @@ class RequestManager
             /** @var mixed $rows */
             $rows = $this->db->query(
                 'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
-                . 'rejection_reason, created_at, updated_at FROM requests WHERE status = \'pending\' ORDER BY '
+                . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests '
+                . 'WHERE status = \'pending\' ORDER BY '
                 . 'created_at DESC'
             );
         }
@@ -685,7 +837,7 @@ class RequestManager
             /** @var mixed $rows */
             $rows = $this->db->query(
                 'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
-                 . 'rejection_reason, created_at, updated_at FROM requests'
+                 . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests'
                  . "\n             WHERE user_id = :user_id AND status = 'available'"
                  . "\n             ORDER BY updated_at DESC",
                 ['user_id' => $userId]
@@ -697,8 +849,8 @@ class RequestManager
         /** @var mixed $rows */
         $rows = $this->db->query(
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
-            . 'rejection_reason, created_at, updated_at FROM requests WHERE status = \'available\' ORDER BY '
-            . 'updated_at DESC'
+            . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests '
+            . 'WHERE status = \'available\' ORDER BY updated_at DESC'
         );
         return $this->hydrateRequests($rows);
     }
@@ -711,7 +863,7 @@ class RequestManager
      * and the caller cannot inject an arbitrary predicate.
      *
      * @param string $status One of 'pending', 'approved', 'available',
-     *                       'rejected', or 'all' (no status filter).
+     *                       'rejected', 'unknown', or 'all' (no status filter).
      *
      * @return list<RequestRow>
      *
@@ -720,7 +872,7 @@ class RequestManager
     public function listRequestsByStatus(string $status): array
     {
         $where = match ($status) {
-            'pending', 'approved', 'available', 'rejected' => " WHERE status = '" . $status . "'",
+            'pending', 'approved', 'available', 'rejected', 'unknown' => " WHERE status = '" . $status . "'",
             'all' => '',
             default => throw new \InvalidArgumentException('Unknown request status filter: ' . $status),
         };
@@ -728,7 +880,8 @@ class RequestManager
         /** @var mixed $rows */
         $rows = $this->db->query(
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
-             . 'rejection_reason, created_at, updated_at FROM requests' . $where . ' ORDER BY created_at DESC'
+             . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests'
+             . $where . ' ORDER BY created_at DESC'
         );
         return $this->hydrateRequests($rows);
     }
@@ -745,7 +898,7 @@ class RequestManager
         /** @var mixed $rows */
         $rows = $this->db->query(
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
-            . 'rejection_reason, created_at, updated_at FROM requests WHERE user_id = :user_id ORDER BY '
+            . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests WHERE user_id = :user_id ORDER BY '
             . 'created_at DESC',
             ['user_id' => $userId]
         );
@@ -763,7 +916,7 @@ class RequestManager
     {
         $rows = $this->db->query(
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
-             . 'rejection_reason, created_at, updated_at FROM requests WHERE id = :id',
+             . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests WHERE id = :id',
             ['id' => $requestId],
         );
         if (!is_array($rows) || count($rows) === 0) {
@@ -988,10 +1141,25 @@ class RequestManager
      *
      * @param RequestRow $request Hydrated request row.
      *
-     * @return bool True when Radarr accepted the add.
+     * @return int One of the self::ADD_* outcomes: APPLIED when the vendor
+     *              accepted the add (or it was skipped as a duplicate),
+     *              FAILED on a definite refusal, UNCERTAIN when the transport
+     *              died without ever producing a response (edge-018 — the
+     *              caller banks the row as 'unknown' instead of reverting).
      */
-    private function approveMovieRequest(array $request): bool
+    private function approveMovieRequest(array $request): int
     {
+        // Edge-018 dedup door: the row already carries a vendor item id, so
+        // an add landed once; re-issuing addMovie would mint a duplicate
+        // library entry. Idempotent no-op.
+        if ($request['arr_item_id'] !== null) {
+            $this->logger->info('Request already carries an arr item id; approval is an idempotent no-op', [
+                'request_id'  => $request['id'],
+                'arr_item_id' => $request['arr_item_id'],
+            ]);
+            return self::ADD_APPLIED;
+        }
+
         // ArrClientFactory expects a PSR-3 LoggerInterface; StructuredLogger
         // is a Monolog wrapper without that interface, so we pass null and
         // log any failures through $this->logger ourselves.
@@ -1001,7 +1169,7 @@ class RequestManager
             $this->logger->warning('Cannot approve movie request: Radarr not configured', [
                 'request_id' => $request['id'],
             ]);
-            return false;
+            return self::ADD_FAILED;
         }
 
         // One snapshot feeds the factory rebuild AND the add-target
@@ -1020,7 +1188,7 @@ class RequestManager
                 // Radarr advertises no profiles and none is configured: the
                 // historical silent refusal (no add is guessed onto a
                 // possibly-wrong profile).
-                return false;
+                return self::ADD_FAILED;
             }
             $rootFolder = $this->getRadarrRootFolder(
                 $radarrClient,
@@ -1028,15 +1196,30 @@ class RequestManager
                 $request['id'],
             );
 
-            $radarrClient->addMovie($request['tmdb_id'], $qualityProfileId, $rootFolder);
-            return true;
+            // Only the add call itself is three-way classified: a probe that
+            // threw never issued the add, so probe deaths keep the plain
+            // revert posture (warning + FAILED) below.
+            try {
+                $added = $radarrClient->addMovie($request['tmdb_id'], $qualityProfileId, $rootFolder);
+            } catch (\Throwable $e) {
+                return $this->classifyAddFailure('Radarr', 'addMovie', $request['id'], $e);
+            }
         } catch (\Throwable $e) {
             $this->logger->warning('Radarr addMovie failed', [
                 'request_id' => $request['id'],
                 'error'      => $e->getMessage(),
             ]);
-            return false;
+            return self::ADD_FAILED;
         }
+
+        // Persist the dedup key best-effort: the add landed regardless of
+        // whether the id survives storage.
+        $itemId = $this->extractNullableInt($added, 'id');
+        if ($itemId !== null) {
+            $this->persistArrItemId($request['id'], $itemId);
+        }
+
+        return self::ADD_APPLIED;
     }
 
     /**
@@ -1044,10 +1227,20 @@ class RequestManager
      *
      * @param RequestRow $request Hydrated request row.
      *
-     * @return bool True when Sonarr accepted the add.
+     * @return int One of the self::ADD_* outcomes (see approveMovieRequest()).
      */
-    private function approveSeriesRequest(array $request): bool
+    private function approveSeriesRequest(array $request): int
     {
+        // Edge-018 dedup door (identical rationale to the movie arm): a row
+        // that already carries a Sonarr item id never re-issues addSeries.
+        if ($request['arr_item_id'] !== null) {
+            $this->logger->info('Request already carries an arr item id; approval is an idempotent no-op', [
+                'request_id'  => $request['id'],
+                'arr_item_id' => $request['arr_item_id'],
+            ]);
+            return self::ADD_APPLIED;
+        }
+
         // See approveMovieRequest() for the null-logger rationale.
         $arrConfig = $this->effectiveArrConfig();
         $sonarrClient = $this->arrFactory($arrConfig)->createSonarrClient(null);
@@ -1055,7 +1248,7 @@ class RequestManager
             $this->logger->warning('Cannot approve series request: Sonarr not configured', [
                 'request_id' => $request['id'],
             ]);
-            return false;
+            return self::ADD_FAILED;
         }
 
         $preferences = $this->arrPreferences($arrConfig, 'sonarr');
@@ -1070,7 +1263,7 @@ class RequestManager
             if ($qualityProfileId === null) {
                 // Sonarr advertises no profiles and none is configured: the
                 // historical silent refusal (see the movie arm above).
-                return false;
+                return self::ADD_FAILED;
             }
             $rootFolder = $this->getSonarrRootFolder(
                 $sonarrClient,
@@ -1078,15 +1271,27 @@ class RequestManager
                 $request['id'],
             );
 
-            $sonarrClient->addSeries($request['tmdb_id'], $qualityProfileId, $rootFolder);
-            return true;
+            // Only the add call itself is three-way classified (movie arm).
+            try {
+                $added = $sonarrClient->addSeries($request['tmdb_id'], $qualityProfileId, $rootFolder);
+            } catch (\Throwable $e) {
+                return $this->classifyAddFailure('Sonarr', 'addSeries', $request['id'], $e);
+            }
         } catch (\Throwable $e) {
             $this->logger->warning('Sonarr addSeries failed', [
                 'request_id' => $request['id'],
                 'error'      => $e->getMessage(),
             ]);
-            return false;
+            return self::ADD_FAILED;
         }
+
+        // Persist the dedup key best-effort (movie arm rationale).
+        $itemId = $this->extractNullableInt($added, 'id');
+        if ($itemId !== null) {
+            $this->persistArrItemId($request['id'], $itemId);
+        }
+
+        return self::ADD_APPLIED;
     }
 
     /**
@@ -1302,6 +1507,7 @@ class RequestManager
             'episode'          => $this->extractNullableInt($row, 'episode'),
             'status'           => $this->extractString($row, 'status', 'pending'),
             'rejection_reason' => $this->extractNullableString($row, 'rejection_reason'),
+            'arr_item_id'      => $this->extractNullableInt($row, 'arr_item_id'),
             'created_at'       => $this->extractString($row, 'created_at'),
             'updated_at'       => $this->extractString($row, 'updated_at'),
         ];

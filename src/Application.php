@@ -28,6 +28,7 @@ use Phlix\Hub\Relay\InboundHandshakeGuard;
 use Phlix\Hub\Relay\RelayProxyBridge;
 use Phlix\Hub\Relay\RelayProxyProtocol;
 use Phlix\Hub\Relay\RelayWorker;
+use Phlix\Hub\Runtime\BootPosture;
 use Phlix\Hub\Runtime\CoroutineHooks;
 use Phlix\Hub\SyncPlay\ChannelPendingCommandPusher;
 use Phlix\Hub\SyncPlay\PendingCommandPusherInterface;
@@ -2649,6 +2650,23 @@ final class Application
         $limiterNotice = RateLimiter::multiWorkerNotice($workers);
         if ($limiterNotice !== null) {
             fwrite(STDERR, $limiterNotice . PHP_EOL);
+        }
+
+        // S-hub-edge-34 (phlix-hub-edge-043): one consolidated BOOT-POSTURE
+        // line beside the limiter notice — the still-open hardening knobs
+        // (public binds, plaintext WS surfaces, open signups) folded into a
+        // single greppable advisory instead of four per-listener ones. Purely
+        // advisory: it enforces nothing and changes nothing; every mandate
+        // (the *_require_tls refusals, the secret pre-flight) stays where it
+        // was. A fully hardened boot prints no line at all.
+        /** @var mixed $authConfigPath */
+        $authConfigPath = $this->config['auth_config_path'] ?? null;
+        $authConfig = is_string($authConfigPath) && is_file($authConfigPath)
+            ? (array) include $authConfigPath
+            : [];
+        $postureWarning = BootPosture::warning($this->config, $authConfig);
+        if ($postureWarning !== null) {
+            fwrite(STDERR, $postureWarning . PHP_EOL);
         }
 
         /** @var mixed $dbConfigPath */
