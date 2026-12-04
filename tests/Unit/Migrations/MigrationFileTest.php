@@ -19,6 +19,41 @@ final class MigrationFileTest extends TestCase
     private const MIGRATIONS_DIR = __DIR__ . '/../../../migrations';
 
     /**
+     * Enumerated grandfather list for un-scoped index names (phlix-hub-edge-039).
+     *
+     * The DBA review caught that 009 and 010 BOTH created an index literally
+     * named `idx_owner`, and 011 and 028 BOTH created `idx_status` — single-word
+     * names carry no table context, so they collide across tables and make the
+     * information_schema.STATISTICS probes (and anyone reading SHOW INDEX) guess
+     * which table a row refers to. The later family idiom is table-scoped:
+     * `idx_<table>_<cols>` / `uq_<table>_<cols>`.
+     *
+     * The applied files cannot be fixed: 041 froze every migration's checksum,
+     * so the cure is a closed grandfather list — these exact (file, name) pairs
+     * pass; everything else must follow the convention. The list SHRINKS only
+     * when a cleanup migration renames a legacy index on a table it touches
+     * anyway (delete the entry in the same commit and lower the census), and is
+     * NEVER extended for a new migration.
+     *
+     * @var array<string, list<string>>
+     */
+    private const LEGACY_GENERIC_INDEX_NAMES = [
+        '009_library_shares.sql' => ['idx_collaborator', 'idx_owner'],
+        '010_invite_links.sql' => ['idx_owner'],
+        '011_media_requests.sql' => ['idx_status'],
+        '028_federation.sql' => ['idx_status', 'idx_user'],
+        '029_audit_logs.sql' => ['idx_event'],
+    ];
+
+    /**
+     * Total number of grandfathered names above. Fixed census: any movement is
+     * loud in review. Downward only, in lockstep with a rename cleanup — a new
+     * generic name landing (with or without an allow-list edit) reddens the
+     * census and the per-file guard.
+     */
+    private const LEGACY_GENERIC_INDEX_CENSUS = 7;
+
+    /**
      * @return list<array{0: string}>
      */
     public static function migrationFileProvider(): array
@@ -259,6 +294,116 @@ final class MigrationFileTest extends TestCase
             $name . ' adds an INDEX/KEY under a guard but never probes information_schema.STATISTICS '
                 . '(the review-minor asymmetry: the column probe decided a statement that also created a key)',
         );
+    }
+
+    /**
+     * Every index/constraint a migration CREATES must be table-scoped
+     * (`idx_<table>_<cols>` and its family prefixes) unless it is enumerated
+     * in LEGACY_GENERIC_INDEX_NAMES. Parse the created names, split the ones
+     * that fail the convention, and pin the split against the closed list —
+     * in BOTH directions: an unlisted violation reddens the file, and a stale
+     * allow-list entry (name renamed forward but list left behind) reddens it
+     * just as loudly.
+     */
+    #[DataProvider('migrationFileProvider')]
+    public function testIndexNamesAreTableScopedUnlessGrandfathered(string $file): void
+    {
+        $contents = file_get_contents($file);
+        self::assertNotFalse($contents);
+
+        $name = basename($file);
+        $unscoped = self::unscopedIndexNames($contents);
+        $grandfathered = self::LEGACY_GENERIC_INDEX_NAMES[$name] ?? [];
+
+        self::assertSame(
+            $grandfathered,
+            $unscoped,
+            $name . ' un-scoped index-name set ' . json_encode($unscoped)
+                . ' does not match the closed grandfather list ' . json_encode($grandfathered)
+                . ' — index names must carry their table (idx_<table>_<cols>, uq_<table>_<cols>; '
+                . 'see the ix_/uk_ shapes in 002-005). A listed name missing on disk means a rename '
+                . 'cleanup forgot to delete the entry; a name not listed means a generic name '
+                . 'landed — only a cleanup migration that renames a grandfathered index forward '
+                . 'may move the list (entry + census together).',
+        );
+    }
+
+    /**
+     * The grandfather census is a fixed number, so the whole arrangement cannot
+     * be quietly widened: adding a generic name to an existing file's allow-list
+     * entry still has to survive this count, and the day a rename cleanup lands
+     * the count drops with it (never let a stale entry ride along).
+     */
+    public function testGrandfatheredIndexNameCensusIsExact(): void
+    {
+        $found = 0;
+        foreach (self::migrationFileProvider() as [$file]) {
+            $contents = file_get_contents($file);
+            self::assertNotFalse($contents);
+            $found += count(self::unscopedIndexNames($contents));
+        }
+
+        self::assertSame(
+            self::LEGACY_GENERIC_INDEX_CENSUS,
+            $found,
+            'grandfathered generic index-name census moved: ' . $found . ' names on disk vs '
+                . self::LEGACY_GENERIC_INDEX_CENSUS . ' pinned. Shrink-only — a cleanup migration '
+                . 'that renames a legacy index forward lowers both the list and this number in the '
+                . 'same commit; any other movement means a new generic name landed.',
+        );
+    }
+
+    /**
+     * Whether an index/constraint name follows the table-scoped convention: a
+     * recognized scope prefix (idx_/ix_ secondaries, uq_/uk_/unique_ uniques,
+     * fk_ named foreign keys) followed by AT LEAST TWO underscore-separated
+     * identifier tokens, so the name identifies both its table and its columns.
+     * The early alias tables (idx_ats_*, idx_arg_*, idx_apr_*) satisfy the shape
+     * and are accepted as-is — this guard polices the collision class (a bare
+     * single word reused across tables), not literal table-name matching.
+     */
+    private static function followsIndexNamingConvention(string $indexName): bool
+    {
+        return preg_match('/^(?:idx|ix|uq|uk|fk|unique)_[a-z0-9]+_[a-z0-9_]+$/i', $indexName) === 1;
+    }
+
+    /**
+     * Names this file CREATES that fail the convention, sorted and unique.
+     * Parse shapes: inline `KEY|INDEX name (` inside a CREATE TABLE, guarded or
+     * direct `ADD [UNIQUE] KEY|INDEX name (` (including CONCAT-assembled
+     * prepared strings), and standalone `CREATE [UNIQUE] INDEX name ON`.
+     * `DROP INDEX` targets are always backtick-quoted in this family, so they
+     * never match the bare-identifier pattern; PRIMARY/FOREIGN KEY clauses
+     * without a name token do not match either (a name may not sit directly
+     * before the parenthesis). Line comments are stripped first — the family's
+     * own prose quotes legacy names (067's header names idx_ats_user), and
+     * prose is not DDL.
+     *
+     * @return list<string>
+     */
+    private static function unscopedIndexNames(string $contents): array
+    {
+        $sql = preg_replace('/--[^\n]*/', '', $contents) ?? '';
+
+        $names = [];
+        $inlinePattern = '/\b(?:UNIQUE\s+|FULLTEXT\s+)?(?:KEY|INDEX)\s+([A-Za-z0-9_]+)\s*\(/i';
+        if (preg_match_all($inlinePattern, $sql, $inline) > 0) {
+            $names = array_merge($names, $inline[1]);
+        }
+        $standalonePattern = '/\bCREATE\s+(?:UNIQUE\s+|FULLTEXT\s+)?INDEX\s+([A-Za-z0-9_]+)\s+ON\b/i';
+        if (preg_match_all($standalonePattern, $sql, $standalone) > 0) {
+            $names = array_merge($names, $standalone[1]);
+        }
+
+        $unscoped = [];
+        foreach (array_unique($names) as $indexName) {
+            if (!self::followsIndexNamingConvention($indexName)) {
+                $unscoped[] = $indexName;
+            }
+        }
+        sort($unscoped);
+
+        return $unscoped;
     }
 
     /**
