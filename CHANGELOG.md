@@ -12,6 +12,1263 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+- Hardened buffered relay-proxy replies: an upstream `Content-Type` now passes
+  only under an explicit allow-list (JSON, octet-stream, plain, `text/vtt`,
+  HLS mpegurl, and the `video/`, `audio/`, `image/` families with `image/svg`
+  carved out as scriptable); everything else is relabeled
+  `text/plain; charset=utf-8` with the body bytes untouched, closing the
+  same-origin HTML execution path through proxied responses. `Set-Cookie`,
+  `WWW-Authenticate` and `Proxy-Authenticate` are now stripped from relayed
+  replies alongside the hop-by-hop set, so upstream credentials and auth
+  challenges can no longer ride the hub's origin. The forwarded
+  `X-Forwarded-For` sent to servers now carries the trusted-proxy-resolved
+  client IP (`Request::getTrustedClientIp()`) instead of the raw socket peer,
+  so behind a loopback-terminating proxy the server sees the real client
+  rather than `127.0.0.1`, while untrusted peers still cannot forge the chain.
+  Residual for a follow-up step: the streaming path
+  (`ConnectionResponseSink::STRIPPED_HEADERS`) still copies reply headers
+  with the smaller hop-by-hop-only set and no `Content-Type` allow-list;
+  it serves `/hls`, `/dash` and `/media/{id}/stream` GETs only.
+
+
+### Fixed
+- Coroutine-safe Arr transport injection: the hub's effective-config factory
+  rebuild in `RequestManager::effectiveArrFactory()` dropped any transport,
+  and the stale S425 adjudication in `HubServicesProvider` rested on a false
+  premise (`start.php` enables the CURATED `SwooleRuntime::resolveHookFlags()`
+  mask, which excludes the curl hooks) — so every live-resolver auto-approval
+  paid a blocking-curl worker STALL. New hub-local
+  `Phlix\Hub\Common\Http\CoroutineArrTransport` (Swoole\Coroutine\Http\Client,
+  coroutine-native regardless of hook flags; always-verified TLS with pinned
+  host name, real-file CA bundle only; fail-closed `allow_insecure`; no
+  redirects) is registered as a memoized container entry and injected into
+  BOTH the boot `ArrClientFactory` and the `RequestManager` rebuild seam
+  (new optional `arrTransport` constructor parameter). Degraded no-swoole
+  hosts now fail loud before any socket; the approval stays best-effort
+  (row pending + warning), never a silent stall. The superseded S425
+  adjudication block was rewritten with the corrected law. No new wire
+  error codes.
+
+
+- hub: capped the per-worker realpath() memo at STATIC_FILE_MEMO_MAX with the same clear-on-overflow posture as the stat memo — a flood of distinct 404 candidate paths no longer grows the hit+miss map without limit in a resident worker (phlix-hub-edge-003; the memo is now a class property so the resident bound is unit-pinned).
+
+
+- Security (requests): `GET /api/v1/me/requests?status=available` is now scoped to the authenticated member — previously the arm dialed the unscoped fulfilled-requests queue and leaked every other member's requested titles. `RequestManager::listAvailableRequests()` gained an optional user-id scope mirroring `listPendingRequests()`; the admin queue (`GET /api/v1/admin/requests?status=available`) keeps its deliberate unscoped view (S-hub-edge-04).
+
+
+- Boot DB-ceiling probe now reads `max_connections` THROUGH the admission-gated `config/database.php` (the credential policy runs first, so a production posture without `PHLIX_HUB_ALLOW_DEFAULT_DB_PASSWORD` abstains instead of dialing the published `phlix_hub`/`phlix_hub` pair), opens no private `mysqli` handle of its own (AGENTS.md DB convention: Workerman\MySQL\Connection only), and the old warn-only report became an admission law: worst-case demand (workers x 3 names x pool) above `max_connections - DB_CEILING_RESERVE` (default 10) CLAMPS `DB_POOL_SIZE` to the measured headroom — binding through the env channel each worker's lazy config include reads — or refuses boot with a one-line STDERR diagnosis when not even a one-connection pool fits. [phlix-hub-edge-005, phlix-hub-edge-032]
+
+
+### Fixed
+- Edge-controller error frames now carry a registered machine-readable code on the
+  `code` channel: heartbeat `Bad Request` arms (parse + library-list violation) →
+  `invalid_payload`; hub/admin settings `Invalid payload` → `invalid_payload` and
+  `Validation failed` → `validation_failed`; admin updates `Validation failed`
+  wrong-type arm → `validation_failed`. All codes pre-exist in the @phlix/contracts
+  registry (v0.5.5 fixture) — no new wire vocabulary; the `code` key is additive so
+  existing consumers reading `error`/`errors` keep working byte-identically.
+- `ServerController::heartbeat()`, `SubdomainController` (allocate auth/404,
+  refresh-cert 501, revoke auth) and `RelayController` signpost no longer echo raw
+  exception text in client-facing wire fields: each catch arm returns a constant
+  wire message and threads the exception detail to the operator log (HTTP channel),
+  matching the `HubRestartController` Throwable exemplar. Visible behavior change
+  where an exception message previously leaked (e.g. the 404 `message` now says
+  `Server not found.` instead of `Server {id} not found`).
+- Report-only disposition: the six restart-arm tokens in `HubRestartController`
+  stay code-less per the in-repo spec ruling (openapi restart-500 schema is closed,
+  `additionalProperties: false`); promoting them requires a contracts registry row +
+  release cascade — prerequisite outside this step.
+
+
+- hub: RateLimiter at-cap eviction is now observable-behavior different under load — inserting a brand-new key into a full map first reclaims the fully-expired head run via an amortized O(1) sweep over a reset_at-ordered bucket map (replacing two full O(cap) scans per insert), and if every bucket is still live the victim is the LEAST-RECENTLY-HIT bucket via a recency index, never the soonest-resetting one — a fresh-key flood can no longer evict a victim bucket whose window has nearly elapsed (phlix-hub-edge-010, phlix-hub-edge-028; S-hub-edge-08).
+
+
+- Router dispatch now scans only the candidate pattern set for the request path (first-segment buckets + wildcard arm, registration order preserved) instead of the full table, and OPTIONS preflight matching shares it; class-string handlers are now resolved to one instance per router (per worker) instead of re-instantiated per request. Match outcomes are pinned identical to the legacy full-table scan across the full route manifest corpus. [phlix-hub-edge-011, phlix-hub-edge-031]
+
+
+- hub: Request::getTrustedClientIp()'s default arm no longer constructs a fresh TrustedProxyResolver per call — it resolves TrustedProxyResolver::shared(), one memoized instance per worker; the memo rebuilds when the TRUSTED_PROXIES environment value differs from the snapshot taken at build time (deployment changes env only at boot; mid-process test suites keep per-call semantics), and resetShared() is the explicit injectable seam (phlix-hub-edge-013; S-hub-edge-11).
+- hub: TrustedProxyResolver gains a public isTrustedPeer(string): bool gate (sanitize + validateIp belt + the existing range match), the single authority for "may this direct peer's forwarding headers be consulted at all" (phlix-hub-edge-041; S-hub-edge-11).
+- hub: Request gains getTrustedForwardedProto() — returns the X-Forwarded-Proto header only when the shared resolver trusts $remoteIp as a direct peer, null otherwise (null = no evidence of TLS termination) (phlix-hub-edge-041; S-hub-edge-11).
+- hub: HSTS eligibility now passes through the trusted-proxy gate — Application::hstsEligibleFromForwardedProto() gained a second, nullable $peerIp parameter and returns false for any non-empty proto asserted by an untrusted direct peer; the onMessage closure wires $connection->getRemoteIp() (?: '0.0.0.0' fail-closed coercion) into it, pinned verbatim by the wiring test (phlix-hub-edge-041; S-hub-edge-11).
+- hub: the cookie-auth scheme decision is gated the same way — AuthController::classifyRequest() consults getTrustedForwardedProto() instead of the raw header, so a forged x-forwarded-proto: https from a direct non-proxy peer can no longer mint Secure+session cookies on a plaintext connection; the peer-agnostic localhost-Host leg is untouched (phlix-hub-edge-041; S-hub-edge-11).
+- hub: cookie-surface test helpers now model a real TLS front (trusted loopback peer + X-Forwarded-For carrying 203.0.113.7) instead of a bare forged header, plus new red-first pins: forged-proto-from-untrusted-peer carries no cookies, HSTS seam peer-arms matrix, shared-resolver identity + env-keyed rebuild + reset seam, getTrustedForwardedProto trust arms, and a source pin that Request.php never news a resolver (phlix-hub-edge-013, phlix-hub-edge-041; S-hub-edge-11).
+
+
+- Performance (auth hot path): `DbRateLimiter::hit()` no longer runs the expired-row `DELETE ... LIMIT` sweep inline on every login/signup attempt — the bounded reclaim moved to a maintenance tick (`DEFAULT_SWEEP_INTERVAL_SECONDS = 60`, armed on the count=1 maintenance worker beside the IdleReaper/ServerReaper/federation reapers via `HubServicesProvider::startDbMaintenanceTimers()`; one timer is table-wide, so login/MCP/signup rows all get reclaimed). The request path keeps exactly its upsert + read-back (statement-shape pinned); a row can now be briefly visible past `reset_at` before the tick reaps it, and the next `hit()` restarts the window over it — same admission semantics, no more write-amplification in the auth path (phlix-hub-edge-016).
+
+
+- **HTTP header-phase idle guard (slow-loris cure) — S-hub-edge-15.** Every HTTP
+  worker connection now arms a one-shot deadline at TCP-accept through the new
+  `src/Http/HeaderPhaseGuard.php` (the `InboundHandshakeGuard` family's TIME-domain
+  twin of the M-HUB-30 size cap): a client that trickles headers or falls silent
+  after connect is force-closed at the window with ONE WARN line
+  (`reason=header_phase_timeout`, transport counters only — never payload), instead
+  of holding a worker slot and the vendor reassembly buffer indefinitely. The first
+  complete request dispatch cancels the deadline, so keep-alive idle between
+  requests and every successful client are byte-identical (wire law: no close
+  codes, no envelopes, zero new error codes); `onClose` is a belt.
+  Knob `HUB_HTTP_HEADER_TIMEOUT_SECONDS` (`config/server.php`
+  `http_header_timeout_seconds`, default 30.0 — family value; `0` = off, negative
+  falls back to default), documented in the README Configuration reference
+  (env-vocabulary parity) with a law note beside the M-HUB-30 cap block.
+  New suite `tests/Unit/Http/HeaderPhaseGuardTest.php` (16 tests) pins the full
+  lifecycle — scripted silent close, redaction field-set pin, cancel/identity
+  inertness, double-fire, closing-status silence, contained close/log throws,
+  off-switch, boundary table, arm-failure degrade — plus the acceptance
+  half-request executed end-to-end on a real socket pair (partial head written,
+  deadline fired, socket proven destroyed at kernel level) and its
+  cancel-before-fire counterpart. Blessed into
+  `scripts/parallel/test-durations.json` (0.058 s measured).
+  Findings: phlix-hub-edge-017.
+
+
+### Changed — request approval idempotency: the hub now banks the accepted arr item id and distinguishes refused adds from transport-deaf ones (migration 067_requests_arr_dedup) (S-hub-edge-16)
+- Approving a request now persists the Radarr/Sonarr item id returned by the accepted add
+  (`requests.arr_item_id`, migration 067) and re-approving a row that already carries an id is a
+  no-op that dials the arr backend zero times — the duplicate-approval window between a
+  successful add and a later state write is closed.
+- An add whose answer the hub could not read (raw transport death with no HTTP status) now banks
+  the row in the new `unknown` state instead of reverting it to `pending`; a definite refusal
+  (an HTTP answer) still reverts to `pending` exactly as before. Banked rows stay frozen for
+  admin review: re-approve and reject answer 409, and the availability sweep never touches them.
+- Request row JSON now carries the additive nullable `arr_item_id` field.
+- fix1 (review r1 MINOR): the undecodable-2xx classifier leg (add accepted, item id unreadable -> lands approved
+  without a dedup key, no revert, no unknown bank) gained its single-leg test pin (mutation-proven teeth):
+  Applied result, exactly the pending->approved claim, no persist statement, empty warning/error channels,
+  and the exact 'Radarr addMovie accepted with an unreadable body' info witness (capture logger gained the
+  info channel).
+
+
+- Test hardening (no behavior change): `tests/Support/StubArrTransport.php`
+  now answers the Sonarr series arms (`GET /api/v3/series` → empty listing,
+  `POST /api/v3/series` → 201, plus a `failAddSeries` 500 arm and
+  `addSeriesCalled()`), closing finding phlix-hub-edge-021 — before this the
+  stub covered only the three movie-approval calls and every series request
+  fell into the `{}` catch-all. `tests/Unit/Requests/RequestManagerTest.php`
+  gained the end-to-end Sonarr approval pins: the Applied arm dialing exactly
+  profile-probe → listing → add in order with the wire body pinned
+  (`tvdbId`, `qualityProfileId`, `rootFolderPath`, `monitored`,
+  `addOptions`), the claim-then-revert mirror on a failed add (three
+  statements, exactly one POST, the one `Sonarr addSeries failed` warning
+  named), and the profile-guard symmetry pair — with an intentionally-absent
+  quality profile both the movie arm and its series twin silently refuse:
+  Failed, reverted, folder probe and add never dialed, zero warnings
+  (S-hub-edge-19).
+
+
+- Alexa cert-chain fetch moved to async transport: `CurlCertChainFetcher::startFetch()` (workerman/http-client, strict TLS, single-shot latch) with cold-cache deferral answered as a 429 + jittered Retry-After (S91 retry semantics) instead of a blocking https call on the worker; verified-chain cache kept, refresh jittered (new `cacheJitterSeconds` seam), CACHE_CAPACITY eviction and failures-never-cached invariants unchanged [phlix-hub-edge-022]
+
+
+- Signup domain rejections (400 `validation_failed`) now answer with one constant user-visible sentence; the specific reason (taken username, taken email, input-policy miss) rides log-side on the `auth` channel only — a prober can no longer learn which identity already has an account from the signup response (closes the account-enumeration oracle, S-hub-edge-21 / phlix-hub-edge-024).
+
+
+- Security/consistency (phlix-hub-edge-025, low): uniform byte-identical 404 on `/me` object surfaces. The delete/rename (`ServerManageController`), detail (`ServerDetailController`), relay-token mint (`ClientRelayTokenController`), and get/delete (`RequestController`) arms previously answered unknown ids with 404 and foreign-owned ids with a distinguishable 403 — an existence oracle over server/request UUIDs for any authenticated member. All six surfaces now fold both cases into the same 404 frame (`server.not_found` / `request_not_found`), adopting the `ServerProxyController` M-HUB-27 law; `relay_token.mint` permission-denied auditing for known-foreign probes is retained and stays wire-invisible. No contracts registry change: `server.not_owned` and `not_request_owner` remain registered (openapi `Error.code` enum byte-pinned 205 codes) but no longer emitted by hub; openapi 403 response blocks for the six operations removed and the orphaned `NotServerOwner` component deleted; the `HttpEnvelopeAdoptionTest` rest-sweep bare-frame census re-derived from grep (27 → 23 sites; the old hand-sum under-counted `server.not_found` by one even pre-change). Per-surface differential pins added: foreign-uuid response is byte-identical to unknown-uuid response (status + body). Admin approve/deny surfaces unaffected. Note for the contracts cite-currency wave (WAVE-3 CONTRACTS-01): errors.ts cite coords for `server.not_owned`/`not_request_owner` in these hub files now point at removed emission sites — re-anchor there, not here.
+- Fix round 1 (review majors): the same uniform-404 law extended to the remaining /me object surfaces that r1 left out — share create now answers the `server.not_found` 404 frame for unknown AND foreign-owned servers (`not_server_owner` stays registered, no longer emitted here), share delete/patch fold their `not_share_owner` 403 into the byte-identical `share_not_found` 404, and invite-link create/delete fold `not_server_owner`/`not_link_owner` into the `server.not_found`/`invite_link_not_found` 404s. The capability-scoped `{token}/redeem` surface is deliberately unchanged. Handler layer still distinguishes the internal cases (library/handler tests stay truthful); folds are wire-layer only, with per-surface differential pins asserting foreign-id responses byte-equal unknown-id responses. The openapi spec already declared no 403 on these operations, so no spec rows moved; `Application.php` relay-token mount comment updated to the uniform-404 law.
+- Fix round 2 (review r2 major): rotated the five MemberErrorProseTest dataset rows that still asserted the pre-fold 403 wire frames after fix1 landed — the prose harness now pins the folded 404s (share create and invite create → `server.not_found`, share delete/rename → `share_not_found`, invite delete → `invite_link_not_found`), with a wireStatus() helper documenting the fold mapping and the capability-scoped redeem rows deliberately untouched; targeted gate went 57 tests/5 failures → 57 tests/0 failures.
+
+
+| S-hub-edge-27 | Fixed | auth_token_sessions cleanup (migration 068): the redundant standalone `idx_ats_user` is dropped — user-scoped reads ride the `idx_ats_user_status`/`idx_ats_user_status_last` composites (the FK keeps its leftmost-prefix index) — and `auth_refresh_grants.jti` is widened CHAR(32) to VARCHAR(64), the width 047 already declares for the revoked-token ledger, so the hub reads its two refresh ledgers with one shape. Both legs ride guarded information_schema probes replay-safe in every direction; the pre-cleanup shape stays fully migratable and the healthy shape no-ops (067 was taken by S-hub-edge-16 mid-lane — renumbered 068 in the origin replay; landed as ea994c6b atop 6b2d9cc0). |
+
+
+- The `relay_sessions` retention prune that rides the stale-session reaper tick
+  is now a configurable window instead of a hardcoded seven days. The reaper
+  default re-grounds to a conservative keep-90-days policy (recording closed
+  relay-session rows for ninety days before batched deletion), overridable per
+  deployment via `HUB_RELAY_SESSION_RETENTION_DAYS` surfaced as
+  `config/server.php['relay_session_retention_days']` and threaded through the
+  DI factory into `RelaySessionManager`. The config file stays a raw forwarder
+  (any numeric env value passes verbatim, zero/negative included); the consumer
+  clamps through the estate's shared `ServerReaper::normalizeRetentionDays`
+  rule — non-positive falls back to the shipped default, oversized values cap
+  at the shared 36500-day ceiling — and logs a warning naming the rejected
+  value and the effective window. An explicit `reapStaleSessions()` second
+  argument still wins over the instance window (also clamped). Deletion shape
+  is unchanged: bounded batches of expired CLOSED rows keyed on migration 057's
+  `closed_at` index; OPEN sessions (`closed_at IS NULL`) are never touched.
+  Owner policy row: window length and delete-vs-archive were the two open
+  decisions — this ships delete-not-archive with the window as a config flip,
+  so the owner's final choice lands as an env change, not a code change.
+
+
+- Migrations guard (phlix-hub-edge-039): `MigrationFileTest` now polices index names — every created index/constraint name must be table-scoped (`idx_<table>_<cols>`, `uq_<table>_<cols>` and the family prefixes); the early generic names (`idx_owner` x2, `idx_status` x2, `idx_user`, `idx_collaborator`, `idx_event` in 009/010/011/028/029) ride a closed enumerated grandfather list with a pinned census of 7 that moves only when a cleanup migration renames a legacy index forward. New migrations creating a bare single-word index name fail the suite; stale allow-list entries fail too (both directions mutation-proven).
+
+
+- feat(hub): operator hardening checklist + consolidated boot-posture advisory (docs/operator-hardening.md records bind table, four TLS trios + require_tls mandates, signups close options, JWT secrets posture, edge-15/edge-29 timing rows, journalctl read-back; a single stderr BOOT-POSTURE line is emitted once in the master process at boot when binds, plaintext listener surfaces, or the signup door sit in default posture, beside the RateLimiter::multiWorkerNotice() precedent — advisory by construction, no listener gated or reconfigured; pure class src/Runtime/BootPosture.php with WARNING_TOKEN 'BOOT-POSTURE', openItems()/warning(), missing-keys-read-open defaults; emission wired in Application::boot(); config/server.php and config/auth.php gain comment-only pointer lines; tests/Unit/Runtime/BootPostureTest.php 6 tests/29 assertions blessed into scripts/parallel/test-durations.json same-commit at 0.003; disclosed pre-existing AlexaAsyncCertChainFetcherTest bless debt verified outside this step) [S-hub-edge-34]
+
+### fix1 (r1 MINOR) — VERIFIED-CURED, zero writes this round
+The sole r1 MINOR (docs/operator-hardening.md:37 phantom port `:8801` for the HTTP front door) is already cured on GitHub origin/master by chain-head `cdf2365927e7a382299cf61cb0ddbb1d2a22e987` — subject 'docs(hub): correct boot-posture doc coordinates and mechanism attribution [S-hub-edge-34 r2 fix]', docs-only (1 file, +10/−4), authored atop carrier 1be94047 (merge-base --is-ancestor proven; §3d Haiku trailer per AGENT-RULES.md:85 disk rulebook, matching the carrier). Line 37 now reads 'HTTP front door — the single listener, on HUB_PORT default :8800' (truth: config/server.php:9 `$envInt('HUB_PORT', 8800)`, sole HTTP port — reviewer's own coordinate citation). `git grep 8801` at tip: zero hits. The commit additionally folds two precision corrections (JWT refusal attribution start.php-pre-flight vs container-build MissingJwtSecretException; boot-env-vs-live-row note on the signups item) — both verified true against landed code (Application.php:2667 emit site, src/Runtime/BootPosture.php).
+Provenance (honest): this fixer seat found the cure already landed when it woke (twin-cure class; between the r1 verdict, which recorded tip b716da69, and this dispatch). No duplicate commit authored — count-once law. Fix-round verification performed by this seat: detached gate worktree at cdf23659 in own clone (vendor cp -a, removed after), `vendor/bin/phpunit --no-coverage tests/Unit/Runtime < /dev/null` → RC=0, 47 tests / 180 assertions / 1 sanctioned CoroutineHooks swoole-present skip (doc-guard needle at BootPostureTest.php:55 checks only 'docs/operator-hardening.md' presence — unaffected by the doc edit; zero 8801 needles anywhere). INFO rows untouched per brief: Alexa bless-debt row NOT modified; shared-tree staleness is the orchestrator pointer-sync row. Self-verify pre-reply: cat-file -t cdf23659 = commit; ls-remote master == cdf23659 (tip at check).
+
+
+### Fixed / Changed
+- `POST /api/v1/me/requests` now admits `poster_url` only as a valid absolute
+  http(s) URL of at most 500 characters (the `requests.poster_url`
+  VARCHAR(500) column truth, migrations/011). Values that are not URL-shaped,
+  carry a non-web scheme (`data:`, `javascript:`, `ftp:`, `file:` …), or exceed
+  the character cap now refuse with a flat 400 `{error, code, message}` frame
+  riding the already-registered `invalid_url` code — previously any string was
+  stored verbatim and oversized values truncated or errored at the database
+  depending on strict mode. **Behavior change disclosed:** clients that sent
+  such values receive 400 instead of a silent 201-with-truncation. Admitted
+  values are stored verbatim (admission never mutates); non-string values keep
+  the pre-existing null coercion. Admission runs before the create-budget is
+  spent and before any queue read. `openapi.yaml` gains `maxLength: 500` and
+  the `invalid_url` entry on the operation's 400.
+- fix1 (r1 MINOR-1): test-only — added
+  `testMalformedWebSchemePosterUrlsConvictTheShapeArmAlone` as the unique
+  conviction pin for the filter_var shape arm (space-in-host and raw
+  non-ASCII path witnesses: pass the cap + allowlist arms, fail only
+  shape; mutation M1 arm-stripped now fails exactly that test), and
+  corrected the section comment attribution (bare prose → missing-scheme
+  arm; single-slash `data:` → allowlist arm). Admission logic unchanged.
+
+
+### Changed
+- `src/Requests/RequestManager.php`, `src/Common/Container/Providers/HubServicesProvider.php`,
+  `config/server.php` (phlix-hub-edge-046): Radarr/Sonarr add-targets (root folder and quality
+  profile) are now explicit configuration instead of silent invention. Four new hub-local boot
+  knobs — `HUB_SONARR_ROOT_FOLDER`, `HUB_SONARR_PROFILE_ID`, `HUB_RADARR_ROOT_FOLDER`,
+  `HUB_RADARR_PROFILE_ID` — thread through `config/server.php` and the effective-arr-config
+  resolver into approvals. A configured root folder or profile id is used VERBATIM: the
+  existing-library listing (`getMovies()`/`getSeries()`) and the quality-profile listing are
+  never dialed when the value is configured (call-count pins). Every fallback now logs a
+  NOTICE naming itself and its config key: `inferred-path` (folder inferred from the existing
+  library), `first-advertised-profile` (first advertised quality profile), and
+  `documented-default` (`DEFAULT_RADARR_ROOT_FOLDER` `/movies`, `DEFAULT_SONARR_ROOT_FOLDER`
+  `/tv`, `DEFAULT_QUALITY_PROFILE_ID` `1` — the previously hard-coded literals, now named and
+  documented consts). Zero/negative profile ids and empty-string folders are treated as not
+  configured; the empty-advertised-profiles silent refusal and the historical profile-before-
+  folder resolution order are preserved.
+- Leg choice: the admin-settings surface (new `server.arr.*.root_folder`/`quality_profile_id`
+  keys in `HubSettingsRepository`) was HELD pending its phlix-shared schema-registration duty;
+  the hub-local boot-config/env leg is what shipped. Client-facing config crossing into
+  phlix-shared's `ArrClientFactory` is curated to the factory's own `url`/`api_key`/`enabled`
+  vocabulary (`clientFacingArrConfig()`); hub-side preferences never leak into the shared
+  client layer.
+- Tests: new `tests/Unit/Requests/RequestManagerArrPreferencesTest.php` (10 pins: verbatim-
+  configured zero-dial approvals both providers, probe-only arms, named-fallback notices,
+  boot-only posture, inferred-path arm, junk-id/empty-folder rejection, silent empty-profile
+  refusal, configured-profile survives empty advertised list), new
+  `tests/Unit/Common/Container/Providers/HubServicesProviderArrPreferencesWiringTest.php`
+  (env-knob threading through `config/server.php` + provider forwarding pins), new
+  `tests/Support/EmptyProfileArrTransport.php`; `RequestManagerTest.php` HUB-S47 pins updated
+  for the configured-verbatim signatures plus const pins.
+
+
+### Fixed
+- `src/Http/ConnectionResponseSink.php` (phlix-hub-edge-051): stale drain wakes on
+  a replaced stream can no longer re-arm back-pressure interest. The `onBufferFull`
+  / `onBufferDrain` hooks installed by `head()` now run a cand-identity assertion
+  (the repo's TunnelManager carrier-check family) against a process-wide
+  `WeakMap<TcpConnection, ConnectionResponseSink>` ownership registry before doing
+  anything: a wake queued for a sink that was closed or superseded on that
+  connection is a no-op, and `detach()` is identity-gated so a late repeat detach
+  after replacement never clears the NEW occupant's hooks. Both `body()` death
+  paths (send-failure and the 30 s drain-timeout give-up) now cancel their
+  drain interest at the moment of close instead of leaving the closures installed
+  on the live keep-alive socket. Four regression pins added to
+  `tests/Unit/Http/ConnectionResponseSinkTest.php` (hook-cancel-on-send-failure,
+  hook-cancel-on-drain-timeout, the acceptance stale-wake-after-replacement pin
+  observing the dead sink's resume `Channel::length()`, and the superseded-sink
+  cannot-clobber-new-occupant pin).
+
+
+### Fixed
+- `tests/Unit/Http/ConnectionResponseSinkThrottleLoadTest.php` (phlix-hub-edge-054):
+  the throttle LOAD test is now TWO-SIDED like `CoroutineHooksTest`. Previously a
+  bare class-level `markTestSkipped('ext-swoole is required…')` meant a job on a
+  host without ext-swoole proved NOTHING about the throttle law. Now: the swoole
+  guard moved into a per-arm `requireSchedulerArm()` whose skip names the
+  degraded arm as this file's other side, and the new
+  `testDegradedPacingBlocksTheProcessAndStillKeepsTheCap()` (self-skips only
+  where the extension is loaded, pointing at the scheduler arm) pins the
+  no-swoole behavior: the cap is still realised on a real clock — every byte
+  arrives, the observed rate stays under the same analytic head-start ceiling —
+  but it is bought by BLOCKING the process: the window takes ~1 s of wall clock
+  and a single synchronous `body()` call carries the fragment's ~0.05 s pacing
+  debt (the `usleep()` fall-through the class docblock's corollary describes).
+  `streamThrottled()` gained an optional per-`body()` seconds probe so both arms
+  drive the identical production sink/bucket/framing path. The file is green in
+  either venue (verified on a swoole host and on a `PHP_INI_SCAN_DIR` venue with
+  ext-swoole removed); the CI zero-unjustified-skips gate
+  `scripts/assert-integration-tests-ran.php` gained the mirrored
+  branch-reachability `ALLOWED_SKIPS` entry for the new skip name.
+
+
+- **Fixed (phlix-hub-identity-001, phlix-hub-identity-024):** the login rate limiter no longer launders failure history. A successful login (or password recovery) clears ONLY the authenticated account's own per-account budget leg(s) — the recovery additionally clears the email-keyed leg the real login/reset failures ride, so a just-recovered member is never met with a 429 — and it never resets the shared per-IP bucket, so failures recorded against another account from the same IP survive. A new per-account (username/email-fingerprint) failure leg rides the same LOGIN profile budget and trips independently of the source IP, closing the rotate-the-address attack. MCP-PAT auth success no longer resets the shared per-IP bucket; prior failures stand until the window expires.
+
+Lane context (not for the shipped entry): AuthManager gains accountRateLimitKey/check+record(identifier)/clearRateLimit(identifier) two-leg scoping; RateLimitProfiles registers LOGIN_ACCOUNT_KEY_PREFIX ('auth:login:acct:', 16-hex AuditLogger::identifierFingerprint — profile count stays 16); McpController success-path reset removed; no new wire error codes (existing 429 envelope byte-identical). Rotated pins encode the new law (AuthManagerTest, AuthManagerPasswordResetTest, AuthControllerTest, McpControllerTest) + new tests/Unit/Auth/LoginAttemptBudgetNoResetTest.php (blessed into scripts/parallel/test-durations.json).
+
+
+- Fixed: user deletion now tears down the MCP personal access tokens and login
+  session families too, on the same locked transaction as the OAuth-grant revoke
+  (S-hub-identity-03 follow-up). Deleting an account previously left its MCP PATs
+  valid for ninety days — mcp_tokens carries no FK to users, so nothing revoked
+  them — and the session family went dark only through the 055 FK CASCADE. The
+  guarded delete seam now runs OAuthTokenService::revokeForUser() +
+  McpTokenService::revokeAllForUser() + TokenSessionRepository::revokeAllForUser()
+  (reason `user_deleted`) as REVOKE → MCP_REVOKE → FAMILY_REVOKE before the row
+  DELETE, all staged inside the transaction so a refusal starts nothing and a
+  failing persist rolls every leg back together with the row removal.
+- Hardened: McpTokenService::validate() gained a liveness JOIN against `users` —
+  a PAT whose owner is gone refuses at the store even if a deletion path ever
+  skips the service legs. OAuth refresh rotation refuses a grant whose user no
+  longer exists (last gate before re-minting, audited `oauth.token.refresh_user_gone`);
+  envelope bytes unchanged on every refusal path (no new wire codes).
+
+
+- **MCP PAT bounds** (S-hub-identity-04): the `GET /api/v1/me/mcp-tokens` page is capped at the 200 newest rows (parity with the session picker — the dropped tail is the oldest history, and revocation still accepts any id), and minting a 21st standing token is refused with a 409 `quota.exceeded` (`quota_kind: mcp_tokens`, `quota_reset: on_release`) that writes nothing — revoked and expired rows never occupy a slot.
+
+
+- `auth_token_sessions` revoked history is now retained, not immortal:
+  `TokenSessionRepository::pruneRevokedSessions()` deletes rows whose
+  `status = 'revoked'` AND `revoked_at` is older than 90 days
+  (`REVOKED_SESSION_RETENTION_SECONDS`, batched through the shared
+  `KeySweeper` idiom like every sibling pruner), and `IdleReaper` gained the
+  named guarded job `prune_revoked_token_sessions` on the maintenance
+  worker's cycle — deliberately NOT on the mint path and NOT on the
+  relay-worker tick. Unstamped revocations (`revoked_at IS NULL`) are never
+  collected; cascading FKs clear each retired family's grant ledger.
+  Migration `061_auth_token_sessions_retention.sql` carries the same predicate
+  as a backlog limb plus a guarded (057-shape) composite index
+  `idx_ats_user_status_last (user_id, status, last_used_at)` so
+  `listActiveSessions`' `ORDER BY last_used_at` is offered the index instead
+  of filesorting. New pins:
+  `tests/Unit/Migrations/TokenSessionRetentionMigrationTest.php` (shape,
+  probe non-satisfaction, envelope, constant/window agreement),
+  `tests/Unit/Relay/IdleReaperTokenSessionRetentionTest.php` (scheduling,
+  guard attribution, tick/mint-path absence), and
+  `tests/Integration/Auth/TokenSessionRetentionSweepRealDbTest.php` (real
+  InnoDB sweep semantics, EXPLAIN possible_keys, guard replay both arms).
+  Findings phlix-hub-identity-004 (medium), phlix-hub-identity-018 (low).
+- Census rides in the same commit: `MigrationFileTest` expected list +061,
+  `IdleReaperTest` named-job list +`prune_revoked_token_sessions`, the 055
+  family index-inventory pin +`idx_ats_user_status_last` (hub now carries one
+  composite beyond the server twin's fingerprint), README table claim 37→38
+  with the `auth_password_resets` inventory row the 060 lane left unadvertised
+  (measured-from-red on the pre-existing tripwire arm, not a new-table effect
+  of this lane), and the migration-count prose range widened to 052–061.
+
+
+- `OAuthTokenService::revokeForClient()` (the compromised-client revocation
+  path behind `oauth:client:disable --revoke-tokens`) no longer issues one
+  unbounded `UPDATE ... WHERE client_id = ?`: it now drains as a two-phase,
+  PK-keyed sweep — `SELECT id ... WHERE client_id = ? AND revoked_at IS NULL
+  ORDER BY id LIMIT 1000` then `UPDATE ... WHERE id IN (...)` per batch, the
+  same shape `KeySweeper` and `ClientRelayTokenService::capActiveTokens()`
+  use — so the write takes row locks on a bounded primary-key set instead of
+  scanning (and range-locking) every row of a large client's token history.
+  Sum semantics preserved: the method returns the total rows stamped, so the
+  disable command's `tokens revoked: %d` line and the
+  `OAuthResourceServerTest` live-revoke pin are unchanged. Migration
+  `062_oauth_tokens_client_id_index.sql` adds the leading-column index
+  `idx_oauth_tokens_client_id (client_id)` (053-shape information_schema
+  probe guard) so the sweep's SELECT rides an index instead of a full scan;
+  `revokeForCode`/`revokeForUserClient` already had covering keys and stay
+  single-statement. New pins in
+  `tests/Unit/OAuth/OAuthPruneKeyedSweepTest.php` (`*RevokeForClientKeyedSweep`):
+  two-phase SQL shape + binds, empty-client zero-touch, idle tick selects
+  once and stamps nothing, successive full-batch drain (1000+1), and the
+  migration's index-shape/envelope pins incl. the 045 composite
+  (`user_id, client_id`) non-satisfaction proof.
+  Finding phlix-hub-identity-011 (medium).
+- Census rides in the same commit: `MigrationFileTest` expected list +062;
+  README migration prose range widened 052–061→052–062 and the
+  `oauth_tokens` inventory row now advertises
+  `idx_oauth_tokens_client_id`. The `38 tables` tripwire claim is inert to
+  this change (062 is index-only, no CREATE TABLE).
+
+
+- Fixed: the last-admin guard is now one locked transaction. All four demote/delete
+  surfaces (user:promote --revoke, user:delete, PUT /api/v1/admin/users/{id}/admin,
+  DELETE /api/v1/admin/users/{id}) converge on new UserRepository primitives
+  setAdminGuardingLastAdmin()/deleteGuardingLastAdmin() which run
+  BEGIN -> SELECT id FROM users WHERE is_admin = 1 FOR UPDATE -> guard -> write ->
+  COMMIT (refusal and failure paths ROLLBACK, so a refused demote never writes).
+  Promotion stays monotone-safe and runs outside the lock. The user:delete advisory
+  gate remains for message precedence only; the transaction is authoritative.
+  Envelope bytes unchanged on every refusal path (no new wire codes).
+
+
+- CLI mutating auth/admin commands now emit audit records. The five
+  state-changing `bin/phlix` commands — `user:create`, `user:promote`,
+  `user:delete`, `oauth:client:register`, `oauth:client:disable` — previously
+  changed auth-critical rows with zero trace in `audit_logs`, while their HTTP
+  twins (`AdminUserController`) already wrote `admin_action` records. Each
+  command now takes an optional lazy `callable(): AuditLogger` factory as its
+  final constructor parameter (resolved on execute, never at registration —
+  the `php bin/phlix list` opens-no-sockets law holds) and persists exactly
+  one `admin_action` row on the success path: actions `user.created`,
+  `user.promoted` (both directions, `is_admin` carries the way),
+  `user.deleted`, `oauth_client.registered` (`confidential` only — a dictated
+  or generated secret never reaches the trail), `oauth_client.disabled`
+  (`was_resolvable`, `revoked_tokens`). `AuditLogger` gains `cliActor()` —
+  `cli:<posix-user>` from the effective uid, with `cli:uid:<euid>` and
+  `cli:unknown` fallbacks, never a fabricated identity — and `logCliAction()`,
+  which mirrors the file-channel + DB double-sink of `logAdminAction()` with
+  `user_id` left NULL and the process owner carried in `context.actor`;
+  context passes through the same PII redaction net as the auth paths, and
+  the username a create/promote/delete command knows in plaintext is
+  fingerprinted (`identifierFingerprint`) before either sink sees it. Wiring
+  lives in `bin/phlix` (one shared lazy factory), not the PHP-DI container —
+  the one-shot CLI never boots it. New `CliAuditTrailTest` pins one row per
+  command, the refusal paths emit none, legacy one-argument construction
+  stays silent-by-contract, and a subprocess leg proves production wiring
+  composes the sink honestly (exit 1, never 255). `scripts/parallel/
+  test-durations.json` blessed to carry the new file's duration entry.
+
+
+- `POST /oauth/token` is now budgeted by the failure-counted OAUTH_TOKEN limiter (10 / 60s per worker; per-IP + per-submitted-client-id fingerprint legs) checked before any registry read; spent windows answer the standard 429 `rate_limited` envelope; finding phlix-hub-identity-009 (S-hub-identity-11)
+
+
+- `OAuthClientRegistry::listAll()` no longer selects `client_secret_hash` — the
+  projection contradicted the docblock promise printed directly above it
+  ("`client_secret_hash` is never selected"), and the column was dead weight in
+  every console listing. Removed from the SQL; `find()` still selects the hash,
+  where it is load-bearing for confidential-client verification. New
+  `tests/Unit/OAuth/ClientRegistryListAllTest.php` pins both directions against a
+  projection-faithful fake: the listing SQL never mentions the column, what the
+  listing FETCHES can never carry it (sentinel hashes proven absent), the
+  hash-reading `find()` lookups still fire for non-disabled rows, and the
+  consumer projection the console renders is byte-for-byte what it was.
+  Finding phlix-hub-identity-015 (low).
+
+
+- `AuthManager::register()` now maps unique-index (`uk_users_username`/`uk_users_email`) violations that beat the exists-probes onto the byte-identical 400 `InvalidArgument` signup frame (no raw SQL/password-digest leak; unrecognised 23000 states stay loud); the db-less first-admin fallback crowns a lone first user (`<= 1`, post-insert denominator matching `electFirstAdminAtomically`) instead of never firing. [phlix-hub-identity-016/017]
+
+
+- `Authorization: Basic` client credentials on `POST /oauth/token` are now percent-decoded per RFC 6749 §2.3.1/App B.3 before registry lookup and secret verification, so ids/secrets containing `:`/`%` authenticate; the generated raw-hex credential path is byte-identical (urldecode is the identity there); finding phlix-hub-identity-023 (S-hub-identity-19)
+
+
+- Revoked-jti registry self-prune proven against a real database: new Integration test `RefreshTokenRevocationPruneRealDbTest` pins, via a real `revoke()` call, that past-grace (86400 s) rows are collected, in-grace and live rows survive, the second sweep converges to a clean zero, and the identity-028 driver null-arm answers false for an expired-unpruned re-revoke / true for a live duplicate (phlix-hub-identity-032) [S-hub-identity-25]
+
+
+### Test [S-hub-identity-28] — version lockstep guard: constant, VERSION marker, newest released heading — 2026-12-02
+
+- Finding phlix-hub-identity-037: the only cross-check on the hub's three version homes was `VersionTest::testVersionMatchesChangelogHeading`, a containment probe — a newer heading added while the pair stayed behind passed it, and the root `VERSION` marker (the CoreUpdateCheck self-reported version) sat outside every check. New `tests/Unit/VersionLockstepGuardTest.php` pins the triple to one value: the literal `public const VERSION` declaration parsed from `src/Version.php:28` == the loaded constant == the newest released CHANGELOG heading (first `## [x.y.z]`, with a version_compare newest-first law so an out-of-order insert cannot hide behind position; `[Unreleased]` excluded by grammar) == the trimmed root `VERSION` file. In-memory controls prove the classifier bites (synthetic skew + out-of-order + blind-parse floors); the on-disk mutation check convicted planted VERSION-marker and planted-heading skews (each exactly one red), tree restored byte-identical. The containment-era weakness stays as-is (its own pins untouched); git-side facts for the owner row: sole tag v1.0.0 (c3450faa-era) carries VERSION=0.1.0, 0.2.0/0.4.0/0.5.0 untagged — the AGENTS.md Versioning section gains the tag-cut-at-next-release ritual line, tags never moved in a fix lane, series-naming schism stays an owner call. New test file blessed into `scripts/parallel/test-durations.json` as a measured single-row insert (0.007 s per-file junit, provenance appended); `DurationCacheTracksSuiteTest` set-equality green. (tests/Unit/VersionLockstepGuardTest.php, scripts/parallel/test-durations.json, AGENTS.md) [S-hub-identity-28]
+
+
+- installer: post-install summary no longer echoes the raw DB password (masked to a pointer at the 0600 env file); banner now states registrations are OPEN and the HUB_SIGNUPS_ENABLED=false follow-up; generated env template emits HUB_SIGNUPS_ENABLED=true; --self-test asserts both posture checks (once-018, once-052)
+- config/auth.php: honest open-by-default posture comment for HUB_SIGNUPS_ENABLED (env default true unchanged)
+
+
+### Changed [S-hub-once-04] — the release ritual: tag-pinned updates, `:latest` as release pointer, matching-tree tag guard — 2026-12-02
+
+- New `docs/release-ritual.md` establishes the hub's release procedure for phlix-hub-once-002: the annotated tag is cut by the OWNER from the exact commit whose lockstep trio (`VERSION` file, `src/Version.php` constant, newest released CHANGELOG heading — pinned by `tests/Unit/VersionLockstepGuardTest.php`) carries the matching bare semver, after the release commit boots green through `docker-boot-gate`; the CHANGELOG fold into the new dated heading stays a release-day action under verbatim-history law (no projected dates, entries never rewritten).
+- `config/updates.php` `update_command` no longer tracks trunk: the copy-to-clipboard command now resolves the newest release tag from the `VERSION` marker read (metadata-only; the guard pins trunk's VERSION to the newest RELEASED heading) and fetches the installer AND checks out the code under `v<marker>` — every executable byte comes from a release tag, and before the first tag exists the command 404s loudly instead of installing trunk. The provider fallback defaults in `HubServicesProvider.php` and README's fresh-bootstrap one-liners are named as rotation surfaces in the ritual doc; the `install.sh --update` reset path cannot resolve tag refs yet (dies loud at checkout, never silently on trunk) — the installer leg is recorded there as the named companion fix.
+- `.github/workflows/docker.yml` Compute-tags leg: `:latest` is now the RELEASE pointer — it moves only on a tag push whose ref is `v<semver>` and equals the tree's own `VERSION` (mismatch and malformed refs fail the job loudly, so the stale pre-versioning-scheme `v1.0.0` can never hijack it if re-pushed); a master merge publishes only its immutable per-sha tag. `docker-boot-gate` and the publish job's boot-before-push wiring are untouched.
+
+
+- **openapi contract truth (findings phlix-hub-once-006/-007/-008/-024/-025/-026/-027/-028/-049).** Responses and schemas re-derived from the shipped controllers, spec moved to code (no route or wire-shape changes):
+  - `Server` schema now mirrors `ServerInfoDto::toPayload()` key-for-key — the ten camel keys (`serverId`, `userId`, `serverName`, `version`, `lastSeenAt`, `status`, `hostnameCandidates`, `relayActive`, `libraryCount`, `subdomain`) — with `relayActive` carrying the M-HUB-33 presence-signal law and `status` naming its four conventions as advisory, not gated; `ServerList` reuses the same shape.
+  - Claim family: `ServerClaim` restated to the `ClaimResponse` camel payload (`claimCode`, `expiresIn`, `claimId`, `hubBaseUrl`); `ServerClaimStatus` enum `pending|claimed|expired` with the snake `enrollment_jwt`/`hub_jwks_url`/`server_id` arms documented as present-once-claimed, single-consume DELETE-arbiter semantics, and the never-404 law (unknown or burned claim ids poll `200 {status: expired}`).
+  - Claim ops: `POST /claim` gained explicit `404 claim.code_not_found` / `410 claim.code_expired` / `409 claim.code_already_claimed` / `409 quota.exceeded` arms and now returns `ServerClaimStatus`; `/new` and `/{claimId}` lost their phantom `404`s and `/new` gained the `409 quota.exceeded` server-cap arm (QuotaFrames discriminator named). `429` kept on all three (assertPairingBudget is real).
+  - Relay signpost ops (`POST /servers/{id}/relay`): truth is `400`/`401`-trio/`426`/`501` — the phantom `404`/`429` arms removed; `426 relay.ws_http_endpoint` (`UPGRADE_REQUIRED`, flat `{message, upgrade, ws_endpoint}`, no extra headers) for plain callers, `501` (`NOT_IMPLEMENTED_VIA_HTTP`, `X-WS-Endpoint` + `Link: rel="help"`, `RelaySignpost` body) only for requests that already carry an Upgrade header; description names 426-first and the `:8802` tunnel endpoint.
+  - `403 auth.server_mismatch` documented on every server-scoped enrollment op that emits it (heartbeat/renew/info/`DELETE /servers/{id}`); `403 server.not_owned` on `me/servers/{id}` + access-info; new named response components `ServerMismatch`, `NotServerOwner`, `WsUpgradeRequired`, `ProviderNotConfigured`, `QuotaExceeded` (all reuse registered codes; zero new).
+  - Success-shape fixes: bodiless `204` where the code sends one (invite delete, `me/servers/{id}` delete, `requests/{id}` delete, subdomain revoke, `servers/{id}` disconnect, federation peer/share/delegation deletes); `201` where it sends one (relay-token mint, invite create ×2, admin user create, requests create, federation peer/outgoing-share/admin-delegation creates); `renew` 200 typed `{enrollment_jwt, expires_in}`; `info` 200 now refs `Server`; access-info/subdomain-allocate/requests 200s typed to their real frames, requests create gained the `200` duplicate-echo arm + `400` trio + `409 quota.exceeded`; `requests/{id}` GET/DELETE gained `400 missing_request_id`/`403 not_request_owner`.
+  - Proxy ops: `504 gateway.timeout` documented on all six methods alongside the existing `502` (finding -026).
+  - Federation: `409 provider.not_configured` documented on all eleven guarded mutators; per-op `403 master_only`, `404 *_not_found`, `409` conflict arms (`peer_url_exists`, `peer_key_exists`, `leaf_hub_id_already_bound`, `offer_already_responded`) named.
+  - `RelayToken` schema dropped `ws_url` (the minted frame is literally `{token, expires_at, server_id}`); `info.version` set to `0.5.0` == `VERSION` (was `1.0.0`).
+- **websockets.md doc family (findings -011/-039/-040/-041/-071).** Pre-upgrade deadline paragraph re-spined: knob name + default inline, window-math rationale moved to a blockquote (`-040`); PEM boot decision re-punctuated and its "both ways out" enumerated inline (`-041`); relay signpost section rewritten 426-first matching the shipped `RelayController` arm order (`-008` docs half); the `:8804 Getting there` monolith split into per-entry-route subsections (managed front end / direct dial / unseeded installs / hand-rolled proxies) behind a decision table of install shape × working browser path × firewall posture × native-TLS knobs, all facts preserved and a dangling pre-existing "so there" artifact healed (`-011`); canonical-catalog evidence monoliths (echo cite law, duration-always-0, seconds-vs-ms units, password_hash clause) lifted out of table cells into a Notes list; close-code 1011 cell trimmed (`-039`); federation-plaintext-announce near-dup folded to a cross-reference and the §3.2 material-decision recap condensed to a pointer + the federation-unique `enable_crypto` ERROR fact (`-071`).
+- Gates: `tests/Unit/Http/RouteRegistration/` green (223 tests / 3,528 assertions, notices class identical to baseline, rc=0); `redocly lint` valid with 38 warnings = base parity; acceptance greps (`"504"`×6, `"204"`×10, `"426"`×2, `"410"`×2, version 0.5.0) pass.
+- Report-only (untouched, later-lane territory): `GET /me/servers/{id}` 200 keeps its base `Server` ref although the detail controller wraps nested snake fields (`server.last_seen_at`, `relay_session`, `heartbeat_history`) — pre-existing base mismatch, out of this step's file/scope law.
+
+### r1 (review-loop round 1 cures)
+- openapi: re-added reachable `404 server.not_found` arm on POST /api/v1/servers/{id}/subdomain (dropped by r0 over-trim; SubdomainController allocate emits it for a valid credential naming an unknown server).
+- openapi: 401 prose on both subdomain ops now names the real controller-internal family (`auth.required` / `auth.enrollment_expired` / `auth.server_mismatch` — all 401 per SubdomainController.php arms); claim POST 401 names `auth.required` (AuthMiddleware) + `auth.unauthenticated` (controller defensive arm).
+- openapi: proxy 502 descriptions (all 6 verbs) no longer claim "no live tunnel" — missing/down tunnel is 503 (`ProxyServerUnavailable`); 502 is upstream echo / malformed relay reply only.
+- openapi: `ProxyServerUnavailable` component now enumerates the third discriminator `server.no_tunnel` (RelayProxyManager; already in the frozen Error enum).
+- Record-only (verdict quotes false-to-disk at 32f5e8a8, origin==HEAD, zero grep hits in docs/websockets.md + openapi.yaml + src): the ':8802 route surface / answers HTTP at all' Major quote (M1), the 'no throttle middleware' Info quote (i4), the POST /share-libraries + share.limit_exceeded Minor (m3 — no such path/string in hub spec), and the MeResponse 'exact'-framing Info (i3 — MeController returns {user, claims, servers}; MeResponse already additionalProperties:true; no ProfileController exists). Underlying facts verified; nothing on disk overclaims.
+
+
+### Unreleased — silent fail-open visibility sweep (S-hub-once-07)
+
+- Rate-limiter resolvers in `RelayWorker`, `ClientRelayWorker` and
+  `SyncPlayRelayWorker` announce their fail-OPEN fallback with a one-shot
+  channel warning (`profile` + `error` context) when the limiter service
+  cannot be resolved, instead of silently removing the connect/mount
+  throttle (hub-once-010).
+- Settings fallbacks log a notice once when a live read throws and the boot
+  default takes over: `HubSettingsResolvers::live()` (per-key latch,
+  `@internal resetFallbackAnnouncements()` test seam),
+  `EnrollmentJwtService::effectiveTtl()` and `JwtHandler::resolveTtl()`
+  (per-instance latches) (hub-once-033).
+- Both Application 500 backstops (streaming producer + buffered request)
+  fall back to `error_log()` with exception class/message/site when the
+  channel logger is null, so a failed logger wiring no longer erases the
+  only trace of a 500 (hub-once-067).
+- `MetricsRegistry` now honors its own stated law: `drainRollups()` keeps
+  the drained copy until the next successful drain (implicit send-ack),
+  `restoreUnsentRollups()` hands rows back after a failed flush, and the
+  server-parity `restoreRollups()`/`trimRetainedBuckets()` pair bounds
+  retained buckets at `MAX_RETAINED_BUCKETS` (720). The relay worker and
+  client-relay worker flush-timer catches call the restore path. The
+  HTTP-worker flush catch (Application, metrics window) is a disclosed
+  follow-up outside this step's permitted hunks (hub-once-068).
+- `FederationFrameHandler` logs (info, first + every 20th per counter)
+  unknown binary frame types and malformed/non-object DATA payloads with
+  `frame_type`/`payload_bytes`/`drop_count` context instead of dropping
+  them silently (hub-once-069).
+- `SyncPlayRelayWorker` header docblock: ws-vs-wss stated per transport
+  (plaintext `ws://` default listener, managed `/syncplay/` wss
+  pass-through, opt-in `HUB_SYNCPLAY_TLS*` native wss) and the consumer
+  census refreshed 2026-12-03 — portal/vendored `@phlix/ui` clients and
+  mobile relay-mode speak the canonical catalog; the BARE room vocabulary
+  still has no live consumers, matching the openapi relay note (hub-once-074).
+- Tests: nine existing files extended (no new files, no bless rotation) —
+  warn-once limiter pins x3 workers, notice-once settings pins x3,
+  frame-drop rate-law pins, registry keep-until-ack/ack/trim/no-op pins,
+  and a source-shape pin that the null-logger `error_log()` fallbacks
+  remain present in `Application`.
+
+Disclosures: foreign pre-existing static-analysis debt at base (phpstan
+9 lines incl `RateLimitProfilesTest` x7; psalm 9 src + 2 tests lines;
+phpcs corpus 6 LineLength warnings in `ThemesControllerTest.php` from the
+S-tokens-20 lineage) left untouched — this commit is delta-zero on all
+static gates. `R-010` (response-header census tail row) lives under
+`src/Http/`, outside this step's locks — not touched here.
+
+
+- `src/ServerReaper.php`: the four maintenance sweeps (`markStaleServersOffline`,
+  `sweepHeartbeats`, `sweepAuditLogs`, `sweepDeadFederationSessions`) are now
+  registered as an ordered named job list (`sweepJobs()`) and each runs through
+  its own Throwable guard (`runSweepGuarded()`), scheduled as INDEPENDENT
+  time-sliced `Timer` slots with staggered first-fire instead of one aggregate
+  sequential pass — a slow or throwing sweep can no longer starve its siblings
+  (finding phlix-hub-once-057). Failure reporting to the heartbeat stays
+  sticky-worst per cycle so a failure cannot be masked by a later clean
+  sibling's stamp. `tick()`/`runTickGuarded()` remain as the unguarded
+  aggregate manual/test path; `stop()` added to release the slots.
+- `src/Relay/IdleReaper.php`: the eight DB-maintenance sections now live in a
+  named job list (`dbMaintenanceJobs()`) dispatched through
+  `runDbMaintenanceJobsGuarded()`, which guards each section individually and
+  reports the cycle once (same single scheduled `Timer` slot — multi-slot
+  arming was refused because `OAuthPruneTimerTest` pins exactly one pending
+  task after `startDbMaintenance()`). One throwing prune no longer starves the
+  rest of the cycle. `reapDbMaintenance()` stays as the unguarded aggregate
+  (direct-call tests keep their exact semantics); the in-memory `start()`/
+  `tick()` path is untouched.
+- Tests: +9 pins (`tests/Unit/Hub/ServerReaperTest.php`,
+  `tests/Unit/Relay/IdleReaperTest.php`) — starvation proof (a throwing first
+  sweep/job still runs every sibling), sticky-worst reporting + clean-cycle
+  reset, job census in historical order, unknown-job fail-fast, unwired
+  no-ops, and two source-shape pins that the scheduled slots route through
+  the per-sweep guards (MaintenanceSweepGuardTest:353 idiom).
+
+
+- **access-info endpoint REMOVED from the wire (finding phlix-hub-once-030, delete branch).** `GET /api/v1/me/servers/{id}/access-info` had zero consumers (no web-ui reference, no phlix-server reference); its handler (`ServerManageController::accessInfo` + private `bestDirectUrl`/`buildRelayUrl`) was deleted together with the route registration, the `openapi.yaml` path (the router↔spec↔RouteManifest bijection re-anchored green in the same commit), and the README route-table row. The `buildRelayUrl` half was the sharper hazard: it handed out `https://{sub}.phlix.media` relay-fallback URLs the hub cannot actually serve. `DELETE /api/v1/me/servers/{id}` and the relay-token mint are untouched. A rebuild of access-info needs its own step AND a real web-ui affordance.
+- **Dead consuming half of the wildcard-subdomain plane REMOVED (findings phlix-hub-once-022/-062, delete/demote default).** `src/Hub/RelayRouter.php` deleted whole (class + `HubServicesProvider` factory; `routeBySubdomain`/`extractSubdomain` had zero callers) with its 137-line test. `DnsAliasManager::resolve()` (the host-routing lookup — sole consumer was the deleted router) and `DnsAliasManager::refreshCertificate()` deleted; the class no longer depends on `TlsCertificateManager` at all (ctor 4→3 args, all test call sites rotated). `TlsCertificateManager` demoted to its read-only role: `provisionCertificate()` (the documented throw-stub), `NOT_IMPLEMENTED_MESSAGE`, `getAcmeEmail()` and the constructor's ACME-email/logger params removed. `SubdomainController::refreshCertificate()` — the unrouted 501 handler that no docblock could honestly advertise — removed with its `tls.acme_not_implemented` frame. No live surface advertises a route that is not registered anymore: the class-header "finish-or-remove — decision owed" annotations became an adjudication-landed posture section pointing at the new doc.
+- **The allocation plane STAYS LIVE (verified sole consumer).** `POST`/`DELETE /api/v1/servers/{id}/subdomain` remain wired, spec-documented and consumed by phlix-server `SubdomainClient` (stores `hub-subdomain.json`); allocation still writes the DB row + the static-zone placeholder `A 0.0.0.0` record and reverts on provider failure (Minor-43 / tunnel-031 laws and their tests intact).
+- **config/server.php honesty (finding -022 acceptance (4)).** Gained the keys actually read: `dns_zone_dir` (`HUB_DNS_ZONE_DIR`), `tls_certs_dir` (`HUB_TLS_CERTS_DIR`), `dns_provider` (`HUB_DNS_PROVIDER`), each with reader-documented docblocks. Stopped reading `acme_email` (deleted with the stub). `public_domain` kept as the display-domain env knob its one live reader (`ServerDetailController`, direct `getenv`) actually uses; its "builds relay URLs" docblock lie rewritten to truth. README's config-honesty list updated: the "five exceptions with no env seam" claim is now one (`hub_signing_key_path`); `acme_email` is gone entirely. Env-vocabulary parity test passes with the new names.
+- **Wire law: zero codes added; none revived.** `tls.acme_not_implemented` STAYS registered in the `@phlix/contracts` frozen registry and in the hub openapi error-code enum mirror (pinned by `ErrorCodesOpenApiEnumContractTest` — the mirror is contract-complete, not emission-shaped), and the envelope header-order test keeps its frame as a generic rendering example. The hub emits it nowhere.
+- **Posture doc (DEFAULT per plan conflicts note — server-side + docs/, not web-ui).** New `docs/phlix-media-subdomains.md`: adjudication record (2026-12-04), what is live, what live does NOT mean (the hub serves no `{sub}.phlix.media` traffic; DNS records are placeholders operators publish; TLS material is operator-installed under `{tls_certs_dir}/{sub}.phlix.media/` — allocation responses carry honest-empty tls paths until then), what was removed, the finish-branch law (certs + Host routing + origin-split headers must land together — M2/:8803 containment, `docs/websockets.md`), and the config↔consumer table. `docs/websockets.md` M2 DECISION block re-pointed from the deleted class headers to the adjudication doc.
+- Gates: `tests/Unit/Http/RouteRegistration/` green (223 tests / 3,504 assertions — bijection re-anchored); `tests/Unit/Hub/` 728 tests with the 2 failures PRE-EXISTING (`auth.cookie.enabled` schema-meta pair reproduced on a clean base clone at 27022822, base-probe.log); `tests/Unit/Http/Controllers/` green (1,948 tests); `ControllerRequestsTest` green; `tests/Unit/Contracts/` green (10 tests / 1,109 assertions — enum mirror intact); integration Hub 9 tests DB-guard-skipped (venue); `phpstan` level-9 19 findings ALL in byte-identical foreign files (zero removed-symbol hits — delta zero by attribution); `assert-phpcs-corpus.php` warnings only in untouched foreign files (S-tokens-20-era lines). Pin rotations from measured red (kept evidence): `DnsAliasManagerTest` unique-law counts 2→1 (dns-baseline-red.log); `HttpEnvelopeAdoptionTest` hand-summed ledger server.not_found/server.not_owned 4→3 + census 29→27 (grep site-set proof; gate-envelope-red2.log).
+
+
+- hub SPA: mounted DeviceSessionsPage at stable /app/settings/sessions (GET/DELETE /auth/sessions were live with no browser surface; SettingsPage ?tab=sessions deep link kept) [phlix-hub-once-031]. Chosen 029 remedy is CAPABILITY-GATED HIDING, not widening ServerProxyController BROWSE_SCOPE_ALLOWLIST: books/audiobooks/photo routes are removed from the hub router and the guard redirects any /app/books, /app/audiobooks or /app/photo path to the server directory, so the hub never renders pages whose proxy calls the server-only allowlist would 403 (proxy.scope_denied); the server twin keeps its full media routes. Adding a hub browse scope for them would require a hub-side proxy scope decision the hiding remedy deliberately avoids [phlix-hub-once-029]. mediaGuard.ts now carries the two path families (server-scoped search/music vs capability-hidden books/audiobooks/photo) as the single source, pin-tested. docs/ui-asset-rebuild.md restructured command-first: the npm ci / npm run build / S253 diff block is now a "Rebuild — the commands (hot path)" section ahead of its caveats [phlix-hub-once-072]. /app bundle regenerated deterministically (byte-identical second build) in the same commit.
+
+
+- hub: the 503 "UI unavailable" page is now a minimal valid HTML document (DOCTYPE + head + charset + title; original h1/p frame unchanged inside body), so browsers render a styled error page instead of a bare fragment (phlix-hub-once-059; SharedUiControllerCspTest pins document validity).
+- hub: unmatched routes content-negotiate — a GET/HEAD whose Accept names text/html on a page (non-/api) path now receives a minimal HTML 404 document, while every other client (API paths, POST/OPTIONS preflight denials, no-Accept or JSON-preferring agents) keeps the unified JSON not_found envelope byte-identical; zero new wire codes, all four Router call sites now thread the request (phlix-hub-once-061; RouterTest pins both arms — HTML page arm, API/verb/preflight JSON arms — each strip-mutation convicted by name).
+- hub-once-060 (extend DENIED_STATIC_EXTENSIONS with .env/.log classes) NOT shipped: the coordinated estate-list equality pin tests/Unit/ApplicationStaticAssetCacheTest.php:409 (outside this step's locks) and the byte-coordination with phlix-server HttpHandler::DENIED_STATIC_EXTENSIONS make the extension unsatisfiable in-lane; a widened cross-repo step is required (evidence: /tmp/opencode/phlix-exec-1124/scratch/S-hub-once-14/060-BLOCK-EVIDENCE.md). Application.php carried zero delta in this commit.
+
+
+- Added `PATCH /api/v1/me/servers/{id}` (finding 065): renames the claim's
+  display name only. The update statement touches `servers.server_name` and
+  nothing else — claim-flow fields (version, jwks, hostname candidates,
+  status) stay owned by the claim/heartbeat protocol. The name law mirrors
+  the claim request law byte-for-byte (non-empty, ≤ 255 bytes); violations
+  answer the registered 400 `invalid_payload` envelope with a constant
+  message (no operator-detail echo, no new wire vocabulary). Auth/gating
+  frames are identical to the DELETE surface: 401 / 404 `server.not_found`
+  / 403 `server.not_owned`; success returns the server payload (the
+  documented `Server` schema, mirroring `ServerInfoDto::toPayload()`).
+- Heartbeat 400 envelope law pinned (finding 063): every heartbeat 400 arm
+  carries a machine-readable `code` — `hub.protocol_unsupported` for the
+  protocol-header arm, `invalid_payload` for the strict-DTO parse-failure
+  arm and the library-size-cap arms. The behavior shipped earlier
+  (S-hub-edge-06 / M-HUB-15); this step closes the finding by pinning the
+  envelope as executable law (protocol-arm code key + parse-arm
+  code/constant-message pins) and documenting all three arms in the openapi
+  heartbeat 400 response (previously only the header case was referenced).
+- Route documented under `"/api/v1/me/servers/{id}": patch` with
+  `x-phlix-middleware: [AuthMiddleware]`, `serverName` requestBody schema,
+  and 200/400/401/403/404/429 responses; declared in the test route
+  manifest closed set (ApplicationRouteCompositionTest gate).
+- Deviation note: the handler lives in `ServerManageController` (which
+  already owns `DELETE /me/servers/{id}` with the auth + ownership +
+  DB-write seams), not `ServerController` named in the step's stale file
+  list — `ServerController` is the enrollment-JWT surface and has no
+  userId/db access. Findings 063/065 both concern these code paths.
+- Tests: `ServerManageControllerTest` +9 rename tests (401/404/403,
+  empty/non-string/oversized 400 arms, 255-byte boundary stays legal,
+  happy path with name-only SQL + bind-key-set law pins, owner-scoped
+  WHERE law); `ServerControllerTest` +1 parse-failure envelope test and
+  the protocol-header test now decodes and pins its `code`/`message`
+  keys. Mutation convictions: clobbering a claim field in the UPDATE,
+  loosening the length cap past the claim law, and dropping the `code`
+  key from either 400 arm each redden exactly their pins.
+
+
+- Added self-service password reset (Phase 1) for members who forget their
+  password: `POST /api/v1/auth/password/forgot` and
+  `POST /api/v1/auth/password/reset`, both public (no bearer/cookie) beside the
+  auth pair, with zero new wire codes (400 `auth.missing_credentials` /
+  `validation_failed`, 401 `auth.invalid_credentials`, shared 429 fold).
+  Migration `060_auth_password_resets.sql` stores tokens hashed at rest
+  (SHA-256 of a 32-byte CSPRNG secret; the raw value is never persisted), with
+  a one-hour TTL, a UNIQUE hash, and atomic single-use spend — the same
+  `consumed_at IS NULL` verdict law as `auth_refresh_grants`, pruned by the
+  same KeySweeper batch law. The forgot leg answers the byte-identical
+  "If that account exists…" ack whether or not the address resolves (unknown
+  emails consume one login-budget unit and audit a fingerprint, so neither the
+  body nor the limiter budget leaks existence); confirming requires the policy
+  check before the spend, and a winning spend rotates the secret through the
+  Argon2id SSOT, retires every other outstanding token of the account, revokes
+  ALL active device sessions (`password_reset`), and audits
+  `user.reset_password` with `self_service`/`reset_token` context. Because the
+  hub has no mail transport, the raw token surfaces only on the AUTH log
+  channel for operator hand-off during rollout — the README FAQ now states
+  that honestly and keeps the admin `POST /api/v1/admin/users/{id}/
+  reset-password` path as the practical fallback. Routing, openapi operations,
+  route-composition/manifest pins, and `README.md` carried through.
+  Finding phlix-hub-once-064 (low).
+
+
+- Added an admin OAuth client management surface so operators can onboard clients
+  without shell access: `GET /api/v1/admin/oauth-clients` (listing),
+  `POST /api/v1/admin/oauth-clients` (register/re-register), and
+  `POST /api/v1/admin/oauth-clients/{id}/disable`, all behind the shared
+  AuthMiddleware + AdminMiddleware pair (401 `auth.required` / 403
+  `auth.not_admin` byte-identical frames, zero new wire codes). The HTTP surface
+  rides the same `OAuthClientRegistry` as the console commands: same upsert
+  replace-and-re-enable semantics, same newline-in-URI and unknown-scope
+  refusals, same 32-byte generated secret returned exactly once (a generated
+  `client_secret` appears only in its 201 response, never in logs or audits;
+  a supplied secret is never echoed). Disable answers `tokens_revoked: false`
+  honestly — token revocation stays the shell's `--revoke-tokens` opt-in.
+  `docs/oauth-client-admin.md` records the CLI-vs-HTTP parity table and the
+  three documented divergences; `openapi.yaml` carries the three operations.
+  Finding phlix-hub-once-066 (medium).
+
+
+### Unreleased
+
+- Requests: `markAvailable` is now the availability funnel — on a won approved-to-available transition it delivers `notifyAvailable` through a second, ADMIN-queryable sink (pull-model, no push fan-out): each lifecycle notice (submitted/approved/rejected/available) now also stamps an `audit_logs` row attributed to the requesting member (event `request.*`, resource = request id, context carries title/message); the audit-log read route is registered admin-only (auth + admin middleware — a member gets 403), so what the requesting member observably sees is the request-list status ('available' rows). The HUB-log sink is unchanged; audit-stamp failure degrades to a warning and never loses the log line or a completed transition. `notify*` calls from the controller now carry the request id for resource attribution.
+- Requests: new `checkAvailableRequests()` sweep + `bin/phlix requests:check-availability` console command (operator cron) — the observation site: approved movie/series requests are promoted to available when Radarr reports the movie imported (`movieFile` present) or Sonarr reports episodes on disk (`statistics.episodesFileCount > 0`), matched by TMDB id. At lane start a repo-wide grep found NO pre-existing hub transition source feeding `available`, which is what made the pair dead; the CLI is now that source. Unconfigured or unreachable arr backends degrade to per-type skip with warnings; nothing approved short-circuits before touching arr; the command exits nonzero on catastrophic sweep failure.
+- Requests: `RequestNotification` delivery truth rotated — the class previously self-declared "logged, not delivered / no user was notified" (zero-caller finding phlix-hub-once-003 + sink finding 005); it now states the two real sinks (hub log + admin-queryable audit trail attributed to the member — not member-queryable, pull-model) and keeps the product-gap note that push channels (email/push/WebSocket fan-out) remain absent.
+- Requests: container wiring — `RequestNotification` gains the `AuditLogRepository` sink and `RequestManager` gains the notification seam at the container boundary, matching the constructor tails.
+
+
+### Fixed
+- Library shares are now server-scoped (finding phlix-hub-tunnel-001, high). The
+  `library_shares` UNIQUE key `uk_library_share (owner_user_id, collaborator_user_id,
+  library_id)` omitted `server_id`, so a second server's all-libraries (`''` sentinel)
+  grant to the same collaborator collided with the first server's live row and returned
+  a permanent 409, and re-granting a revoked tuple on a different server re-homed the
+  revoked audit row onto the new server (`reactivateShare` rewrote `server_id`).
+  Migration `064_library_shares_server_scoped_uk` widens the constraint to
+  `(owner_user_id, collaborator_user_id, server_id, library_id)`
+  (`uk_library_share_server_scoped`), shape-probed and idempotent on every apply
+  history; `LibrarySharingHandler::findAnyShareByTuple()` now filters on `server_id`,
+  and `reactivateShare()` refuses a cross-server reactivation (it only ever updates the
+  revoked row in place — the row's `server_id` is an audit fact and is never rewritten).
+  The duplicate-key belt is re-scoped to its remaining honest purpose: mapping an
+  out-of-band raw-SQL/restore INSERT racing the same server's tuple to the byte-identical
+  409. Invite-link redemption forwards the invite row's `server_id` unchanged; the `''`
+  all-libraries sentinel now occupies its own server-scoped tuple.
+
+Migration count: the hub README's 052–062 note advanced to 052–064.
+
+
+- Fixed (phlix-hub-tunnel-017): `LibrarySharingHandler::updateSharePermission()` and `::revokeShare()` no longer discard the UPDATE's affected-row count — the write is now the authorization verdict. A share revoked or deleted concurrently between the snapshot read and the write answers 409 "Share changed concurrently — retry" instead of a 200 backed by an audit-log line for a write that never landed (mirrors the existing reactivate-share discipline). The sequential double-revoke stays silently idempotent at the read guard. Because MySQL reports CHANGED rows, the permission write's zero verdict is resolved by a liveness re-read under the same authorization arms plus value equality: a live row already carrying the requested permission converges silently (idempotent client retries never deadlock in 409), while a genuinely lost race still refuses (review round-1 minor).
+- Fixed (phlix-hub-tunnel-048): share writes now authorize the server's CURRENT owner, not just the grant-snapshot owner. `revokeShare()` refuses 403 "You do not own this server" once `servers.user_id` has moved (probe before the write), and both `revokeShare()` and `updateSharePermission()` bind the current-owner fact inside their UPDATEs via a `JOIN servers` — a transfer racing the probe window lands as a refused no-op. Post-transfer policy documented on the methods: transferred servers keep existing share rows as audit facts; the outgoing owner is locked out of every share write the instant ownership moves; cleanup of ex-owner rows is a transfer-hook follow-up.
+- Fixed (phlix-hub-tunnel-025): `getDistinctLibrariesForServer()`'s collaborator arm now answers the direction its docblock always promised — libraries shared TO the requesting user on that server (`collaborator_user_id` bound), live rows only (`revoked_at IS NULL` plus the PHP-clock expiry predicate every other share read applies). It previously filtered `owner_user_id`, which could only ever return rows the owner arm already served; latent for any future caller that reached the arm (wire today 403-gates non-owners). New law-pin tests cover both arms' SQL, the concurrent-revoke 409, the transferred-server 403, idempotent revoke silence, and the '' wildcard-never-surfaces convention.
+
+
+- Fixed (phlix-hub-tunnel-018): invite-link revocation is now durable. `revokeInviteLink()` rewrote the counter (`max_uses = use_count`), so a redemption that failed after its burn ran its refund (`use_count = use_count - 1`) and resurrected the revoked link to a redeemable state. Migration `066_invite_links_revoked_at` adds `invite_links.revoked_at INT UNSIGNED NULL` (guarded COLUMNS probe) with `idx_invite_revoked_at` (guarded STATISTICS shape probe, the 051 prune-index rationale), DELETE now stamps `revoked_at = COALESCE(revoked_at, :now)` (first-revoke time survives re-deletes), and both the burn and refund UPDATE predicates carry `revoked_at IS NULL` — a refund can never revive a revoked row, and redeem refuses 410 "Invite link has been revoked" on the durable fact (checked before the expiry fact). The `InviteLink` DTO carries `revoked_at` on the wire payload with `isRevoked()`/`canUse()` ranking it first; openapi documents the field and folds revoked into the redeem 410 description.
+- Fixed (phlix-hub-tunnel-030): the first-ever invite grant renders the server's declared library name instead of the `'Shared Library'` sentinel. `getLibraryName()` consulted only `library_shares` — which has no row yet on the first grant for a library — so the collaborator's share row was created under the placeholder while `server_libraries.library_name` held the real name. The lookup now reads `server_libraries` first, falls back to the existing share-row name, and keeps the sentinel only when neither source has it.
+
+Migration count: the hub README's 052–065 note advanced to 052–066.
+
+
+### Fixed
+- `library_id` column typing is normalized to `CHAR(36)` across the hub
+  (finding phlix-hub-tunnel-033, low). The library identity was declared two
+  ways — `CHAR(36)` on `shared_libraries`/`server_libraries` (003/031) but
+  `VARCHAR(255)` on `library_shares`/`invite_links` (009/010) — so every
+  cross-table library equality rode MySQL's implicit type coercion. New
+  migration `065_library_id_char36_normalize` (049/059/064 guarded family)
+  narrows the two outliers and carries repair-on-divergence probes for the
+  two by-birth columns; each column keeps its own nullability, preserving the
+  documented wire convention: the `''` all-libraries sentinel on
+  `library_shares` (NOT NULL) versus NULL "no library picked" on
+  `invite_links`, unified to `''` only at redemption. The base DDL of
+  009/010/003/031 is untouched (checksums held); the migration is a no-op on
+  every healthy chain and fails loud, operator-described, on any stored
+  value wider than 36 characters. `LibrarySharingHandler` and
+  `SharedLibraryDto` docblocks now record the typing and sentinel convention,
+  and the share payload note tells consumers to treat `''` as the wildcard,
+  never as an identifier.
+
+Migration count: the hub README's 052–064 note advanced to 052–065.
+
+
+### Unreleased — Federation handshake ordering: post-proof identity bind, pre-auth DB silence
+
+- **Master `hub_hello` is now STATELESS (no pre-auth DB writes).** The HELLO leg
+  no longer binds `leaf_hub_id`, no longer registers a federation session row and
+  no longer flips `federation_peers.status` to `connected`. It only negotiates the
+  version, checks the peer's registered key/row/status, refuses a mismatch against
+  an ALREADY-BOUND identity, and begins the in-process handshake with a fresh
+  ceremony UUID as its handle. A churned socket cannot amplify HELLOs into DB
+  writes (extends the M-HUB-11 law that already governed the version gate).
+- **Identity binding moved to the signed `hub_hello_auth` proof.** `leaf_hub_id`
+  is persisted via `setPeerLeafHubId()` only after the leaf's Ed25519 signature
+  over `{session_id, nonce, leaf_hub_id}` verifies against the peer's registered
+  public key — the master now mirrors the leaf's proof-before-claims posture
+  (H-4). For an already-bound row the mismatch check still refuses (audited).
+- **Order inside `handleHelloAuth` is now: carrier check → consume → SIGNATURE
+  VERIFY → identity reconcile (bind or refuse) → markVerified → persist.**
+- **Pre-proof refusals are audit-DB-SILENT.** `handshake_stale_connection`,
+  `handshake_unknown_or_replayed` and `handshake_proof_failed` refusals come from
+  writers the crypto never authenticated, so they write ZERO audit rows — they are
+  loud in the relay file log with an explicit `audit => suppressed-pre-proof`
+  marker instead. Post-proof refusals (`handshake_identity_mismatch` over a
+  verified signature, `handshake_connection_superseded`) keep the full
+  `logHubConnect(false)` + `logFailedAuth` trail.
+- **Session/status persistence happens exactly at verification.** After a
+  verified proof: `registerSession()` + `updatePeerStatus(connected)`, then the
+  share push and the success audit — same writes, now behind the proof.
+- **Heartbeat no-op during a fresh ceremony.** With no session row before
+  verification, a heartbeat mid-ceremony would previously take the zombie
+  `session_expired` close path; `handleHeartbeat` now returns while a
+  non-stale pending handshake exists. New
+  `FederationSessionManager::hasFreshPendingHandshake()` (inverse window of
+  `isPendingHandshakeStale`) backs the gate; the 30s stale arm still reaps
+  half-open ceremonies.
+- Docs: `docs/websockets.md` AUTH-step prose + `openapi.yaml` :8805 handshake
+  rows updated (stateless HELLO, proof-bound identity, pre-proof audit silence,
+  fresh-ceremony heartbeat no-op). `getPeerById`/`setPeerLeafHubId` docblocks
+  re-anchored to the new bind site.
+- Tests: HELLO persistence pins flipped to never(); new pins for proven-payload
+  binding (call-ordered), post-verify session/status counters, fresh-ceremony
+  heartbeat no-op; ceremony test replay expectation now zero audit rows and the
+  opaque ceremony handle.
+
+Files touched beyond the step roster (disclosure): `src/Federation/FederationSessionManager.php`
+— gained `hasFreshPendingHandshake()` only; the step named FederationFrameHandler's
+heartbeat gate, and the manager method is its honest completion (not in the step's
+lock list, single additive public method, zero behavior change elsewhere).
+
+
+### Fixed — federation flap-DoS: verified incumbent cannot be evicted by unverified newcomer (S-tunnel-06)
+
+A leaf hub's route `hub_id` is public information, and until now ANY new
+socket presenting the same id on `ws://:8805/relay/federation/{hub_id}`
+CLOSED the incumbent — including a fully verified one — and the replace
+path dropped the H-4 verified stamp as collateral. An attacker who only
+knew a peer's id could therefore flap the legitimate verified link every
+reconnect window (the 10/60s/IP connect limiter slowed it, never
+stopped it).
+
+`FederationConnectionManager::addConnection()` now returns a bool and
+REFUSES displacement while the registered socket holds a live verified
+stamp: incumbent, stamp and maps survive untouched, and the controller
+closes the newcomer with the machine reason
+`verified_incumbent_present` before writing any per-connection state.
+Replacing a still-unverified incumbent keeps the previous
+close-and-replace rule, and a successor after the incumbent's
+legitimate departure still starts unverified — proof never
+transfers. Refusals are counted (`getEvictionRefusals()`,
+process-local like the connection maps) and warning-logged with the
+first-plus-every-20th throttle on the RELAY channel; no audit-DB row is
+written because the refusing socket has no proven identity yet.
+
+Findings closed: `phlix-hub-tunnel-010`.
+
+
+### Fixed
+- `FederationPeerManager::isTextFrame()` no longer parses. The classifier used
+  to run `Json::decodeInbound()` at the DEFAULT 512-level depth on every
+  arriving payload purely to answer the text/binary yes/no: hostile garbage
+  frames forced the deepest parse the decoder allows for the cheapest outcome
+  (a free drop at the shape gate), and legitimate frames were then parsed a
+  SECOND time at depth 4. Classification is now a pure byte sniff
+  (first byte `{`/`[` = text candidate; `json_encode` output never leads with
+  whitespace, and the `0x00` binary envelope head cannot collide with a
+  delimiter), so any inbound payload pays at most ONE bounded depth-4 parse
+  at `isProtocolShapedFrame()` — the shape gate remains the authority on
+  whether a candidate is protocol-shaped and chargeable. Disclosed delta:
+  whitespace-prefixed JSON is no longer classified text; no estate producer
+  emits it, and such a frame now free-drops (link untouched) instead of
+  charging a hit. The leaf-side validate-then-charge order is deliberately
+  kept (charging refusals would restore the review-hub__asphp R2 DoS lever).
+- `FederationWorker::onMessage()` (master side) no longer lets unverified
+  sockets burn a victim leaf's frame budget. The claimed hub id's identity
+  bucket (`federation_frame:<hub_id>`, 120/60 s) is now charged ONLY by the
+  socket that actually carries the H-4 verified stamp for that id
+  (registered connection identity + `FederationConnectionManager::isVerified`);
+  every other (pre-verification) socket charges its own trusted client-IP
+  bucket (`federation_frame_ip:<ip>`), and a socket that can be attributed
+  neither way dispatches UNCHARGED (fail-open). Forging a victim's hub id can
+  now only burn the forger's own IP headroom. The three keyspaces
+  (`federation_frame:` / `federation_frame_ip:` / leaf-side peer id) are
+  disjoint by prefix.
+- The trusted client IP is now resolved ONCE per connect
+  (`FederationWorker::resolveClientIp()`) and feeds BOTH the connect bucket
+  and the pre-verification frame bucket, so a thrower cannot be charged
+  differently on the two gates; a resolver throw is named on the log and
+  leaves the connect unlimited (R2 arm of the M-HUB-14 law preserved).
+
+### Tests
+- `FederationWorkerRateLimitTest`: pre-verification keying law re-pinned
+  (per-IP, not claimed-id); 5 new tests — attacker-IP bucket never the
+  claimed identity bucket, verified socket charges the identity bucket,
+  superseded socket falls back to its IP bucket, unattributable socket
+  dispatches uncharged, connect/frame buckets share the resolved IP (XFF).
+- `FederationPeerManagerFrameBudgetTest`: source-law pin (classifier is
+  parse-free; zero default-depth `Json::decodeInbound` sites remain),
+  candidate classification table, deep-nested junk costs one bounded parse
+  and drops free, whitespace-prefixed frame now drops free.
+
+### Tests (fix round r1)
+- `FederationWorkerRateLimitTest`: added
+  `testRegisteredButUnverifiedSocketChargesIpBucketNotIdentity` — the
+  registered-but-unverified window (controller `addConnection` done, H-4
+  stamp not yet laid) must charge the IP bucket, never the claimed-id
+  identity bucket. Review round r1 mutation M1 (dropping the `isVerified`
+  arm of `frameBucketKey()`) previously kept the whole suite green; it now
+  reddens exactly this pin (proved in-clone: 1 failure, the new test).
+  Test-only; src unchanged.
+
+
+- Federation dial-side TLS posture (findings phlix-hub-tunnel-042/-028, step S-tunnel-08): a leaf→master dial of a peer configured with a plaintext `http://`/`ws://` scheme no longer downgrades in silence — `FederationPeerManager::buildMasterDialPlan()` now emits a rate-limited SECURITY advisory on the RELAY channel (at most one per `PLAINTEXT_DIAL_ADVISORY_WINDOW_SECONDS` = 300s window, so the 5..60s reconnect ladder cannot spam it) that names the raw configured URL, the H-4 ceremony's unbound-to-TLS gap, the proxy-fronted topology where plaintext is intended, and both ways out (peer URL to `https://`, or the mandate). `HUB_FEDERATION_REQUIRE_TLS` now fails BOTH ends of the link closed: with the mandate enabled, a plaintext leaf dial throws before any socket is opened — the refusal rides the three existing dial escape sites (boot catch, reconnect tick, push-channel command), logs loudly, and re-arms the backoff chain; TLS and bare-host (legacy secure-by-default) masters are untouched by the mandate. One operator env, one posture, both directions — mirroring `FederationWorker::tlsBootPosture()` on the listener side; the dial side reads the env directly (like the `PHLIX_FEDERATION_CA_BUNDLE` law) with the exact config truth table, no new config key.
+- `FederationHandshake` class docblock records the deferred channel-binding design: the canonical bytes deliberately bind no TLS channel material (RFC 5929); adding a channel-binding fingerprint is a hub↔hub wire change gated behind a `PROTOCOL_VERSION` bump under the M-HUB-11 negotiation law and is deliberately not funded here (finding phlix-hub-tunnel-028).
+- Docs/spec/config surface: `docs/websockets.md` `:8805` section gains the **Dial-side TLS posture (leaf end)** paragraph; `openapi.yaml` `x-phlix-websockets` `:8805` entry gains a `tls:` field (listener TLS + dial posture in one row, mirroring the `:8802` shape); `config/server.php` federation comment records that `federation_require_tls` now mandates bind AND leaf dials.
+- Test law pins (in `tests/Unit/Federation/FederationMasterTlsDialTest.php`, mirroring the inbound `FederationWorkerTlsPostureTest` shape): posture truth table, advisory/refusal wording duties, mandate env truth table pinned equal to the config key's shape, fail-closed refusal asserted at the real `buildMasterDialPlan()` seam with the exact refusal message, warn-exactly-once-per-window with window-rotation re-arm, TLS/bare-host masters silent under the mandate, and a wiring law that the dial-plan branch actually consults the posture machine.
+
+
+### Fixed
+- The `phlix.federation.master_push.command` envelope gained a sixth field,
+  `push_secret` (`FederationPushProtocol::COMMAND_SECRET_FIELD`). The broker
+  socket on `127.0.0.1` is reachable by ANY same-host process, and before this
+  change any such process could inject push commands into the `:8805`
+  subscriber. Blast radius was bounded (the dispatcher re-applies the H-4
+  `isVerified` gate per target, so commands could not forge links — only
+  force re-pushes of already-entitled data), but the access control belonged
+  on the broker itself, not only behind it.
+- The master mints (or adopts) the secret ONCE, pre-fork, as the very first
+  act of `FederationWorker::start()` (`handoffPushSecret()`, before even the
+  M22 TLS posture decision): `bin2hex(random_bytes(32))` exported via
+  `putenv` + `$_ENV` + `$_SERVER` under `HUB_FEDERATION_PUSH_SECRET`
+  (`COMMAND_SECRET_ENV`), so every forked child — the `:8805` federation
+  worker AND the HTTP workers running `FederationPushBridge` — inherits the
+  identical value through the process environment. An operator-pinned
+  non-empty `HUB_FEDERATION_PUSH_SECRET` is adopted verbatim instead
+  (restart-stable secret, same idiom as the other env-first secrets).
+- `FederationPushDispatcher::onCommand()` verifies the secret FIRST, before
+  any field parsing: a supplied secret that is absent, not a string, or does
+  not `hash_equals` match the expected value is refused with a warning and NO
+  reply (the publisher's reply timeout degrades to `false` exactly as for the
+  malformed-command doctrine; the supplied/expected values are never logged).
+  A dispatcher configured with NO expected secret at all (no ctor param, no
+  env) fails CLOSED — every command is refused with a loud error naming the
+  missing mint handoff. There is no production shape that reaches a dispatcher
+  without the handoff (master `start()` precedes every fork), so fail-closed
+  can only fire on misconfiguration, never on a live link.
+- `FederationPushBridge` (HTTP-worker publisher) always carries the field:
+  resolved from its ctor override or the environment, published as the sixth
+  envelope key (empty-string marker when unconfigured, so the wire shape is
+  uniform; the dispatcher-side verification is the authority). Both classes
+  keep ctor-override-else-env resolution, so container wiring needed no edits.
+
+### Tests
+- New `FederationPushDispatcherTest` (11 pins): field/env-name contract,
+  correct secret crosses the gate (leaf-family offer with no peer manager
+  wired returns the one `delivered:false` reply that proves execution),
+  missing / foreign / non-string secrets refused with zero replies,
+  fail-closed dispatcher (param null + env cleared) refuses even a
+  fully-shaped command, env adoption for both dispatcher and bridge, bridge
+  six-key envelope order pin, and `handoffPushSecret()` shape law — 64-hex
+  mint, exported to `getenv`/`$_ENV`/`$_SERVER`, idempotent second call,
+  verbatim adoption of an operator-pinned value, and minting even when
+  `start()` later throws (refusal path cannot strand the children secretless).
+- `FederationPushChannelRoundTripTest`, `FederationLeafLinkOwnershipTest`,
+  `FederationWorkerExceptionBarrierTest`: wired through the shared-secret
+  seam (new ctor args + `push_secret` in hand-built envelopes); the
+  round-trip malformed-field provider now iterates all six envelope fields
+  and the key-set pin asserts the six-field order including `push_secret`.
+- `scripts/parallel/test-durations.json` re-blessed from a full serial Unit
+  profile (single new key for this lane's file; host-noise values rotate as
+  in prior blesses).
+
+
+### Fixed
+- RelayProxyBridge reply delivery is now a SINGLE bounded deliverer that fails
+  LOUD (finding phlix-hub-tunnel-003, high). `onReply()` previously spawned a
+  fresh coroutine fiber for EVERY overflowing reply phase, each retaining its
+  full ~64KB payload — so a slow consumer could grow an unbounded backlog that
+  defeated the 32-slot stream channel the buffer bound existed to enforce, and
+  cross-phase ordering rested on an unspecified fiber wake order. Worse, when
+  a spawned deliverer's push timed out, `dropReply()` silently untracked the
+  request: the consumer's stream then ended TRUNCATED behind an already-sent
+  200 head with no signal on the wire or in the logs beyond a warning. The
+  bridge now keeps at most one deliverer per request (a `delivering` token
+  gates creation), parks subsequent overflowing phases in a per-request FIFO
+  capped at `REPLY_OVERFLOW_QUEUE_CAPACITY` (32 — total bridge-held bytes per
+  request are now actually bounded: 32 channel slots + 32 queued phases of
+  ~64KB fragments), and on exhaustion fails the delivery EXPLICITLY from the
+  single failure point `failReplyDelivery()`: the pending entry is dropped,
+  the reply channel is closed (waking the consumer), `relay_reply_drops` is
+  counted, and the streaming consumer turns the explicit failure into an
+  observable response — a synthesized 502 carrying the
+  `server.relay_unavailable` error envelope when nothing has been written
+  yet, or an abort() of the connection after the head — instead of a silent
+  mid-stream truncation. Late frames arriving after a marked failure are
+  refused absorption at the `onReply()` door so the failure cannot be undone,
+  and the consumer's `finally` clears the marker with the other per-request
+  state. The deliverer drains its queue in strict order, retires cleanly when
+  the consumer tears down first, and never re-delivers after its entry was
+  dropped. Pinned by unit tests: fiber spawn count (at most one deliverer
+  ever — later phases queue behind the parked one with zero extra channel
+  pushes), queue bound + explicit fail at capacity, in-order drain and quiet
+  retire, the 45s push-timeout failure arm, and the end-to-end overflow
+  stream test asserting the client sees head→31 bodies→abort with the drop
+  counted and every bridge map emptied.
+- A throwing relay publisher no longer leaks the pending request entry and
+  its Channel (finding phlix-hub-tunnel-035, low). `request()` and `stream()`
+  registered `$this->pending[$requestId]` and published the REQUEST_EVENT
+  BEFORE entering the `try` whose `finally` performed the teardown, so a
+  publisher that threw (broker down/rejected) propagated out with the entry
+  and channel still owned — a permanent leak per failed proxy call on the
+  count=1 HTTP worker, accumulating until the channel pool starved. The
+  publish call now runs INSIDE the guarded block; the registration stays
+  before it (a reply echoing in during the publish window must find its
+  channel), and the `finally` remains the single teardown point, now clearing
+  all four per-request maps (pending/delivering/overflow/replyFailed) plus
+  closing the channel. Pinned by tests that drive a throwing publisher
+  through both entry points and assert zero residue in every map and nothing
+  written to the response sink.
+
+
+### Added / Fixed (S-tunnel-11: relay proxy aggregate ceilings + symmetric cancel teardown)
+
+- RelayProxyManager now enforces three aggregate admission ceilings in
+  `onRequest()` BEFORE creating any pending entry (finding hub-tunnel-012):
+  total pending request count (`maxPendingRequests`, default 256), total
+  buffered-body bytes resident across all requests (`maxPendingBytes`,
+  default 100 MB — the per-request H-3 cap alone multiplies against the
+  ~600 req/60 s relay rate limit into unbounded resident memory on the
+  count=1 relay worker), and concurrent in-flight requests per
+  authenticated user (`maxPendingRequestsPerUser`, default 64, keyed off
+  the `X-Phlix-Relay-User` header with no database involvement — closing
+  the hole where a member WITHOUT a `relay_user_quotas` row was treated
+  as unlimited by the HTTP-worker quota check). Refusals reply the
+  registered `provider_unavailable` 503 shape (no new error codes minted)
+  and count into the relay error metrics; 0 disables any gate.
+- Buffered BODY appends now track their contribution to the aggregate
+  byte counter, and the counter is released by EVERY terminal path via a
+  single `dropEntry()` teardown; the absolute
+  `MAX_STREAM_DURATION_SECONDS` sweep ceiling now bounds buffered entries
+  too (previously stream=true only — a steadily-dripping paired server
+  refreshed the inactivity clock forever).
+- `cancelRequest()` drops BOTH the pending entry and the
+  `clientToRelayRequestId` reverse entry symmetrically via `dropEntry()`
+  (finding hub-tunnel-036); `onCancel()` no longer pre-unsets the reverse
+  entry. Legacy reflection-injected entries lacking the tracking keys are
+  accounted as never-counted (no negative-counter drift).
+- ServerProxyController carries a controller-local note: the
+  quota-row-gated `maxConcurrentStreams` cap governs HTTP-worker stream
+  slots only; the relay worker now enforces aggregate + per-user
+  in-flight ceilings at admission regardless of quota-row presence.
+- Tests: RelayProxyManagerTest +8 (count/bytes/per-user admission 503s,
+  aggregate overflow 502 + cancel frame on append, buffered absolute-
+  duration sweep, direct-cancel both-maps symmetry, teardown counter
+  restoration, untracked-entry anti-regression pin);
+  RelayProxyManagerWiringTest +1 DI-ceiling-defaults pin.
+
+
+### Unreleased — S-tunnel-12: post-upgrade first-message deadline + guard fire() log safety (2026-12-02)
+
+### Security / reliability (phlix-hub-tunnel-011, Medium)
+- Relay (hub): the inbound handshake guard previously covered only the pre-101
+  window. After a successful WebSocket upgrade the :8802 relay worker waited for
+  the server HELLO frame with no deadline, so a silent post-upgrade socket held
+  one of the hub-wide connection slots forever (IdleReaper scans tunnels, not
+  connections; the relay_connect limiter caps rate, not count; the vendored WS
+  protocol has no ping/pong timeout). `InboundHandshakeGuard` now exposes
+  `armFirstMessageDeadline()`: `RelayWorker::onWebSocketConnect()` arms a
+  one-shot first-message timer (same `HUB_RELAY_WS_HANDSHAKE_TIMEOUT_SECONDS`
+  knob, 0 disables) after the rate-limit refuse branches, and the first frame
+  arriving in `onMessage()` cancels it (identity-gated, idempotent). A silent
+  upgraded connection is now closed with a `first_message_timeout` warning.
+  :8803 (`ClientRelayWorker`) and :8804 (`SyncPlayRelayWorker`) are unchanged by
+  design — both authenticate at upgrade time and are immune to this window.
+  The FederationWorker :8805 leg of the step is SKIPPED: its prerequisite
+  S-tunnel-09 never landed (zero git hits for its step id), so the Federation
+  surface keeps its existing compose/cancel shape untouched.
+
+### Hardening (phlix-hub-tunnel-037, Low)
+- `InboundHandshakeGuard::fire()` log writes are now contained: the warning
+  emission and the close-threw error emission run through a new
+  `emitGuardLog()` helper. If a log write throws inside the one-shot timer
+  callback the slot is still released and the socket is still closed; a
+  last-resort `error_log()` breadcrumb records the failed write instead of
+  killing the count=1 worker (repo idiom: StructuredLogger::warnOnce).
+
+### Tests
+- InboundHandshakeGuardTest: renamed re-arm expectations (upgrade cancels the
+  pre-101 deadline then re-arms the first-message deadline); new coverage for
+  close-on-silence, cancel-release, zero-bound disables, and throwing-logger
+  containment with error_log fallback verification.
+- RelayWorkerTest: new coverage that upgrade arms the deadline and HELLO
+  cancels it (late fire inert), and that a rate-limited upgrade arms nothing.
+- Guarded-worker structural pins updated: bare-cancel sites RelayWorker 3
+  (upgrade / first-message-arrival / onClose), ClientRelayWorker and
+  SyncPlayRelayWorker stay 2; `armFirstMessageDeadline` appears exactly once
+  in RelayWorker and zero times in the two immune workers.
+
+### Notes
+- Battery: 108 tests / 588 assertions green (`--filter
+  'InboundHandshakeGuard|RelayWorkerTest'`); 90 tests trigger the pre-existing
+  "no expectations configured" PHPUnit-notice class (baseline 88/102; +2 are
+  new tests using the same shared container/helper style, no opt-out added so
+  the existing class stays visible). phpcs PSR12, phpstan, psalm clean.
+
+
+- Relay interval accounting now reads one process-shared, hrtime-anchored monotonic clock (`Phlix\Hub\Common\Time\MonotonicClock`): the token-bucket default clock, tunnel open/frame stamps and staleness checks, the proxy manager's stream seeds, inactivity refreshes, sweep ages and time-to-first-byte samples, and the inbound-handshake guard's elapsed logging all move off wall-clock reads (finding phlix-hub-tunnel-006). An NTP step can no longer silently freeze or gift token refills, early-kill or live-extend relay streams, or emit negative latency samples into the relay-latency histogram; TTFB is additionally clamped non-negative with a dedicated regression pin. Readings stay epoch-comparable, so persisted/logged second-granularity stamps keep their historical meaning.
+
+
+- Tunnel HELLO is now fail-closed: a relay tunnel built without an `EnrollmentJwtService` refuses every HELLO (warning log + `close('unauthorized')`) instead of admitting it unvalidated — the null-validator "skips validation" test-only affordance is retired (phlix-hub-tunnel-004, S-tunnel-14). `validateHelloJwt()` fails closed on a missing validator; the production DI path already injected the real service (`HubServicesProvider` unchanged). HELLO-activating test fixtures (RelayWorker, RelayWorkerObservability, RelayProxyManager, ServerProxyController, Tunnel) now wire permissive validator doubles, and `TunnelTest` pins the new refusal (null service → CLOSED, never registered, never acked).
+
+
+- **Relay DATA pass-through (tunnel-014):** server→client DATA frames are now forwarded with the exact wire bytes the decoder consumed instead of being re-encoded from the decoded frame. `FrameDecoder::decodeAllWithRaw()` pairs each frame with its byte-identical raw slice; `Tunnel::sendToClient()` forwards that slice verbatim (the historical re-encode remains for self-generated frames, which produce identical bytes). Eliminates ~4 buffer copies per frame at relay throughput.
+- **Cursor decode (tunnel-038):** `FrameDecoder` now advances a read cursor and compacts the buffer at most once per public call, replacing the per-frame whole-buffer re-slice — draining a batched message is O(N) instead of O(N²) across up to the 4096-frame sanity cap.
+- **Lazy shared encoder (tunnel-039):** `FrameEncoder` static helpers route through one lazily-built `FrameEncoder::sharedInstance()` instead of allocating a fresh encoder (and throwaway `FrameDecoder`) on every call.
+- **Sequence range law (tunnel-052):** `pack('N')` silently masked out-of-range sequence numbers. The single byte-emitting encoder now refuses any seq outside uint32 loudly, and new `FrameEncoder::encodeFederation()` refuses federation-bound seqs at or above 2²⁴ (the head-byte `0x00` the receiving `:8805` shape screen requires), so a law-abiding federation frame can never be shapelessly dropped at the peer. All federation senders are switched to `encodeFederation()` (same bytes for every seq they actually emit — all 0): the DATA + HEARTBEAT legs in `FederationPeerManager`, `FederationPushDispatcher` and `FederationMasterPusher` (r1 landing), plus — completed by the S-tunnel-15 r2 fix — the binary DISCONNECTED (`closeZombieLink`) and DATA (`pushLibrarySharesToLeaf`) legs of `FederationFrameHandler`, so the seq law is genuinely universal on federation connections. A `FrameEncoderTest` sender-census source gate pins the enumeration against regression.
+- **Zero wire change:** every admitted frame emits byte-identical bytes before and after; the pinned cross-repo wire corpus is untouched. Tests added: `FrameDecoderTest` raw-slice + cursor/compaction pins, `FrameEncoderTest` shared-instance/static-parity + federation cap pins, `FrameWireCorpusTest` 2²⁴ round-trip + loud out-of-range pins, `TunnelTest` byte-identical pass-through + no-re-encode-spy + backlog verbatim pins.
+
+
+- Live-mount revalidation sweep on `:8803` and `:8804` (phlix-hub-tunnel-009):
+  token validation used to be connect-time-only, so a rotated, revoked or
+  expired relay credential — or a server whose ownership transferred — kept
+  its authenticated live mounts for the socket's whole lifetime (the
+  silent-client reaper never reaches an actively heartbeating session). Each
+  worker now arms a ~60 s sweep (`REVALIDATION_INTERVAL_SECONDS`, the
+  `IdleReaper` cadence family) that re-validates every live mount's bound
+  token with ONE batched `IN()` read
+  (`ClientRelayTokenService::validateActiveHashes()`) plus a per-server
+  ownership re-check. Severed mounts close with the SAME bundled `4401` the
+  connect-time refusals use — reasons are logged server-side only, so the
+  wire stays silent as an enumeration oracle (the M-HUB-17 law). The sweep is
+  fail-open by design: an unreachable token service or server-info handler is
+  not evidence of revocation and skips its tick. The `:8803` sweep map is
+  metrics-independent (the pre-existing live-connection map only populates
+  when metrics are enabled); the silent-client liveness/reap path is
+  untouched.
+
+
+- SyncPlay relay sockets now own the WebSocket control-frame size invariant
+  instead of relying on the vendor's pre-dispatch rejection: a ping whose
+  payload exceeds the RFC 6455 single-byte length cap (125 bytes) is answered
+  with nothing but a policy-violation close (code 1008, the same close the
+  federation link uses) preceded by one RELAY warning naming the server, the
+  client and the payload size — never the payload bytes. Previously the
+  hand-built pong frame encoded the oversize length through `chr()`, which
+  aliases the 16-bit escape marker past 125 bytes; any vendor change to when
+  the control-frame cap is enforced would have silently moved that malformed
+  byte onto the wire. Pings at or below the cap, including the 125-byte edge,
+  keep answering with byte-identical pong frames, so compliant clients see
+  zero wire change.
+
+
+- Ed25519 signing-key adoption now REPAIRS a group/world-readable key file to
+  0600 in place when this process owns it (and says so loudly); operators who
+  want zero tolerance can set HUB_STRICT_KEY_FILE_MODE=1 to refuse adoption of
+  a loose key we cannot secure instead of the historical warn-and-continue.
+  (finding phlix-hub-tunnel-022)
+- The retained previous-key memo is bound to the sidecar's mtime: rotations
+  performed by sibling workers (sidecar created, replaced, or purged on disk)
+  now refresh this worker's JWKS/verification view instead of being pinned
+  deaf for the worker's lifetime. (finding phlix-hub-tunnel-026)
+- rotate() persists the previous-key sidecar BEFORE generating and storing the
+  replacement keypair, so a crash between the two can no longer void the
+  promised 24h enrollment-JWT overlap window; the sidecar carries only the
+  outgoing key's public material and stays new-key-independent.
+  (finding phlix-hub-tunnel-047)
+
+
+- Tunnel liveness on deregistration (phlix-hub-tunnel-046, -053): a DELETE /api/v1/servers/{id} now severs the live :8802 tunnel immediately — DeregisterHandler publishes a hub-internal `phlix.relay.tunnel.close` broker event (new RelayProxyProtocol::TUNNEL_CLOSE_EVENT, no wire-protocol change) which TunnelManager handles by closing the server's active and mid-handshake (pending) tunnels, and best-effort closes the active relay_sessions row as a broker-down belt. At HELLO, a missing servers row (registerServer SERVER_NOT_FOUND) is now a structured refusal instead of an uncaught throw: the tunnel warns, closes with the existing `unauthorized` idiom, and the pending slot is cleaned without touching an incumbent (TOCTOU window covered by the sever event and consumer-side row rechecks). Per-server token epochs / jti denylists remain deferred (documented in EnrollmentJwtService).
+- Test-safety cure (S-tunnel-19 review r1, Major-1): the default tunnel-sever publish is now guarded on a process-local broker marker (RelayProxyProtocol::noteBrokerConnected()/brokerConnected()/resetForTests(), recorded by Application::bootHttpWorkerChannels after the real Channel\Client::connect) — outside a Workerman event loop the vendor publish degrades to a blocking stream_socket_client probe, which warned (fail-on-warning suites) and could write real bytes from legacy three-argument DeregisterHandler tests; unconnected workers now log a skip warning and deregistration still succeeds. Minor-1: the row-gone refusal is keyed on the new RelaySessionManager::ROW_GONE_SENTINEL const instead of a duplicated message string.
+
+
+- hub: JWK structural whitelist at claim time — `ClaimRequestHandler` now persists only the `{kty,crv,x,kid,alg}` member set into `server_claims.public_key_jwk` (canonical `array_intersect_key` rebuild after raw validation, so the HUB-12 non-finite guard still sees peer-typed members), an `alg` member must equal `EdDSA` when present, and the `servers` copy at claim-code time re-canonicalises the stored column (a pre-whitelist row's extras are stripped at the second write site; a stored column that is not a JSON object fails closed as the existing 400 `server.key_invalid` envelope via the `SERVER_KEY_INVALID` marker reusing `ServerClaimController::mapError` — zero new wire codes); the dedupe fingerprint canonicalises both sides, so legacy extras-carrying rows still rotate-match instead of pile-up-INSERTing (phlix-hub-tunnel-049).
+
+
+- RenewHandler now throttles enrollment renewals per JWT-proven server id (`renew:<serverId>`, 10/60s worker-local bucket mirroring the heartbeat HB-4.6c keying law — an unproven id can never mint a bucket); over-budget renewals throw `RateLimitException`, answered 429 with `Retry-After` via the central Application rate-limit mapping (no controller change).
+- Each successful enrollment-JWT mint writes a durable `audit_logs` row (event `enrollment_renewed`, resource = server id); a down audit database degrades the record, not the renewal, and refusals (invalid/expired JWT, unknown server, throttled) still never write audit rows.
+
+
+- Enrollment JWT headers are now parsed at an explicit depth cap of 4
+  (`Json::decodeInbound(..., 4)`, the `JwtHeader::kid()` small-cap precedent)
+  before the signature is considered: every header the hub mints is a flat
+  {alg,typ,kid} object, so a hostile over-deep header is refused by the
+  parser's depth error as `malformed` pre-signature instead of driving
+  unauthenticated recursive-descent parsing at the seam's 512 default — or,
+  with alg/typ/kid crafted to pass, reaching sodium verification (phlix-hub-tunnel-051).
+
+
+- hub: heartbeat hostname-candidates cap parity — an over-cap advertised list is now trimmed (drop-excess + warn) to the shared `ClaimRequestHandler::MAX_HOSTNAME_CANDIDATES` before the `servers.hostname_candidates_json` UPDATE and the `server_heartbeats` INSERT bind, so the column a heartbeat rewrites can never park a longer list than the claim path (M-HUB-13) could ever have seeded; the heartbeat is never rejected for an over-advertisement, and claim-path behavior is unchanged (phlix-hub-tunnel-007; the root-cause list bound in phlix-shared HostGrammar is owned by that target's lane).
+
+
+- HubSettingsRepository now issues named `:param` placeholders for its
+  SELECT-by-key and `hub_settings` upsert (the vendored
+  bindMore()/PDO::bindParam path cannot carry positional `?` lists, so the
+  previous statements were broken SQL against a real socket). The
+  InMemoryHubSettingsConnection test double rejects `?`-bearing SQL and
+  reads parameters strictly by name, with regression pins for both the
+  repository dialect and the fake's refusals (finding phlix-hub-tunnel-005).
+
+
+### Fixed
+- Relay-identity purge on user delete + FK hardening (phlix-hub-tunnel-008):
+  deleting a hub user LEFT ORPHANS in three tables that carry a bare
+  `user_id CHAR(36)` with no database-level link to `users` —
+  `client_relay_tokens` (032), `relay_user_quotas` (035) and
+  `federation_admin_delegations` (028). The security shape: an orphaned
+  relay-token row still satisfies `ClientRelayTokenService::validate()`'s
+  join-free lookup, so identity behind a deleted user stayed live.
+  `UserRepository::delete()` now hard-deletes the user's rows in all three
+  tables (three named-parameter DELETEs before the `users` row itself)
+  inside the caller's transaction, so the whole six-leg teardown —
+  OAuth revoke, MCP revoke, session-family revoke, relay-identity purge,
+  user delete — lands atomically under `deleteGuardingLastAdmin()`.
+  Migration `063_relay_identity_fk.sql` makes the database the floor: an
+  orphan sweep (LEFT JOIN purge) followed by a re-run-safe guarded
+  `ADD CONSTRAINT ... FOREIGN KEY (user_id) REFERENCES users(id)
+  ON DELETE CASCADE` for each table (`fk_client_relay_tokens_user`,
+  `fk_relay_user_quotas_user`, `fk_federation_admin_delegations_user`),
+  probed via `information_schema.TABLE_CONSTRAINTS` in the 041/054
+  PREPARE-lineage shape. No index DDL rides along (every referencing column
+  already has a leading-user_id key), no table is created, dropped or
+  rewritten, and the cascade is delete-only.
+
+### Tests
+- Teardown recorders (`UserDeletionCredentialTeardownTest`,
+  `LastAdminAtomicGuardTest`) extended with the `RELAY_PURGE`,
+  `QUOTA_PURGE`, `DELEGATION_PURGE` legs — staged, rolled back with the
+  transaction, survivor rows untouched; the store-level purge contract
+  (`ClientRelayTokenServiceTest`) pins that deletion is a HARD DELETE, not
+  a revoked_at stamp. `RelayIdentityFkMigrationTest` pins the migration's
+  guarded shape statically; `RelayIdentityFkRealDbTest` proves on a real
+  MySQL that both the raw cascade and `UserRepository::delete()` leave zero
+  rows behind, other users' rows survive, and an orphan token insert is
+  rejected with errno 1452 naming the new key.
+
+
+- Made the `relay_sessions` supersede lifecycle honest (addresses
+  phlix-hub-tunnel-016): when a re-connecting server's new tunnel is promoted
+  at HELLO validation, `registerServer()` now marks the prior open row
+  `close_reason = 'superseding'` WITHOUT stamping `closed_at` — previously it
+  closed the row at promotion, so dashboard active-relay counts dipped for the
+  whole reconnect drain-grace window (`server.relay.reconnect_drain_grace_
+  seconds`) while the old tunnel was still legitimately draining and still
+  accruing byte flushes. `closed_at` now lands only at the real close: the
+  end-of-drain / disconnect / deregister path (`closeSession()`), the idle
+  backstop (`reapStaleSessions()`), or the startup reconcile
+  (`closeOrphanedSessions()`). All three finalize through one shared SQL
+  `CASE` expression, so a row marked superseding becomes `'superseded'`
+  (provenance survives the close) while every other close reason is written
+  unchanged. `getActiveSession()` excludes superseding rows, so "the current
+  session" semantics and the ServerDetail read path are unchanged.
+  `TunnelManager::finalizeServerConnection()` carries a comment-only note of
+  the interplay with `beginDrain()`.
+- Added retention pruning for closed `relay_sessions` history (addresses
+  phlix-hub-tunnel-029; migration 057's docblock had deferred retention to
+  owner policy, this ships the default ruling): every idle-reaper tick,
+  `reapStaleSessions()` now prunes closed rows older than a retention window
+  — default 7 days, mirroring `ServerReaper::DEFAULT_HEARTBEAT_RETENTION_DAYS`
+  — in a bounded batch of 1000 via the same two-phase, deadlock-soft pattern
+  as the heartbeat sweep: `SELECT id ... ORDER BY id LIMIT 1000` (range scan
+  backed by 057's `idx_relay_sessions_closed_at`), then `DELETE ... WHERE id
+  IN (...)` on the exact primary keys. Open rows (including superseding ones)
+  are never deleted; a batch that selects nothing issues no DELETE. The pruned
+  count is logged separately and the method's return contract (sessions
+  closed by the stale sweep) is unchanged, so existing `IdleReaper` logging is
+  unaffected. The prune phase is guarded (S-tunnel-26 r1): a throwing tick
+  (e.g. a lost 1213/1205 race) is logged and never swallows the already-
+  committed reap count — the next reap tick re-selects the same batch, so
+  cadence, not an in-tick retry ladder (private in ServerReaper), is the
+  recovery. README's data-model table carries the new lifecycle + retention
+  posture row.
+- Tests: supersede-ordering test re-pinned to the honest mark (`'superseding'`
+  without `closed_at`, transaction order law kept); the reap, close-session
+  and orphan-reconcile tests assert the `CASE` finalize shape and the prune
+  SELECT/DELETE pair; a new test proves expired closed rows are pruned inside
+  the window with colon-free keyed placeholders and that an empty batch
+  issues no DELETE.
+
+
+- fix(federation): honest federation_sessions byte counters [S-tunnel-27]
+  FederationSessionManager::touchHeartbeat no longer increments bytes_sent /
+  bytes_received by 1 per heartbeat tick (phlix-hub-tunnel-032); the heartbeat
+  UPDATE touches last_heartbeat_at only. The previously dead recordBytesOut /
+  recordBytesIn sinks are now live: real strlen(frame) volumes are attributed
+  BY PEER ID at all seven leaf outbound sites and the leaf inbound funnel in
+  FederationPeerManager (new recordBytesOutByPeerId / recordBytesInByPeerId
+  resolve the live session row first), and master-side inbound :8805 frames are
+  attributed in FederationWorker::onMessage via a fail-quiet container-resolved
+  sink. Master-side bytes_sent stays 0 until outbound wiring lands in
+  FederationFrameHandler (outside this step's locks) — partial-and-truthful by
+  design. Retention pruning of closed rows is NOT duplicated here: it already
+  ships as ServerReaper::sweepDeadFederationSessions (M-HUB-26), one sweep per
+  table; reapDeadSessions and getActiveSession docblocks now cross-reference it.
+  Tests: heartbeat anti-fabrication SQL pins, live-row resolution + exact
+  ceremony-volume bounded-pair tests, honest-false without a live row.
+  Disclosures: 9 PHPStan + 6 PHPCS corpus findings pre-exist at tip in files
+  this step does not touch (RateLimitProfilesTest, ClaimServerCapTest,
+  HeartbeatHandlerTest, ThemesControllerTest); FederationSessionManagerTest
+  grew 4 test methods (same-file extend, no new file — no durations bless).
+
+
+- `migrations/059_servers_subdomain_unique.sql`: `servers.subdomain` — the public hostname claim behind every `<label>.phlix.media` alias — is now backed by UNIQUE KEY `uk_servers_subdomain` (dropping 008's plain `ix_servers_subdomain`, shape-driven, duplicates guarded loud per the 049 channel); duplicate non-NULL labels fail with 1062 instead of silently making `DnsAliasManager::resolve()` ambiguous, and the check-then-act race in the allocator now aborts at the constraint before any DNS record is written. Unallocated (NULL) subdomains are untouched — MySQL unique semantics admit multiple NULLs. Queries keep their LIMIT 1 as belt-and-braces [phlix-hub-tunnel-031]
+
+
+### Added
+- `docker-boot-smoke.sh` now proves the relay listeners SPEAK their protocol, not
+  just hold a socket: the gate's relay-ports check could only see the accept
+  queue, so a worker that dies the moment a connection is admitted (onConnect
+  fatal) still reported OPEN while the tunnel was dead (finding
+  phlix-hub-tunnel-021). New registered `relay-handshakes` check runs an
+  in-container WebSocket-upgrade probe against every relay listener — :8802
+  answers a malformed HELLO with the `invalid_hello` reject, :8803/:8804
+  answer a valid-shape token-less path with close 4401, :8805 (FederationWorker)
+  answers an unknown hub-id with close 1008 — and requires 101 plus the exact
+  protocol answer per port; a dead or silent worker reddens the gate.
+  RELAY_PORTS joined by :8805 and the relay-ports floor is now derived from the
+  port list instead of a hardcoded literal. Plant-tested: a container-side
+  onConnect throw keeps fsockopen "OPEN" yet convicts `relay-handshakes`.
+
+
+- Tests: the parallel test-runner core is now executed by tests. New `tests/Unit/Scripts/ParallelTestRunnerSmokeTest.php` (4 tests, 68 assertions) launches the real `scripts/parallel/run-parallel-tests.php` wrapper and `ParallelTestRunner` as child processes over synthetic bucket fixtures (`tests/Unit/Scripts/fixtures/bucket_pass_alpha.inc`, `bucket_pass_beta.inc`, `bucket_fail_gamma.inc`), pinning the exit-status relay end-to-end (0 all-green, 1 on a failing bucket, 2 on boundary rejects), the merged junit shape (`testsuites name="merged"` with exact per-bucket case counts and the failure attributed to class::method), the `FAILURES:`/`bucket #N exit` stderr digest, the pre-launch duration-cache-miss refusal (exit 2, zero buckets launched), and the unknown-runner-option reject. Mutation proof performed: flipping the runner's failure-path `return 1` to `return 0` reddened exactly `testFailingBucketRelaysExitOneNamesTheRedAndKeepsCleanBucketShape` (4 tests, 1 failure); the runner file was restored byte-identical to tip (`git diff` empty). Closes finding phlix-hub-tunnel-015 (runner core previously guarded only by static regex tests).
+- CI: `scripts/parallel/test-durations.json` blessed from measured targeted serial runs — new key `tests/Unit/Scripts/ParallelTestRunnerSmokeTest.php` (1.896 s). The `DurationCacheTracksSuiteTest` guard was also red at pristine tip from foreign drift and is cured forward here: added the never-blessed `tests/Unit/Alexa/AlexaAsyncCertChainFetcherTest.php` key (0.014 s, measured) and pruned the stale `tests/Unit/Hub/RelayRouterTest.php` key (file deleted at tip). Guard suite green after bless (9 tests, 39 assertions); combined targeted run 23 tests, 136 assertions; phpstan level 9 and phpcs (PSR-12 and repo config) clean on the changed file.
+
+
+- FederationHubRepository::getAllPeers() now enumerates its columns explicitly instead of `SELECT p.*`, so the migration-050 generated `public_key_hash` lookup index (and any future column) never rides the row shape into the admin projection surface; the returned row key list is pinned without it (phlix-hub-tunnel-034).
+
+
+- :8802 `relay_connect` limiter now keys the trusted-proxy-RESOLVED client IP
+  (`TRUSTED_PROXIES`, same `TrustedProxyResolver` as :8803/:8804/:8805) instead
+  of the raw peer IP. Direct-listener default behavior is unchanged (untrusted
+  peer keys verbatim, forged `X-Forwarded-For`/`X-Real-IP` inert); the delta
+  binds only when an operator names the front in `TRUSTED_PROXIES`, which stops
+  every server behind one front collapsing into a single 10/60s bucket.
+  Closes phlix-hub-tunnel-040 [Low].
+
+
+- hub: the "Shared With Me" sink guard now rides `@phlix/ui`'s hardened allow-list `safeHref` — the byte-faithful blocklist PORT in `web-ui/src/utils/shareLiveness.ts` is deleted, the page and the node liveness suite re-point onto the package export, and the allow-list gains protocol-relative, `blob:`, `file:` and `about:` refusal pins (the retired copy refused only `javascript:`/`data:`/`vbscript:`). Disclosed behavior change: a `mailto:`/`tel:`/unusual-scheme row in an owner-advertised `access_urls` now renders the Open button inert instead of opening it (phlix-ui-once-008; S-ui-once-36).
+
 ### Test [S-tokens-20] — the ThemesController palette is pinned to @phlix/tokens by a vendored fixture — 2026-11-27
 
 - Finding phlix-tokens-015: `ThemesController::PAYLOADS` hand-copied the 3x53 token table with no dependency on the `@phlix/tokens` package, and the controller's only test checked it against ITSELF. The served surface is now vendored: `tests/Unit/Http/Controllers/Fixtures/phlix-tokens-palette.json` (generated from the package's committed `dist/tokens.json`, stamped detain/phlix-tokens@43d096f, tag v0.2.3, dist sha256 b1bf6434...) and `Fixtures/dump-phlix-tokens-palette.php` (deterministic re-generator, code-resident served-key list, `--check` byte-compares without writing). `ThemesControllerTest` gains three arms: exact map equality per theme (assertSame over keys+order+values, 159-pair anti-vacuity count), fixture non-vacuity and provenance (full-length hex stamps, declared-and-actual counts both sides, identical key surface across themes, gate token absent from the data), and a lockstep pin — the token suffix `@159-b1bf6434` must equal the fixture's pair_count and dist-sha256 prefix, so a silent re-vendor goes RED. Mutation-proven three ways: fixture tamper convicted equality + key-surface, controller stale-value revert convicted equality naming the repair ritual, provenance tamper convicted lockstep; all restored, final green `OK (4 tests, 200 assertions)`; phpcs 0E/0W both configs, phpstan/psalm clean, import guard green. (src/Http/Controllers/ThemesController.php, tests/Unit/Http/Controllers/) [S-tokens-20]
