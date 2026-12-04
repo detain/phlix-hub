@@ -272,8 +272,13 @@ final class RequestControllerCreateGuardTest extends TestCase
 
     public function testBareNonUrlPosterShapesRefuseWithInvalidUrlFrame(): void
     {
-        // Shape arm convictions: filter_var itself dies on these (bare prose
-        // and the host-less single-slash `data:` spelling).
+        // Scheme-arm convictions (r1 attribution truth): 'not a url at all'
+        // yields NO parse_url scheme at all and dies on the missing-scheme
+        // guard (filter_var rejects it too, but not alone); the host-less
+        // single-slash `data:` spelling carries a PARSEABLE non-web scheme
+        // and dies on the allowlist. Neither value is a unique filter_var
+        // conviction — the shape arm's own witnesses live in
+        // testMalformedWebSchemePosterUrlsConvictTheShapeArmAlone.
         foreach (['not a url at all', 'data:text/html,<script>alert(1)</script>'] as $shape) {
             $body = $this->validBody();
             $body['poster_url'] = $shape;
@@ -285,6 +290,41 @@ final class RequestControllerCreateGuardTest extends TestCase
             /** @var array<string, mixed> $decoded */
             $decoded = json_decode($response->body, true, 512, JSON_THROW_ON_ERROR);
             self::assertSame('invalid_url', $decoded['code'], $shape);
+        }
+    }
+
+    public function testMalformedWebSchemePosterUrlsConvictTheShapeArmAlone(): void
+    {
+        // MINOR-1 (r1): the UNIQUE conviction pin for the filter_var arm.
+        // Both witnesses pass the length cap and carry an allowed scheme —
+        // parse_url still extracts 'https'/'http' (pinned below, so the
+        // scheme arms cannot be the executing convict) — yet filter_var
+        // rejects them: a space inside the host, and a raw non-ASCII byte
+        // in the path (the column-cap sibling law: IDN/path values must
+        // reach the wire punycoded or percent-encoded, never raw). Strip
+        // the shape arm and these ADMIT; no other test in the family
+        // notices, which is exactly the hole this pin closes.
+        $witnesses = ['https://ex ample.com/x', 'https://example.com/é'];
+
+        foreach ($witnesses as $poster) {
+            // Three-arm attribution proven from the fixture itself: the
+            // value survives the cap arm, survives the allowlist arm, and
+            // fails ONLY filter_var.
+            self::assertLessThanOrEqual(500, mb_strlen($poster, 'UTF-8'), $poster);
+            self::assertContains(parse_url($poster, PHP_URL_SCHEME), ['http', 'https'], $poster);
+            self::assertFalse(filter_var($poster, FILTER_VALIDATE_URL), $poster);
+
+            $body = $this->validBody();
+            $body['poster_url'] = $poster;
+
+            $this->manager->expects(self::never())->method('createRequest');
+            $this->notification->expects(self::never())->method('notifySubmitted');
+
+            $response = $this->controller(null)->createRequest($this->post($body), []);
+            self::assertSame(400, $response->statusCode, $poster);
+            /** @var array<string, mixed> $decoded */
+            $decoded = json_decode($response->body, true, 512, JSON_THROW_ON_ERROR);
+            self::assertSame('invalid_url', $decoded['code'], $poster);
         }
     }
 
