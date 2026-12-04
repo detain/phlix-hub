@@ -1,10 +1,11 @@
 {
-    "generatedFrom": "60124a08 serial junit, pcov (S-tunnel-09: S-tunnel-03 file landed at 3e1813c7, key restored; S-hub-edge-27: AuthTokenSessionsCleanupMigrationTest hand-blessed from targeted serial run)",
+    "generatedFrom": "60124a08 serial junit, pcov (S-tunnel-09: S-tunnel-03 file landed at 3e1813c7, key restored; S-hub-edge-27: AuthTokenSessionsCleanupMigrationTest hand-blessed from targeted serial run) (S-tunnel-32: ParallelTestRunnerSmokeTest and AlexaAsyncCertChainFetcherTest hand-blessed from targeted serial runs; stale RelayRouterTest key pruned — file deleted at tip)",
     "unit": {
         "tests/Common/Database/MigrationRunnerTest.php": 0.03,
         "tests/Health/HealthControllerTest.php": 0.016,
         "tests/Health/MaintenanceHeartbeatTest.php": 0.059,
         "tests/Unit/Alexa/AlexaAccountLinkTest.php": 0.004,
+        "tests/Unit/Alexa/AlexaAsyncCertChainFetcherTest.php": 0.014,
         "tests/Unit/Alexa/AlexaEnvelopeTest.php": 0.008,
         "tests/Unit/Alexa/AlexaHonestyTest.php": 0.004,
         "tests/Unit/Alexa/AlexaMediaGatewayTest.php": 0.005,
@@ -263,7 +264,6 @@
         "tests/Unit/Hub/LibraryShareTest.php": 0.003,
         "tests/Unit/Hub/LibrarySharingHandlerTest.php": 0.013,
         "tests/Unit/Hub/MaintenanceGateTest.php": 0.005,
-        "tests/Unit/Hub/RelayRouterTest.php": 0.003,
         "tests/Unit/Hub/RelayServerHandlerTest.php": 0.003,
         "tests/Unit/Hub/RelaySessionManagerTest.php": 0.014,
         "tests/Unit/Hub/RelaySessionRetentionWindowTest.php": 0.011,
@@ -369,6 +369,7 @@
         "tests/Unit/Runtime/CuratedHookDeliveryProbeTest.php": 1.338,
         "tests/Unit/Runtime/HookEnforcementGuardTest.php": 0.009,
         "tests/Unit/Runtime/SwooleRuntimeTest.php": 0.002,
+        "tests/Unit/Scripts/ParallelTestRunnerSmokeTest.php": 1.896,
         "tests/Unit/Scripts/WaitForFreePortsTest.php": 2.03,
         "tests/Unit/StatCacheFreshnessTest.php": 0.013,
         "tests/Unit/Stats/Metrics/MetricsCollectorTest.php": 0.002,
