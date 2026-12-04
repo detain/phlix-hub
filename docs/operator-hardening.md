@@ -34,7 +34,7 @@ the backends usually want loopback or a private VLAN address.
 
 | Knob (env) | Covers | Default |
 |---|---|---|
-| `HUB_HOST` | HTTP front door (`:8800`/`:8801`) | `0.0.0.0` |
+| `HUB_HOST` | HTTP front door — the single listener, on `HUB_PORT` default `:8800` | `0.0.0.0` |
 | `HUB_RELAY_BIND` | relay worker `:8802` | `0.0.0.0` |
 | `HUB_FEDERATION_BIND` | federation `:8805` | `0.0.0.0` |
 | `HUB_WS_BIND` | client-relay `:8803` + syncplay `:8804` | `0.0.0.0` |
@@ -124,8 +124,10 @@ umask 077; sudo sh -c "printf 'HUB_JWT_SECRET=%s\n' \"\$(head -c32 /dev/urandom 
 sudo systemctl restart phlix-hub
 ```
 
-- [ ] Secret present (pre-flight exits non-zero without it in production —
-      `install.sh` writes one for you; restored-`/etc` scenarios do not).
+- [ ] Secret present (boot exits non-zero in production without it — the
+      start.php pre-flight kills a SET-but-bad value, while the container
+      build refuses a missing one with `MissingJwtSecretException`;
+      `install.sh` writes one for you, restored-`/etc` scenarios do not).
 - [ ] `HUB_JWT_SECRETS` used for rotations, old kid retired after max TTL.
 
 ## 5. Timing & retention knobs (the edge-15/edge-29 pair)
@@ -152,4 +154,8 @@ journalctl -u phlix-hub -b | grep BOOT-POSTURE       # the exact still-open list
 ```
 
 The line is rebuilt from the parsed config at every boot, so it reflects what
-the process actually has — not what a stale unit file excerpt implies.
+the process actually has — not what a stale unit file excerpt implies. Its
+`signups` item reads the boot-env flag, so closing signups live via the
+`auth.signups_disabled` settings row alone, without the env edit, deliberately
+keeps that item listed — enforcement is closed either way, and the line errs
+conservative.
