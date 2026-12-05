@@ -25,6 +25,7 @@ use Phlix\Hub\Federation\FederationSessionManager;
 use Phlix\Hub\Http\Controllers\FederationRelayController;
 use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Relay\FederationWorker;
+use Phlix\Hub\Tests\Support\Narrow;
 use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -207,10 +208,11 @@ final class FederationBinaryOpcodeTest extends TestCase
         self::assertTrue($connMgr->isVerified(self::HUB_ID));
         $maps = (new ReflectionProperty(FederationRelayController::class, 'connHubIds'))->getValue(null);
         self::assertSame([spl_object_id($incumbent) => self::HUB_ID], $maps);
-        self::assertSame(
-            1,
-            count((new ReflectionProperty(FederationRelayController::class, 'connDecoders'))->getValue(null)),
+        $connDecoders = Narrow::arr(
+            (new ReflectionProperty(FederationRelayController::class, 'connDecoders'))->getValue(null),
         );
+
+        self::assertSame(1, count($connDecoders));
     }
 
     /**

@@ -414,7 +414,10 @@ final class ClientRelayTokenService
     {
         $unique = [];
         foreach ($tokenHashes as $hash) {
-            if (is_string($hash) && $hash !== '') {
+            // @param list<string>: an empty hash is the only value the declared
+            // type still permits that must not reach the lookup — the guard is
+            // load-bearing; a wider is_string probe would be dead code.
+            if ($hash !== '') {
                 $unique[$hash] = true;
             }
         }

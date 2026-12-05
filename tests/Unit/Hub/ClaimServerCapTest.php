@@ -12,6 +12,7 @@ use Phlix\Hub\Hub\ClaimRequestHandler;
 use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Hub\Hub\HeartbeatHandler;
+use Phlix\Hub\Tests\Support\Narrow;
 use Phlix\Shared\Hub\ClaimRequest;
 use Phlix\Shared\Hub\HeartbeatDto;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -329,7 +330,7 @@ final class ClaimServerCapTest extends TestCase
         self::assertCount(2, $writes, 'both hostname-carrying writes must land');
         foreach ($writes as $params) {
             $persisted = json_decode(
-                (string) $params['hostname_candidates_json'],
+                Narrow::castString($params['hostname_candidates_json']),
                 true,
                 512,
                 JSON_THROW_ON_ERROR,

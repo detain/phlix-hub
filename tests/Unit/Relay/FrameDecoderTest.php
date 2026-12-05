@@ -401,6 +401,7 @@ class FrameDecoderTest extends TestCase
             $ramp .= chr($byte);
         }
 
+        /** @var list<array{RelayFrameType, int, string}> $specs */
         $specs = [
             [RelayFrameType::DATA, 1, 'alpha'],
             [RelayFrameType::DATA, 0x01000000, substr($ramp, 0, 17)], // head byte non-zero
@@ -457,7 +458,14 @@ class FrameDecoderTest extends TestCase
         // WHOLE buffer on every consumed frame (O(N^2) across a batch). Now
         // exactly ONE buffer re-slice exists in the class — inside compactTail,
         // reached at most once per public call.
-        $source = (string) file_get_contents((new ReflectionClass(FrameDecoder::class))->getFileName());
+        $file = (new ReflectionClass(FrameDecoder::class))->getFileName();
+        if ($file === false) {
+            self::fail('the FrameDecoder source path must resolve');
+        }
+        $source = file_get_contents($file);
+        if ($source === false) {
+            self::fail('the FrameDecoder source must be readable');
+        }
 
         $this->assertSame(
             1,

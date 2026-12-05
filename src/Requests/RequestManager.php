@@ -500,11 +500,11 @@ class RequestManager
      * Internal outcome of an arr add attempt (edge-018). The public wire never
      * sees these values; they only decide which state the claimed row lands in.
      */
-    private const ADD_APPLIED = 1;
+    private const int ADD_APPLIED = 1;
 
-    private const ADD_FAILED = 2;
+    private const int ADD_FAILED = 2;
 
-    private const ADD_UNCERTAIN = 3;
+    private const int ADD_UNCERTAIN = 3;
 
     /**
      * Message grammar proving the vendor RESPONDED and refused (or that the
@@ -512,7 +512,7 @@ class RequestManager
      * safe because no add is in flight. Keep in sync with the throw sites of
      * phlix-shared AbstractArrClient and the hub/curl transport pair.
      */
-    private const ADD_DEFINITE_REFUSALS = [
+    private const array ADD_DEFINITE_REFUSALS = [
         'API authentication failed',
         'API resource not found',
         'API error: HTTP ',
@@ -520,7 +520,7 @@ class RequestManager
     ];
 
     /** Message grammar proving the request was never issued client-side. */
-    private const ADD_PRE_ISSUE_REFUSALS = [
+    private const array ADD_PRE_ISSUE_REFUSALS = [
         'json_encode failed',
         'empty request URL',
         'empty request method',

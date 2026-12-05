@@ -598,6 +598,8 @@ final class Application
      * monotonic latency clock in {@see self::latencyNowSeconds()} with a
      * fake. Null (the default) uses hrtime(). Pins inject a BACK-STEPPING
      * clock to prove the recorded duration can never go negative or absurd.
+     *
+     * @var (\Closure(): float)|null
      */
     private static ?\Closure $latencyClockForTests = null;
 
@@ -609,7 +611,9 @@ final class Application
      */
     public static function setLatencyClockForTests(?callable $clock): void
     {
-        self::$latencyClockForTests = $clock === null ? null : \Closure::fromCallable($clock);
+        /** @var (\Closure(): float)|null $latencyClock the seam contract documents a float clock; null restores the default */
+        $latencyClock = $clock === null ? null : \Closure::fromCallable($clock);
+        self::$latencyClockForTests = $latencyClock;
     }
 
     /**
@@ -2661,6 +2665,14 @@ final class Application
         // was. A fully hardened boot prints no line at all.
         /** @var mixed $authConfigPath */
         $authConfigPath = $this->config['auth_config_path'] ?? null;
+        /**
+         * @psalm-suppress UnresolvableInclude the path is a jailed config file
+         *         resolved at runtime; config/auth.php returns a string-keyed
+         *         array (estate precedent: HubSettingsRepository's jailed
+         *         config loader carries the same annotation for the same class
+         *         of include).
+         * @var array<string, mixed> $authConfig
+         */
         $authConfig = is_string($authConfigPath) && is_file($authConfigPath)
             ? (array) include $authConfigPath
             : [];
@@ -3570,7 +3582,12 @@ final class Application
         }
 
         try {
-            /** @var mixed $config */
+            /**
+             * @psalm-suppress UnresolvableInclude the path is a jailed config file
+             *         resolved at runtime (estate precedent: same annotation on the
+             *         database-config include in ConnectionPool::getConnection()).
+             * @var mixed $config
+             */
             $config = include $dbConfigPath;
         } catch (Throwable) {
             // The credential admission gate refused to be read (or the file

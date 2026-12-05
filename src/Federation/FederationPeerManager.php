@@ -1020,7 +1020,7 @@ class FederationPeerManager
      * would drown the relay log, so the advisory is said at most once per
      * window per process — loud enough to notice, not wallpaper.
      */
-    public const PLAINTEXT_DIAL_ADVISORY_WINDOW_SECONDS = 300;
+    public const int PLAINTEXT_DIAL_ADVISORY_WINDOW_SECONDS = 300;
 
     /**
      * When the last plaintext-dial advisory was emitted (null = never this

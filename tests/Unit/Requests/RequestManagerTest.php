@@ -837,8 +837,6 @@ final class RequestManagerTest extends TestCase
                 }
                 if (str_contains($sql, 'UPDATE requests SET arr_item_id')) {
                     self::fail('An undecodable add body carries no id — nothing may be persisted.');
-
-                    return 0;
                 }
 
                 return [];

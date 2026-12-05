@@ -412,8 +412,7 @@ final class PhlixMySQLConnectionTest extends TestCase
             /**
              * @param array<int, mixed> $options
              */
-            #[\ReturnTypeWillChange]
-            public function prepare(string $query, array $options = [])
+            public function prepare(string $query, array $options = []): never
             {
                 $this->prepares++;
                 $e = new \PDOException('MySQL server has gone away');
@@ -602,8 +601,7 @@ final class PhlixMySQLConnectionTest extends TestCase
             /**
              * @param array<int, mixed> $options
              */
-            #[\ReturnTypeWillChange]
-            public function prepare(string $query, array $options = [])
+            public function prepare(string $query, array $options = []): never
             {
                 $e = new \PDOException(
                     "SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry 'x' for key 'PRIMARY'",

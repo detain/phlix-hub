@@ -44,10 +44,10 @@ use Workerman\MySQL\Connection;
 class AuthManager
 {
     /** @var int Floor of the shared username contract ({@see usernameContractFailure()}). */
-    public const USERNAME_MIN_LENGTH = 3;
+    public const int USERNAME_MIN_LENGTH = 3;
 
     /** @var int Ceiling of the shared username contract ({@see usernameContractFailure()}). */
-    public const USERNAME_MAX_LENGTH = 50;
+    public const int USERNAME_MAX_LENGTH = 50;
 
     /**
      * Width of the refresh-replay grace window (seconds) — the server's CP-005

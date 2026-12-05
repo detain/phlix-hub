@@ -393,6 +393,9 @@ final class ServerReaper
      * The callback shape below is pinned by a source-regex test: the scheduled
      * path must route through {@see runSweepGuarded()}, never through a bare
      * sweep call or {@see runTickGuarded()}.
+     *
+     * @param (\Closure(?\Throwable): void)|null $onSweep forwarded verbatim to
+     *        {@see self::runSweepGuarded()}; the shape is that method's contract.
      */
     private function armSweepSlot(string $job, ?\Closure $onSweep): int
     {

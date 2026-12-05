@@ -479,7 +479,9 @@ final class AuthServicesProvider implements ServiceProviderInterface
             return [];
         }
 
+        /** @var array<array-key, mixed> $map */
         $map = [];
+        /** @psalm-suppress MixedAssignment entries are boundary-validated (string-or-refused) by validateKeyedSecrets() below */
         foreach ($configured as $kid => $secret) {
             // Numeric-string kids survive PHP array-key canonicalisation as
             // ints; hand them to the validator in their string form.
@@ -529,7 +531,8 @@ final class AuthServicesProvider implements ServiceProviderInterface
      * {@see self::resolveKeyedSecrets()} for why there is no dev
      * relaxation for entries).
      *
-     * @param array<string, mixed> $map
+     * @param array<array-key, mixed> $map raw (unvalidated) kid → value pairs; keys may be
+     *        canonicalised ints when the operator wrote a numeric-string kid.
      *
      * @return array<string, string> validated kid → secret.
      *
@@ -570,7 +573,8 @@ final class AuthServicesProvider implements ServiceProviderInterface
      * minting — is a legal transitional state (e.g. the map was seeded with
      * old keys only, before the current secret was labelled), never an error.
      *
-     * @param array<string, string> $map
+     * @param array<array-key, string> $map validated kid → secret (numeric-string kids arrive
+     *        canonicalised to int keys — the cast below restores their string form).
      */
     private static function currentKidFor(string $secret, array $map): ?string
     {

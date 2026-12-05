@@ -381,6 +381,22 @@ final class FrameDecoder implements RelayWireCodecInterface
                 return $frames;
             }
 
+            // By-ref contract of consumeFrame(): a non-null frame is only ever
+            // produced together with its raw byte slice (the in-out param is
+            // written on exactly that path). The guard makes the slice's
+            // stringness load-bearing for the returned pair type instead of
+            // merely asserted; reaching it would be a decoder bug, so it
+            // fails loud.
+            if (!is_string($raw)) {
+                throw new InvalidFrameTypeException(
+                    0,
+                    sprintf(
+                        'decoder invariant violated: frame consumed without its raw slice (%s)',
+                        get_debug_type($raw),
+                    ),
+                );
+            }
+
             $frames[] = [$frame, $raw];
 
             if (count($frames) >= self::MAX_FRAMES_PER_MESSAGE) {

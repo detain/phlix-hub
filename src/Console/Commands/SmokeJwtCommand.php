@@ -87,6 +87,7 @@ final class SmokeJwtCommand extends Command
         // kid → secret map whose only entry IS the mint secret, so the
         // constructor invariant (stamped tokens verify under their own
         // label) holds by construction. Without one, legacy byte-ident mint.
+        /** @psalm-suppress MixedAssignment console option value; narrowed by the is_string gate below */
         $mintKid = $input->getOption('mint-kid');
         $currentKid = is_string($mintKid) && $mintKid !== '' ? $mintKid : null;
         $keyedSecrets = $currentKid === null ? [] : [$currentKid => $mintSecret];
@@ -106,6 +107,7 @@ final class SmokeJwtCommand extends Command
             $token = substr($token, 0, -1) . ($last === 'A' ? 'B' : 'A');
         }
 
+        /** @psalm-suppress MixedAssignment console option value; narrowed by the is_string gate below */
         $verifySecret = $input->getOption('verify-secret');
         $validator = is_string($verifySecret) && $verifySecret !== ''
             ? new JwtHandler($verifySecret)

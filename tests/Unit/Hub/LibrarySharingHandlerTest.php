@@ -608,6 +608,7 @@ final class LibrarySharingHandlerTest extends TestCase
     {
         $this->users->method('findByEmail')->willReturn(['id' => 'collab-1', 'email' => 'friend@example.com']);
 
+        /** @var string|null $lookupSql captured by reference in the query stub below */
         $lookupSql = null;
         /** @var array<string, mixed>|null $lookupParams */
         $lookupParams = null;

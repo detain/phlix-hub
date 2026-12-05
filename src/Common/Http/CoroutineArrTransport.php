@@ -83,7 +83,8 @@ final class CoroutineArrTransport implements ArrTransportInterface
      *                                           key being literal `true` —
      *                                           fail-closed, no shipped key means
      *                                           strict.
-     * @param Closure|null        $clientFactory Internal test seam: constructs
+     * @param (\Closure(string, int, bool): Client)|null $clientFactory
+     *                                           Internal test seam: constructs
      *                                           the client for (host, port, ssl);
      *                                           production leaves it null.
      */

@@ -2784,6 +2784,8 @@ class TunnelTest extends TestCase
         $this->assertIsCallable($clientWs->onBufferDrain);
         ($clientWs->onBufferDrain)();
 
+        // backlog flush re-widened: the drain callback appends through the captured reference
+        /** @var list<string> $delivered */
         $this->assertCount(1, $delivered, 'the backlog flush must deliver the queued frame');
         $this->assertSame($wire, $delivered[0], 'backlog flush must preserve the received wire bytes verbatim');
     }

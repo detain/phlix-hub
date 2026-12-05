@@ -50,13 +50,13 @@ use Workerman\MySQL\Connection;
 class RenewHandler
 {
     /** Renewal throttle window in seconds (10 attempts / 60s per server). */
-    public const RENEW_RATE_WINDOW_SECONDS = 60;
+    public const int RENEW_RATE_WINDOW_SECONDS = 60;
 
     /** Renewal throttle budget inside one window, per server. */
-    public const RENEW_RATE_MAX_ATTEMPTS = 10;
+    public const int RENEW_RATE_MAX_ATTEMPTS = 10;
 
     /** Durable audit slug written once per successful enrollment-JWT mint. */
-    public const EVENT = 'enrollment_renewed';
+    public const string EVENT = 'enrollment_renewed';
 
     private readonly RateLimiterInterface $rateLimiter;
 

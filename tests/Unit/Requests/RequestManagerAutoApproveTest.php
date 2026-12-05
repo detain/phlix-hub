@@ -353,7 +353,9 @@ final class RequestManagerAutoApproveTest extends TestCase
         $result = $this->manager(static fn (): bool => true, factory: $factory)
             ->createRequest('user-1', 'movie', 555, 'Auto Movie');
 
-        self::assertIsArray($result);
+        // createRequest() is statically declared to return the RequestRow
+        // shape — an assertIsArray here would be a tautology the gate rightly
+        // refuses; the keyed read below carries the runtime teeth.
         self::assertSame('req-1', $result['id'], 'a dying transport never loses the created row');
         self::assertTrue($transport->addMovieCalled(), 'the add is issued exactly once');
 
@@ -386,7 +388,8 @@ final class RequestManagerAutoApproveTest extends TestCase
         $result = $this->manager(static fn (): bool => true, factory: $factory)
             ->createRequest('user-1', 'movie', 555, 'Auto Movie');
 
-        self::assertIsArray($result);
+        // (see note above: the RequestRow shape is statically guaranteed;
+        // the transport-call assertions are what this test proves.)
         self::assertSame([], $transport->calls, 'the dedup door dials nothing at all');
         // No add, so no id to bank: the statement set stays at five (INSERT,
         // re-read, getRequestById, claim, final re-read) — the no-op issues none.

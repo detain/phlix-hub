@@ -79,8 +79,10 @@ class ConnectionPool
             }
 
             /**
-             * @psalm-suppress UnresolvableInclude
-             * @var array<string, array<string, scalar>> $config
+             * @psalm-suppress UnresolvableInclude the path is a jailed config file resolved
+             *         at runtime; shaped by the is_array guards below rather than asserted,
+             *         because a non-array return must stay a fail-loud possibility.
+             * @var mixed $config
              */
             $config = include self::$configPath;
             // Fail loud, not loose (phlix-hub-edge-048): an unknown pool name

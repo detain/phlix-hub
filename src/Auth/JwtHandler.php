@@ -196,7 +196,8 @@ final class JwtHandler
      * strings, values secrets that clear the same HS256 floor as the
      * constructor's own. Empty map in → empty map out (legacy mode).
      *
-     * @param array<array-key, string> $keyedSecrets
+     * @param array<array-key, mixed> $keyedSecrets unvalidated kid → secret map;
+     *        every entry is boundary-checked below before it is accepted.
      *
      * @return array<string, string>
      *

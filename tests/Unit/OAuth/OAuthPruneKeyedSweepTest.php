@@ -211,6 +211,7 @@ final class OAuthPruneKeyedSweepTest extends TestCase
             range(1, 1000),
         );
         $db = $this->createMock(Connection::class);
+        /** @var list<list<array<string, mixed>>> $batchQueue successive SELECT batches, drained in order */
         $batchQueue = [$full, [['id' => 'tok-tail']]];
         $selects = 0;
         $db->method('query')->willReturnCallback(

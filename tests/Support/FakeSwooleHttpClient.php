@@ -91,7 +91,17 @@ class FakeSwooleHttpClient extends Client
         return true;
     }
 
-    public function setData(mixed $data, ?int $length = null): bool
+    /**
+     * The real ext signature is untyped (mixed $data, ?int $length = null);
+     * the analysers' swoole stubs disagree on the param type (psalm: the stub's
+     * array<array-key,mixed>|string; phpstan: mixed). Keep both in their own truth
+     * lanes — native untyped matches the real extension, @phpstan-param says mixed
+     * for PHPStan, @param pins the psalm stub's exact shape for contravariance.
+     *
+     * @phpstan-param mixed $data
+     * @param array<array-key, mixed>|string $data
+     */
+    public function setData($data, ?int $length = null): bool
     {
         $this->recData = is_string($data) ? $data : null;
 

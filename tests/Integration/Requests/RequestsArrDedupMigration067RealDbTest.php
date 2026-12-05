@@ -60,7 +60,9 @@ final class RequestsArrDedupMigration067RealDbTest extends RealDatabaseTestCase
         $shape = [];
         foreach (Narrow::rows($columns) as $row) {
             /** @var array<array-key, mixed> $row */
-            $shape[] = $row['COLUMN_NAME'] . ':' . $row['COLUMN_TYPE'] . ':' . $row['IS_NULLABLE'];
+            $shape[] = Narrow::castString($row['COLUMN_NAME']) . ':'
+                . Narrow::castString($row['COLUMN_TYPE']) . ':'
+                . Narrow::castString($row['IS_NULLABLE']);
         }
 
         self::assertSame(

@@ -110,11 +110,12 @@ final class RateLimitProfilesTest extends TestCase
         // Flatten the comment: drop the `*` gutter markers, squeeze whitespace.
         $flat = (string) preg_replace('/\s+/', ' ', str_replace('*', ' ', $doc));
 
-        self::assertSame(
-            1,
-            preg_match('/for ([\w-]+) of the ([\w-]+) surfaces/', $flat, $m),
-            'the header no longer states the per-worker split in the "for X of the Y surfaces" form this pin parses',
-        );
+        if (preg_match('/for ([\w-]+) of the ([\w-]+) surfaces/', $flat, $m) !== 1) {
+            self::fail(
+                'the header no longer states the per-worker split in the '
+                . '"for X of the Y surfaces" form this pin parses',
+            );
+        }
 
         $words = [
             'eleven' => 11, 'twelve' => 12, 'thirteen' => 13, 'fourteen' => 14,
@@ -150,12 +151,12 @@ final class RateLimitProfilesTest extends TestCase
             'the header per-worker count no longer equals the live total minus the global surfaces',
         );
 
-        self::assertSame(
-            1,
-            preg_match('/Each surface \((.*?)\) gets its OWN limiter/s', $flat, $l),
-            'the header no longer enumerates surfaces in the "Each surface (...) '
-            . 'gets its OWN limiter" form this pin parses',
-        );
+        if (preg_match('/Each surface \((.*?)\) gets its OWN limiter/s', $flat, $l) !== 1) {
+            self::fail(
+                'the header no longer enumerates surfaces in the "Each surface (...) '
+                . 'gets its OWN limiter" form this pin parses',
+            );
+        }
         foreach (array_keys($defaults) as $id) {
             $surface = str_replace('_', '-', substr((string) $id, strlen('rate_limiter.')));
             // Case-insensitive: the prose spells the acronym "JWKS" while the

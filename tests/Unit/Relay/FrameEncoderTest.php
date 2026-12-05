@@ -273,7 +273,14 @@ class FrameEncoderTest extends TestCase
         // tunnel-039 structural pin: exactly ONE self-construction may exist
         // in the class — the lazily-built sharedInstance() itself. Every
         // static helper must route through it.
-        $source = (string) file_get_contents((new ReflectionClass(FrameEncoder::class))->getFileName());
+        $file = (new ReflectionClass(FrameEncoder::class))->getFileName();
+        if ($file === false) {
+            self::fail('the FrameEncoder source path must resolve');
+        }
+        $source = file_get_contents($file);
+        if ($source === false) {
+            self::fail('the FrameEncoder source must be readable');
+        }
 
         $this->assertSame(1, substr_count($source, 'new self()'));
 
@@ -345,7 +352,14 @@ class FrameEncoderTest extends TestCase
         ];
 
         foreach ($senderFiles as $name => $class) {
-            $source = (string) file_get_contents((new ReflectionClass($class))->getFileName());
+            $file = (new ReflectionClass($class))->getFileName();
+            if ($file === false) {
+                self::fail($name . ': source path must resolve');
+            }
+            $source = file_get_contents($file);
+            if ($source === false) {
+                self::fail($name . ': source must be readable');
+            }
 
             // $this->encoder->encode( is the unguarded emission shape; the
             // guarded ->encodeFederation( is immune to this needle.

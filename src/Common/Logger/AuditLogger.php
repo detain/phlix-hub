@@ -64,7 +64,7 @@ class AuditLogger
      * Context keys whose string values are plaintext PII and must never be
      * persisted verbatim in an audit trail (S-hub-once-08).
      */
-    private const PII_CONTEXT_KEYS = ['username', 'email', 'identifier'];
+    private const array PII_CONTEXT_KEYS = ['username', 'email', 'identifier'];
 
     /**
      * Correlation fingerprint for a plaintext identifier (username, email, …).
@@ -94,12 +94,15 @@ class AuditLogger
      */
     private static function redactPii(array $context): array
     {
+        /** @var array<string, mixed> $redacted */
         $redacted = [];
+        /** @psalm-suppress MixedAssignment context values are mixed by contract; each branch below either fingerprints or passes the value through untouched */
         foreach ($context as $key => $value) {
             if (is_string($value) && in_array($key, self::PII_CONTEXT_KEYS, true)) {
                 $redacted[$key . '_fp'] = self::identifierFingerprint($value);
                 continue;
             }
+            /** @psalm-suppress MixedAssignment deliberate pass-through of a mixed audit value (redaction net, never reshaping) */
             $redacted[$key] = $value;
         }
 

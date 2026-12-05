@@ -12,6 +12,7 @@ use Phlix\Hub\Hub\ClaimRequestHandler;
 use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Hub\Hub\HeartbeatHandler;
+use Phlix\Hub\Tests\Support\Narrow;
 use Phlix\Shared\Hub\HeartbeatDto;
 use Phlix\Shared\Hub\LibraryRef;
 use PHPUnit\Framework\TestCase;
@@ -1136,7 +1137,7 @@ final class HeartbeatHandlerTest extends TestCase
         foreach (['update_servers', 'insert_heartbeats'] as $statement) {
             self::assertArrayHasKey($statement, $writes);
             $persisted = json_decode(
-                (string) $writes[$statement]['hostname_candidates_json'],
+                Narrow::castString($writes[$statement]['hostname_candidates_json']),
                 true,
                 512,
                 JSON_THROW_ON_ERROR,

@@ -455,6 +455,9 @@ final class FederationFrameHandlerTest extends TestCase
      * semantics (consume is single-use, exactly like the real manager).
      *
      * @param array<string, array{peer_id:string,nonce:string}> $pending
+     * @return \PHPUnit\Framework\MockObject\MockObject&FederationSessionManager the declared
+     *         native type alone hides the mock API (method()/expects()); the
+     *         intersection states exactly what createMock() returns at :461
      */
     private function sessionWithHandshakeState(array &$pending): FederationSessionManager
     {

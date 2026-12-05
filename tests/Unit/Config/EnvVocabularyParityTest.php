@@ -78,6 +78,7 @@ final class EnvVocabularyParityTest extends TestCase
     private static function envKeysReadInConfig(): array
     {
         $files = glob(self::repoRoot() . '/config/*.php');
+        self::assertIsArray($files, 'glob(config/*.php) must enumerate the config directory');
         $keys = [];
         foreach ($files as $file) {
             $source = (string) file_get_contents($file);

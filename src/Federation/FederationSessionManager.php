@@ -193,6 +193,7 @@ class FederationSessionManager
             ['peer_id' => $peerId],
         );
 
+        /** @psalm-suppress MixedAssignment DB row column; narrowed by the is_string gate below */
         $rawSessionId = $rows[0]['id'] ?? null;
 
         return is_string($rawSessionId) && $rawSessionId !== '' ? $rawSessionId : null;

@@ -261,7 +261,9 @@ final class ConnectionResponseSink implements RelayResponseSink
         $this->sleeper = \Closure::fromCallable($sleeper ?? static function (float $seconds): void {
             Timer::sleep($seconds);
         });
-        $this->clock = \Closure::fromCallable($clock ?? self::monotonicEpochClock());
+        /** @var \Closure(): float $epochClock Monotonic clock seam: fromCallable of either the injected callable or the default. */
+        $epochClock = \Closure::fromCallable($clock ?? self::monotonicEpochClock());
+        $this->clock = $epochClock;
     }
 
     /**
@@ -283,6 +285,8 @@ final class ConnectionResponseSink implements RelayResponseSink
      * anchor — the step-backward stall, forever, on every throttled
      * response. The anchored form keeps reads epoch-comparable while
      * advancing only with the monotonic clock.
+     *
+     * @return \Closure(): float
      */
     private static function monotonicEpochClock(): \Closure
     {
