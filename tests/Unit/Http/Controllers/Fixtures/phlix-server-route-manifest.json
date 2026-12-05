@@ -1,9 +1,9 @@
 {
     "generator": "tests/Unit/Http/Controllers/Fixtures/dump-phlix-server-route-manifest.php",
     "source_repo": "detain/phlix-server",
-    "source_sha": "2c1614236c8762c0bb31eaf7dc84308267d7fa38",
-    "route_count": 434,
-    "sha256": "ecd4fe330fd1fbb0c62be3847aa5c227a2365c189f137ac28319dfa36cbc288b",
+    "source_sha": "56562548864bb1b1eac97221eddc2193e0a536ea",
+    "route_count": 436,
+    "sha256": "0b38a751af4744cf485fff9b3943ad811df0972b15821b61b53a5604b4817a04",
     "routes": [
         {
             "method": "DELETE",
@@ -624,6 +624,14 @@
         {
             "method": "GET",
             "path": "/api/v1/livetv/recordings/{id}/play"
+        },
+        {
+            "method": "GET",
+            "path": "/api/v1/livetv/series-rules"
+        },
+        {
+            "method": "GET",
+            "path": "/api/v1/livetv/series-rules/{id}"
         },
         {
             "method": "GET",

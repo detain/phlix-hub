@@ -82,6 +82,15 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
         );
         LoggerFactory::reset();
         LoggerFactory::init($this->keyDir . '/logger.php');
+        // Order-independence normalization: the process-global Timer::$tasks table can
+        // carry entries armed by EARLIER CLASSES in the same PHPUnit process (several
+        // suites write it without restoring it; the WorkermanTimerRuntimeControl trait
+        // snapshots and restores faithfully but cannot un-inherit pre-existing garbage).
+        // Every ladder assertion in this file measures what the test body itself arms,
+        // so normalize the table here - after the trait's #[Before] snapshot, which
+        // #[After] still restores unchanged. Nothing is weakened: an arm performed
+        // inside a test remains fully visible to that test's assertions.
+        (new ReflectionProperty(Timer::class, 'tasks'))->setValue(null, []);
     }
 
     protected function tearDown(): void

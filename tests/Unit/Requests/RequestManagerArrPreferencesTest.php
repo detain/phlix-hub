@@ -76,6 +76,13 @@ final class RequestManagerArrPreferencesTest extends TestCase
                 if (str_contains($sql, 'UPDATE requests SET status = :to')) {
                     return 1;
                 }
+                // S-hub-edge-16 (b716da69) added the best-effort item-id persist;
+                // the fake must answer it with the production success shape (1
+                // affected row), else the captured-warnings pins below convict a
+                // fake-DB artifact instead of product behavior.
+                if (str_contains($sql, 'UPDATE requests SET arr_item_id')) {
+                    return 1;
+                }
 
                 return [];
             },
@@ -217,7 +224,17 @@ final class RequestManagerArrPreferencesTest extends TestCase
             ->createRequest('user-1', 'movie', 555, 'Arr Movie');
 
         self::assertSame('approved', $result['status']);
-        self::assertSame(5, count($this->statements), 'statement set unchanged by the preferences leg');
+        // S-hub-edge-16 (b716da69) grew the approved path from read+claim to read+claim+
+        // persist: the guarded 'UPDATE requests SET arr_item_id = :arr_item_id WHERE
+        // id = :id AND arr_item_id IS NULL' is the sixth statement, and it lands on the
+        // CONFIGURED path too (the id persist is not a preferences-leg dial - the pins
+        // below still prove zero probe calls and zero fallback notices).
+        self::assertSame(
+            6,
+            count($this->statements),
+            'statement set unchanged by the preferences leg (5 baseline intake+approve statements'
+                . ' + the S-hub-edge-16 guarded arr_item_id persist)',
+        );
 
         // The acceptance core: EXACTLY one transport call — the add itself.
         // Neither /qualityprofile nor the movie listing was dialed, and no
