@@ -18,6 +18,7 @@ use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
+use ReflectionFunction;
 
 use function abs;
 use function array_keys;
@@ -672,12 +673,14 @@ final class PendingCommandChannelRoundTripTest extends TestCase
         $worker->onWorkerStart();
 
         self::assertSame(
-            2,
+            3,
             $this->pendingTimerTaskCount(),
-            'onWorkerStart() must arm BOTH resident timers: the 60s room-cleanup sweep (without it '
-            . '`self::$rooms` grows without bound in a resident worker) and the M-HUB-18 liveness '
-            . 'ping at 30s (without it a half-open ghost host freezes its party forever). A failed '
-            . 'channel join must not be allowed to skip either.',
+            'onWorkerStart() must arm ALL THREE resident timers: the 60s room-cleanup sweep (without '
+            . 'it `self::$rooms` grows without bound in a resident worker), the M-HUB-18 liveness ping '
+            . 'at 30s (without it a half-open ghost host freezes its party forever), and the '
+            . 'S-tunnel-16 mount-revalidation sweep at 60s (without it a rotated or revoked token '
+            . 'keeps its live mount until the socket dies by itself). A failed channel join must not '
+            . 'be allowed to skip any of them.',
         );
 
         // The surface itself is untouched by the failed join.
@@ -721,7 +724,17 @@ final class PendingCommandChannelRoundTripTest extends TestCase
         );
 
         $worker->onWorkerStart();
-        $callback = $this->armedTimerCallback(60.0);
+        // S-tunnel-16 put a SECOND callback on the 60s cadence (mount revalidation).
+        // Interval alone no longer selects the room sweep, so discriminate by
+        // binding: the sweep is the STATIC closure (it touches only the worker's
+        // process-global statics), while the revalidation closure is bound to the
+        // worker instance. Fire ONLY the sweep — the revalidation behaviour has its
+        // own pins in SyncPlayRelayWorkerTest.
+        $callback = $this->armedTimerCallback(
+            60.0,
+            static fn (callable $task): bool => $task instanceof Closure
+                && (new ReflectionFunction($task))->getClosureThis() === null,
+        );
 
         $callback();
 
@@ -812,17 +825,20 @@ final class PendingCommandChannelRoundTripTest extends TestCase
 
     /**
      * The callback Workerman's task table holds for the timer armed at
-     * `$intervalSeconds`.
+     * `$intervalSeconds` that passes `$matches` (default: interval alone selects).
      *
      * Pulled out of `Timer::$tasks` (shape `[runTime][timerId] = [callable,
      * args, persistent, interval]`, `Timer.php:170`) so a specific timer can be
-     * FIRED rather than merely counted. Since M-HUB-18 boot arms two timers, so
-     * the interval is the selection key — 60.0 is the room sweep, 30.0 is the
-     * liveness ping.
+     * FIRED rather than merely counted. Since M-HUB-18 boot arms two timers and
+     * since S-tunnel-16 a THIRD: the room-cleanup sweep and the mount-revalidation
+     * sweep share the 60s cadence family, so at 60.0 the interval alone no longer
+     * selects uniquely — callers disambiguate with `$matches` (30.0 stays unique:
+     * only the liveness ping is armed there).
      *
+     * @param (callable(callable): bool)|null $matches
      * @return callable(): void
      */
-    private function armedTimerCallback(float $intervalSeconds): callable
+    private function armedTimerCallback(float $intervalSeconds, ?callable $matches = null): callable
     {
         $callbacks = [];
         foreach (self::readTimerArray('tasks') as $bucket) {
@@ -836,6 +852,7 @@ final class PendingCommandChannelRoundTripTest extends TestCase
                     && isset($task[0], $task[3])
                     && is_callable($task[0])
                     && abs((float) $task[3] - $intervalSeconds) < 0.001
+                    && ($matches === null || $matches($task[0]))
                 ) {
                     $callbacks[] = $task[0];
                 }
@@ -846,7 +863,8 @@ final class PendingCommandChannelRoundTripTest extends TestCase
             1,
             $callbacks,
             sprintf(
-                'exactly one timer callback must be armed at %.1fs for this test to fire the right one',
+                'exactly one timer callback must be armed at %.1fs (through the given discriminator, '
+                . 'when one is passed) for this test to fire the right one',
                 $intervalSeconds,
             ),
         );
