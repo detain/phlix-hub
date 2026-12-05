@@ -17,7 +17,6 @@ use function explode;
 use function file_get_contents;
 use function implode;
 use function ltrim;
-use function preg_match_all;
 use function str_starts_with;
 use function strpos;
 use function substr_count;

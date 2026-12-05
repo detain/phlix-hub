@@ -40,6 +40,29 @@ final class QuotaRefusalHttpEnvelopeIntegrationTest extends RealDatabaseTestCase
 {
     private const USER_ID = '11111111-2222-3333-4444-555555555555';
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // Migration 063 added FK relay_user_quotas.user_id -> users(id):
+        // every quota seed in this file needs its parent user row first.
+        $this->seedParentUser();
+    }
+
+    private function seedParentUser(): void
+    {
+        $this->db->query(
+            'INSERT INTO users (id, username, email, password_hash)'
+                . ' VALUES (:id, :username, :email, :pwd)',
+            [
+                'id' => self::USER_ID,
+                'username' => 'quota-envelope-user',
+                'email' => 'quota-envelope@example.com',
+                'pwd' => password_hash('irrelevant', PASSWORD_ARGON2ID),
+            ],
+        );
+    }
+
     /**
      * Seed a quota row with the DOWNLOAD cap reached for the CURRENT monthly
      * period (the dimension a media stream grows). Returns the period anchor.

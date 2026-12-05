@@ -39,7 +39,6 @@ use Workerman\Protocols\Http\Request as WorkermanRequest;
 use Workerman\Timer;
 use Workerman\Worker;
 
-use function array_column;
 use function array_key_exists;
 use function array_merge;
 use function array_unique;

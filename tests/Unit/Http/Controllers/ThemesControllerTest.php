@@ -203,7 +203,10 @@ final class ThemesControllerTest extends TestCase
         self::assertSame(
             'detain/phlix-tokens',
             $fixture['source_repo'],
-            sprintf('%s: the palette fixture must be stamped as coming from detain/phlix-tokens.', self::S20_SURVIVAL_TOKEN),
+            sprintf(
+                '%s: the palette fixture must be stamped as coming from detain/phlix-tokens.',
+                self::S20_SURVIVAL_TOKEN,
+            ),
         );
 
         $stamps = [
@@ -215,7 +218,11 @@ final class ThemesControllerTest extends TestCase
             self::assertSame(
                 1,
                 preg_match($pattern, $value),
-                sprintf('%s: fixture provenance field %s must be a full lowercase hex stamp.', self::S20_SURVIVAL_TOKEN, $field),
+                sprintf(
+                    '%s: fixture provenance field %s must be a full lowercase hex stamp.',
+                    self::S20_SURVIVAL_TOKEN,
+                    $field,
+                ),
             );
         }
 
@@ -227,7 +234,11 @@ final class ThemesControllerTest extends TestCase
         self::assertSame(
             self::EXPECTED_TOKENS_PER_THEME,
             $fixture['token_count'],
-            sprintf('%s: fixture must declare token_count %d.', self::S20_SURVIVAL_TOKEN, self::EXPECTED_TOKENS_PER_THEME),
+            sprintf(
+                '%s: fixture must declare token_count %d.',
+                self::S20_SURVIVAL_TOKEN,
+                self::EXPECTED_TOKENS_PER_THEME,
+            ),
         );
         self::assertSame(
             self::EXPECTED_PAIR_COUNT,
@@ -278,7 +289,11 @@ final class ThemesControllerTest extends TestCase
         self::assertSame(
             self::EXPECTED_PAIR_COUNT,
             $actualPairs,
-            sprintf('%s: the fixture entries must sum to the %d-pair denominator.', self::S20_SURVIVAL_TOKEN, self::EXPECTED_PAIR_COUNT),
+            sprintf(
+                '%s: the fixture entries must sum to the %d-pair denominator.',
+                self::S20_SURVIVAL_TOKEN,
+                self::EXPECTED_PAIR_COUNT,
+            ),
         );
     }
 
@@ -355,7 +370,10 @@ final class ThemesControllerTest extends TestCase
 
         $decoded = json_decode($bytes, true, 512, JSON_THROW_ON_ERROR);
         if (!is_array($decoded)) {
-            throw new RuntimeException(sprintf('the palette fixture at %s did not decode to an object', self::FIXTURE_PATH));
+            throw new RuntimeException(sprintf(
+                'the palette fixture at %s did not decode to an object',
+                self::FIXTURE_PATH,
+            ));
         }
 
         $sourceRepo = $decoded['source_repo'] ?? null;
@@ -390,7 +408,11 @@ final class ThemesControllerTest extends TestCase
             $entries = [];
             foreach ($map as $key => $value) {
                 if (!is_string($key) || !is_string($value)) {
-                    throw new RuntimeException(sprintf('the palette fixture entry %s/%s is malformed', $themeId, (string) $key));
+                    throw new RuntimeException(sprintf(
+                        'the palette fixture entry %s/%s is malformed',
+                        $themeId,
+                        (string) $key,
+                    ));
                 }
 
                 $entries[$key] = $value;

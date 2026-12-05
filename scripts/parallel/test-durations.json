@@ -50,7 +50,6 @@
         "tests/Unit/Common/Container/Providers/CoreServicesProviderTest.php": 0.001,
         "tests/Unit/Common/Container/Providers/FederationPushBridgeWiringTest.php": 0.021,
         "tests/Unit/Common/Container/Providers/FederationRateLimitWiringTest.php": 0.001,
-        "tests/Unit/Common/Container/Providers/HttpServicesProviderTest.php": 0.001,
         "tests/Unit/Common/Container/Providers/HubServicesProviderArrPreferencesWiringTest.php": 0.001,
         "tests/Unit/Common/Container/Providers/HubServicesProviderTest.php": 0.007,
         "tests/Unit/Common/Container/Providers/InviteLinkRedeemWiringTest.php": 0.001,

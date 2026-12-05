@@ -54,6 +54,18 @@ final class TokenPruneRealDbTest extends RealDatabaseTestCase
         // c: revoked 1 min ago, expiry in the future       → arm B deletes
         // d: fresh and active                              → must survive
         // e: expired 2 days ago AND revoked                → arm A deletes (once)
+        // Migration 063 added FK client_relay_tokens.user_id -> users(id): the
+        // five token rows below are owned by self::USER_ID, so seed that parent.
+        $this->db->query(
+            'INSERT INTO users (id, username, email, password_hash)'
+                . ' VALUES (:id, :username, :email, :pwd)',
+            [
+                'id' => self::USER_ID,
+                'username' => 'token-prune-user',
+                'email' => 'token-prune@example.com',
+                'pwd' => password_hash('irrelevant', PASSWORD_ARGON2ID),
+            ],
+        );
         $this->insertClientToken('aaaaaaaa-0000-4000-8000-00000000000a', -2 * 86400, null);
         $this->insertClientToken('aaaaaaaa-0000-4000-8000-00000000000b', -12 * 3600, null);
         $this->insertClientToken('aaaaaaaa-0000-4000-8000-00000000000c', 3600, -60);

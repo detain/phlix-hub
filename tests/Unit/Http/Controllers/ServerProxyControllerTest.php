@@ -4218,7 +4218,7 @@ final class ServerProxyControllerTest extends TestCase
      * `php tests/Unit/Http/Controllers/Fixtures/dump-phlix-server-route-manifest.php
      * [server-root]` and committing the regenerated fixture in the same commit.
      */
-    private const S332_EXPECTED_SERVER_SOURCE_SHA = '413765b6d4385a3445ac1dddbc4ced16e0e281f6';
+    private const S332_EXPECTED_SERVER_SOURCE_SHA = '2c1614236c8762c0bb31eaf7dc84308267d7fa38';
 
     /**
      * Write routes under an allowlisted read prefix that are deliberately NOT

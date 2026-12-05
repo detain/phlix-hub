@@ -77,6 +77,18 @@ final class RelaySessionManagerThrottleIntegrationTest extends RealDatabaseTestC
         // non-default throttle and NO durable row. The durable read must ignore it
         // and fall back to the default — proving the throttle is no longer read
         // from relay_user_quotas.
+        // Migration 063 added FK relay_user_quotas.user_id -> users(id): the
+        // period-scoped row below needs its parent user seeded first.
+        $this->db->query(
+            'INSERT INTO users (id, username, email, password_hash)'
+                . ' VALUES (:id, :username, :email, :pwd)',
+            [
+                'id' => 'u-legacy',
+                'username' => 'legacy-throttle-user',
+                'email' => 'legacy-throttle@example.com',
+                'pwd' => password_hash('irrelevant', PASSWORD_ARGON2ID),
+            ],
+        );
         $this->seedQuotaThrottle('u-legacy', '2026-06-01', 77_000_000);
         self::assertNull($this->settingsThrottle('u-legacy'), 'precondition: no durable row yet');
         self::assertSame(

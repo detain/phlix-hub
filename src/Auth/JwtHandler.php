@@ -14,7 +14,6 @@ namespace Phlix\Hub\Auth;
 use InvalidArgumentException;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
-use Phlix\Hub\Jwt\JwtHeader;
 use Phlix\Shared\Auth\JwtClaims;
 use Phlix\Shared\Auth\SessionFamily;
 use Phlix\Shared\Security\Jwt;

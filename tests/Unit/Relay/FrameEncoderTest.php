@@ -243,7 +243,11 @@ class FrameEncoderTest extends TestCase
             FrameEncoder::error(1, 'c', 'm'),
         );
         $this->assertSame(
-            $direct->encode(RelayFrameType::CLIENT_CONNECT, 3, (string) json_encode(['client_id' => 'cid', 'session_id' => 'sid'])),
+            $direct->encode(
+                RelayFrameType::CLIENT_CONNECT,
+                3,
+                (string) json_encode(['client_id' => 'cid', 'session_id' => 'sid']),
+            ),
             FrameEncoder::clientConnect(3, 'cid', 'sid'),
         );
         $this->assertSame(

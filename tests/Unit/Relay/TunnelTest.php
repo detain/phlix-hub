@@ -2690,8 +2690,10 @@ class TunnelTest extends TestCase
         $encodeCalls = new \ArrayObject();
         $spy = new class ($inner, $encodeCalls) implements RelayWireCodecInterface {
             /** @param \ArrayObject<int, RelayFrameType> $calls */
-            public function __construct(private readonly RelayWireCodecInterface $inner, private readonly \ArrayObject $calls)
-            {
+            public function __construct(
+                private readonly RelayWireCodecInterface $inner,
+                private readonly \ArrayObject $calls
+            ) {
             }
 
             public function encode(RelayFrameType $type, int $seq, string $payload): string

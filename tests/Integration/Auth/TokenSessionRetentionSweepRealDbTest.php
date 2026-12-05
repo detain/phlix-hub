@@ -25,8 +25,6 @@ use function implode;
 use function is_string;
 use function password_hash;
 use function preg_match;
-use function sprintf;
-use function str_contains;
 use function trim;
 
 /**

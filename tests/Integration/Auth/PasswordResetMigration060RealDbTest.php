@@ -34,7 +34,7 @@ use function sprintf;
 
 /**
  * @copyright Copyright (c) 2026 Joe Huss <detain@interserver.net>
- * @license MPL-2.0
+ * @license   MPL-2.0
  */
 #[Group('integration')]
 final class PasswordResetMigration060RealDbTest extends RealDatabaseTestCase

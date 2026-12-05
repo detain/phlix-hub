@@ -46,7 +46,6 @@ use function array_column;
 use function array_key_exists;
 use function array_unique;
 use function array_values;
-use function implode;
 
 /**
  * WebSocket worker that handles inbound client relay connections.

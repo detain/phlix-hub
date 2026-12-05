@@ -33,13 +33,10 @@ use PHPUnit\Framework\Assert;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Container\ContainerInterface;
-use RuntimeException;
 use Workerman\Connection\TcpConnection;
-use Workerman\Events\Select;
 use Workerman\MySQL\Connection;
 use stdClass;
 use Workerman\Protocols\Http\Request as WorkermanRequest;
-use Closure;
 
 use function array_merge;
 use function in_array;
@@ -48,9 +45,6 @@ use function random_int;
 use function str_contains;
 use function dirname;
 use function file_get_contents;
-use function is_resource;
-use function microtime;
-use function stream_socket_pair;
 use function hash;
 
 /**

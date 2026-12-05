@@ -569,16 +569,28 @@ final class RequestManagerTest extends TestCase
 
         self::assertSame(RequestTransitionResult::Applied, $manager->approveRequest('test-id'));
 
-        self::assertSame([
-            'GET http://stub.local/api/v3/qualityprofile',
-            'GET http://stub.local/api/v3/series',
-            'POST http://stub.local/api/v3/series',
-        ], $this->fingerprints($transport->calls), 'Series approval must dial exactly the three Sonarr arms in the historical order.');
+        self::assertSame(
+            [
+                'GET http://stub.local/api/v3/qualityprofile',
+                'GET http://stub.local/api/v3/series',
+                'POST http://stub.local/api/v3/series',
+            ],
+            $this->fingerprints($transport->calls),
+            'Series approval must dial exactly the three Sonarr arms in the historical order.',
+        );
 
         $add = self::decodedBody($transport->calls[2]);
-        self::assertSame(777, $add['tvdbId'], 'The row tmdb_id rides the Sonarr add as tvdbId (current wire shape).');
+        self::assertSame(
+            777,
+            $add['tvdbId'],
+            'The row tmdb_id rides the Sonarr add as tvdbId (current wire shape).',
+        );
         self::assertSame(7, $add['qualityProfileId'], 'The first advertised profile wins on the boot posture.');
-        self::assertSame('/tv', $add['rootFolderPath'], 'An empty series listing falls back to the documented default folder.');
+        self::assertSame(
+            '/tv',
+            $add['rootFolderPath'],
+            'An empty series listing falls back to the documented default folder.',
+        );
         self::assertTrue($add['monitored']);
         self::assertSame('all', self::arrayNode($add['addOptions'])['monitor'] ?? null);
         self::assertTrue(self::arrayNode($add['addOptions'])['searchForMissingEpisodes'] ?? null);
@@ -632,14 +644,25 @@ final class RequestManagerTest extends TestCase
         self::assertCount(3, $executed);
         self::assertStringContainsString('FROM requests WHERE id', $executed[0]);
         self::assertStringContainsString('WHERE id = :id AND status = :from', $executed[1]);
-        self::assertStringContainsString('UPDATE requests SET status = :to', $executed[2], 'The claim must be reverted after the failed add.');
-        self::assertSame([
-            'GET http://stub.local/api/v3/qualityprofile',
-            'GET http://stub.local/api/v3/series',
-            'POST http://stub.local/api/v3/series',
-        ], $this->fingerprints($transport->calls), 'Exactly one add attempt — the arm must not retry.');
+        self::assertStringContainsString(
+            'UPDATE requests SET status = :to',
+            $executed[2],
+            'The claim must be reverted after the failed add.',
+        );
         self::assertSame(
-            [['message' => 'Sonarr addSeries failed', 'context' => ['request_id' => 'test-id', 'error' => 'Sonarr API error: HTTP 500 — boom']]],
+            [
+                'GET http://stub.local/api/v3/qualityprofile',
+                'GET http://stub.local/api/v3/series',
+                'POST http://stub.local/api/v3/series',
+            ],
+            $this->fingerprints($transport->calls),
+            'Exactly one add attempt — the arm must not retry.',
+        );
+        self::assertSame(
+            [[
+                'message' => 'Sonarr addSeries failed',
+                'context' => ['request_id' => 'test-id', 'error' => 'Sonarr API error: HTTP 500 — boom'],
+            ]],
             $this->warnings,
             'The add failure names the Sonarr backend (client-wrapped HTTP 500) and nothing else.',
         );

@@ -377,7 +377,16 @@ final class RequestControllerCreateGuardTest extends TestCase
         $this->manager->expects(self::exactly(2))
             ->method('createRequest')
             ->willReturnCallback(
-                function (string $userId, string $type, int $tmdbId, string $title, ?string $posterUrl) use ($legit, &$admitted): array {
+                function (
+                    string $userId,
+                    string $type,
+                    int $tmdbId,
+                    string $title,
+                    ?string $posterUrl
+                ) use (
+                    $legit,
+                    &$admitted
+                ): array {
                     self::assertSame('u1', $userId);
                     self::assertSame('movie', $type);
                     self::assertSame(42, $tmdbId);

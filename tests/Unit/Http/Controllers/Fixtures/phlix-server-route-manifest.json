@@ -1,9 +1,9 @@
 {
     "generator": "tests/Unit/Http/Controllers/Fixtures/dump-phlix-server-route-manifest.php",
     "source_repo": "detain/phlix-server",
-    "source_sha": "413765b6d4385a3445ac1dddbc4ced16e0e281f6",
-    "route_count": 418,
-    "sha256": "d51b8cefd738494aad2e9ed8a86921df6c6c91b4f0a9536ada8d4729e161dd88",
+    "source_sha": "2c1614236c8762c0bb31eaf7dc84308267d7fa38",
+    "route_count": 434,
+    "sha256": "ecd4fe330fd1fbb0c62be3847aa5c227a2365c189f137ac28319dfa36cbc288b",
     "routes": [
         {
             "method": "DELETE",
@@ -339,6 +339,10 @@
         },
         {
             "method": "GET",
+            "path": "/api/v1/admin/plugins/jobs/{id}"
+        },
+        {
+            "method": "GET",
             "path": "/api/v1/admin/plugins/updates"
         },
         {
@@ -595,6 +599,34 @@
         },
         {
             "method": "GET",
+            "path": "/api/v1/livetv/channels"
+        },
+        {
+            "method": "GET",
+            "path": "/api/v1/livetv/channels/{id}"
+        },
+        {
+            "method": "GET",
+            "path": "/api/v1/livetv/guide"
+        },
+        {
+            "method": "GET",
+            "path": "/api/v1/livetv/guide/programs/{id}"
+        },
+        {
+            "method": "GET",
+            "path": "/api/v1/livetv/recordings"
+        },
+        {
+            "method": "GET",
+            "path": "/api/v1/livetv/recordings/{id}"
+        },
+        {
+            "method": "GET",
+            "path": "/api/v1/livetv/recordings/{id}/play"
+        },
+        {
+            "method": "GET",
             "path": "/api/v1/me/continue-watching"
         },
         {
@@ -779,6 +811,10 @@
         },
         {
             "method": "GET",
+            "path": "/api/v1/music/{id}/lyrics"
+        },
+        {
+            "method": "GET",
             "path": "/api/v1/oauth/lastfm"
         },
         {
@@ -792,6 +828,14 @@
         {
             "method": "GET",
             "path": "/api/v1/oauth/trakt/callback"
+        },
+        {
+            "method": "GET",
+            "path": "/api/v1/people"
+        },
+        {
+            "method": "GET",
+            "path": "/api/v1/people/{id}/items"
         },
         {
             "method": "GET",
@@ -1004,6 +1048,10 @@
         {
             "method": "GET",
             "path": "/opds/v1.2/libraries/{id}"
+        },
+        {
+            "method": "GET",
+            "path": "/readiness"
         },
         {
             "method": "GET",
@@ -1299,6 +1347,10 @@
         },
         {
             "method": "POST",
+            "path": "/api/v1/auth/me/password"
+        },
+        {
+            "method": "POST",
             "path": "/api/v1/auth/quick-connect/initiate"
         },
         {
@@ -1316,6 +1368,10 @@
         {
             "method": "POST",
             "path": "/api/v1/auth/register"
+        },
+        {
+            "method": "POST",
+            "path": "/api/v1/auth/reset-password"
         },
         {
             "method": "POST",
@@ -1472,6 +1528,14 @@
         {
             "method": "POST",
             "path": "/api/v1/playlists"
+        },
+        {
+            "method": "POST",
+            "path": "/api/v1/playlists/import"
+        },
+        {
+            "method": "POST",
+            "path": "/api/v1/playlists/{id}/export"
         },
         {
             "method": "POST",
