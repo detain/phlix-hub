@@ -107,6 +107,23 @@ const ALLOWED_SKIPS = [
     . 'testThrottledProxyBodyRealisesItsCapOnARealClock, which really runs on CI. '
     . 'Note the polarity: this skip means the extension is PRESENT — the opposite '
     . 'of the missing-service lie this gate hunts.',
+
+    // Pinned exactly as the JUnit report assembles it (same convention as the
+    // entries above): the root-only arm of the strict-key-mode refuse test
+    // (phlix-hub tunnel-18 era). The full `Class::method` key string fits
+    // within 120 characters unsplit.
+    'Phlix\\Hub\\Tests\\Unit\\Hub\\Ed25519KeyManagerTest::testStrictKeyFileModeRefusesAdoptionWhenRepairImpossible'
+    => 'Unavoidable BY BRANCH REACHABILITY, not by venue luck: the case pins the '
+    . 'REFUSE-adoption arm of Ed25519KeyManager::enforceKeyFileMode(), which needs a '
+    . 'loose key file handed to a foreign owner (chown to uid 1) — an operation only '
+    . 'root may perform, so the test skips itself unless posix_geteuid() === 0 (its '
+    . 'own markTestSkipped message says so). The CI PHPUnit job always runs as the '
+    . 'non-root runner account, where a foreign-owned key file cannot be staged at '
+    . 'all; the arm executes fully on root venues, the only place the refuse law can '
+    . 'be observed. The strict-mode admission path of the same class is covered by '
+    . 'testStrictKeyFileModeStillRepairsOwnedLooseKey, which really runs on CI. '
+    . 'Note the polarity: this skip means the process is NOT root — the opposite of '
+    . 'the missing-service lie this gate hunts.',
 ];
 
 $reportPath = $argv[1] ?? (dirname(__DIR__) . '/junit.xml');

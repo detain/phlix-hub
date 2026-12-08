@@ -35,12 +35,13 @@
  * digest. That same corpus is what phlix-server commits as two wire-guard
  * constants:
  *
- *   - ApplicationRouterWirePathGuardTest::ROUTE_MANIFEST   (379 entries)
- *   - WebPortalRouterWirePathGuardTest::ROUTE_MANIFEST     ( 50 entries)
+ *   - ApplicationRouterWirePathGuardTest::ROUTE_MANIFEST   (395 entries)
+ *   - WebPortalRouterWirePathGuardTest::ROUTE_MANIFEST     ( 43 entries)
  *
- * whose union minus the 11 shared rails is the 418-tuple snapshot (379+50−11,
- * mirroring the S280 parity pin — server `413765b6`-era counts; the prologue
- * originally cited the pre-refresh 373/410, then 375/412, breakdown). Both server CI jobs
+ * whose union minus the 2 shared rails is the 436-tuple snapshot (395+43−2,
+ * mirroring the S280 parity pin — server `90b1dd4b`-era counts, regen #42; the
+ * prologue's history: 373/410 pre-refresh, 375/412, 379/50−11=418 @`413765b6`).
+ * Both server CI jobs
  * compare their const against the FULL rendered production router table
  * VERBATIM, so an unregistered-in-const route reddens phlix-server itself. The
  * faithfulness of this gate is therefore INHERITED from phlix-server's guards,
