@@ -273,6 +273,54 @@ Provenance (honest): this fixer seat found the cure already landed when it woke 
   cannot-clobber-new-occupant pin).
 
 
+### Test [S-hub-edge-41] — invite default-expiry real-file pins — 2026-12-01
+
+- New suite `tests/Unit/Config/InviteDefaultExpiryConfigTest.php` (finding
+  phlix-hub-edge-052) requires the REAL `config/invite.php` — no eval'd
+  fixture — and pins the shipped 604800 literal, the
+  `HUB_INVITE_DEFAULT_EXPIRY` env arms (override, documented 0 =
+  never-expire, non-numeric junk fallback), and the full live chain
+  config → `HubSettingsResolvers::int` → `InviteLinkController` create with
+  `expires_in` omitted, plus a static pin that `HubServicesProvider`
+  requires the real file and wires the exact allow-listed key. Closes the
+  synthetic-resolver gap in `InviteExpirySettingTest` and the fabricated
+  inline invite.php fixture in `AdminSettingsRoutesTest`, which never
+  reddened on real-file changes. Mutation check: `config/invite.php`
+  default 604800 → 123456 reddened exactly 3 legs (shipped-default config
+  pin, shipped-default resolver-chain leg, junk-env fallback); file
+  restored byte-identical. `--filter 'InviteExpiry|Invite'` green (101T).
+  New file blessed into `scripts/parallel/test-durations.json`
+  (0.01, serial-junit measured).
+  (F-hub fold-repair row — bank lost to the exec-era wipe; rebuilt from
+  carrier 3005e4b4 under audit-G023.)
+
+
+### Test [S-hub-edge-42] — MetricsController wire-shape pins — 2026-12-01
+
+- New `tests/Unit/Http/Controllers/Stats/MetricsControllerWireTest.php`:
+  byte-exact envelope pins for all four metrics endpoints — snapshot label
+  map, history bucket-list shape, connections null fields riding as JSON
+  null, route labels with unescaped slashes (JSON_UNESCAPED_SLASHES
+  framing), compact-no-whitespace body grammar, success+data envelope
+  order, Content-Type application/json + Cache-Control no-store header
+  pair, data passthrough unaltered, and the silent-fallback arm on
+  malformed params (defaults forwarded, 200, no error/code keys).
+  Follow-up finding rows (plan wording false-to-code; src untouched,
+  tests-only per step): the plan's 400-on-bad-params arm does not exist —
+  hub `MetricsController` has no 4xx path, `parseInt` falls back to
+  defaults silently, law characterized by
+  `MetricsControllerParamSourceCharacterizationTest`; auth/quota arms are
+  middleware-owned per openapi `x-phlix-middleware`. And
+  `MetricsController::connections()`' docblock advertises an {id,kind,...}
+  subset while the repository emits 12-key connection_id/session_id/
+  media_item_id rows — stale prose; the wire test pins the real shape.
+  r1: PSR-12 format of the six multi-line assertSame calls.
+  `test-durations.json` single-row bless for the new file (0.010s,
+  per-file junit measured pre-bless).
+  (F-hub fold-repair row — bank lost to the exec-era wipe; rebuilt from
+  carriers 665b0374 + f29f84ab under audit-G023.)
+
+
 ### Fixed
 - `tests/Unit/Http/ConnectionResponseSinkThrottleLoadTest.php` (phlix-hub-edge-054):
   the throttle LOAD test is now TWO-SIDED like `CoroutineHooksTest`. Previously a
@@ -298,6 +346,60 @@ Provenance (honest): this fixer seat found the cure already landed when it woke 
 - **Fixed (phlix-hub-identity-001, phlix-hub-identity-024):** the login rate limiter no longer launders failure history. A successful login (or password recovery) clears ONLY the authenticated account's own per-account budget leg(s) — the recovery additionally clears the email-keyed leg the real login/reset failures ride, so a just-recovered member is never met with a 429 — and it never resets the shared per-IP bucket, so failures recorded against another account from the same IP survive. A new per-account (username/email-fingerprint) failure leg rides the same LOGIN profile budget and trips independently of the source IP, closing the rotate-the-address attack. MCP-PAT auth success no longer resets the shared per-IP bucket; prior failures stand until the window expires.
 
 Lane context (not for the shipped entry): AuthManager gains accountRateLimitKey/check+record(identifier)/clearRateLimit(identifier) two-leg scoping; RateLimitProfiles registers LOGIN_ACCOUNT_KEY_PREFIX ('auth:login:acct:', 16-hex AuditLogger::identifierFingerprint — profile count stays 16); McpController success-path reset removed; no new wire error codes (existing 429 envelope byte-identical). Rotated pins encode the new law (AuthManagerTest, AuthManagerPasswordResetTest, AuthControllerTest, McpControllerTest) + new tests/Unit/Auth/LoginAttemptBudgetNoResetTest.php (blessed into scripts/parallel/test-durations.json).
+
+
+### Fixed [S-hub-identity-02] — logout kills the presented session family, not just the presented jti — 2026-12-02
+
+- Finding phlix-hub-identity-002 (medium): logout() cut only the presented
+  token's jti. A stale presentation severed an already-consumed grant while
+  the logged-out device kept authenticating until its access JWT expired,
+  sibling refresh tokens rotated indefinitely, and a replay inside the
+  rotation-grace window minted a fresh pair after logout. logout() now
+  cuts both: the carrier jti (law unchanged) plus, when the validated
+  refresh names a session family owned by its signed subject, the whole
+  family via `revokeSession(reason 'logout')` — so the device's access
+  JWTs die at the AuthMiddleware liveness gate at once, live siblings are
+  refused, and the grace-window arm cannot rotate behind the logout.
+  Legacy sid-less tokens degrade to the carrier cut alone; un-verifiable
+  tokens keep logout the friendly no-op; the signed sub still owns the
+  audit identity. Deliberate divergence from the server's account-wide
+  logout: this is the presented device's family only (per-device sign-out
+  stays `DELETE /auth/sessions/{id}`).
+- Tests: the old carrier-only pin ("logout never consults the family
+  store") is rewritten to the new law (family kill / legacy no-sid
+  untouched / ownership refusal). Three `testLogoutFamilyKill*` legs on a
+  stateful fake store pin the acceptance claims (session-gate deny,
+  sibling refuse, within-grace replay refuse), with premise pins proving
+  the grace-window arm stays alive for active families. Red-first proven
+  pre-src; mutation (revert to single-jti revoke) reddens all three legs.
+  (F-hub fold-repair row — bank lost to the exec-era wipe; rebuilt from
+  carrier acb42992 under audit-G023.)
+
+
+### Fixed [S-hub-identity-03] — user deletion transactionally revokes OAuth grants — 2026-12-02
+
+- Finding phlix-hub-identity-003: deletion left a ghost identity — the
+  user row died but their third-party OAuth grants stayed live until TTL,
+  rotating refresh tokens for 30 days. The guarded delete now runs
+  BEGIN → LOCK(admins) → guard → REVOKE → DELETE → COMMIT: the new
+  `OAuthTokenService::revokeForUser()` rides the same transaction as the
+  user DELETE (riding the 045 (`user_id`, `client_id`) composite), a
+  refusal writes no revoke, and a failing persist rolls the revoke back
+  together with the row removal. The MCP PAT and session-family legs land
+  in the follow-up part on the same seam (S-hub-identity-03b, entry
+  below).
+- Files: `src/OAuth/OAuthTokenService.php` (revokeForUser direct UPDATE
+  leg), `src/Auth/UserRepository.php` (revoke-before-delete persist, lazy
+  same-connection service, raw-delete docblock law), and
+  `src/Console/Commands/UserDeleteCommand.php` (header truth; zero
+  functional change, byte-identical outputs). `LastAdminAtomicGuardTest`
+  gains the REVOKE leg in the delete-arm event pins; the new
+  `tests/Unit/Auth/UserDeletionCredentialTeardownTest.php` pins the
+  live-store teardown law (control leg, surgical scope, rollback discards
+  the revoke, refusal skips the revoke, count semantics) — blessed into
+  test-durations.
+  (F-hub fold-repair row — bank lost to the exec-era wipe; rebuilt from
+  carrier 4b8d6f01 under audit-G023.)
 
 
 - Fixed: user deletion now tears down the MCP personal access tokens and login
@@ -390,6 +492,36 @@ Lane context (not for the shipped entry): AuthManager gains accountRateLimitKey/
   Envelope bytes unchanged on every refusal path (no new wire codes).
 
 
+### Fixed [S-hub-identity-08] — user:create shares the register field seams (password bounds + username predicate) — 2026-12-02
+
+- Findings phlix-hub-identity-006 + phlix-hub-identity-031: the CLI
+  accepted passwords outside the 8..4096 window register() refuses while
+  its docblock claimed the same rules, and it checked a charset the web
+  signup never did ('first.last' was web-creatable, CLI-refused). The
+  bounds now live as `PasswordHasher::MIN/MAX_PASSWORD_LENGTH` next to the
+  primitives, with `lengthPolicyFailure()` as the one seam that returns
+  the canonical refusal bytes; `AuthManager::assertPasswordPolicy`
+  delegates to it (wire messages unchanged) and `UserCreateCommand` prints
+  the seam verbatim — an explicitly empty `--password` keeps its dedicated
+  help line and never reaches the seam. One shared predicate,
+  `AuthManager::usernameContractFailure()` (3..50 chars of
+  letters/digits/underscore — the contract AdminUserController already
+  enforced), is now applied verbatim by register() and by user:create, so
+  the two paths cannot drift again.
+- Tests: `testCliRegistrationFieldParity*` pins — CLI refusals byte-equal
+  the register seam (both bounds + inclusive-boundary accepts), register()
+  message byte-equals `lengthPolicyFailure()`, field order
+  (username → email → password) preserved, and the dotted-name refusal
+  documented on both sides. Mutation: reverting the shared seam reddens
+  the parity pins. r1 truth pass: the pin's docblock corrected — post-seam
+  both paths refuse dotted names (asserted by the sibling pin in
+  `PasswordHasherMintSiteCensusTest`); only the CLI line carries the
+  console renderer's trailing-period decoration.
+  `--filter 'CliRegistrationFieldParity'` => 5 tests, 21 assertions, rc=0.
+  (F-hub fold-repair row — bank lost to the exec-era wipe; rebuilt from
+  carriers 5e68ca65 + 1639dd20 under audit-G023.)
+
+
 - CLI mutating auth/admin commands now emit audit records. The five
   state-changing `bin/phlix` commands — `user:create`, `user:promote`,
   `user:delete`, `oauth:client:register`, `oauth:client:disable` — previously
@@ -418,7 +550,139 @@ Lane context (not for the shipped entry): AuthManager gains accountRateLimitKey/
   test-durations.json` blessed to carry the new file's duration entry.
 
 
+### Fixed [S-hub-identity-10] — OAuth refresh rotation gains the JWT-path grace window — 2026-12-02
+
+- A refresh rotation whose response is lost in flight used to look
+  exactly like theft: the retry hit consumeRefresh, found the row revoked,
+  and the controller cut the whole lineage. The JWT arm has long
+  distinguished the two by age (arm (g): a grant consumed inside the grace
+  window rotates, not revokes) — the OAuth arm now reads the same policy.
+  `OAuthTokenService::refreshReuseWithinGrace` answers for a revoked
+  refresh row only inside `SessionFamily::ROTATION_GRACE_SECONDS` (the
+  OAuth const delegates to the same shared seam as AuthManager's; window
+  inlined from the constant, injection-free findGrant idiom; inclusive
+  boundary, no expiry check — full parity with the JWT grace read). The
+  arm is side-effect-free: consumeRefresh remains the single arbiter, so
+  two concurrent refreshes still cannot both CONSUME, and the head the
+  grace arm re-issues stays the only live credential on the lineage.
+  `OAuthController::exchangeRefreshToken` serves the grace arm before
+  falling through to the unchanged beyond-window theft cut (revokeForCode
+  + `oauth.token.refresh_replayed`); client mismatch, scope narrowing,
+  permit and deleted-user arms gate both paths; a race re-issue is audited
+  `oauth.token_refresh_race_reissued` — moved to fire after issue() (the
+  `oauth.token_issued` convention: a failed mint must not leave a
+  success-audit). No new wire error codes.
+- r1 (lineage-liveness gate, JWT arm (d) parity): after a beyond-window
+  theft cut, presenting the just-killed head resurrected the family with a
+  fresh pair — the grace read now additionally requires EXISTS of an
+  unrevoked, unexpired refresh row on the same `code_id` lineage
+  (`045 idx_oauth_tokens_code` backs the probe); benign rotations always
+  leave a live winner so the race path is unchanged, and executed
+  lineages never answer.
+- Tests: `tests/Integration/OAuth/OAuthRefreshGraceParityTest.php` pins
+  the shared seam three ways (reflection getConstant equality,
+  source-shape regexes against both files, and a literal mirror constant
+  per the migration-055 precedent); the immediate-replay arm of the flow
+  test is re-voiced to the race law. A sixth parity test pins
+  kill-immunity dynamically (cut the family, then present its own
+  just-killed head — 400 INVALID_GRANT, grace arm returns null, family
+  stays dead). r2 adds a seventh case pinning the lineage correlation — a
+  beheaded family must not read a live head belonging to another family
+  (mutation M-B, drop the correlation term: exactly the new test
+  reddens). Mutation record: seam 600 flips exactly beyond-window +
+  mirror pins; seam 1 flips inside-window + mirror; a broken delegation
+  flips beyond-window + both pins; an always-null grace arm flips the
+  three race tests only.
+  (F-hub fold-repair row — bank lost to the exec-era wipe; rebuilt from
+  carriers 1f0f91cc + 7cd38c4c + cc7805e6 under audit-G023.)
+
+
 - `POST /oauth/token` is now budgeted by the failure-counted OAUTH_TOKEN limiter (10 / 60s per worker; per-IP + per-submitted-client-id fingerprint legs) checked before any registry read; spent windows answer the standard 429 `rate_limited` envelope; finding phlix-hub-identity-009 (S-hub-identity-11)
+
+
+### Fixed [S-hub-identity-12] — SSE stream timers fail closed at the lifetime ceiling — 2026-12-01
+
+- A refused deadline timer left `McpSseStream` serving a silent
+  200-zombie with no lifetime bound — the one containment an idle,
+  never-reading client relies on. The deadline arm now closes the stream
+  immediately (terminating chunk + close, reusing `finish()`) and records
+  the breach through LoggerFactory(HTTP). The keep-alive arm keeps its
+  degrade-silently posture (it is a nicety), but a THROWING write is now
+  contained behind a Throwable barrier (the chained-onClose wrapper is the
+  in-house precedent) so the exception cannot escape into the event loop
+  every 15 s with the socket and timers half-alive.
+- Tests: `testSseTimerFailClosedWhenDeadlineCannotBeScheduled` (per-arm
+  refusal fake + log pin) and `testSseTimerFailClosedWhenKeepaliveSendThrows`;
+  the full-refuse test gains the fail-closed termination assertions.
+  Mutation proven: removing either guard reddens its test.
+  (F-hub fold-repair row — bank lost to the exec-era wipe; rebuilt from
+  carrier 2da7b593 under audit-G023.)
+
+
+### Test [S-hub-identity-13] — the MCP SSE revocation law pinned as a silent-channel census — 2026-12-01
+
+- Finding phlix-hub-identity-020: a PAT revoked while its GET /mcp stream
+  is live keeps that socket open until the 15-minute lifetime ceiling.
+  Today that window is disclosure-bounded because the stream writes only
+  SSE comments and the retry hint after its head, and tool capability
+  rides POST, which re-authenticates per request. The documented-law arm
+  was taken and pinned in tests rather than prose: the class, open()-seam
+  and controller docblocks now state that server-initiated payloads
+  require a per-write revocation check, and three SseRevocationLifetime
+  tests enforce the shape that makes the law true — a whole-window
+  HTTP-chunk census classifying every self-written frame as a comment or
+  retry field, a docblock-marker pin, and a src/ census proving
+  `McpSseStream::message()` still has zero producers (it reddens the day
+  a push path lands, forcing the per-write check before any payload
+  ships). The keepalive-recheck arm is declined in-docblock with reasons:
+  a DB round trip per 15 s per silent stream, and
+  `McpTokenService::validate()` takes only the plaintext credential the
+  stream never holds after open.
+- src changes are docblock-only; behavior unchanged from
+  S-hub-identity-12.
+  (F-hub fold-repair row — bank lost to the exec-era wipe; rebuilt from
+  carrier 6b4cb9bb under audit-G023.)
+
+
+### Test [S-hub-identity-14] — first-admin election arms pinned on a real DB + live two-connection guard race — 2026-12-02
+
+- Findings phlix-hub-identity-012 + phlix-hub-identity-013: the arm-(c)
+  crown refusal (guard won but other users exist) was never exercised with
+  real rows on the DB path. New
+  `tests/Integration/Auth/FirstAdminElectionRealDbTest.php`
+  (RealDatabaseTestCase) pins: a lone registrant crowned through
+  `electFirstAdminAtomically` (kills the === 0 pre-read regression), crown
+  refused at exactly one other user (kills the <= 2 widening; the refusal
+  side is mutation-convicted, not vacuous), and the literal
+  upgraded-install scenario (two seeded non-admins: registrant wins the
+  guard yet is_admin stays 0; second registration is a plain loser with
+  the guard holder unmoved). The INSERT IGNORE blocking semantics now race
+  for real — connection A holds an uncommitted guard row, conn B
+  (innodb_lock_wait_timeout=1, vendored-connection session) runs the full
+  register() and is convicted as a 1205 lock-wait PDOException, its
+  transaction rolled back so the rival is never crowned; after A commits,
+  the later registration wins the guard race as designed and stays
+  non-admin.
+- No src/ change; no election-semantics alteration.
+  `scripts/parallel/test-durations.json` bless is N/A by construction
+  (the runner requires duration entries only for tests/Unit files and
+  buckets every Integration file last, ParallelTestRunner directory law;
+  assert-integration-tests-ran and assert-phpcs-corpus are floors, not
+  equality pins). Mutation proofs (private clone, src restored after
+  each): flipping the post-insert denominator to === 0 reddens the
+  fresh-install crown test; flipping it to <= 2 reddens the
+  exactly-one-other refusal test; restore re-greens 5/5. r1: the
+  post-commit loser leg called `register('rival-two')` — the username
+  policy rejects hyphens, so the leg threw InvalidArgumentException before
+  its election assertions ran (arm (b)'s tail was never exercised);
+  renamed to `rival_two` at both the register call and the isAdminOf
+  lookup — acceptance re-run `--testsuite Integration --filter
+  'FirstAdminElection'` against a scratch MySQL 8.0 (own port,
+  127.0.0.1 literal, dropped after) => OK (5 tests, 82 assertions), RC=0;
+  the +8 assertions over the 74 the broken leg reached are the arm-(b)
+  tail actually running for the first time.
+  (F-hub fold-repair row — bank lost to the exec-era wipe; rebuilt from
+  carriers 7524a85b + fd9f11aa under audit-G023.)
 
 
 - `OAuthClientRegistry::listAll()` no longer selects `client_secret_hash` — the
