@@ -18,7 +18,7 @@
         "ext-random": "*",
         "ext-sodium": "*",
         "crell/tukio": "^2.0",
-        "detain/phlix-shared": "^0.59.0",
+        "detain/phlix-shared": "^0.60.0",
         "monolog/monolog": "^3.0",
         "php-di/php-di": "^7.0",
         "psr/container": "^2.0",

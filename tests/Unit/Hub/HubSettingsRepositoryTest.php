@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Hub;
 
+use InvalidArgumentException;
 use JsonException;
 use Phlix\Hub\Hub\HubSettingsRepository;
 use Phlix\Hub\Tests\Support\InMemoryHubSettingsConnection;
@@ -22,6 +23,13 @@ use Workerman\MySQL\Connection;
  * (the HUB-JSON-F14 legacy-pin idiom), the kernel keeps the hub's strict
  * posture against the server's silent variant, and the twins' absence
  * from the class is held by tripwires.
+ *
+ * Rotated at the v0.60.0 re-vendor (S-shared-19, 2026-12-11): off-
+ * vocabulary valueTypes now owe the kernel's InvalidArgumentException in
+ * both directions, and malformed or beyond-ceiling json decode owes a
+ * JsonException where the retired arms nulled. The hub read path accepts
+ * that loud-fail posture per the kernel's disclosed relay row; the
+ * in-vocabulary byte-pairing law is unchanged.
  *
  * @package Phlix\Hub\Tests\Unit\Hub
  */
@@ -393,11 +401,37 @@ final class HubSettingsRepositoryTest extends TestCase
     // ------------------------------------------------- M-32 codec adoption pins
 
     /**
-     * The full value_type vocabulary of the storage grammar: the five named
-     * types plus the fall-through shapes the default arm owes identical
-     * answers on (unknown spellings included).
+     * The value_type grammar the M-32 guards walk: the five named types
+     * plus four off-vocabulary shapes. Since v0.60.0 (S-shared-19) the
+     * named types owe byte-identity with the retired arms while the
+     * off-vocabulary shapes owe the kernel's strict rejection — the
+     * pre-v0.60.0 "default arm answers identically" law is retired.
      */
     private const CODEC_TYPES = ['string', 'int', 'bool', 'float', 'json', '', 'unknown', 'BOOL', 'Json'];
+
+    /** The five named types the v0.60.0 kernel vocabulary accepts. */
+    private const CODEC_VOCAB = ['string', 'int', 'bool', 'float', 'json'];
+
+    /**
+     * The malformed json docs whose retired silent-null outcome the strict
+     * arm (v0.60.0, S-shared-19) replaces with a JsonException — the exact
+     * measured set from the leg-by-leg probe logged in
+     * /tmp/opencode/phlix-plate-1211/gates/P3-codec-probe.log (2026-12-11).
+     */
+    private const JSON_STRICT_DECODE_REJECTIONS = ['TRUE', 'False', 'yes', '007', 'abc', '', 'garbage{', '{"a":}', 'é'];
+
+    /**
+     * The kernel's off-vocabulary rejection message verbatim (S-shared-19):
+     * phrased here once so a future rewording reddens every strict leg and
+     * forces a conscious re-pin instead of a silent drift.
+     */
+    private static function unknownTypeRejection(string $type): string
+    {
+        return sprintf(
+            'Unknown settings valueType "%s"; the codec vocabulary is exactly string|int|bool|float|json.',
+            $type
+        );
+    }
 
     /**
      * `HubSettingsRepository`'s private encode() arm verbatim, as it shipped
@@ -432,8 +466,10 @@ final class HubSettingsRepositoryTest extends TestCase
 
     /**
      * Outcome tag for one codec call: the result's var_export, or the
-     * exception class and message. Any other Throwable is a bug and must
-     * surface as a test error, so only JsonException is caught here.
+     * exception class and message. From v0.60.0 the pinned grammar covers
+     * JsonException (the json arms) AND InvalidArgumentException (the
+     * S-shared-19 off-vocabulary rejection); any other Throwable is a bug
+     * and must surface as a test error, so nothing else is caught here.
      *
      * @param callable(): mixed $call
      *
@@ -443,7 +479,7 @@ final class HubSettingsRepositoryTest extends TestCase
     {
         try {
             return ['ok', var_export($call(), true)];
-        } catch (JsonException $e) {
+        } catch (JsonException | InvalidArgumentException $e) {
             return ['throw', get_class($e) . ':' . $e->getMessage()];
         }
     }
@@ -476,16 +512,30 @@ final class HubSettingsRepositoryTest extends TestCase
         ];
 
         $cases = 0;
+        $strictLegs = 0;
         foreach (self::CODEC_TYPES as $type) {
             foreach ($values as $name => $value) {
                 $cases++;
-                $legacy = self::codecOutcome(
-                    static fn(): string => self::retiredHubEncode($value, $type)
-                );
                 $kernel = self::codecOutcome(
                     static fn(): string => SettingsCodec::encode($value, $type)
                 );
 
+                if (!in_array($type, self::CODEC_VOCAB, true)) {
+                    // S-shared-19 (v0.60.0): an off-vocabulary type raises the
+                    // kernel's rejection in both directions — every leg of the
+                    // uniform message measured in gates/P3-codec-probe.log.
+                    $strictLegs++;
+                    self::assertSame(
+                        'throw|InvalidArgumentException:' . self::unknownTypeRejection($type),
+                        $kernel[0] . '|' . $kernel[1],
+                        "encode(type={$type}, value={$name}) escaped the strict-arm law."
+                    );
+                    continue;
+                }
+
+                $legacy = self::codecOutcome(
+                    static fn(): string => self::retiredHubEncode($value, $type)
+                );
                 self::assertSame(
                     $legacy[0] . '|' . $legacy[1],
                     $kernel[0] . '|' . $kernel[1],
@@ -495,6 +545,11 @@ final class HubSettingsRepositoryTest extends TestCase
         }
 
         self::assertGreaterThanOrEqual(180, $cases, 'corpus shrank — the parity proof is going vacuous');
+        self::assertSame(
+            88,
+            $strictLegs,
+            'off-vocabulary encode corpus moved — the strict-arm count is pinned, not counted around'
+        );
     }
 
     public function testTheKernelIsByteIdenticalToTheRetiredHubDecodeArms(): void
@@ -505,15 +560,45 @@ final class HubSettingsRepositoryTest extends TestCase
         ];
 
         $cases = 0;
+        $strictLegs = 0;
+        $nullToThrow = 0;
         foreach (self::CODEC_TYPES as $type) {
             foreach ($raws as $raw) {
                 $cases++;
-                $legacy = self::codecOutcome(
-                    static fn(): mixed => self::retiredHubDecode($raw, $type)
-                );
                 $kernel = self::codecOutcome(
                     static fn(): mixed => SettingsCodec::decode($raw, $type)
                 );
+
+                if (!in_array($type, self::CODEC_VOCAB, true)) {
+                    $strictLegs++;
+                    self::assertSame(
+                        'throw|InvalidArgumentException:' . self::unknownTypeRejection($type),
+                        $kernel[0] . '|' . $kernel[1],
+                        "decode(type={$type}) escaped the strict-arm law."
+                    );
+                    continue;
+                }
+
+                $legacy = self::codecOutcome(
+                    static fn(): mixed => self::retiredHubDecode($raw, $type)
+                );
+
+                if ($type === 'json' && in_array($raw, self::JSON_STRICT_DECODE_REJECTIONS, true)) {
+                    // S-shared-19: the strict json arm replaces the retired
+                    // silent null for exactly the measured malformed set.
+                    $nullToThrow++;
+                    self::assertSame(
+                        'ok|NULL',
+                        $legacy[0] . '|' . $legacy[1],
+                        "retired json arm must stay a silent-null replica for raw={$raw}"
+                    );
+                    self::assertSame(
+                        'throw|JsonException:Syntax error',
+                        $kernel[0] . '|' . $kernel[1],
+                        "decode(json, raw={$raw}) must surface the strict rejection."
+                    );
+                    continue;
+                }
 
                 self::assertSame(
                     $legacy[0] . '|' . $legacy[1],
@@ -524,6 +609,44 @@ final class HubSettingsRepositoryTest extends TestCase
         }
 
         self::assertGreaterThanOrEqual(180, $cases, 'corpus shrank — the parity proof is going vacuous');
+        self::assertSame(
+            84,
+            $strictLegs,
+            'off-vocabulary decode corpus moved — the strict-arm count is pinned, not counted around'
+        );
+        self::assertSame(9, $nullToThrow, 'silent-null-to-rejection json set moved — rotate only from a measured red');
+    }
+
+    /**
+     * S-shared-19 depth arm (v0.60.0): the json decode path enforces the
+     * kernel's 512-level inbound ceiling. The retired arm silently nulled a
+     * beyond-ceiling document; the kernel raises instead — and a within-
+     * ceiling document still round-trips byte-identically. Both legs
+     * measured in gates/P3-codec-probe.log.
+     */
+    public function testTheJsonDepthCeilingTurnsSilentNullIntoStrictRejection(): void
+    {
+        $beyond = str_repeat('[', 600) . str_repeat(']', 600);
+        $legacy = self::codecOutcome(static fn(): mixed => self::retiredHubDecode($beyond, 'json'));
+        $kernel = self::codecOutcome(static fn(): mixed => SettingsCodec::decode($beyond, 'json'));
+
+        self::assertSame(
+            'ok|NULL',
+            $legacy[0] . '|' . $legacy[1],
+            'retired arm must stay a silent-null replica at depth'
+        );
+        self::assertSame(
+            'throw|JsonException:Maximum stack depth exceeded',
+            $kernel[0] . '|' . $kernel[1],
+            'beyond-ceiling json must raise, not null.'
+        );
+
+        $within = str_repeat('[', 511) . '1' . str_repeat(']', 511);
+        self::assertSame(
+            self::retiredHubDecode($within, 'json'),
+            SettingsCodec::decode($within, 'json'),
+            'within-ceiling json must still round-trip identically.'
+        );
     }
 
     /**

@@ -12,6 +12,18 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+- Bumped the `detain/phlix-shared` pin `^0.59.0` → `^0.60.0` (S-shared-19
+  cipher-promote release: `TokenCipherInterface`/`SodiumTokenCipher` land in
+  `Phlix\Shared\Security` and `Envelope::classify` in the HTTP kernel, neither
+  yet called from hub src; the `composer.lock` diff is proven to carry exactly
+  the shared node). The hub's M-32 codec guards rotated from measured reds to
+  the kernel's new strict-arm law: off-vocabulary `value_type` now owes an
+  `InvalidArgumentException` in both directions, and malformed or beyond-
+  ceiling json decode owes a `JsonException` where the retired arms nulled —
+  the hub's override reads accept the loud-fail posture the kernel discloses,
+  and the strict legs pin the measured corpus (88 encode / 84 decode off-
+  vocab rejections, 9 silent-null-to-rejection json docs, depth ceiling 512).
+  — 2026-12-11
 - Hardened buffered relay-proxy replies: an upstream `Content-Type` now passes
   only under an explicit allow-list (JSON, octet-stream, plain, `text/vtt`,
   HLS mpegurl, and the `video/`, `audio/`, `image/` families with `image/svg`
