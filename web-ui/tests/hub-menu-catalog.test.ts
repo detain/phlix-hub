@@ -189,7 +189,7 @@ describe('hub-local chrome catalog (Minor 50)', () => {
         );
         assert.ok(main.includes('const bootLocale = resolveLocale();'), 'ONE boot locale for both catalogs');
         assert.ok(main.includes('setHubLocale(bootLocale);'), 'catalog bound at boot');
-        assert.ok(main.includes('messages: messagesForLocale(bootLocale)'), 'ui seam uses the same locale');
+        assert.ok(main.includes('messages: await messagesForLocale(bootLocale)'), 'ui seam uses the same locale');
         assert.equal(main.split("t('menu.").length - 1, 11, 'exactly 11 menu labels speak t()');
         for (const key of KEYS) {
             if (key.startsWith('menu.')) {

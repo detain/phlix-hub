@@ -14,9 +14,9 @@
  *    `SyncPlayRelayWorker::parseServerId`
  *    `~^/syncplay/([^/?#]+)/?(?:[?#].*)?$~`; port fixed by
  *    `SyncPlayRelayWorker::DEFAULT_PORT`, never the origin's port. The pinned
- *    `@phlix/ui` (v1.0.3) DOES export this dial law at its package entry —
+ *    `@phlix/ui` (v1.1.0) DOES export this dial law at its package entry —
  *    `buildHubRelayUrl(hubBaseUrl, serverId)` + `HUB_SYNC_PLAY_PORT = 8804`
- *    (`dist/index.d.ts:16`; runtime entry `dist/phlix-ui.js`) — so this
+ *    (`dist/index.d.ts:17`; runtime entry `dist/phlix-ui.js`) — so this
  *    module re-states the law by CHOICE, not necessity: the ui's socket API
  *    `openHubRelayConnection` is a store-bound `pending_command`/`play_media`
  *    consumer that ignores every `syncplay_group_*` frame (wrong shape for

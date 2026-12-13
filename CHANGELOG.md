@@ -12,6 +12,52 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+- Re-vendored the web-ui `@phlix/ui` pin `v1.0.3` → `v1.1.0`
+  (tarball `refs/tags/v1.1.0.tar.gz`, peel `ad76a8b5`), rebuilt the committed
+  `/app` SPA, and migrated the hub shell to the v1.1.0 lazy locale-loader
+  surface. The lock diff is the seven-line re-pin shape (`package.json` 1,
+  root-echo spec, ui node version/resolved/integrity, and the ui-deps retypes
+  `contracts #v0.5.8 → #v0.5.9` + `syncplay #v0.1.7 → #v0.1.10`); the hoisted
+  `@phlix/contracts 0.5.8` / `@phlix/syncplay 0.1.7` nodes did NOT re-resolve
+  — npm hoist-dedup leaves one copy per version under the shallower requirement
+  (identical posture to the server's `a32b9f46`-era re-vendor, and inert here:
+  `grep` proves zero direct imports of either package from `web-ui/src` — they
+  are ui-internal graph only). v1.1.0 retired the static `LOCALE_MESSAGES`
+  barrel export for `loadLocaleMessages` + `LOCALE_CODES` (phlix-ui-shell-009
+  chunked locales), which the previously-pinned barrel could not compile
+  against, so the shell migrated with it: `src/i18n/index.ts` catalog arms are
+  now async loader wrappers (fail-soft English boot, same law as before),
+  `src/main.ts` gained an `async boot()` wrapper around the app creation
+  (locale resolution and `setHubLocale` stay synchronous pre-boot; the menu
+  `t()` capture unchanged), and `messages: await messagesForLocale(bootLocale)`
+  is the new wiring shape the hub-umbrella, menu-catalog and i18n-seam pins
+  were rotated to in-step. The i18n-seam baseline test adopts the upstream
+  `phlix-ui-player-032` r1 M-1 mirror law at v1.1.0 (the loader seam now
+  honors an injected `window.__PHLIX__.locale`, so the "omitting messages" arm
+  deletes the global around the baseline build and restores it in `finally`).
+  M-HUB-12 coordinate stamps rotated `v1.0.3` → `v1.1.0` across the five
+  stamped files red-first; the `d.ts` coordinates moved +1 (hubRelay export
+  line `16 → 17`, PageHint `30 → 31`) because v1.1.0's hubRelay barrel gained
+  the custody-starve pair (`setHubRelayCustodyStarveListener`,
+  `isHubRelayCustodyStarved`) — the seam test's exact export-list pin was
+  extended accordingly, and the watch-party `indexOf` closing-brace needle was
+  made indent-flexible for the async-boot re-indent. Barrel surface
+  re-verified against the live install (`PageHint`/`buildHubRelayUrl`/
+  `HUB_SYNC_PLAY_PORT`/`safeHref`/`loadLocaleMessages`/`LOCALE_CODES` present,
+  `LOCALE_MESSAGES` gone). `vue-tsc --noEmit && vite build` green on node
+  24.20.0 (the CI web-ui job's pin); `/app` rebuilt twice byte-identical
+  (aggregate md5 `2c9096588f3d41a10b185b565cb87e82`; 200 → 356 tracked files —
+  the chunk rehash plus the lazy locale chunks v1.1.0 now code-splits; key
+  fingerprints `index.html d6eedfa3…`, `.vite/manifest.json 39397007…`, entry
+  `index-2Uqthsss.js d49f0e2d…`). The node test battery is base-vs-head
+  SET-EQUAL (246 pass / 5 fail both sides, identical failing names; the five
+  reds are pre-existing PHP-drift cross-language tripwires in
+  security-settings-page/share-create/watch-party — named-not-chased here,
+  their inputs untouched by this commit, and CI never runs `npm test` for the
+  web-ui job: it gates on `npm ci` + build + committed-`/app` freshness, which
+  this regen satisfies).
+  — 2026-12-12
+
 - Refreshed the vendored `@phlix/tokens` palette snapshot
   (`tests/Unit/Http/Controllers/Fixtures/phlix-tokens-palette.json`) to the true
   `v0.2.4` tag (`9b210f98`, package `dist/tokens.json` sha256 `bb195020…`),

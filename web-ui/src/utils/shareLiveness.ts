@@ -21,7 +21,7 @@
  * Retired at [tag-wave C2] (S-ui-once-36): this file used to carry a
  * byte-faithful PORT of `@phlix/ui`'s `safeHref` in its old blocklist shape
  * (M-UI-11 law, home `src/utils/safeHref.ts` in the phlix-ui repo). The
- * vendored v1.0.3 package exports the hardened allow-list primitive from the
+ * vendored v1.1.0 package exports the hardened allow-list primitive from the
  * barrel, so the copy is deleted and both former consumers —
  * HubSharedWithMePage.vue and the node liveness suite — import `safeHref`
  * from `@phlix/ui` directly. Deleting the copy is what keeps the

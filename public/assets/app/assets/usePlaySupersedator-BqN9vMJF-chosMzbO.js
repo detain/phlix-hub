@@ -1,0 +1,2 @@
+import{nt as e,ot as t}from"./messages-CJrHtZON-CAv9WyL-.js";function n(){let n=null;function r(){n?.abort();let e=typeof AbortController<`u`?new AbortController:null;return n=e,{signal:e?.signal,stale:()=>e!==n}}return e()&&t(()=>{n?.abort()}),{begin:r}}export{n as t};
+//# sourceMappingURL=usePlaySupersedator-BqN9vMJF-chosMzbO.js.map

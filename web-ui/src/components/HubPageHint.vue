@@ -2,9 +2,9 @@
 /**
  * Hub-local contextual page hint (W5 / plan §9 PageHint pass).
  *
- * Upstream `PageHint` is on BOTH barrels at the vendored v1.0.3 pin — the
+ * Upstream `PageHint` is on BOTH barrels at the vendored v1.1.0 pin — the
  * RUNTIME barrel (a `PageHint` export of `dist/phlix-ui.js`) AND the TYPE
- * entry (`dist/index.d.ts:30` names it; a typed `import { PageHint }
+ * entry (`dist/index.d.ts:31` names it; a typed `import { PageHint }
  * from '@phlix/ui'` now passes `vue-tsc` — re-executed at this pin). The
  * type-barrel absence that forced this file existed only at earlier pins;
  * the swap-and-retire of these wrappers is therefore UNBLOCKED behavior work,

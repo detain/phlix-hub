@@ -30,7 +30,7 @@
  *     shipping a lie in the UI.
  *  3. VENDORED-ENTRY cross-pins (r2, review M8-r1 MAJOR-1): the pinned
  *     `@phlix/ui` DOES export the dial law at its entry
- *     (`buildHubRelayUrl`/`HUB_SYNC_PLAY_PORT`, `dist/index.d.ts:16`) — the
+ *     (`buildHubRelayUrl`/`HUB_SYNC_PLAY_PORT`, `dist/index.d.ts:17`) — the
  *     hub-local re-statement is a CHOSEN posture (the ui socket API is a
  *     store-bound pending-command consumer), so the two 8804 law producers
  *     are pinned against EACH OTHER: port equality, byte-identical URL
@@ -359,7 +359,11 @@ describe('portal wiring (menu + routes + page)', () => {
 
     it('the deep route is NOT public — minting a relay token needs the session', () => {
         const idx = MAIN_SOURCE.indexOf("'/app/party/:serverId/:code'");
-        const end = MAIN_SOURCE.indexOf('\n        },', idx);
+        // Indent-flexible: the v1.1.0 async boot re-indents the config block, so
+        // the needle is the closing brace on its own line at ANY depth.
+        const tail = MAIN_SOURCE.slice(idx);
+        const offset = tail.search(/\n\s+},/);
+        const end = offset === -1 ? -1 : idx + offset;
         assert.ok(idx > 0 && end > idx, 'party route block found');
         const block = MAIN_SOURCE.slice(idx, end + 10);
         assert.ok(block.includes('props: true'));
@@ -486,7 +490,7 @@ describe('dial law vs the pinned @phlix/ui entry (r2 cross-pins)', () => {
         );
         assert.match(
             dts,
-            /export \{ openHubRelayConnection, closeHubRelayConnection, getHubRelaySocket, parsePendingCommandFrame, buildHubRelayUrl, HUB_SYNC_PLAY_PORT, \} from '\.\/api\/hubRelay';/,
+            /export \{ openHubRelayConnection, closeHubRelayConnection, getHubRelaySocket, parsePendingCommandFrame, buildHubRelayUrl, HUB_SYNC_PLAY_PORT, setHubRelayCustodyStarveListener, isHubRelayCustodyStarved, \} from '\.\/api\/hubRelay';/,
         );
         assert.equal(typeof openHubRelayConnection, 'function');
     });
@@ -494,7 +498,7 @@ describe('dial law vs the pinned @phlix/ui entry (r2 cross-pins)', () => {
     it('the false seam premise never returns in the shipped docblocks (regression)', () => {
         assert.equal(WIRE_SOURCE.includes('not exported from the pinned package entry'), false);
         assert.equal(PAGE_SOURCE.includes('exports none of it from the'), false);
-        assert.match(WIRE_SOURCE, /dist\/index\.d\.ts:16\b/);
+        assert.match(WIRE_SOURCE, /dist\/index\.d\.ts:17\b/);
     });
 
     it('the copy-link hint tells the truth: every member holds the same link', () => {
