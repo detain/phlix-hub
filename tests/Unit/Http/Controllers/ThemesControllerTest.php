@@ -62,7 +62,7 @@ final class ThemesControllerTest extends TestCase
      * the fixture's declared pair_count and its source_dist_sha256 prefix. Bump the
      * suffix in the same commit that regenerates the fixture.
      */
-    private const S20_SURVIVAL_TOKEN = 'S20hubgate-palette-fixture-parity@159-b1bf6434';
+    private const S20_SURVIVAL_TOKEN = 'S20hubgate-palette-fixture-parity@159-bb195020';
 
     /**
      * The served surface, pinned positively so an empty or gutted fixture can never

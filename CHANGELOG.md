@@ -12,6 +12,28 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+- Refreshed the vendored `@phlix/tokens` palette snapshot
+  (`tests/Unit/Http/Controllers/Fixtures/phlix-tokens-palette.json`) to the true
+  `v0.2.4` tag (`9b210f98`, package `dist/tokens.json` sha256 `bb195020…`),
+  regenerated with `Fixtures/dump-phlix-tokens-palette.php` against a clean tag
+  checkout per the vendored-snapshot ritual (finding phlix-tokens-015). The
+  regeneration diff is header-only: the committed snapshot was stamped
+  `source_sha 43d096f0` / `source_tag v0.2.3` but had been generated from a
+  tokens master commit thirty past the `v0.2.3` peel (`describe` resolves
+  `v0.2.3-30-g43d096f`, whose nearest tag was still `v0.2.3`), so the TOK-S03
+  contrast-matrix value lifts were already vendored — every one of the 159
+  served `theme x token` pairs equals the tag-true `v0.2.4` bytes and
+  `ThemesController::PAYLOADS` needed zero corrections (verified: a direct
+  `v0.2.3`-peel-to-`v0.2.4` package diff moves 17 of the served pairs plus the
+  12 new non-served keys, none of which the committed snapshot carried). The
+  gate token rotated `@159-b1bf6434` → `@159-bb195020` from measured red in the
+  same commit (the provenance lock-step pin is the sole conviction; value and
+  pair-count arms stayed green throughout, which is exactly what a zero-value-
+  drift re-vendor looks like). No composer leg: the hub carries no
+  `detain/phlix-tokens` requirement (`grep -c` of `composer.json` and
+  `composer.lock` is 0/0) — the vendored palette is the only tokens surface the
+  hub consumes.
+  — 2026-12-12
 - Bumped the `detain/phlix-shared` pin `^0.59.0` → `^0.60.0` (S-shared-19
   cipher-promote release: `TokenCipherInterface`/`SodiumTokenCipher` land in
   `Phlix\Shared\Security` and `Envelope::classify` in the HTTP kernel, neither
