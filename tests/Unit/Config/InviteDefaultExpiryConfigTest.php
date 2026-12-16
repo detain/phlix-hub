@@ -69,6 +69,7 @@ final class InviteDefaultExpiryConfigTest extends TestCase
     /** @var bool */
     private bool $handlerReached = false;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -107,6 +108,7 @@ final class InviteDefaultExpiryConfigTest extends TestCase
             });
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach ($this->savedEnv as $name => $value) {

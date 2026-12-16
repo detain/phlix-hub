@@ -33,6 +33,7 @@ final class DbRateLimiterTest extends TestCase
      */
     private array $table = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->log = [];

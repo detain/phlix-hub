@@ -141,11 +141,13 @@ final class RelayWorkerExceptionBarrierTest extends TestCase
             {
             }
 
+            #[\Override]
             public function get(string $id): object
             {
                 return $this->entries[$id] ?? throw new RuntimeException("unresolved: $id");
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return isset($this->entries[$id]);

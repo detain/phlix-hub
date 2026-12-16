@@ -91,6 +91,8 @@ use Workerman\MySQL\Connection;
  * {@see self::EXIT_SUCCESS}/{@see self::EXIT_FAILURE} +
  * {@see self::exitCodeFor()} so `scripts/run-migrations.php` and
  * `bin/phlix migrate` cannot drift apart.
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class MigrationRunner
 {

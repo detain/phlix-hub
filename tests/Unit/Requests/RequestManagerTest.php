@@ -40,6 +40,7 @@ final class RequestManagerTest extends TestCase
     /** @var list<array{message: string, context: array<string, mixed>}> */
     private array $info = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

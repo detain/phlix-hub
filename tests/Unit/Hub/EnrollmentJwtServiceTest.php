@@ -26,6 +26,7 @@ final class EnrollmentJwtServiceTest extends TestCase
     private Ed25519KeyManager $keyManager;
     private EnrollmentJwtService $service;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -37,6 +38,7 @@ final class EnrollmentJwtServiceTest extends TestCase
         $this->service = new EnrollmentJwtService($this->keyManager, 'https://hub.example.com');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $this->stopLoggerCapture();

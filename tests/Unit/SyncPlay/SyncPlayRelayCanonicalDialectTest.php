@@ -96,6 +96,7 @@ final class SyncPlayRelayCanonicalDialectTest extends TestCase
      */
     private array $serverOwners = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -117,6 +118,7 @@ final class SyncPlayRelayCanonicalDialectTest extends TestCase
         LoggerFactory::init($loggerConfig);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();
@@ -1799,6 +1801,7 @@ final class SyncPlayRelayCanonicalDialectTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -1808,6 +1811,7 @@ final class SyncPlayRelayCanonicalDialectTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array($id, [

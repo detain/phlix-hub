@@ -35,6 +35,7 @@ final class MaintenanceHeartbeatTest extends TestCase
     private string $dir;
     private string $path;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -43,6 +44,7 @@ final class MaintenanceHeartbeatTest extends TestCase
         $this->path = $this->dir . '/maintenance-heartbeat.json';
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach (glob($this->dir . '/*') ?: [] as $file) {

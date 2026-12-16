@@ -43,6 +43,8 @@ use Workerman\MySQL\Connection;
  * Not final so tests can substitute a double.
  *
  * @package Phlix\Hub\Auth
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class PasswordResetService
 {

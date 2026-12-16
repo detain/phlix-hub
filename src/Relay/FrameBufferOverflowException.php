@@ -46,6 +46,7 @@ final class FrameBufferOverflowException extends InvalidFrameTypeException
     /**
      * @inheritDoc
      */
+    #[\Override]
     protected static function formatMessage(int $type, string $reason): string
     {
         return 'Relay frame buffer overflow: ' . $reason;

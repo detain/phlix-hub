@@ -224,7 +224,7 @@ final class HookDelivery
 
         $t0 = hrtime(true);
         $body = curl_exec($handle);
-        $blockedMs = (hrtime(true) - $t0) / 1e6;
+        $blockedMs = (float) (hrtime(true) - $t0) / 1e6;
 
         // Snapshot BEFORE clearing the flag: the ticker holds the last wake in
         // its own loop test, so one tick already counted post-block cannot be
@@ -233,7 +233,7 @@ final class HookDelivery
         $stop['sampling'] = false;
         curl_close($handle);
 
-        $inconclusive = $blockedMs < $blockMs * self::MIN_BLOCKED_FRACTION;
+        $inconclusive = $blockedMs < (float) $blockMs * self::MIN_BLOCKED_FRACTION;
         if ($inconclusive) {
             throw new HookDeliveryException(sprintf(
                 'hook-delivery probe inconclusive against %s: blocked only %.1fms of %dms (expected the '

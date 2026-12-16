@@ -2037,6 +2037,7 @@ final class Tunnel implements TunnelInterface
      *
      * @return void
      */
+    #[\Override]
     public function close(string $reason = 'normal', bool $failInFlight = true): void
     {
         if ($this->status === self::STATUS_CLOSED) {
@@ -2234,6 +2235,7 @@ final class Tunnel implements TunnelInterface
      *
      * @return void
      */
+    #[\Override]
     public function sendHeartbeat(): void
     {
         if ($this->status !== self::STATUS_ACTIVE) {
@@ -2283,14 +2285,16 @@ final class Tunnel implements TunnelInterface
      *
      * @return bool True if the tunnel is stale.
      */
+    #[\Override]
     public function isStale(int $staleThresholdSeconds = 90): bool
     {
-        return (MonotonicClock::now() - $this->lastFrameAt) > $staleThresholdSeconds;
+        return (MonotonicClock::now() - (float) $this->lastFrameAt) > $staleThresholdSeconds;
     }
 
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function getTunnelId(): string
     {
         return $this->tunnelId;
@@ -2299,6 +2303,7 @@ final class Tunnel implements TunnelInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function getServerId(): string
     {
         return $this->serverId;
@@ -2307,6 +2312,7 @@ final class Tunnel implements TunnelInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function getLastFrameAt(): int
     {
         return $this->lastFrameAt;
@@ -2315,6 +2321,7 @@ final class Tunnel implements TunnelInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function getStatus(): string
     {
         return $this->status;
@@ -2323,6 +2330,7 @@ final class Tunnel implements TunnelInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function getClientConnections(): SplObjectStorage
     {
         return $this->clientConnections;
@@ -2344,6 +2352,7 @@ final class Tunnel implements TunnelInterface
      * @return int Bytes out counter.
      *
      */
+    #[\Override]
     public function getBytesOut(): int
     {
         return $this->bytesOut;
@@ -2355,6 +2364,7 @@ final class Tunnel implements TunnelInterface
      * @return int Bytes in counter.
      *
      */
+    #[\Override]
     public function getBytesIn(): int
     {
         return $this->bytesIn;

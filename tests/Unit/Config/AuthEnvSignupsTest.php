@@ -42,6 +42,7 @@ final class AuthEnvSignupsTest extends TestCase
     /** @var array<string, string|false> */
     private array $savedEnv = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -51,6 +52,7 @@ final class AuthEnvSignupsTest extends TestCase
         }
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach ($this->savedEnv as $name => $value) {

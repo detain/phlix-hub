@@ -48,6 +48,7 @@ final class ServerClaimRegistrationFloorsTest extends TestCase
      */
     private const FLOOR = 1000;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -55,6 +56,7 @@ final class ServerClaimRegistrationFloorsTest extends TestCase
         mkdir($this->tmpDir, 0700, true);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

@@ -195,6 +195,7 @@ trait RegistersSyncPlayClients
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -204,6 +205,7 @@ trait RegistersSyncPlayClients
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array($id, [

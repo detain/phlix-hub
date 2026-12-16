@@ -12,6 +12,7 @@ class TlsCertificateManagerTest extends TestCase
     private string $tmpDir;
     private TlsCertificateManager $manager;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -21,6 +22,7 @@ class TlsCertificateManagerTest extends TestCase
         $this->manager = new TlsCertificateManager($this->tmpDir);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $this->recursiveDelete($this->tmpDir);

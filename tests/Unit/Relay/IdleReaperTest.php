@@ -37,6 +37,7 @@ class IdleReaperTest extends TestCase
      */
     private array $mintedFiles = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -44,6 +45,7 @@ class IdleReaperTest extends TestCase
         $this->logger = $this->createMock(StructuredLogger::class);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach ($this->mintedFiles as $file) {

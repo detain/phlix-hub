@@ -16,11 +16,13 @@ use RuntimeException;
  */
 final class CookiePolicyTest extends TestCase
 {
+    #[\Override]
     protected function setUp(): void
     {
         putenv(CookiePolicy::INSECURE_ENV);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         putenv(CookiePolicy::INSECURE_ENV);

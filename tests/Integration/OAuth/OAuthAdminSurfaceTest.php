@@ -92,6 +92,7 @@ final class OAuthAdminSurfaceTest extends RealDatabaseTestCase
 
     private string $userId = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

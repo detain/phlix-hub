@@ -260,6 +260,7 @@ final class ConnectionResponseSinkTest extends TestCase
             {
             }
 
+            #[\Override]
             public function send(mixed $sendBuffer, bool $raw = false): bool
             {
                 if (!is_string($sendBuffer)) {
@@ -278,6 +279,7 @@ final class ConnectionResponseSinkTest extends TestCase
                 return true;
             }
 
+            #[\Override]
             public function close(mixed $data = null, bool $raw = false): void
             {
                 $this->closeCalled = true;
@@ -306,6 +308,7 @@ final class ConnectionResponseSinkTest extends TestCase
             {
             }
 
+            #[\Override]
             public function send(mixed $sendBuffer, bool $raw = false): bool
             {
                 if (!is_string($sendBuffer)) {
@@ -321,6 +324,7 @@ final class ConnectionResponseSinkTest extends TestCase
                 return true;
             }
 
+            #[\Override]
             public function close(mixed $data = null, bool $raw = false): void
             {
                 $this->closeCalled = true;
@@ -370,6 +374,7 @@ final class ConnectionResponseSinkTest extends TestCase
             {
             }
 
+            #[\Override]
             public function send(mixed $sendBuffer, bool $raw = false): bool
             {
                 if (!is_string($sendBuffer)) {
@@ -379,6 +384,7 @@ final class ConnectionResponseSinkTest extends TestCase
                 return false; // client gone → body() force-closes + marks closed
             }
 
+            #[\Override]
             public function close(mixed $data = null, bool $raw = false): void
             {
                 $this->closeCount++;
@@ -404,11 +410,13 @@ final class ConnectionResponseSinkTest extends TestCase
             {
             }
 
+            #[\Override]
             public function send(mixed $sendBuffer, bool $raw = false): bool
             {
                 return true;
             }
 
+            #[\Override]
             public function close(mixed $data = null, bool $raw = false): void
             {
                 throw new \RuntimeException('socket already torn down');
@@ -451,6 +459,7 @@ final class ConnectionResponseSinkTest extends TestCase
             {
             }
 
+            #[\Override]
             public function send(mixed $sendBuffer, bool $raw = false): bool
             {
                 if (!is_string($sendBuffer)) {
@@ -460,6 +469,7 @@ final class ConnectionResponseSinkTest extends TestCase
                 return false;
             }
 
+            #[\Override]
             public function close(mixed $data = null, bool $raw = false): void
             {
                 $this->closeCount++;
@@ -883,6 +893,7 @@ final class ConnectionResponseSinkTest extends TestCase
             {
             }
 
+            #[\Override]
             public function send(mixed $sendBuffer, bool $raw = false): bool
             {
                 if (!is_string($sendBuffer)) {
@@ -897,6 +908,7 @@ final class ConnectionResponseSinkTest extends TestCase
                 return true;
             }
 
+            #[\Override]
             public function close(mixed $data = null, bool $raw = false): void
             {
                 $this->closeCalled = true;
@@ -933,6 +945,7 @@ final class ConnectionResponseSinkTest extends TestCase
             {
             }
 
+            #[\Override]
             public function send(mixed $sendBuffer, bool $raw = false): bool
             {
                 if (!is_string($sendBuffer)) {
@@ -945,6 +958,7 @@ final class ConnectionResponseSinkTest extends TestCase
                 return true;
             }
 
+            #[\Override]
             public function close(mixed $data = null, bool $raw = false): void
             {
                 $this->closeCalled = true;

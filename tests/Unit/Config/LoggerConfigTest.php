@@ -25,6 +25,7 @@ use RuntimeException;
  */
 final class LoggerConfigTest extends TestCase
 {
+    #[\Override]
     protected function tearDown(): void
     {
         putenv('HUB_LOG_DIR');

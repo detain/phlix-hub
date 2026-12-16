@@ -87,11 +87,13 @@ LoggerFactory::init($relayLoggerConfig);
  * of the proof — it exercises that exact catch path on a real socket.
  */
 $container = new class implements ContainerInterface {
+    #[\Override]
     public function get(string $id): mixed
     {
         throw new RuntimeException('TLS relay E2E stub container has no bindings: ' . $id);
     }
 
+    #[\Override]
     public function has(string $id): bool
     {
         return false;

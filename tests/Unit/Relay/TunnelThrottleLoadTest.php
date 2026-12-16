@@ -82,6 +82,7 @@ final class TunnelThrottleLoadTest extends TestCase
     private RelaySessionManager&MockObject $sessionManager;
     private TcpConnection&MockObject $serverWs;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

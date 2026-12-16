@@ -30,6 +30,7 @@ final class RecordingCertChainFetcher implements CertChainFetcherInterface
     {
     }
 
+    #[\Override]
     public function fetch(string $url): ?string
     {
         $this->calls[] = $url;

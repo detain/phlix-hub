@@ -75,6 +75,7 @@ final class AuditLoggerContainerBindingTest extends RealDatabaseTestCase
 
     private ContainerInterface $container;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -113,6 +114,7 @@ final class AuditLoggerContainerBindingTest extends RealDatabaseTestCase
         );
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         AuthMiddleware::resetCache();

@@ -61,11 +61,13 @@ final class ApplicationWorkerStartIsolationTest extends TestCase
     private const PENDING_EVENT = 'phlix.test.syncplay.pending.reply.iso';
     private const FEDERATION_EVENT = 'phlix.test.federation.push.reply.iso';
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->startLoggerCapture();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $this->stopLoggerCapture();

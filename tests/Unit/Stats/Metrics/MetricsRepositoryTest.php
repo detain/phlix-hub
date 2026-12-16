@@ -44,6 +44,7 @@ final class MetricsRepositoryTest extends TestCase
         return $mock;
     }
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

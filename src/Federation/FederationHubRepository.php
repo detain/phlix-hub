@@ -21,6 +21,8 @@ use Workerman\MySQL\Connection;
  * All methods operate on or query that single row.
  *
  * @package Phlix\Hub\Federation
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class FederationHubRepository
 {

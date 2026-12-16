@@ -78,6 +78,7 @@ final class AuthTokenSessionWiringGuardTest extends RealDatabaseTestCase
 
     private ContainerInterface $container;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -112,6 +113,7 @@ final class AuthTokenSessionWiringGuardTest extends RealDatabaseTestCase
         );
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

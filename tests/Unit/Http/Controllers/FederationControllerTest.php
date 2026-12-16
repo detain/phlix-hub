@@ -49,6 +49,7 @@ final class FederationControllerTest extends TestCase
      */
     private array $leafCommands = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

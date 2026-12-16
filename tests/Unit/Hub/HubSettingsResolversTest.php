@@ -39,6 +39,7 @@ final class HubSettingsResolversTest extends TestCase
 
     private bool $snapshotTaken = false;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -60,6 +61,7 @@ final class HubSettingsResolversTest extends TestCase
         $this->instanceSnapshot = $instance;
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $this->stopLoggerCapture();

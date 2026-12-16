@@ -68,6 +68,7 @@ final class InMemoryHubSettingsConnection extends Connection
      *
      * @return mixed
      */
+    #[\Override]
     public function query($query = '', $params = null, $fetchmode = \PDO::FETCH_ASSOC)
     {
         $this->statements[] = $query;

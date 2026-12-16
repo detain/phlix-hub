@@ -40,6 +40,7 @@ final class RecordingServiceContainer implements ContainerInterface
     ) {
     }
 
+    #[\Override]
     public function get(string $id): mixed
     {
         $this->requested[] = $id;
@@ -51,6 +52,7 @@ final class RecordingServiceContainer implements ContainerInterface
         return $this->services[$id] ?? new stdClass();
     }
 
+    #[\Override]
     public function has(string $id): bool
     {
         return true;

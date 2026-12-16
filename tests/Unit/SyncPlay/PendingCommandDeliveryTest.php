@@ -79,6 +79,7 @@ final class PendingCommandDeliveryTest extends TestCase
 
     private string $tmpDir;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -96,6 +97,7 @@ final class PendingCommandDeliveryTest extends TestCase
         LoggerFactory::init($this->tmpDir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

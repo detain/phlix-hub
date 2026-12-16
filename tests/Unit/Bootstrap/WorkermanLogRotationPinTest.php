@@ -44,6 +44,7 @@ final class WorkermanLogRotationPinTest extends TestCase
 
     private string $script;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

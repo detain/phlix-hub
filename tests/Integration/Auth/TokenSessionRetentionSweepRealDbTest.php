@@ -60,6 +60,7 @@ final class TokenSessionRetentionSweepRealDbTest extends RealDatabaseTestCase
 
     private TokenSessionRepository $store;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

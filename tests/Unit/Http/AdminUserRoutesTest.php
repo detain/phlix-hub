@@ -51,6 +51,7 @@ final class AdminUserRoutesTest extends TestCase
     /** @var list<string> SQL strings the mocked Connection saw this test. */
     private array $queries = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

@@ -71,6 +71,7 @@ final class FrameDecoder implements RelayWireCodecInterface
      * @throws InvalidArgumentException If the sequence number is outside uint32 range,
      *         or the payload exceeds 65535 bytes.
      */
+    #[\Override]
     public function encode(RelayFrameType $type, int $seq, string $payload): string
     {
         return self::encodeFrame($type, $seq, $payload);
@@ -138,6 +139,7 @@ final class FrameDecoder implements RelayWireCodecInterface
      * @see phlix-server src/Hub/RelayMessageFramer.php::encodeHello() — wire
      *      twin; shared home phlix-shared src/Relay/FrameCodec.php (v0.56.0 adoption).
      */
+    #[\Override]
     public function encodeHello(string $enrollmentJwt, string $serverId): string
     {
         $payload = [
@@ -155,6 +157,7 @@ final class FrameDecoder implements RelayWireCodecInterface
      * @see phlix-server src/Hub/RelayMessageFramer.php::encodeHelloAck() — wire
      *      twin; shared home phlix-shared src/Relay/FrameCodec.php (v0.56.0 adoption).
      */
+    #[\Override]
     public function encodeHelloAck(string $relaySessionId, string $tunnelId): string
     {
         $payload = [
@@ -175,6 +178,7 @@ final class FrameDecoder implements RelayWireCodecInterface
      *         {@see MAX_BUFFER_SIZE} without a complete frame (H-R7).
      * @throws InvalidFrameTypeException If the frame type byte is unrecognized.
      */
+    #[\Override]
     public function decode(string $bytes): ?RelayFrame
     {
         // Append new data to buffer

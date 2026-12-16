@@ -38,6 +38,8 @@ use Phlix\Shared\Database\RowMap;
  * two concurrent polls mint at most one enrollment JWT (SH-049 #3).
  *
  * @package Phlix\Hub\Hub
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class ClaimRequestHandler
 {

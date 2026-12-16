@@ -26,6 +26,7 @@ final class AuthMiddlewareTest extends TestCase
      * `support\Context` slots sibling suites in this process exercise —
      * between tests so neither leaks state into the next case.
      */
+    #[\Override]
     protected function setUp(): void
     {
         Context::destroy();

@@ -37,6 +37,7 @@ final class RelaySessionRetentionConfigTest extends TestCase
     /** @var string|false */
     private string|false $saved;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -44,6 +45,7 @@ final class RelaySessionRetentionConfigTest extends TestCase
         putenv(self::ENV);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->saved === false) {

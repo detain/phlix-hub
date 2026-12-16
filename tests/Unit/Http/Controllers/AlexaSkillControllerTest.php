@@ -107,6 +107,7 @@ final class AlexaSkillControllerTest extends TestCase
 
     private JwtHandler $jwt;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -1021,6 +1022,7 @@ final class AlexaSkillControllerTest extends TestCase
             // keeps every pre-S93 expectation in this suite unchanged; the real
             // delivered-count coverage lands with the S93 tests.
             new class implements PendingCommandPusherInterface {
+                #[\Override]
                 public function pushPlayMedia(
                     string $userId,
                     string $serverId,

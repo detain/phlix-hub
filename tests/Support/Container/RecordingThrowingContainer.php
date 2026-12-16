@@ -16,12 +16,14 @@ final class RecordingThrowingContainer implements ContainerInterface
     /** @var list<string> */
     public array $seen = [];
 
+    #[\Override]
     public function get(string $id): mixed
     {
         $this->seen[] = $id;
         throw new RuntimeException("unavailable: {$id}");
     }
 
+    #[\Override]
     public function has(string $id): bool
     {
         return true;

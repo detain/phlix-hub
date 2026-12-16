@@ -36,6 +36,7 @@ final class HubSettingsArrUrlAdmissionTest extends TestCase
 
     private HubSettingsRepository $repo;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

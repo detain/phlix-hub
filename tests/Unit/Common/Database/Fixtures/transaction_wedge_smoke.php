@@ -57,6 +57,7 @@ $read = static function (PhlixMySQLConnection $conn, string $prop) use ($ref) {
 
     // A handle that declines the transaction without throwing anything.
     $declining = new class ('sqlite::memory:') extends \PDO {
+        #[\Override]
         public function beginTransaction(): bool
         {
             return false;

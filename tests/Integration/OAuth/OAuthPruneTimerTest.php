@@ -96,6 +96,7 @@ final class OAuthPruneTimerTest extends RealDatabaseTestCase
 
     private ContainerInterface $container;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -131,6 +132,7 @@ final class OAuthPruneTimerTest extends RealDatabaseTestCase
         );
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

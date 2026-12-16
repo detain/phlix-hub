@@ -37,6 +37,7 @@ final class RelayControllerTest extends TestCase
     private EnrollmentJwtService $jwtService;
     private RelayController $controller;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -47,6 +48,7 @@ final class RelayControllerTest extends TestCase
         $this->controller = new RelayController($this->jwtService);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

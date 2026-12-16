@@ -464,7 +464,7 @@ final class ParallelTestRunner
                     continue;
                 }
                 $code = proc_close($proc);
-                $finishedAt[$id] = (hrtime(true) - $started) / 1e9;
+                $finishedAt[$id] = (float) (hrtime(true) - $started) / 1e9;
                 unset($running[$id]);
                 if ($code !== 0) {
                     $failed[] = ['id' => $id, 'code' => $code, 'log' => self::logPath($outDir, $id)];
@@ -472,7 +472,7 @@ final class ParallelTestRunner
             }
         }
 
-        $wall = (hrtime(true) - $started) / 1e9;
+        $wall = (float) (hrtime(true) - $started) / 1e9;
 
         $mergedJunit = self::mergeJunit($outDir, $bucketCount, $command['junit']);
         $clover = $command['clover'];

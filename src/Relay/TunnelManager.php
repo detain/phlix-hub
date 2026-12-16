@@ -177,6 +177,7 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * @return Tunnel The newly created tunnel (in PENDING state until HELLO is received).
      */
+    #[\Override]
     public function acceptServer(string $serverId, TcpConnection $serverWs): Tunnel
     {
         $hostname = @gethostname();
@@ -243,6 +244,7 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * @return Tunnel|null The tunnel if found and not closed, null otherwise.
      */
+    #[\Override]
     public function getTunnelForServer(string $serverId): ?Tunnel
     {
         $tunnel = $this->tunnels[$serverId] ?? null;
@@ -270,6 +272,7 @@ final class TunnelManager implements TunnelManagerInterface
      *                              client registry is at
      *                              {@see self::MAX_TUNNEL_CLIENTS} (Minor 65).
      */
+    #[\Override]
     public function acceptClient(
         string $serverId,
         TcpConnection $clientWs,
@@ -399,6 +402,7 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * @return void
      */
+    #[\Override]
     public function closeTunnel(string $serverId, string $reason): void
     {
         $pending = $this->pendingTunnels[$serverId] ?? null;
@@ -479,6 +483,7 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * @return void
      */
+    #[\Override]
     public function finalizeServerConnection(string $serverId): void
     {
         $pending = $this->pendingTunnels[$serverId] ?? null;
@@ -530,6 +535,7 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * @return void
      */
+    #[\Override]
     public function abortPendingConnection(string $serverId, Tunnel $rejected): void
     {
         if (($this->pendingTunnels[$serverId] ?? null) === $rejected) {
@@ -570,6 +576,7 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * @return Generator<string, Tunnel>
      */
+    #[\Override]
     public function allTunnels(): Generator
     {
         foreach ($this->tunnels as $serverId => $tunnel) {
@@ -584,6 +591,7 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * @return int Number of active tunnels.
      */
+    #[\Override]
     public function getActiveTunnelCount(): int
     {
         $count = 0;
@@ -602,6 +610,7 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * @return bool True if an active tunnel exists.
      */
+    #[\Override]
     public function hasTunnel(string $serverId): bool
     {
         return isset($this->tunnels[$serverId])
@@ -630,6 +639,7 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * @return void
      */
+    #[\Override]
     public function removeTunnel(string $serverId, ?Tunnel $tunnel = null): void
     {
         $removedRouting = false;
@@ -671,6 +681,7 @@ final class TunnelManager implements TunnelManagerInterface
      *
      * @return int Number of CLOSED tunnels dropped from either map.
      */
+    #[\Override]
     public function pruneDeadTunnels(): int
     {
         $pruned = 0;

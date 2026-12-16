@@ -27,6 +27,7 @@ final class LibrarySharingHandlerTest extends TestCase
     private StructuredLogger&MockObject $logger;
     private LibrarySharingHandler $handler;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

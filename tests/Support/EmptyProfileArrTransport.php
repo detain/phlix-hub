@@ -30,6 +30,7 @@ final class EmptyProfileArrTransport implements ArrTransportInterface
      *
      * @return array{status: int, body: string}
      */
+    #[\Override]
     public function request(string $method, string $url, array $headers, ?string $body): array
     {
         $this->calls[] = ['method' => $method, 'url' => $url, 'body' => $body];

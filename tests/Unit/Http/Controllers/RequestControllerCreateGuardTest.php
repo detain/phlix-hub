@@ -52,6 +52,7 @@ final class RequestControllerCreateGuardTest extends TestCase
     /** @var AuditLogger&\PHPUnit\Framework\MockObject\MockObject */
     private AuditLogger $audit;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

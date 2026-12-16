@@ -95,6 +95,7 @@ final class WsTlsBootTest extends TestCase
     /** @var array<int, string> Warnings recorded by the seeded relay logger. */
     private array $recordedWarnings = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -103,6 +104,7 @@ final class WsTlsBootTest extends TestCase
         $this->recordedWarnings = [];
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

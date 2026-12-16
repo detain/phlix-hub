@@ -36,6 +36,7 @@ final class HubSettingsBoundsAndMetaTest extends TestCase
 
     private InMemoryHubSettingsConnection $db;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -49,6 +50,7 @@ final class HubSettingsBoundsAndMetaTest extends TestCase
         $this->controller = new HubSettingsController(new HubSettingsRepository($this->db));
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $prop = (new ReflectionClass(HubSettingsController::class))->getProperty('schemaMeta');

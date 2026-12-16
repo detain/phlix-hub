@@ -27,6 +27,7 @@ final class RecordingBrowserConnection extends TcpConnection
         // needed — send() just records what would go on the wire.
     }
 
+    #[\Override]
     public function send(mixed $sendBuffer, bool $raw = false): bool
     {
         Assert::assertIsString($sendBuffer, 'the proxy must write strings to the browser connection');

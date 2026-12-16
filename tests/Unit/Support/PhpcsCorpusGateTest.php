@@ -85,6 +85,7 @@ final class PhpcsCorpusGateTest extends TestCase
 
     private static string $cacheFile = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         $dir = sys_get_temp_dir() . '/hub-s299-' . bin2hex(random_bytes(6));
@@ -96,6 +97,7 @@ final class PhpcsCorpusGateTest extends TestCase
         }
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->workDir !== '') {
@@ -113,6 +115,7 @@ final class PhpcsCorpusGateTest extends TestCase
         parent::tearDown();
     }
 
+    #[\Override]
     public static function tearDownAfterClass(): void
     {
         if (self::$cacheFile !== '' && is_file(self::$cacheFile)) {

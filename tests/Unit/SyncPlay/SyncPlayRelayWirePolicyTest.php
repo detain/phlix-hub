@@ -84,6 +84,7 @@ final class SyncPlayRelayWirePolicyTest extends TestCase
      */
     private array $serverOwners = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -104,6 +105,7 @@ final class SyncPlayRelayWirePolicyTest extends TestCase
         LoggerFactory::init($loggerConfig);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();
@@ -523,6 +525,7 @@ final class SyncPlayRelayWirePolicyTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -532,6 +535,7 @@ final class SyncPlayRelayWirePolicyTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array($id, [

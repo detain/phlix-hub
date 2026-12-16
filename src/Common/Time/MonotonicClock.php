@@ -80,6 +80,6 @@ final class MonotonicClock
             throw new RuntimeException('hrtime() is unavailable; cannot read the hub monotonic clock.');
         }
 
-        return self::$anchorSeconds + (($nanos - self::$anchorNanos) / 1_000_000_000);
+        return self::$anchorSeconds + ((float) ($nanos - self::$anchorNanos) / 1_000_000_000.0);
     }
 }

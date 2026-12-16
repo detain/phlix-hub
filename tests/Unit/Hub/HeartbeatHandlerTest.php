@@ -27,6 +27,7 @@ final class HeartbeatHandlerTest extends TestCase
 {
     private string $tmpDir;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -50,6 +51,7 @@ final class HeartbeatHandlerTest extends TestCase
         return new HeartbeatHandler($db, $jwtService, $logger, $rateLimiter ?? $this->createRateLimiter());
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

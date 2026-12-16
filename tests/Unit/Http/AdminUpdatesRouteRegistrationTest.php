@@ -82,6 +82,7 @@ final class AdminUpdatesRouteRegistrationTest extends TestCase
     /** Marker body the fake fetcher will answer with. */
     private LiveMarkerHolder $markerHolder;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -109,6 +110,7 @@ final class AdminUpdatesRouteRegistrationTest extends TestCase
         $this->router = $this->buildProductionRouter();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         AuthMiddleware::resetCache();
@@ -128,6 +130,7 @@ final class AdminUpdatesRouteRegistrationTest extends TestCase
             {
             }
 
+            #[\Override]
             public function fetch(string $url, callable $onDone): void
             {
                 $onDone($this->holder->body, null);
@@ -162,6 +165,7 @@ final class AdminUpdatesRouteRegistrationTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -172,6 +176,7 @@ final class AdminUpdatesRouteRegistrationTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array(

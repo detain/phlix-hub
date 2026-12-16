@@ -45,6 +45,7 @@ final class StructuredLoggerParityTest extends TestCase
 
     private string|false $savedErrorLogIni;
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->dir = sys_get_temp_dir() . '/phlix_hub_parity_' . uniqid('', true);
@@ -63,6 +64,7 @@ final class StructuredLoggerParityTest extends TestCase
         $this->savedErrorLogIni = ini_get('error_log');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->savedLevelEnv === false || $this->savedLevelEnv === '') {
@@ -138,11 +140,13 @@ final class StructuredLoggerParityTest extends TestCase
         // message Monolog's StreamHandler throws when a stray diagnostic is
         // captured during its fwrite window (the PHP 8.5 + Swoole hazard).
         $throwing = new class implements HandlerInterface {
+            #[\Override]
             public function isHandling(LogRecord $record): bool
             {
                 return true;
             }
 
+            #[\Override]
             public function handle(LogRecord $record): bool
             {
                 throw new RuntimeException('Writing to the log file failed: E_DEPRECATED from an unrelated coroutine');
@@ -151,11 +155,13 @@ final class StructuredLoggerParityTest extends TestCase
             /**
              * @param array<LogRecord> $records
              */
+            #[\Override]
             public function handleBatch(array $records): void
             {
                 throw new RuntimeException('Writing to the log file failed in batch');
             }
 
+            #[\Override]
             public function close(): void
             {
             }
@@ -202,11 +208,13 @@ final class StructuredLoggerParityTest extends TestCase
         $monolog = $this->innerMonolog($logger);
 
         $throwing = new class implements HandlerInterface {
+            #[\Override]
             public function isHandling(LogRecord $record): bool
             {
                 return true;
             }
 
+            #[\Override]
             public function handle(LogRecord $record): bool
             {
                 throw new RuntimeException('Writing to the log file failed: E_DEPRECATED from an unrelated coroutine');
@@ -215,11 +223,13 @@ final class StructuredLoggerParityTest extends TestCase
             /**
              * @param array<LogRecord> $records
              */
+            #[\Override]
             public function handleBatch(array $records): void
             {
                 throw new RuntimeException('Writing to the log file failed in batch');
             }
 
+            #[\Override]
             public function close(): void
             {
             }

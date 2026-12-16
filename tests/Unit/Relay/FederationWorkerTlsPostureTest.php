@@ -80,6 +80,7 @@ final class FederationWorkerTlsPostureTest extends TestCase
      */
     private array $recordedWarnings = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -90,6 +91,7 @@ final class FederationWorkerTlsPostureTest extends TestCase
         $this->recordedWarnings = [];
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

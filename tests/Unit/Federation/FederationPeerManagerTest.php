@@ -111,6 +111,7 @@ final class FederationPeerManagerTest extends TestCase
 
     private string|false $origCaBundle = false;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -165,6 +166,7 @@ final class FederationPeerManagerTest extends TestCase
         $this->forceWorkermanRuntime();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->origCaBundle === false) {

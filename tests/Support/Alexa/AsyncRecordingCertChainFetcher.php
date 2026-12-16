@@ -53,6 +53,7 @@ final class AsyncRecordingCertChainFetcher implements CertChainFetcherInterface,
     {
     }
 
+    #[\Override]
     public function fetch(string $url): ?string
     {
         $this->calls[] = $url;
@@ -60,6 +61,7 @@ final class AsyncRecordingCertChainFetcher implements CertChainFetcherInterface,
         return $this->pem;
     }
 
+    #[\Override]
     public function startFetch(string $url, callable $onComplete): void
     {
         if ($this->throwOnStart !== null) {

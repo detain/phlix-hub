@@ -59,6 +59,7 @@ final class TlsProbeServerTest extends TestCase
     /** @var list<string> */
     private array $stuntDirs = [];
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach ($this->stuntDirs as $dir) {

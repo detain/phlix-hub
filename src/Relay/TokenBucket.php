@@ -117,7 +117,7 @@ final class TokenBucket
             return null;
         }
 
-        $ratePerSecond = $throttleBps / 8.0; // bits/sec → bytes/sec
+        $ratePerSecond = (float) $throttleBps / 8.0; // bits/sec → bytes/sec
 
         return new self($ratePerSecond, $ratePerSecond * self::THROTTLE_BURST_SECONDS, $now);
     }

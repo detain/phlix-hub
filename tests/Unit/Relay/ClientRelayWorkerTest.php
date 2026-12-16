@@ -97,6 +97,7 @@ final class ClientRelayWorkerTest extends TestCase
      */
     private array $serverOwners = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -132,6 +133,7 @@ final class ClientRelayWorkerTest extends TestCase
         $this->controller = new ClientMountController();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();
@@ -879,11 +881,13 @@ final class ClientRelayWorkerTest extends TestCase
         // Container that throws for EVERY id (limiter resolution only ever
         // asks for the CLIENT_MOUNT profile) → resolver returns null twice.
         $worker = new ClientRelayWorker(new class () implements ContainerInterface {
+            #[\Override]
             public function get(string $id): mixed
             {
                 throw new \RuntimeException("Unknown service: {$id}");
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return false;
@@ -1049,15 +1053,18 @@ final class ClientRelayWorkerTest extends TestCase
         // harness so the existing mount cases are unaffected). The rate-limit
         // cases below inject a real, clocked RateLimiter instead.
         $mountLimiter ??= new class implements RateLimiterInterface {
+            #[\Override]
             public function hit(string $key): RateLimitState
             {
                 return new RateLimitState(1, 4, time() + 900, false, 5);
             }
 
+            #[\Override]
             public function reset(string $key): void
             {
             }
 
+            #[\Override]
             public function peek(string $key): RateLimitState
             {
                 return new RateLimitState(0, 5, 0, false, 5);
@@ -1085,6 +1092,7 @@ final class ClientRelayWorkerTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -1103,6 +1111,7 @@ final class ClientRelayWorkerTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 $known = [
@@ -1211,6 +1220,7 @@ final class ClientRelayWorkerTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -1222,6 +1232,7 @@ final class ClientRelayWorkerTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array($id, [

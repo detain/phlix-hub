@@ -20,6 +20,7 @@ class FrameDecoderTest extends TestCase
 
     private FrameDecoder $decoder;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

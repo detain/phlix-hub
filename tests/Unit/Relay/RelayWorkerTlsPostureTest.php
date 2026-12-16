@@ -70,6 +70,7 @@ final class RelayWorkerTlsPostureTest extends TestCase
      */
     private array $recordedWarnings = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -83,6 +84,7 @@ final class RelayWorkerTlsPostureTest extends TestCase
     /**
      * @return void
      */
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

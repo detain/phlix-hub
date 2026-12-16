@@ -31,6 +31,7 @@ final class WorkerBindHostAndCloseTest extends TestCase
     /** @var array<array-key, Worker> */
     private array $previousWorkerRegistry = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -41,6 +42,7 @@ final class WorkerBindHostAndCloseTest extends TestCase
         $this->previousWorkerRegistry = $registry;
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         (new ReflectionProperty(Worker::class, 'workers'))->setValue(null, $this->previousWorkerRegistry);

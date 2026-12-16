@@ -97,6 +97,7 @@ final class OAuthRefreshGraceParityTest extends RealDatabaseTestCase
 
     private OAuthTokenService $tokens;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

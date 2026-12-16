@@ -106,6 +106,7 @@ final class AlexaPlayInAppIntentTest extends TestCase
 
     private JwtHandler $jwt;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

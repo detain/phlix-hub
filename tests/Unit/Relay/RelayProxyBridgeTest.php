@@ -444,6 +444,7 @@ final class RelayProxyBridgeTest extends TestCase
             public array $pushTimeouts = [];
             public bool $pushResult = false;
 
+            #[\Override]
             public function push(mixed $data, float $timeout = -1): bool
             {
                 $this->pushTimeouts[] = $timeout;
@@ -490,6 +491,7 @@ final class RelayProxyBridgeTest extends TestCase
         $fakeChannel = new class (1) extends Channel {
             public bool $pushResult = false;
 
+            #[\Override]
             public function push(mixed $data, float $timeout = -1): bool
             {
                 return $this->pushResult;
@@ -546,6 +548,7 @@ final class RelayProxyBridgeTest extends TestCase
             public array $pushTimeouts = [];
             public int $pushCount = 0;
 
+            #[\Override]
             public function push(mixed $data, float $timeout = -1): bool
             {
                 ++$this->pushCount;
@@ -622,6 +625,7 @@ final class RelayProxyBridgeTest extends TestCase
         $fakeChannel = new class (1) extends Channel {
             public int $pushCount = 0;
 
+            #[\Override]
             public function push(mixed $data, float $timeout = -1): bool
             {
                 ++$this->pushCount;
@@ -759,6 +763,7 @@ final class RelayProxyBridgeTest extends TestCase
             /** @var list<float> */
             public array $pushTimeouts = [];
 
+            #[\Override]
             public function push(mixed $data, float $timeout = -1): bool
             {
                 $this->pushTimeouts[] = $timeout;

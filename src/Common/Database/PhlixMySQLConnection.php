@@ -200,6 +200,7 @@ final class PhlixMySQLConnection extends Connection
      *
      * @return void
      */
+    #[\Override]
     protected function connect()
     {
         parent::connect();
@@ -254,6 +255,7 @@ final class PhlixMySQLConnection extends Connection
      * @param mixed  $parameters
      * @return void
      */
+    #[\Override]
     protected function execute($query, $parameters = '')
     {
         try {
@@ -398,6 +400,7 @@ final class PhlixMySQLConnection extends Connection
      * @param int                           $fetchmode
      * @return mixed
      */
+    #[\Override]
     public function query($query = '', $params = null, $fetchmode = \PDO::FETCH_ASSOC)
     {
         $cid = $this->currentCoroutineId();
@@ -538,6 +541,7 @@ final class PhlixMySQLConnection extends Connection
      *
      * @return bool The parent's PDO::beginTransaction() result.
      */
+    #[\Override]
     public function beginTrans()
     {
         $cid = $this->currentCoroutineId();
@@ -627,6 +631,7 @@ final class PhlixMySQLConnection extends Connection
      *
      * @return bool The parent's PDO::commit() result.
      */
+    #[\Override]
     public function commitTrans()
     {
         $cid = $this->currentCoroutineId();
@@ -681,6 +686,7 @@ final class PhlixMySQLConnection extends Connection
      *
      * @return bool The parent's PDO::rollBack() result (true when no tx open).
      */
+    #[\Override]
     public function rollBackTrans()
     {
         $cid = $this->currentCoroutineId();
@@ -740,6 +746,7 @@ final class PhlixMySQLConnection extends Connection
      *
      * @param mixed $parray
      */
+    #[\Override]
     public function bindMore($parray): void
     {
         if (!is_array($parray)) {

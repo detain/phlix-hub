@@ -31,6 +31,7 @@ final class ClaimRequestHandlerTest extends TestCase
 
     private string $tmpDir;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -38,6 +39,7 @@ final class ClaimRequestHandlerTest extends TestCase
         mkdir($this->tmpDir, 0700, true);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

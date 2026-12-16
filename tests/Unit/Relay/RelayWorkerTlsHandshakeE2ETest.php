@@ -57,6 +57,7 @@ final class RelayWorkerTlsHandshakeE2ETest extends TestCase
     /** @var resource|null */
     private $childProcess = null;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -67,6 +68,7 @@ final class RelayWorkerTlsHandshakeE2ETest extends TestCase
         $this->certs = FederationTlsMaterial::generate($this->dir);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $this->stopChild();
@@ -125,7 +127,7 @@ final class RelayWorkerTlsHandshakeE2ETest extends TestCase
         self::assertNotEmpty($crypto, 'a crypto section in the stream metadata is the TLS proof');
         self::assertMatchesRegularExpression(
             '/TLSv1\.[23]/',
-            Narrow::string($crypto['protocol'] ?? null),
+            Narrow::string($crypto['protocol']),
             'the upgrade+verdict must have ridden TLS1.2/1.3, never plaintext: ' . $this->diagnostics(),
         );
 

@@ -56,6 +56,7 @@ final class TokenSessionFamilyTest extends TestCase
     private const SECRET = 'an-extra-long-test-secret-with-32-bytes-min';
     private const USER_ID = 'u-1';
 
+    #[\Override]
     protected function setUp(): void
     {
         AuthMiddleware::resetCache();

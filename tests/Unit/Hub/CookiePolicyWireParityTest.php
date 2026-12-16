@@ -96,11 +96,13 @@ final class CookiePolicyWireParityTest extends TestCase
     private const WIRE_CLEAR_REFRESH =
         'phlix_hub_refresh=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax';
 
+    #[\Override]
     protected function setUp(): void
     {
         putenv(CookiePolicy::INSECURE_ENV);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         putenv(CookiePolicy::INSECURE_ENV);

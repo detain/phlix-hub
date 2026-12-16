@@ -108,6 +108,7 @@ final class CoroutineArrTransport implements ArrTransportInterface
      *
      * @return array{status: int, body: string}
      */
+    #[\Override]
     public function request(string $method, string $url, array $headers, ?string $body): array
     {
         if ($url === '') {

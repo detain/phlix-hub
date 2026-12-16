@@ -50,11 +50,13 @@ final class CookieOriginAuthRoutesTest extends TestCase
     private const HOST = 'hub.example.test';
     private const REJECT_FRAME = '{"error":"CSRF validation failed","code":"csrf.invalid_origin"}';
 
+    #[\Override]
     protected function setUp(): void
     {
         putenv(\Phlix\Hub\Hub\CookiePolicy::INSECURE_ENV);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         putenv(\Phlix\Hub\Hub\CookiePolicy::INSECURE_ENV);

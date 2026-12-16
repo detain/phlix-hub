@@ -28,6 +28,7 @@ final class InviteLinkControllerTest extends TestCase
     private InviteLinkHandler&MockObject $handler;
     private InviteLinkController $controller;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -558,15 +559,18 @@ final class InviteLinkControllerTest extends TestCase
     public function testRedeemRateLimitedThrowsBeforeHandlerAndAuditsOnceTransition(): void
     {
         $limiter = new class implements RateLimiterInterface {
+            #[\Override]
             public function hit(string $key): RateLimitState
             {
                 return new RateLimitState(count: 20, remaining: 0, resetAt: time() + 30, limited: true, limit: 20);
             }
 
+            #[\Override]
             public function reset(string $key): void
             {
             }
 
+            #[\Override]
             public function peek(string $key): RateLimitState
             {
                 return new RateLimitState(0, 0, 0, false, 20);
@@ -604,6 +608,7 @@ final class InviteLinkControllerTest extends TestCase
         $limiter = new class implements RateLimiterInterface {
             public int $count = 21;
 
+            #[\Override]
             public function hit(string $key): RateLimitState
             {
                 return new RateLimitState(
@@ -615,10 +620,12 @@ final class InviteLinkControllerTest extends TestCase
                 );
             }
 
+            #[\Override]
             public function reset(string $key): void
             {
             }
 
+            #[\Override]
             public function peek(string $key): RateLimitState
             {
                 return new RateLimitState(0, 0, 0, false, 20);

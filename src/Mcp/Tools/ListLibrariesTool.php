@@ -31,11 +31,13 @@ use Phlix\Hub\Mcp\McpToolInterface;
  */
 final class ListLibrariesTool implements McpToolInterface
 {
+    #[\Override]
     public function name(): string
     {
         return 'list_libraries';
     }
 
+    #[\Override]
     public function description(): string
     {
         return 'List the media libraries on one claimed Phlix server (movies, TV, music, photos), with '
@@ -46,6 +48,7 @@ final class ListLibrariesTool implements McpToolInterface
     /**
      * @return array<string, mixed>
      */
+    #[\Override]
     public function inputSchema(): array
     {
         return [
@@ -61,6 +64,7 @@ final class ListLibrariesTool implements McpToolInterface
         ];
     }
 
+    #[\Override]
     public function requiredScope(): string
     {
         return McpScopes::LIBRARY_READ;
@@ -71,6 +75,7 @@ final class ListLibrariesTool implements McpToolInterface
      *
      * @return array{status: int, payload: array<string, mixed>}
      */
+    #[\Override]
     public function call(array $arguments, McpToolContext $context): array
     {
         return $context->proxyGet(

@@ -24,7 +24,7 @@ use Workerman\Protocols\Http\Response as WorkermanResponse;
  *
  * @package Phlix\Hub\Http
  */
-class Response
+final class Response
 {
     /**
      * HSTS value emitted on https-scheme responses (HUB-4).

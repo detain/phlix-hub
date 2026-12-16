@@ -94,6 +94,7 @@ final class HeaderPhaseGuardTest extends TestCase
      */
     private array $previousWorkerRegistry = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -109,6 +110,7 @@ final class HeaderPhaseGuardTest extends TestCase
         HeaderPhaseGuard::resetForTests();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         self::writeTimerEvent($this->previousTimerEvent);

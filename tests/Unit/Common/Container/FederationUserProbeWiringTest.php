@@ -51,6 +51,7 @@ final class FederationUserProbeWiringTest extends TestCase
 
     private string $dir = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -65,6 +66,7 @@ final class FederationUserProbeWiringTest extends TestCase
         LoggerFactory::init($this->dir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

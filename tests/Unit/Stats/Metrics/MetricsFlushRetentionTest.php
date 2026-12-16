@@ -29,12 +29,14 @@ final class MetricsFlushRetentionTest extends TestCase
      */
     private array $queries = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
         $this->queries = [];
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $this->restorePool();

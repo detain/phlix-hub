@@ -50,6 +50,7 @@ final class FederationDisabledGuardTest extends TestCase
         'deleteAdminDelegation',
     ];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

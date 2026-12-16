@@ -83,6 +83,7 @@ final class CoreUpdateCheckWorkerTest extends TestCase
     /** Counting fetcher shared by the service under test. */
     private RecordingMarkerFetcher $fetcher;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -106,6 +107,7 @@ final class CoreUpdateCheckWorkerTest extends TestCase
         $this->forceWorkermanRuntime();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();
@@ -341,6 +343,7 @@ final class CoreUpdateCheckWorkerTest extends TestCase
         $throwing = new class implements VersionMarkerFetcherInterface {
             public int $calls = 0;
 
+            #[\Override]
             public function fetch(string $url, callable $onDone): void
             {
                 $this->calls++;

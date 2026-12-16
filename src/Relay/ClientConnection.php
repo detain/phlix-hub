@@ -76,7 +76,7 @@ final class ClientConnection
         // 0 = Unlimited leaves $throttleBucket null so the send path is bypassed
         // entirely (no bucket, no queue, no timer overhead).
         if ($throttleBps > 0) {
-            $ratePerSecond = $throttleBps / 8.0; // bits/sec → bytes/sec
+            $ratePerSecond = (float) $throttleBps / 8.0; // bits/sec → bytes/sec
             $this->throttleBucket = new TokenBucket(
                 $ratePerSecond,
                 $ratePerSecond * self::THROTTLE_BURST_SECONDS,

@@ -37,6 +37,7 @@ final class CoroutineHooksTest extends TestCase
     /** @var list<string> messages the injected sink received */
     private array $logged = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->deliveredMasks = [];
@@ -44,6 +45,7 @@ final class CoroutineHooksTest extends TestCase
         CoroutineHooks::resetForTesting();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         CoroutineHooks::resetForTesting();

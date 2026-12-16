@@ -26,6 +26,8 @@ namespace Phlix\Hub\Hub;
  * being lied to.
  *
  * @package Phlix\Hub\Hub
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class TlsCertificateManager
 {

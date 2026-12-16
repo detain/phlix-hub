@@ -39,6 +39,7 @@ final class SharedUiControllerCspTest extends TestCase
     /** @var list<string> temp dirs to prune in tearDown */
     private array $tmpDirs = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -50,6 +51,7 @@ final class SharedUiControllerCspTest extends TestCase
         $this->startLoggerCapture();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $this->stopLoggerCapture();

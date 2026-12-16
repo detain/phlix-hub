@@ -346,6 +346,7 @@ final class BodylessResponseTest extends TestCase
     public function testNonStringScalarAndStringableHeaderValuesAreRendered(): void
     {
         $stringable = new class implements \Stringable {
+            #[\Override]
             public function __toString(): string
             {
                 return 'sv';

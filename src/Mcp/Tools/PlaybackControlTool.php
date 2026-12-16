@@ -117,11 +117,13 @@ final class PlaybackControlTool implements McpToolInterface
         'dlna' => '/api/v1/dlna/renderers',
     ];
 
+    #[\Override]
     public function name(): string
     {
         return 'playback_control';
     }
 
+    #[\Override]
     public function description(): string
     {
         return 'Control an already-running cast or DLNA playback session on a claimed Phlix server: '
@@ -133,6 +135,7 @@ final class PlaybackControlTool implements McpToolInterface
     /**
      * @return array<string, mixed>
      */
+    #[\Override]
     public function inputSchema(): array
     {
         return [
@@ -172,6 +175,7 @@ final class PlaybackControlTool implements McpToolInterface
         ];
     }
 
+    #[\Override]
     public function requiredScope(): string
     {
         return McpScopes::PLAYBACK_CONTROL;
@@ -185,6 +189,7 @@ final class PlaybackControlTool implements McpToolInterface
      * @throws McpInvalidArgumentsException When the arguments do not name a
      *         supported target/action pair.
      */
+    #[\Override]
     public function call(array $arguments, McpToolContext $context): array
     {
         $serverId = McpArguments::id($arguments, 'server_id');

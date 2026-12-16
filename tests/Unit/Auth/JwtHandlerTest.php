@@ -24,6 +24,7 @@ final class JwtHandlerTest extends TestCase
     /** S-hub-identity-20: the pre-rotation key, same floor as SECRET. */
     private const OLD_SECRET = 'the-previous-rotation-secret-that-is-32+bytes!!';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -31,6 +32,7 @@ final class JwtHandlerTest extends TestCase
         $this->startLoggerCapture();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $this->stopLoggerCapture();

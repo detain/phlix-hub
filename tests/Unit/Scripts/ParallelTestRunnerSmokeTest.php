@@ -217,6 +217,7 @@ final class ParallelTestRunnerSmokeTest extends TestCase
         self::assertSame([], glob($run['out'] . '/junit-*.xml') ?: []);
     }
 
+    #[\Override]
     public static function tearDownAfterClass(): void
     {
         foreach (self::$sandboxes as $path) {

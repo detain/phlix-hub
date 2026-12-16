@@ -405,6 +405,7 @@ final class FederationConnectionManagerTest extends TestCase
         return $dir;
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

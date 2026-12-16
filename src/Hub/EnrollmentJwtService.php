@@ -32,6 +32,8 @@ use Phlix\Shared\Support\Json;
  * hub-local law (HS256 has no share here).
  *
  * @package Phlix\Hub\Hub
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class EnrollmentJwtService
 {

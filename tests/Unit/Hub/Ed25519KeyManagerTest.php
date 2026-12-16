@@ -21,6 +21,7 @@ final class Ed25519KeyManagerTest extends TestCase
     private string $tmpDir;
     private string $keyPath;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -29,6 +30,7 @@ final class Ed25519KeyManagerTest extends TestCase
         $this->keyPath = $this->tmpDir . '/test-signing-key.pem';
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

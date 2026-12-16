@@ -58,6 +58,7 @@ final class FederationWorkerRateLimitTest extends TestCase
 
     private string $tmpDir = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         FederationWorker::reset();
@@ -85,6 +86,7 @@ final class FederationWorkerRateLimitTest extends TestCase
         LoggerFactory::init($this->tmpDir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         FederationWorker::reset();
@@ -806,15 +808,18 @@ final class FederationWorkerRateLimitTest extends TestCase
     private function explodingLimiter(): RateLimiterInterface
     {
         return new class implements RateLimiterInterface {
+            #[\Override]
             public function hit(string $key): RateLimitState
             {
                 throw new RuntimeException('limiter backend exploded mid-probe');
             }
 
+            #[\Override]
             public function reset(string $key): void
             {
             }
 
+            #[\Override]
             public function peek(string $key): RateLimitState
             {
                 throw new RuntimeException('unreachable in this fixture');
@@ -851,6 +856,7 @@ final class FederationWorkerRateLimitTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): object
             {
                 if (in_array($id, $this->throwOn, true) || !isset($this->entries[$id])) {
@@ -860,6 +866,7 @@ final class FederationWorkerRateLimitTest extends TestCase
                 return $this->entries[$id];
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return !in_array($id, $this->throwOn, true) && isset($this->entries[$id]);

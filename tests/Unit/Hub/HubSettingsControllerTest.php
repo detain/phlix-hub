@@ -22,6 +22,7 @@ final class HubSettingsControllerTest extends TestCase
     private HubSettingsRepository $repository;
     private string $tmpDir;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -53,6 +54,7 @@ final class HubSettingsControllerTest extends TestCase
         $this->controller = new HubSettingsController($this->repository);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

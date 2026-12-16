@@ -441,11 +441,13 @@ final class FederationPushDispatcherTest extends TestCase
         try {
             $worker = new FederationWorker(
                 new class implements ContainerInterface {
+                    #[\Override]
                     public function get(string $id): mixed
                     {
                         return null;
                     }
 
+                    #[\Override]
                     public function has(string $id): bool
                     {
                         return false;

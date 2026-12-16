@@ -118,6 +118,7 @@ final class MigrateCommand extends Command
      * idempotent list never reaches this method as a failure — the runner
      * skips-and-logs it (S159 law), and the file records normally.
      */
+    #[\Override]
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $runner = ($this->runnerFactory)();

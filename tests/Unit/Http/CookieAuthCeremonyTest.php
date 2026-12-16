@@ -71,6 +71,7 @@ final class CookieAuthCeremonyTest extends TestCase
 
     private JwtHandler $jwt;
 
+    #[\Override]
     protected function setUp(): void
     {
         if (class_exists(Context::class)) {
@@ -82,6 +83,7 @@ final class CookieAuthCeremonyTest extends TestCase
         $this->jwt = new JwtHandler(self::SECRET);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         putenv(CookiePolicy::INSECURE_ENV);

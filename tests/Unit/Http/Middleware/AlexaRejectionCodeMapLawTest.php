@@ -233,6 +233,7 @@ final class AlexaRejectionCodeMapLawTest extends TestCase
         $body = self::body();
 
         $exploding = new class implements CertChainFetcherInterface {
+            #[\Override]
             public function fetch(string $url): ?string
             {
                 throw new RuntimeException('the network is on fire');

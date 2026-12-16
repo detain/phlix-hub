@@ -49,6 +49,7 @@ final class CoreUpdateCheckServiceTest extends TestCase
 
     private InMemoryHubSettingsConnection $db;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -76,6 +77,7 @@ final class CoreUpdateCheckServiceTest extends TestCase
         $this->forceWorkermanRuntime();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();
@@ -473,6 +475,7 @@ final class CoreUpdateCheckServiceTest extends TestCase
             /** @var list<callable(string|null, string|null):void> */
             public array $pending = [];
 
+            #[\Override]
             public function fetch(string $url, callable $onDone): void
             {
                 $this->pending[] = $onDone;
@@ -595,6 +598,7 @@ final class CoreUpdateCheckServiceTest extends TestCase
                 [null, 'host unreachable'],
             ];
 
+            #[\Override]
             public function fetch(string $url, callable $onDone): void
             {
                 $next = array_shift($this->script) ?? [null, 'script exhausted'];

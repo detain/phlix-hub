@@ -106,12 +106,14 @@ final class AlexaSignatureRateLimitAndAuditTest extends RouteRegistrationTestCas
     /** `TRUSTED_PROXIES` is process-global; snapshot it and put it back. */
     private string|false $savedTrustedProxies = false;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
         $this->savedTrustedProxies = getenv('TRUSTED_PROXIES');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         // Restore BEFORE the parent's teardown so no later test in this process
@@ -551,6 +553,7 @@ final class AlexaSignatureRateLimitAndAuditTest extends RouteRegistrationTestCas
             // only has to satisfy the type; it reports 0 delivered, which is also
             // what production reports while no client consumes :8804.
             new class implements PendingCommandPusherInterface {
+                #[\Override]
                 public function pushPlayMedia(
                     string $userId,
                     string $serverId,

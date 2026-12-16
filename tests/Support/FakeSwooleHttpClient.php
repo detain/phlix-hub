@@ -67,6 +67,7 @@ class FakeSwooleHttpClient extends Client
     /**
      * @param array<string, mixed> $settings
      */
+    #[\Override]
     public function set(array $settings): bool
     {
         $this->recSettings = $settings;
@@ -74,6 +75,7 @@ class FakeSwooleHttpClient extends Client
         return true;
     }
 
+    #[\Override]
     public function setMethod($method): bool
     {
         $this->recMethod = is_string($method) ? $method : '';
@@ -84,6 +86,7 @@ class FakeSwooleHttpClient extends Client
     /**
      * @param array<string, string> $headers
      */
+    #[\Override]
     public function setHeaders(array $headers): bool
     {
         $this->recHeaders = $headers;
@@ -101,6 +104,7 @@ class FakeSwooleHttpClient extends Client
      * @phpstan-param mixed $data
      * @param array<array-key, mixed>|string $data
      */
+    #[\Override]
     public function setData($data, ?int $length = null): bool
     {
         $this->recData = is_string($data) ? $data : null;
@@ -108,6 +112,7 @@ class FakeSwooleHttpClient extends Client
         return true;
     }
 
+    #[\Override]
     public function execute($path = '/'): bool
     {
         $this->recPath = is_string($path) ? $path : null;
@@ -115,6 +120,7 @@ class FakeSwooleHttpClient extends Client
         return !$this->failExecute;
     }
 
+    #[\Override]
     public function close(): bool
     {
         $this->recClosed = true;

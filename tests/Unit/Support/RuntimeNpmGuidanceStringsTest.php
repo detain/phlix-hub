@@ -131,6 +131,7 @@ final class RuntimeNpmGuidanceStringsTest extends TestCase
     /** @var list<string> ephemeral public-root trees built by a test, removed in tearDown(). */
     private array $baseDirs = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -143,6 +144,7 @@ final class RuntimeNpmGuidanceStringsTest extends TestCase
         $this->startLoggerCapture();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $this->stopLoggerCapture();

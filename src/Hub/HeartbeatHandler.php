@@ -35,6 +35,8 @@ use Workerman\MySQL\Connection;
  *      pruned whenever an accepted set changes).
  *
  * @package Phlix\Hub\Hub
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class HeartbeatHandler
 {

@@ -40,6 +40,7 @@ final class RequestManagerAutoApproveTest extends TestCase
     /** @var list<array{sql: string, params: array<string, mixed>}> */
     private array $statements = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

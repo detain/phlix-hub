@@ -98,6 +98,7 @@ final class InboundHandshakeGuardTest extends TestCase
      */
     private array $previousWorkerRegistry = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -114,6 +115,7 @@ final class InboundHandshakeGuardTest extends TestCase
         RelayWorker::reset();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         self::writeTimerEvent($this->previousTimerEvent);

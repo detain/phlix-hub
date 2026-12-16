@@ -34,6 +34,7 @@ final class WorkermanStreamTimers implements McpStreamTimers
     /**
      * {@inheritDoc}
      */
+    #[\Override]
     public function add(int $intervalSeconds, callable $callback, bool $persistent): int|false
     {
         try {
@@ -46,6 +47,7 @@ final class WorkermanStreamTimers implements McpStreamTimers
     /**
      * {@inheritDoc}
      */
+    #[\Override]
     public function del(int $timerId): void
     {
         try {

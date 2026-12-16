@@ -69,6 +69,7 @@ final class ViteAssetsEntryUrlTest extends TestCase
     /** Stat-pass counter baseline taken after resetForTests(), for delta pins. */
     private int $statBase;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

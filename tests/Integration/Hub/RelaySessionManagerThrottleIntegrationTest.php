@@ -39,6 +39,7 @@ final class RelaySessionManagerThrottleIntegrationTest extends RealDatabaseTestC
 {
     private RelaySessionManager $manager;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

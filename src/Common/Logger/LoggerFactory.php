@@ -31,7 +31,7 @@ namespace Phlix\Hub\Common\Logger;
  *
  * @package Phlix\Hub\Common\Logger
  */
-class LoggerFactory
+final class LoggerFactory
 {
     /** @var array<string, StructuredLogger> */
     private static array $loggers = [];

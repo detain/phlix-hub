@@ -25,6 +25,7 @@ final class ClientConnectionTest extends TestCase
     private StructuredLogger&MockObject $logger;
     private TcpConnection&MockObject $clientWs;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

@@ -47,6 +47,7 @@ final class CoreServicesProvider implements ServiceProviderInterface
      * @return void
      *
      */
+    #[\Override]
     public function register(ContainerBuilder $builder, array $appConfig): void
     {
         /** @var mixed $dbConfigPathRaw */

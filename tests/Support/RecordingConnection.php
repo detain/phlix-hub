@@ -70,6 +70,7 @@ final class RecordingConnection extends Connection
      * @param int                            $fetchmode
      * @return mixed
      */
+    #[\Override]
     public function query($query = '', $params = null, $fetchmode = \PDO::FETCH_ASSOC)
     {
         if ($query === 'SELECT 1') {
@@ -93,6 +94,7 @@ final class RecordingConnection extends Connection
      * @param int                            $fetchmode
      * @return array<array-key, mixed>
      */
+    #[\Override]
     public function row($query = '', $params = null, $fetchmode = \PDO::FETCH_ASSOC)
     {
         $this->calls[] = 'row:' . $query;
@@ -104,6 +106,7 @@ final class RecordingConnection extends Connection
      * @param array<int|string, mixed>|null  $params
      * @return string
      */
+    #[\Override]
     public function single($query = '', $params = null): string
     {
         $this->calls[] = 'single:' . $query;
@@ -115,24 +118,28 @@ final class RecordingConnection extends Connection
      * @param array<int|string, mixed>|null  $params
      * @return array<array-key, mixed>
      */
+    #[\Override]
     public function column($query = '', $params = null)
     {
         $this->calls[] = 'column:' . $query;
         return [];
     }
 
+    #[\Override]
     public function beginTrans(): bool
     {
         $this->calls[] = 'begin';
         return true;
     }
 
+    #[\Override]
     public function commitTrans(): bool
     {
         $this->calls[] = 'commit';
         return true;
     }
 
+    #[\Override]
     public function rollBackTrans(): bool
     {
         $this->calls[] = 'rollback';
@@ -145,12 +152,14 @@ final class RecordingConnection extends Connection
     /**
      * @return string
      */
+    #[\Override]
     public function lastInsertId()
     {
         $this->calls[] = 'lastInsertId';
         return (string) $this->id;
     }
 
+    #[\Override]
     public function closeConnection(): void
     {
         $this->closes++;

@@ -81,6 +81,7 @@ final class SyncPlayRelayEchoAdvanceTest extends TestCase
     /** Minimum wall gap the fixtures force between anchor write and echo. */
     private const MIN_GAP_MS = 50;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -100,6 +101,7 @@ final class SyncPlayRelayEchoAdvanceTest extends TestCase
         LoggerFactory::init($loggerConfig);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

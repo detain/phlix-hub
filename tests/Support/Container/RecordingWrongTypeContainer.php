@@ -17,6 +17,7 @@ final class RecordingWrongTypeContainer implements ContainerInterface
     /** @var list<string> */
     public array $seen = [];
 
+    #[\Override]
     public function get(string $id): mixed
     {
         $this->seen[] = $id;
@@ -24,6 +25,7 @@ final class RecordingWrongTypeContainer implements ContainerInterface
         return new stdClass();
     }
 
+    #[\Override]
     public function has(string $id): bool
     {
         return true;

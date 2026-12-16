@@ -149,6 +149,7 @@ final class UserDeletionCredentialTeardownTest extends TestCase
 
     private Connection $db;
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->committed = [];

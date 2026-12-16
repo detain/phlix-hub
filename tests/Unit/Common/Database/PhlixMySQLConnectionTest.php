@@ -412,6 +412,7 @@ final class PhlixMySQLConnectionTest extends TestCase
             /**
              * @param array<int, mixed> $options
              */
+            #[\Override]
             public function prepare(string $query, array $options = []): never
             {
                 $this->prepares++;
@@ -601,6 +602,7 @@ final class PhlixMySQLConnectionTest extends TestCase
             /**
              * @param array<int, mixed> $options
              */
+            #[\Override]
             public function prepare(string $query, array $options = []): never
             {
                 $e = new \PDOException(

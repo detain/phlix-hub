@@ -70,6 +70,8 @@ use Workerman\MySQL\Connection;
  * @see \Phlix\Hub\Http\Middleware\AuthMiddleware The access-path liveness reader.
  *
  * @since CP-029 (D-1a session-family revocation)
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class TokenSessionRepository
 {

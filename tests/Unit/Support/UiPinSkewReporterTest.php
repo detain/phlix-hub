@@ -101,6 +101,7 @@ final class UiPinSkewReporterTest extends TestCase
 
     private string $workDir = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         $dir = sys_get_temp_dir() . '/hub-s181-' . bin2hex(random_bytes(6));
@@ -108,6 +109,7 @@ final class UiPinSkewReporterTest extends TestCase
         $this->workDir = $dir;
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->workDir === '') {

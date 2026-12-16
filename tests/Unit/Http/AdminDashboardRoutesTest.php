@@ -51,6 +51,7 @@ final class AdminDashboardRoutesTest extends TestCase
     /** SQL of the most recent audit-feed SELECT the mocked Connection saw. */
     private string $lastActivitySelectSql = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

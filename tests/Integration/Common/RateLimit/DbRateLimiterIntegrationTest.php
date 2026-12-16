@@ -64,6 +64,7 @@ final class DbRateLimiterIntegrationTest extends RealDatabaseTestCase
 {
     private const string TABLE = 'login_rate_limit';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

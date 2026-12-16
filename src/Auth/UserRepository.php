@@ -32,6 +32,8 @@ use Workerman\MySQL\Connection;
  *    for the binding quirk).
  *
  * @package Phlix\Hub\Auth
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class UserRepository
 {

@@ -69,6 +69,7 @@ final class FederationDisabledTransportTest extends TestCase
     /** Temp file the RELAY log writes to — read back to pin log cadence. */
     private string $logFile = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -96,6 +97,7 @@ final class FederationDisabledTransportTest extends TestCase
         LoggerFactory::init($configDir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

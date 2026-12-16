@@ -38,11 +38,13 @@ final class CookieDualEmitTest extends TestCase
         'claims' => ['sub' => 'u-1'],
     ];
 
+    #[\Override]
     protected function setUp(): void
     {
         putenv(CookiePolicy::INSECURE_ENV);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         putenv(CookiePolicy::INSECURE_ENV);

@@ -51,6 +51,7 @@ final class ServerClaimCapLockRealDbTest extends RealDatabaseTestCase
 
     private ?PDO $holder = null;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -58,6 +59,7 @@ final class ServerClaimCapLockRealDbTest extends RealDatabaseTestCase
         mkdir($this->tmpDir, 0700, true);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if (!isset($this->tmpDir)) {

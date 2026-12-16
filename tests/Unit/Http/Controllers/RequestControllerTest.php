@@ -34,6 +34,7 @@ final class RequestControllerTest extends TestCase
     private AuditLogger $audit;
     private RequestController $controller;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

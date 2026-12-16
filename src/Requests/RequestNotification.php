@@ -40,6 +40,8 @@ use Throwable;
  * sink as proof a member was actively notified.
  *
  * @package Phlix\Hub\Requests
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class RequestNotification
 {

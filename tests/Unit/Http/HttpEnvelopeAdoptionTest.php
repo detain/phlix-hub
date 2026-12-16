@@ -65,6 +65,7 @@ final class HttpEnvelopeAdoptionTest extends TestCase
 
     private FederationHubRepository&MockObject $hubRepo;
 
+    #[\Override]
     protected function setUp(): void
     {
         Context::destroy();

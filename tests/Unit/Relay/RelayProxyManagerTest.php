@@ -49,6 +49,7 @@ final class RelayProxyManagerTest extends TestCase
     /** @var list<array{event: string, data: array<string, mixed>}> */
     private array $published = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

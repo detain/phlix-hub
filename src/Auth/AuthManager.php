@@ -40,6 +40,8 @@ use Workerman\MySQL\Connection;
  *    optional PSR-14 dispatcher.
  *
  * @package Phlix\Hub\Auth
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class AuthManager
 {

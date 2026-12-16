@@ -44,6 +44,7 @@ final class SignupLoginFlowTest extends RealDatabaseTestCase
     private JwtHandler $jwt;
     private UserRepository $users;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

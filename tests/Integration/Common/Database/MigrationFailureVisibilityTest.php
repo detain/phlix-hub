@@ -57,6 +57,7 @@ final class MigrationFailureVisibilityTest extends RealDatabaseTestCase
     /** @var list<string> */
     private array $createdTables = [];
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach ($this->createdTables as $table) {

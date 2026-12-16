@@ -60,6 +60,8 @@ use Monolog\Processor\PsrLogMessageProcessor;
  * feature lists — shared, hub-only, server-only — before assuming parity.
  *
  * @package Phlix\Hub\Common\Logger
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class StructuredLogger
 {

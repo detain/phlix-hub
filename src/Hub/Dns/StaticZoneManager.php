@@ -19,6 +19,8 @@ namespace Phlix\Hub\Hub\Dns;
  * be added later without changing the calling code.
  *
  * @package Phlix\Hub\Hub\Dns
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class StaticZoneManager
 {

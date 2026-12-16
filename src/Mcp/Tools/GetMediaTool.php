@@ -28,11 +28,13 @@ use Phlix\Hub\Mcp\McpToolInterface;
  */
 final class GetMediaTool implements McpToolInterface
 {
+    #[\Override]
     public function name(): string
     {
         return 'get_media';
     }
 
+    #[\Override]
     public function description(): string
     {
         return 'Fetch full metadata for one media item on a claimed Phlix server — title, year, overview, '
@@ -43,6 +45,7 @@ final class GetMediaTool implements McpToolInterface
     /**
      * @return array<string, mixed>
      */
+    #[\Override]
     public function inputSchema(): array
     {
         return [
@@ -62,6 +65,7 @@ final class GetMediaTool implements McpToolInterface
         ];
     }
 
+    #[\Override]
     public function requiredScope(): string
     {
         return McpScopes::LIBRARY_READ;
@@ -72,6 +76,7 @@ final class GetMediaTool implements McpToolInterface
      *
      * @return array{status: int, payload: array<string, mixed>}
      */
+    #[\Override]
     public function call(array $arguments, McpToolContext $context): array
     {
         $serverId = McpArguments::id($arguments, 'server_id');

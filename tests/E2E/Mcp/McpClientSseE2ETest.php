@@ -75,6 +75,7 @@ final class McpClientSseE2ETest extends TestCase
     private string $baseUrl;
     private string $node;
 
+    #[\Override]
     protected function setUp(): void
     {
         $baseUrl = getenv(self::ENV_BASE_URL);

@@ -38,6 +38,8 @@ use Workerman\MySQL\Connection;
  * log a warning instead; injection remains the test seam.
  *
  * @package Phlix\Hub\Hub
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class DeregisterHandler
 {

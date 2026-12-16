@@ -35,6 +35,7 @@ final class StructuredLoggerRoutingTest extends TestCase
     /** @var string|false */
     private string|false $savedLevelEnv;
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->dir = sys_get_temp_dir() . '/phlix_hub_route_' . uniqid('', true);
@@ -46,6 +47,7 @@ final class StructuredLoggerRoutingTest extends TestCase
         putenv('HUB_LOG_LEVEL');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->savedLevelEnv === false || $this->savedLevelEnv === '') {

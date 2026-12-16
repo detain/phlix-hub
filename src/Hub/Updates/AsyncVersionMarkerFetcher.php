@@ -138,6 +138,7 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
      *
      * @return void
      */
+    #[\Override]
     public function fetch(string $url, callable $onDone): void
     {
         $done = false;

@@ -22,6 +22,8 @@ use Phlix\Shared\Database\RowMap;
  * Handles invite link business logic.
  *
  * @package Phlix\Hub\Hub
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class InviteLinkHandler
 {

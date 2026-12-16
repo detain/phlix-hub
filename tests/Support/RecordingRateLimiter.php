@@ -19,6 +19,7 @@ final class RecordingRateLimiter implements RateLimiterInterface
     /** @var list<string> */
     public array $hits = [];
 
+    #[\Override]
     public function hit(string $key): RateLimitState
     {
         $this->hits[] = $key;
@@ -26,10 +27,12 @@ final class RecordingRateLimiter implements RateLimiterInterface
         return new RateLimitState(1, 4, time() + 900, false, 5);
     }
 
+    #[\Override]
     public function reset(string $key): void
     {
     }
 
+    #[\Override]
     public function peek(string $key): RateLimitState
     {
         return new RateLimitState(0, 5, 0, false, 5);

@@ -54,6 +54,7 @@ final class RecordingStreamTimers implements McpStreamTimers
     /**
      * {@inheritDoc}
      */
+    #[\Override]
     public function add(int $intervalSeconds, callable $callback, bool $persistent): int|false
     {
         $this->scheduled[] = ['interval' => $intervalSeconds, 'persistent' => $persistent];
@@ -70,6 +71,7 @@ final class RecordingStreamTimers implements McpStreamTimers
     /**
      * {@inheritDoc}
      */
+    #[\Override]
     public function del(int $timerId): void
     {
         $this->cancelled[] = $timerId;

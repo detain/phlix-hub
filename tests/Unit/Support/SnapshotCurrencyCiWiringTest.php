@@ -102,6 +102,7 @@ final class SnapshotCurrencyCiWiringTest extends TestCase
     /** @var list<string> temp directories to remove in tearDown */
     private array $tmp = [];
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach ($this->tmp as $dir) {

@@ -50,6 +50,7 @@ final class OAuthPruneKeyedSweepTest extends TestCase
      */
     private array $binds = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->sqls = [];

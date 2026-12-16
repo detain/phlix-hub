@@ -45,6 +45,8 @@ use function is_numeric;
  * without a database.
  *
  * @package Phlix\Hub\Auth
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class RefreshTokenRevocationService
 {

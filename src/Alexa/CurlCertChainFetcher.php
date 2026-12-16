@@ -189,6 +189,7 @@ final class CurlCertChainFetcher implements CertChainFetcherInterface, AsyncCert
     /**
      * {@inheritDoc}
      */
+    #[\Override]
     public function fetch(string $url): ?string
     {
         $handle = curl_init();
@@ -264,6 +265,7 @@ final class CurlCertChainFetcher implements CertChainFetcherInterface, AsyncCert
      * HTML error page served with 302/403/500 is not a certificate chain, and
      * the async transport hands the success callback whatever bytes arrived.
      */
+    #[\Override]
     public function startFetch(string $url, callable $onComplete): void
     {
         // Defensive scheme gate. The middleware SSRF-gates the URL before this

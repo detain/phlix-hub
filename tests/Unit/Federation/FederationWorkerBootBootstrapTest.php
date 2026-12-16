@@ -81,6 +81,7 @@ final class FederationWorkerBootBootstrapTest extends TestCase
     /** Temp file the RELAY log writes to — read back to pin log lines. */
     private string $logFile = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -102,6 +103,7 @@ final class FederationWorkerBootBootstrapTest extends TestCase
         LoggerFactory::init($configDir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();
@@ -329,11 +331,13 @@ final class FederationWorkerBootBootstrapTest extends TestCase
 
         $nullish = new FederationWorker(
             new class implements ContainerInterface {
+                #[\Override]
                 public function get(string $id): mixed
                 {
                     return null;
                 }
 
+                #[\Override]
                 public function has(string $id): bool
                 {
                     return false;
@@ -344,11 +348,13 @@ final class FederationWorkerBootBootstrapTest extends TestCase
 
         $broken = new FederationWorker(
             new class implements ContainerInterface {
+                #[\Override]
                 public function get(string $id): mixed
                 {
                     throw new \LogicException('container down');
                 }
 
+                #[\Override]
                 public function has(string $id): bool
                 {
                     throw new \LogicException('container down');
@@ -433,11 +439,13 @@ final class FederationWorkerBootBootstrapTest extends TestCase
                 {
                 }
 
+                #[\Override]
                 public function get(string $id): mixed
                 {
                     return $id === FederationPeerManager::class ? $this->peerManager : null;
                 }
 
+                #[\Override]
                 public function has(string $id): bool
                 {
                     return $id === FederationPeerManager::class;

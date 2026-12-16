@@ -45,6 +45,7 @@ final class RecordingPendingCommandPusher implements PendingCommandPusherInterfa
     {
     }
 
+    #[\Override]
     public function pushPlayMedia(string $userId, string $serverId, string $mediaId, string $title): int
     {
         $this->calls[] = [

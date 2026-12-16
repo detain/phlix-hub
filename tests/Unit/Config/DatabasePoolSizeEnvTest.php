@@ -44,6 +44,7 @@ final class DatabasePoolSizeEnvTest extends TestCase
     /** @var array<string, string|false> */
     private array $savedEnv = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -53,6 +54,7 @@ final class DatabasePoolSizeEnvTest extends TestCase
         }
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach ($this->savedEnv as $name => $value) {

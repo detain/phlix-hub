@@ -38,6 +38,7 @@ final class RefreshTokenRevocationServiceTest extends TestCase
 
     private int $now = 10_000_000;
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->log = [];

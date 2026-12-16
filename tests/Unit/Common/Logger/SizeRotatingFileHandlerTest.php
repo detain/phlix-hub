@@ -34,12 +34,14 @@ final class SizeRotatingFileHandlerTest extends TestCase
 {
     private string $dir;
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->dir = sys_get_temp_dir() . '/phlix_hub_srh_' . uniqid('', true);
         self::assertTrue(mkdir($this->dir, 0o777, true));
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach (glob($this->dir . '/*') ?: [] as $file) {

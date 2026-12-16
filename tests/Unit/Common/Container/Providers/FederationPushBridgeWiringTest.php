@@ -56,6 +56,7 @@ final class FederationPushBridgeWiringTest extends TestCase
     /** @var non-empty-string */
     private string $tmpDir;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -71,6 +72,7 @@ final class FederationPushBridgeWiringTest extends TestCase
         LoggerFactory::init($this->tmpDir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

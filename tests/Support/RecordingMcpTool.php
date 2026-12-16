@@ -61,11 +61,13 @@ final class RecordingMcpTool implements McpToolInterface
      */
     public array $payload = ['recorded' => true];
 
+    #[\Override]
     public function name(): string
     {
         return 'recording_probe';
     }
 
+    #[\Override]
     public function description(): string
     {
         return 'Test-only probe that records the arguments map it is handed.';
@@ -74,11 +76,13 @@ final class RecordingMcpTool implements McpToolInterface
     /**
      * @return array<string, mixed>
      */
+    #[\Override]
     public function inputSchema(): array
     {
         return ['type' => 'object', 'properties' => new \stdClass(), 'additionalProperties' => false];
     }
 
+    #[\Override]
     public function requiredScope(): string
     {
         return McpScopes::SERVERS_READ;
@@ -89,6 +93,7 @@ final class RecordingMcpTool implements McpToolInterface
      *
      * @return array{status: int, payload: array<string, mixed>}
      */
+    #[\Override]
     public function call(array $arguments, McpToolContext $context): array
     {
         ++$this->calls;

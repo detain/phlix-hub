@@ -26,11 +26,13 @@ final class RecordingResponseSink implements RelayResponseSink
     {
     }
 
+    #[\Override]
     public function head(int $status, array $headers): void
     {
         $this->events[] = ['head', $status, $headers];
     }
 
+    #[\Override]
     public function body(string $bytes): bool
     {
         $this->events[] = ['body', $bytes];
@@ -39,11 +41,13 @@ final class RecordingResponseSink implements RelayResponseSink
         return $this->bodyReturn;
     }
 
+    #[\Override]
     public function end(): void
     {
         $this->events[] = ['end'];
     }
 
+    #[\Override]
     public function abort(): void
     {
         $this->events[] = ['abort'];

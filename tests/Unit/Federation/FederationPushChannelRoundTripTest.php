@@ -94,6 +94,7 @@ final class FederationPushChannelRoundTripTest extends TestCase
 
     private FederationConnectionManager $connMgr;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -111,6 +112,7 @@ final class FederationPushChannelRoundTripTest extends TestCase
         LoggerFactory::init($this->tmpDir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();
@@ -549,11 +551,13 @@ final class FederationPushChannelRoundTripTest extends TestCase
 
         $worker = new FederationWorker(
             new class implements ContainerInterface {
+                #[\Override]
                 public function get(string $id): mixed
                 {
                     return null;
                 }
 
+                #[\Override]
                 public function has(string $id): bool
                 {
                     return false;
@@ -589,11 +593,13 @@ final class FederationPushChannelRoundTripTest extends TestCase
         // future refactor that drops either log-and-continue fails distinctly.)
         $worker = new FederationWorker(
             new class implements ContainerInterface {
+                #[\Override]
                 public function get(string $id): mixed
                 {
                     throw new \LogicException('container down');
                 }
 
+                #[\Override]
                 public function has(string $id): bool
                 {
                     throw new \LogicException('container down');

@@ -48,6 +48,7 @@ final class MaintenanceHealthWiringTest extends TestCase
 
     private string $dir = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -62,6 +63,7 @@ final class MaintenanceHealthWiringTest extends TestCase
         LoggerFactory::init($this->dir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();
@@ -247,6 +249,7 @@ final class MaintenanceHealthWiringTest extends TestCase
             {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 if ($id === MaintenanceHeartbeat::class) {
@@ -256,6 +259,7 @@ final class MaintenanceHealthWiringTest extends TestCase
                 throw new RuntimeException('not available in this test: ' . $id);
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return $id === MaintenanceHeartbeat::class;

@@ -119,11 +119,13 @@ final class ProcessLocalTopologyTest extends TestCase
     private static function container(): ContainerInterface
     {
         return new class implements ContainerInterface {
+            #[\Override]
             public function get(string $id): mixed
             {
                 throw new RuntimeException('stub');
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return false;

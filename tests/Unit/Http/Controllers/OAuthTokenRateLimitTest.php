@@ -72,6 +72,7 @@ final class OAuthTokenRateLimitTest extends TestCase
 
     private RateLimiter $limiter;
 
+    #[\Override]
     protected function setUp(): void
     {
         // Frozen, but aligned with the wall clock: RateLimitException measures

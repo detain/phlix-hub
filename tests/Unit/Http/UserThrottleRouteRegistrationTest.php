@@ -67,6 +67,7 @@ final class UserThrottleRouteRegistrationTest extends TestCase
 
     private Router $router;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -98,6 +99,7 @@ final class UserThrottleRouteRegistrationTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -108,6 +110,7 @@ final class UserThrottleRouteRegistrationTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array(

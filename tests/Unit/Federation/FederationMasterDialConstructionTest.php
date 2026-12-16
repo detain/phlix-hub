@@ -55,6 +55,7 @@ final class FederationMasterDialConstructionTest extends TestCase
 
     private string|false $origAllowlist = false;
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->origCaBundle = getenv('PHLIX_FEDERATION_CA_BUNDLE');
@@ -63,6 +64,7 @@ final class FederationMasterDialConstructionTest extends TestCase
         putenv('PHLIX_FEDERATION_ALLOWED_HOSTS');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->origCaBundle === false) {

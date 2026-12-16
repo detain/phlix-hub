@@ -298,6 +298,7 @@ final class UserRepositoryTest extends TestCase
             /** @var list<string> */
             public array $burns = [];
 
+            #[\Override]
             public function burnPasswordVerifyTime(string $password): void
             {
                 $this->burns[] = $password;

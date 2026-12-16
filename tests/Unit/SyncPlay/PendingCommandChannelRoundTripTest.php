@@ -98,6 +98,7 @@ final class PendingCommandChannelRoundTripTest extends TestCase
 
     private string $tmpDir;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -115,6 +116,7 @@ final class PendingCommandChannelRoundTripTest extends TestCase
         LoggerFactory::init($this->tmpDir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

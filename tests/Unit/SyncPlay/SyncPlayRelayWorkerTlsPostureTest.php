@@ -53,6 +53,7 @@ final class SyncPlayRelayWorkerTlsPostureTest extends TestCase
     /** @var array<int, string> Scratch PEM paths removed in tearDown(). */
     private array $scratchFiles = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -60,6 +61,7 @@ final class SyncPlayRelayWorkerTlsPostureTest extends TestCase
         $this->recordedWarnings = [];
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

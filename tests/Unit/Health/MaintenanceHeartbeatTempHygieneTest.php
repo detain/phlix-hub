@@ -32,6 +32,7 @@ final class MaintenanceHeartbeatTempHygieneTest extends TestCase
 
     private string $path = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -45,6 +46,7 @@ final class MaintenanceHeartbeatTempHygieneTest extends TestCase
         $this->path = $dir . '/maintenance-heartbeat.json';
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->dir !== '' && is_dir($this->dir)) {

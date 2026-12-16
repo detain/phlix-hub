@@ -37,6 +37,7 @@ final class LibraryShareCapTest extends TestCase
     /** @var callable(string, array<string, mixed>): mixed */
     private $responder;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

@@ -23,12 +23,14 @@ final class MigrationRunnerTest extends TestCase
 {
     private string $migrationsDir;
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->migrationsDir = sys_get_temp_dir() . '/phlix-hub-mig-' . uniqid();
         mkdir($this->migrationsDir, 0o777, true);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if (!is_dir($this->migrationsDir)) {

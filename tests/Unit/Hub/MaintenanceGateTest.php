@@ -38,6 +38,7 @@ final class MaintenanceGateTest extends TestCase
     /** @var mixed */
     private $instanceSnapshot = null;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -47,6 +48,7 @@ final class MaintenanceGateTest extends TestCase
         $this->instanceSnapshot    = self::poolProperty('instance')->getValue();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         self::poolProperty('connections')->setValue(null, $this->connectionsSnapshot);

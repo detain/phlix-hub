@@ -69,6 +69,7 @@ final class FederationPeerManagerDecoderGenerationTest extends TestCase
 
     private string|false $loggerTmp = false;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -111,6 +112,7 @@ final class FederationPeerManagerDecoderGenerationTest extends TestCase
         $this->forceWorkermanRuntime();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

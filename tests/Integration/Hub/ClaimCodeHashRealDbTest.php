@@ -51,6 +51,7 @@ final class ClaimCodeHashRealDbTest extends RealDatabaseTestCase
 {
     private string $tmpDir;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -58,6 +59,7 @@ final class ClaimCodeHashRealDbTest extends RealDatabaseTestCase
         mkdir($this->tmpDir, 0700, true);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if (!isset($this->tmpDir)) {

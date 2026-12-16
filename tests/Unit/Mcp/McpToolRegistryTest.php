@@ -74,22 +74,26 @@ final class McpToolRegistryTest extends TestCase
         $this->expectExceptionMessageMatches('/unknown scope/');
 
         new McpToolRegistry([new class implements McpToolInterface {
+            #[\Override]
             public function name(): string
             {
                 return 'bogus';
             }
 
+            #[\Override]
             public function description(): string
             {
                 return 'A tool with a scope no token can hold.';
             }
 
             /** @return array<string, mixed> */
+            #[\Override]
             public function inputSchema(): array
             {
                 return ['type' => 'object'];
             }
 
+            #[\Override]
             public function requiredScope(): string
             {
                 return 'mcp:does-not-exist';
@@ -100,6 +104,7 @@ final class McpToolRegistryTest extends TestCase
              *
              * @return array{status: int, payload: array<string, mixed>}
              */
+            #[\Override]
             public function call(array $arguments, McpToolContext $context): array
             {
                 return ['status' => 200, 'payload' => []];

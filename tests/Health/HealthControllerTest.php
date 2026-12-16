@@ -36,6 +36,7 @@ final class HealthControllerTest extends TestCase
     private string $dir;
     private string $path;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -44,6 +45,7 @@ final class HealthControllerTest extends TestCase
         $this->path = $this->dir . '/maintenance-heartbeat.json';
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach (glob($this->dir . '/*') ?: [] as $file) {
@@ -415,6 +417,7 @@ final class HealthControllerTest extends TestCase
             {
             }
 
+            #[\Override]
             public function findAdminById(string $id): ?array
             {
                 return $this->admins[$id] ?? null;
@@ -435,6 +438,7 @@ final class HealthControllerTest extends TestCase
             {
             }
 
+            #[\Override]
             public function isSessionActive(string $sessionId): bool
             {
                 return in_array($sessionId, $this->liveFamilies, true);

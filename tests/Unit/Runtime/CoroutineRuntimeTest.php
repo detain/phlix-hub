@@ -49,12 +49,14 @@ final class CoroutineRuntimeTest extends TestCase
      */
     private $previousLoop;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
         $this->previousLoop = Worker::$eventLoopClass;
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         Worker::$eventLoopClass = $this->previousLoop;

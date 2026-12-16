@@ -39,6 +39,7 @@ final class EnvConfigTest extends TestCase
     /** @var string|false */
     private string|false $saved;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -46,6 +47,7 @@ final class EnvConfigTest extends TestCase
         putenv(self::KNOB);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->saved === false) {

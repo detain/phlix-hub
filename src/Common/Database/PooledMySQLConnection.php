@@ -165,6 +165,7 @@ final class PooledMySQLConnection extends Connection
      * @param int                              $fetchmode
      * @return mixed
      */
+    #[\Override]
     public function query($query = '', $params = null, $fetchmode = \PDO::FETCH_ASSOC)
     {
         return $this->lease()->query($query, $params, $fetchmode);
@@ -184,6 +185,7 @@ final class PooledMySQLConnection extends Connection
      * @param int                            $fetchmode
      * @return array<array-key, mixed>
      */
+    #[\Override]
     public function row($query = '', $params = null, $fetchmode = \PDO::FETCH_ASSOC)
     {
         return $this->lease()->row($query, $params, $fetchmode);
@@ -197,6 +199,7 @@ final class PooledMySQLConnection extends Connection
      * @param array<int|string, mixed>|null  $params
      * @return string
      */
+    #[\Override]
     public function single($query = '', $params = null)
     {
         return $this->lease()->single($query, $params);
@@ -210,11 +213,13 @@ final class PooledMySQLConnection extends Connection
      * @param array<int|string, mixed>|null  $params
      * @return array<array-key, mixed>
      */
+    #[\Override]
     public function column($query = '', $params = null)
     {
         return $this->lease()->column($query, $params);
     }
 
+    #[\Override]
     public function beginTrans(): bool
     {
         $conn = $this->lease();
@@ -227,6 +232,7 @@ final class PooledMySQLConnection extends Connection
         return $result;
     }
 
+    #[\Override]
     public function commitTrans(): bool
     {
         $conn = $this->lease();
@@ -239,6 +245,7 @@ final class PooledMySQLConnection extends Connection
         return $result;
     }
 
+    #[\Override]
     public function rollBackTrans(): bool
     {
         $conn = $this->lease();
@@ -254,6 +261,7 @@ final class PooledMySQLConnection extends Connection
     /**
      * @return string
      */
+    #[\Override]
     public function lastInsertId()
     {
         return $this->lease()->lastInsertId();
@@ -267,6 +275,7 @@ final class PooledMySQLConnection extends Connection
      * this may be called from signal handlers or destructors during worker
      * shutdown when no coroutine context is active.
      */
+    #[\Override]
     public function closeConnection(): void
     {
         if ($this->cliConn !== null) {
@@ -374,7 +383,7 @@ final class PooledMySQLConnection extends Connection
         if ($this->currentCoroutineId() < 0) {
             // Non-coroutine path: bounded poll loop (no recursion, no stack growth).
             // CLI/cron never has true parallelism, so polling is acceptable.
-            $deadline = hrtime(true) + (int) ($this->acquireTimeout * 1_000_000_000);
+            $deadline = hrtime(true) + (int) ($this->acquireTimeout * 1_000_000_000.0);
             while (hrtime(true) < $deadline) {
                 if ($this->created < $this->maxSize) {
                     $this->created++;
@@ -529,7 +538,7 @@ final class PooledMySQLConnection extends Connection
         if ($releasedAt === null) {
             return true;
         }
-        return (hrtime(true) / 1_000_000_000) - $releasedAt >= $this->probeIdleAfter;
+        return ((float) hrtime(true) / 1_000_000_000.0) - $releasedAt >= $this->probeIdleAfter;
     }
 
     /**

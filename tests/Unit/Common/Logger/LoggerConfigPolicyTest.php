@@ -40,6 +40,7 @@ final class LoggerConfigPolicyTest extends TestCase
     /** @var string|false */
     private string|false $savedLevelEnv;
 
+    #[\Override]
     protected function setUp(): void
     {
         // Snapshot the operator knobs so the shipped defaults are what we
@@ -58,6 +59,7 @@ final class LoggerConfigPolicyTest extends TestCase
         $this->config = $config;
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->savedDirEnv === false || $this->savedDirEnv === '') {

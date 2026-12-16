@@ -56,6 +56,7 @@ final class MigrationRunnerIntegrationTest extends RealDatabaseTestCase
 {
     private MigrationRunner $runner;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

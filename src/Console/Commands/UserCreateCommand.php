@@ -86,6 +86,7 @@ final class UserCreateCommand extends Command
         parent::__construct();
     }
 
+    #[\Override]
     protected function configure(): void
     {
         $this
@@ -118,6 +119,7 @@ final class UserCreateCommand extends Command
      *         {@see Command::FAILURE} (1) when the repository throws; else
      *         {@see Command::SUCCESS} (0).
      */
+    #[\Override]
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         /** @var mixed $usernameArg */

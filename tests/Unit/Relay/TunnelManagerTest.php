@@ -26,6 +26,7 @@ class TunnelManagerTest extends TestCase
     private StructuredLogger&MockObject $logger;
     private RelaySessionManager&MockObject $sessionManager;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

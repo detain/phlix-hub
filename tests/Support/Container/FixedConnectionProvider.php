@@ -45,6 +45,7 @@ final class FixedConnectionProvider implements ServiceProviderInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function register(ContainerBuilder $builder, array $appConfig): void
     {
         $db = $this->db;

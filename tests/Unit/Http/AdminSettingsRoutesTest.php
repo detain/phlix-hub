@@ -44,6 +44,7 @@ final class AdminSettingsRoutesTest extends TestCase
     /** @var callable(Request): ?Response */
     private $auth;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -95,6 +96,7 @@ final class AdminSettingsRoutesTest extends TestCase
         };
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->configDir !== '' && is_dir($this->configDir)) {

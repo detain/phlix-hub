@@ -45,6 +45,7 @@ final class FederationMasterPusherBridgeTest extends TestCase
 
     private ?string $loggerTmp = null;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -63,6 +64,7 @@ final class FederationMasterPusherBridgeTest extends TestCase
         LoggerFactory::init($this->loggerTmp . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

@@ -80,6 +80,7 @@ final class AuditLogAlexaRejectionAuditor implements AlexaRejectionAuditorInterf
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function record(
         string $code,
         string $detail,

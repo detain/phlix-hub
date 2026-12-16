@@ -109,6 +109,7 @@ final class FederationMasterTlsDialTest extends TestCase
     /** Mixed on purpose: `Worker::$outputStream` is an untyped static. */
     private mixed $origOutputStream = null;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -165,6 +166,7 @@ final class FederationMasterTlsDialTest extends TestCase
         Worker::$outputStream = $stream;
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         Worker::$stdoutFile = $this->origStdoutFile;

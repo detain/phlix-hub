@@ -19,6 +19,7 @@ class DnsAliasManagerTest extends TestCase
     private StructuredLogger $logger;
     private DnsAliasManager $manager;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -36,6 +37,7 @@ class DnsAliasManagerTest extends TestCase
         );
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         $this->recursiveDelete($this->tmpDir);

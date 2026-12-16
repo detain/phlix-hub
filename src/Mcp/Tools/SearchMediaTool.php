@@ -43,11 +43,13 @@ final class SearchMediaTool implements McpToolInterface
      */
     private const int MAX_LIMIT = 100;
 
+    #[\Override]
     public function name(): string
     {
         return 'search_media';
     }
 
+    #[\Override]
     public function description(): string
     {
         return 'Search one claimed Phlix server\'s libraries for media matching a text query, returning '
@@ -58,6 +60,7 @@ final class SearchMediaTool implements McpToolInterface
     /**
      * @return array<string, mixed>
      */
+    #[\Override]
     public function inputSchema(): array
     {
         return [
@@ -84,6 +87,7 @@ final class SearchMediaTool implements McpToolInterface
         ];
     }
 
+    #[\Override]
     public function requiredScope(): string
     {
         return McpScopes::LIBRARY_READ;
@@ -94,6 +98,7 @@ final class SearchMediaTool implements McpToolInterface
      *
      * @return array{status: int, payload: array<string, mixed>}
      */
+    #[\Override]
     public function call(array $arguments, McpToolContext $context): array
     {
         $serverId = McpArguments::id($arguments, 'server_id');

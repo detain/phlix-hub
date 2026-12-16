@@ -259,8 +259,11 @@ final class MetricsRegistryTest extends TestCase
         $reg = $this->registry(10);
         $reg->openConnection('0-1', 'http', null, null, null, null, 1000);
 
-        $this->assertNotEmpty($reg->snapshotConnections());
-        $this->assertNotEmpty($reg->snapshotConnections());
+        $snapA = $reg->snapshotConnections();
+        $snapB = $reg->snapshotConnections();
+
+        $this->assertArrayHasKey('0-1', $snapA);
+        $this->assertArrayHasKey('0-1', $snapB);
     }
 
     public function testPruneStaleConnectionsEvictsByLastSeen(): void

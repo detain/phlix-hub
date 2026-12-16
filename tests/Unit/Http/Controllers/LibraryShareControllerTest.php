@@ -23,6 +23,7 @@ final class LibraryShareControllerTest extends TestCase
     private LibrarySharingHandler&MockObject $handler;
     private LibraryShareController $controller;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

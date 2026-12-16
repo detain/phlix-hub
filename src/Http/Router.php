@@ -27,11 +27,11 @@ use BadMethodCallException;
  *
  * @package Phlix\Hub\Http
  */
-class Router
+final class Router
 {
     /**
      * @var array<string, array<string, array{
-     *     handler: callable|array{0: class-string|object, 1: string},
+     *     handler: callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string},
      *     middleware: array<int, callable>,
      *     path: string,
      *     template: string
@@ -98,7 +98,7 @@ class Router
      * Register a GET route.
      *
      * @param string                                                   $path    Route path.
-     * @param callable|array{0: class-string|object, 1: string}        $handler Handler.
+     * @param callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string} $handler
      *
      * @return self
      */
@@ -111,7 +111,7 @@ class Router
      * Register a POST route.
      *
      * @param string                                                   $path    Route path.
-     * @param callable|array{0: class-string|object, 1: string}        $handler Handler.
+     * @param callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string} $handler
      *
      * @return self
      */
@@ -124,7 +124,7 @@ class Router
      * Register a PUT route.
      *
      * @param string                                                   $path    Route path.
-     * @param callable|array{0: class-string|object, 1: string}        $handler Handler.
+     * @param callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string} $handler
      *
      * @return self
      */
@@ -137,7 +137,7 @@ class Router
      * Register a PATCH route.
      *
      * @param string                                                   $path    Route path.
-     * @param callable|array{0: class-string|object, 1: string}        $handler Handler.
+     * @param callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string} $handler
      *
      * @return self
      */
@@ -150,7 +150,7 @@ class Router
      * Register a DELETE route.
      *
      * @param string                                                   $path    Route path.
-     * @param callable|array{0: class-string|object, 1: string}        $handler Handler.
+     * @param callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string} $handler
      *
      * @return self
      */
@@ -173,7 +173,7 @@ class Router
      * player probes the direct-play byte stream with HEAD before it opens it.
      *
      * @param string                                            $path    Route path.
-     * @param callable|array{0: class-string|object, 1: string} $handler Handler.
+     * @param callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string} $handler
      *
      * @return self
      */
@@ -187,7 +187,7 @@ class Router
      *
      * @param string                                                   $method  HTTP method.
      * @param string                                                   $path    Route path.
-     * @param callable|array{0: class-string|object, 1: string}        $handler Handler.
+     * @param callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string} $handler
      *
      * @return self
      */
@@ -601,7 +601,7 @@ class Router
     /**
      * Invoke a route handler.
      *
-     * @param callable|array{0: class-string|object, 1: string} $handler Handler.
+     * @param callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string} $handler
      * @param Request                                            $request Request.
      * @param array<string, string>                              $params  Path params.
      *
@@ -779,7 +779,7 @@ class Router
      * Get all registered routes (test inspection helper).
      *
      * @return array<string, array<string, array{
-     *     handler: callable|array{0: class-string|object, 1: string},
+     *     handler: callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string},
      *     middleware: array<int, callable>,
      *     path: string,
      *     template: string

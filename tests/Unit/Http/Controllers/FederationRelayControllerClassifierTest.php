@@ -63,6 +63,7 @@ final class FederationRelayControllerClassifierTest extends TestCase
     /** @var array<int, \ArrayObject<int, array<array-key, mixed>>> */
     private array $closeRecorders = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         // The controller keys connections by spl_object_id in process-wide
@@ -82,6 +83,7 @@ final class FederationRelayControllerClassifierTest extends TestCase
         LoggerFactory::init($this->tmpDir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

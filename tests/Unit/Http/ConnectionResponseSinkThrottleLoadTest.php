@@ -148,6 +148,7 @@ final class ConnectionResponseSinkThrottleLoadTest extends TestCase
     /** @var class-string<\Workerman\Events\EventInterface>|null */
     private ?string $previousEventLoopClass = null;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -155,6 +156,7 @@ final class ConnectionResponseSinkThrottleLoadTest extends TestCase
         $this->previousEventLoopClass = Worker::$eventLoopClass;
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         Worker::$eventLoopClass = $this->previousEventLoopClass;
@@ -531,6 +533,7 @@ final class ConnectionResponseSinkThrottleLoadTest extends TestCase
             {
             }
 
+            #[\Override]
             public function send(mixed $sendBuffer, bool $raw = false): bool
             {
                 if (!is_string($sendBuffer)) {
@@ -543,6 +546,7 @@ final class ConnectionResponseSinkThrottleLoadTest extends TestCase
                 return true;
             }
 
+            #[\Override]
             public function close(mixed $data = null, bool $raw = false): void
             {
             }

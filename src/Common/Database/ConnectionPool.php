@@ -23,7 +23,7 @@ use Workerman\MySQL\Connection;
  *
  * @package Phlix\Hub\Common\Database
  */
-class ConnectionPool
+final class ConnectionPool
 {
     /** @var array<string, Connection> */
     private static array $connections = [];

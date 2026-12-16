@@ -41,6 +41,7 @@ final class UpsertSyntaxTest extends TestCase
         . 'a = new_row.a, '
         . 'b = t.b + new_row.b, c = GREATEST(t.c, new_row.c)';
 
+    #[\Override]
     protected function tearDown(): void
     {
         UpsertSyntax::reset();

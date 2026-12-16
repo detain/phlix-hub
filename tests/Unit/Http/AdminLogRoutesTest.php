@@ -36,6 +36,7 @@ final class AdminLogRoutesTest extends TestCase
     /** @var UserRepository&\PHPUnit\Framework\MockObject\MockObject */
     private UserRepository $users;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -76,6 +77,7 @@ final class AdminLogRoutesTest extends TestCase
         $this->router = $router;
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if ($this->logDir !== '' && is_dir($this->logDir)) {

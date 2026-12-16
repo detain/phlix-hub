@@ -92,6 +92,8 @@ use Workerman\MySQL\Connection;
  *     sonarr?: array{url?: string, api_key?: string, enabled?: bool},
  *     radarr?: array{url?: string, api_key?: string, enabled?: bool}
  * }
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class RequestManager
 {

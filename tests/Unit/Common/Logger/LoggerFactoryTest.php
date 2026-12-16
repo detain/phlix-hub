@@ -23,6 +23,7 @@ final class LoggerFactoryTest extends TestCase
 
     private string $tempConfigPath;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -46,6 +47,7 @@ PHP;
         file_put_contents($this->tempConfigPath, $configContent);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

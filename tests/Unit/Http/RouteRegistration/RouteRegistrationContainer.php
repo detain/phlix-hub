@@ -44,6 +44,7 @@ final class RouteRegistrationContainer implements ContainerInterface
         $this->instances = $preset;
     }
 
+    #[\Override]
     public function get(string $id): mixed
     {
         $this->requested[] = $id;
@@ -61,6 +62,7 @@ final class RouteRegistrationContainer implements ContainerInterface
         return $this->instances[$id] = (new ReflectionClass($id))->newInstanceWithoutConstructor();
     }
 
+    #[\Override]
     public function has(string $id): bool
     {
         return isset($this->instances[$id]) || class_exists($id);

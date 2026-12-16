@@ -43,6 +43,7 @@ final class FederationHandshakeCeremonyTest extends TestCase
 
     private ?string $keyDir = null;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -63,6 +64,7 @@ final class FederationHandshakeCeremonyTest extends TestCase
         $this->forceWorkermanRuntime();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

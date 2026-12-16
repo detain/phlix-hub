@@ -33,6 +33,7 @@ final class RecordingSinkConnection extends TcpConnection
     {
     }
 
+    #[\Override]
     public function send(mixed $sendBuffer, bool $raw = false): bool
     {
         if (!is_string($sendBuffer)) {
@@ -42,6 +43,7 @@ final class RecordingSinkConnection extends TcpConnection
         return $this->sendResult;
     }
 
+    #[\Override]
     public function close(mixed $data = null, bool $raw = false): void
     {
         $this->closeCalled = true;

@@ -35,6 +35,7 @@ final class RecordingAlexaRejectionAuditor implements AlexaRejectionAuditorInter
      */
     public array $records = [];
 
+    #[\Override]
     public function record(
         string $code,
         string $detail,

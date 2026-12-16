@@ -45,6 +45,7 @@ final class ContextIsolationTest extends TestCase
      * ArrayObject with an empty one — exactly what the eventLoop would
      * do at the end of a real request.
      */
+    #[\Override]
     protected function setUp(): void
     {
         Context::destroy();

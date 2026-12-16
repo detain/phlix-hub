@@ -25,6 +25,7 @@ final class RecordingMarkerFetcher implements VersionMarkerFetcherInterface
     ) {
     }
 
+    #[\Override]
     public function fetch(string $url, callable $onDone): void
     {
         $this->calls++;

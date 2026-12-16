@@ -43,6 +43,7 @@ final class AlexaAccountLinkTest extends TestCase
 
     private JwtHandler $jwt;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

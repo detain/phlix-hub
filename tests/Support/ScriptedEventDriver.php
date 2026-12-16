@@ -59,6 +59,7 @@ final class ScriptedEventDriver implements EventInterface
     /**
      * @param array<array-key, mixed> $args
      */
+    #[\Override]
     public function delay(float $delay, callable $func, array $args = []): int
     {
         $id = $this->nextId++;
@@ -72,6 +73,7 @@ final class ScriptedEventDriver implements EventInterface
     /**
      * @param array<array-key, mixed> $args
      */
+    #[\Override]
     public function repeat(float $interval, callable $func, array $args = []): int
     {
         $id = $this->nextId++;
@@ -92,6 +94,7 @@ final class ScriptedEventDriver implements EventInterface
         }
     }
 
+    #[\Override]
     public function offDelay(int $timerId): bool
     {
         // Adversarial by design: recorded, but the callback STAYS armed so
@@ -101,6 +104,7 @@ final class ScriptedEventDriver implements EventInterface
         return true;
     }
 
+    #[\Override]
     public function offRepeat(int $timerId): bool
     {
         $this->cancelled[] = $timerId;
@@ -109,53 +113,64 @@ final class ScriptedEventDriver implements EventInterface
     }
 
     /** @param resource $stream */
+    #[\Override]
     public function onReadable($stream, callable $func): void
     {
     }
 
     /** @param resource $stream */
+    #[\Override]
     public function offReadable($stream): bool
     {
         return true;
     }
 
     /** @param resource $stream */
+    #[\Override]
     public function onWritable($stream, callable $func): void
     {
     }
 
     /** @param resource $stream */
+    #[\Override]
     public function offWritable($stream): bool
     {
         return true;
     }
 
+    #[\Override]
     public function onSignal(int $signal, callable $func): void
     {
     }
 
+    #[\Override]
     public function offSignal(int $signal): bool
     {
         return true;
     }
 
+    #[\Override]
     public function deleteAllTimer(): void
     {
     }
 
+    #[\Override]
     public function run(): void
     {
     }
 
+    #[\Override]
     public function stop(): void
     {
     }
 
+    #[\Override]
     public function getTimerCount(): int
     {
         return count($this->callbacks);
     }
 
+    #[\Override]
     public function setErrorHandler(callable $errorHandler): void
     {
     }

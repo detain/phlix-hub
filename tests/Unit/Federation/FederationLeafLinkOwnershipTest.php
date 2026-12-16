@@ -62,6 +62,7 @@ final class FederationLeafLinkOwnershipTest extends TestCase
     private string $keyDir;
     private string $loggerTmp;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -87,6 +88,7 @@ final class FederationLeafLinkOwnershipTest extends TestCase
         LoggerFactory::init($this->loggerTmp . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

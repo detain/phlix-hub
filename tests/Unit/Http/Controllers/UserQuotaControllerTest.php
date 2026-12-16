@@ -28,6 +28,7 @@ final class UserQuotaControllerTest extends TestCase
     private AuditLogger $audit;
     private UserQuotaController $controller;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

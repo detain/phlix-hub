@@ -28,6 +28,7 @@ final class CookieAuthFallbackTest extends TestCase
 {
     private const SECRET = 'this-is-a-32-byte-or-larger-test-secret';
 
+    #[\Override]
     protected function setUp(): void
     {
         if (class_exists(Context::class)) {

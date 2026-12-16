@@ -62,6 +62,7 @@ final class FederationLeafLinkBarrierTest extends TestCase
 
     private FederationHubRepository&MockObject $hubRepo;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -83,6 +84,7 @@ final class FederationLeafLinkBarrierTest extends TestCase
         $this->hubRepo = $this->createMock(FederationHubRepository::class);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

@@ -70,6 +70,7 @@ final class FederationBinaryOpcodeTest extends TestCase
 
     private string $tmpDir = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         FederationWorker::reset();
@@ -92,6 +93,7 @@ final class FederationBinaryOpcodeTest extends TestCase
         $this->forceWorkermanRuntime();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         FederationWorker::reset();
@@ -358,6 +360,7 @@ final class FederationBinaryOpcodeTest extends TestCase
             {
             }
 
+            #[\Override]
             public function get(string $id): object
             {
                 if (!isset($this->entries[$id])) {
@@ -367,6 +370,7 @@ final class FederationBinaryOpcodeTest extends TestCase
                 return $this->entries[$id];
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return isset($this->entries[$id]);

@@ -41,6 +41,7 @@ final class PasswordResetMigration060RealDbTest extends RealDatabaseTestCase
 {
     private PasswordResetService $service;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

@@ -24,6 +24,7 @@ final class CapturingCloseSessionManager extends RelaySessionManager
     {
     }
 
+    #[\Override]
     public function closeSession(string $sessionId, string $reason): void
     {
         $this->closeCalls[] = ['sessionId' => $sessionId, 'reason' => $reason];

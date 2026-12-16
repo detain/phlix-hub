@@ -23,12 +23,14 @@ final class HubRestartControllerTest extends TestCase
     /** Temp PID file path. */
     private string $pidFile;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
         $this->pidFile = sys_get_temp_dir() . '/phlix_hub_test_pid_' . uniqid('', true);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if (is_file($this->pidFile)) {

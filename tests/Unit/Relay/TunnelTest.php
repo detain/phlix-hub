@@ -32,6 +32,7 @@ class TunnelTest extends TestCase
     private RelaySessionManager&MockObject $sessionManager;
     private TcpConnection&MockObject $serverWs;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -2491,6 +2492,7 @@ class TunnelTest extends TestCase
             private int $nextId = 900;
 
             /** @param array<array-key, mixed> $args */
+            #[\Override]
             public function delay(float $delay, callable $func, array $args = []): int
             {
                 $this->delays[] = $delay;
@@ -2498,67 +2500,81 @@ class TunnelTest extends TestCase
             }
 
             /** @param array<array-key, mixed> $args */
+            #[\Override]
             public function repeat(float $interval, callable $func, array $args = []): int
             {
                 $this->repeats[] = $interval;
                 return ++$this->nextId;
             }
 
+            #[\Override]
             public function offDelay(int $timerId): bool
             {
                 $this->cancelled[] = $timerId;
                 return true;
             }
 
+            #[\Override]
             public function offRepeat(int $timerId): bool
             {
                 return $this->offDelay($timerId);
             }
 
+            #[\Override]
             public function onReadable($stream, callable $func): void
             {
             }
 
+            #[\Override]
             public function offReadable($stream): bool
             {
                 return true;
             }
 
+            #[\Override]
             public function onWritable($stream, callable $func): void
             {
             }
 
+            #[\Override]
             public function offWritable($stream): bool
             {
                 return true;
             }
 
+            #[\Override]
             public function onSignal(int $signal, callable $func): void
             {
             }
 
+            #[\Override]
             public function offSignal(int $signal): bool
             {
                 return true;
             }
 
+            #[\Override]
             public function deleteAllTimer(): void
             {
             }
 
+            #[\Override]
             public function run(): void
             {
             }
 
+            #[\Override]
             public function stop(): void
             {
             }
 
+            #[\Override]
             public function getTimerCount(): int
             {
                 return 0;
             }
 
+            #[\Override]
             public function setErrorHandler(callable $errorHandler): void
             {
             }
@@ -2696,6 +2712,7 @@ class TunnelTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function encode(RelayFrameType $type, int $seq, string $payload): string
             {
                 $this->calls->append($type);
@@ -2703,16 +2720,19 @@ class TunnelTest extends TestCase
                 return $this->inner->encode($type, $seq, $payload);
             }
 
+            #[\Override]
             public function encodeHello(string $enrollmentJwt, string $serverId): string
             {
                 return $this->inner->encodeHello($enrollmentJwt, $serverId);
             }
 
+            #[\Override]
             public function encodeHelloAck(string $relaySessionId, string $tunnelId): string
             {
                 return $this->inner->encodeHelloAck($relaySessionId, $tunnelId);
             }
 
+            #[\Override]
             public function decode(string $bytes): ?RelayFrame
             {
                 return $this->inner->decode($bytes);

@@ -29,6 +29,8 @@ use Workerman\MySQL\Connection;
  *     proof therefore has no live nonce left to satisfy.
  *
  * @package Phlix\Hub\Federation
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class FederationSessionManager
 {

@@ -45,6 +45,8 @@ use Phlix\Hub\Hub\AuditLogRepository;
  * {@see self::presentOrNull()}: empty strings never reach the DB).
  *
  * @package Phlix\Hub\Common\Logger
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class AuditLogger
 {

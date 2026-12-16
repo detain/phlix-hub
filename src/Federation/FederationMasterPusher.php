@@ -56,6 +56,9 @@ use function json_encode;
  */
 // Not final: the controller test-suite mocks this seam, same as
 // FederationPeerManager. FederationConnectionManager stays final.
+/**
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
+ */
 class FederationMasterPusher
 {
     private FrameEncoder $encoder;

@@ -38,6 +38,7 @@ final class ServerPortsConfigTest extends TestCase
     /** @var array<string, string|false> */
     private array $savedEnv = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -47,6 +48,7 @@ final class ServerPortsConfigTest extends TestCase
         }
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach ($this->savedEnv as $name => $value) {

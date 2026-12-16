@@ -108,6 +108,7 @@ final class SyncPlayLivenessTest extends TestCase
      */
     private array $serverOwners = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -127,6 +128,7 @@ final class SyncPlayLivenessTest extends TestCase
         LoggerFactory::init($loggerConfig);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();
@@ -548,6 +550,7 @@ final class SyncPlayLivenessTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -557,6 +560,7 @@ final class SyncPlayLivenessTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array($id, [

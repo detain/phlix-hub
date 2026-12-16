@@ -175,6 +175,7 @@ final class HubServicesProvider implements ServiceProviderInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function register(ContainerBuilder $builder, array $appConfig): void
     {
         $keyPath = self::stringOr(

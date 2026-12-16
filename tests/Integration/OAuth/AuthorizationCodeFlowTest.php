@@ -92,6 +92,7 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
 
     private AuthorizationCodeService $codes;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

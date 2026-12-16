@@ -39,6 +39,7 @@ final class IdleReaperTokenSessionRetentionTest extends TestCase
 {
     private StructuredLogger&MockObject $logger;
 
+    #[\Override]
     protected function setUp(): void
     {
         $this->logger = $this->createMock(StructuredLogger::class);

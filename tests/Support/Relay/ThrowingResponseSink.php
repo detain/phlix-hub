@@ -31,6 +31,7 @@ final class ThrowingResponseSink implements RelayResponseSink
     ) {
     }
 
+    #[\Override]
     public function head(int $status, array $headers): void
     {
         $this->headCalled = true;
@@ -39,6 +40,7 @@ final class ThrowingResponseSink implements RelayResponseSink
         }
     }
 
+    #[\Override]
     public function body(string $bytes): bool
     {
         $this->bodyCalled = true;
@@ -49,11 +51,13 @@ final class ThrowingResponseSink implements RelayResponseSink
         return true;
     }
 
+    #[\Override]
     public function end(): void
     {
         $this->endCalled = true;
     }
 
+    #[\Override]
     public function abort(): void
     {
         $this->abortCalled = true;

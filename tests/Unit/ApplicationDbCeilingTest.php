@@ -43,6 +43,7 @@ final class ApplicationDbCeilingTest extends TestCase
     /** @var list<string> scratch fixture files to unlink. */
     private array $fixtureFiles = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -53,6 +54,7 @@ final class ApplicationDbCeilingTest extends TestCase
         }
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach ($this->savedEnv as $name => $value) {

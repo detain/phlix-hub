@@ -77,6 +77,7 @@ final class FirstAdminElectionRealDbTest extends RealDatabaseTestCase
     /** The rival connection holding the guard row uncommitted; unwound in tearDown. */
     private ?Connection $holder = null;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -100,6 +101,7 @@ final class FirstAdminElectionRealDbTest extends RealDatabaseTestCase
         );
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         // A red mid-race must not strand the holder's open transaction — the

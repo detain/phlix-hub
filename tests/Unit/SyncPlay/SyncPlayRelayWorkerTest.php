@@ -103,6 +103,7 @@ final class SyncPlayRelayWorkerTest extends TestCase
      */
     private array $serverOwners = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -128,6 +129,7 @@ final class SyncPlayRelayWorkerTest extends TestCase
         LoggerFactory::init($loggerConfig);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();
@@ -1609,6 +1611,7 @@ final class SyncPlayRelayWorkerTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -1618,6 +1621,7 @@ final class SyncPlayRelayWorkerTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return $id === ClientRelayTokenService::class || $id === ServerInfoHandler::class;
@@ -1732,6 +1736,7 @@ final class SyncPlayRelayWorkerTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 // The M-HUB-37 limiter is registered ONLY when the case asked
@@ -1752,6 +1757,7 @@ final class SyncPlayRelayWorkerTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array($id, [

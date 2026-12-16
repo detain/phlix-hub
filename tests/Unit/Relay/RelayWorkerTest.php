@@ -78,6 +78,7 @@ final class RelayWorkerTest extends TestCase
     // the Alexa signature rate-limit tests). `TRUSTED_PROXIES` is process-global.
     private string|false $savedTrustedProxies = false;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -154,6 +155,7 @@ final class RelayWorkerTest extends TestCase
             . '.' . $b64('signature');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         // Restore the trusted-proxy env before any later test in this process
@@ -938,6 +940,7 @@ final class RelayWorkerTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -948,6 +951,7 @@ final class RelayWorkerTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array($id, [
@@ -1009,6 +1013,7 @@ final class RelayWorkerTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -1018,6 +1023,7 @@ final class RelayWorkerTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array($id, [
@@ -1045,6 +1051,7 @@ final class RelayWorkerTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -1054,6 +1061,7 @@ final class RelayWorkerTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array($id, [

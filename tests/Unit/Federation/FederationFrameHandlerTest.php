@@ -53,6 +53,7 @@ final class FederationFrameHandlerTest extends TestCase
      */
     private array $closeCounts = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -79,6 +80,7 @@ final class FederationFrameHandlerTest extends TestCase
         $this->masterKeyManager = new Ed25519KeyManager($this->keyDir . '/master-ed25519.pem');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

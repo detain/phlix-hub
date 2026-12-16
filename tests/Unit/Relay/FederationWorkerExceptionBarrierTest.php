@@ -69,6 +69,7 @@ final class FederationWorkerExceptionBarrierTest extends TestCase
     /** @var array<int, \ArrayObject<int, array<array-key, mixed>>> connection id → close calls */
     private array $closeRecorders = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         FederationWorker::reset();
@@ -89,6 +90,7 @@ final class FederationWorkerExceptionBarrierTest extends TestCase
         LoggerFactory::init($this->tmpDir . '/logger.php');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         FederationWorker::reset();
@@ -367,6 +369,7 @@ final class FederationWorkerExceptionBarrierTest extends TestCase
             {
             }
 
+            #[\Override]
             public function get(string $id): object
             {
                 if (!isset($this->entries[$id])) {
@@ -376,6 +379,7 @@ final class FederationWorkerExceptionBarrierTest extends TestCase
                 return $this->entries[$id];
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return isset($this->entries[$id]);

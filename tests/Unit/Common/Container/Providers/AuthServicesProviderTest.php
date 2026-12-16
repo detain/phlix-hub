@@ -15,6 +15,7 @@ use ReflectionMethod;
  */
 final class AuthServicesProviderTest extends TestCase
 {
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

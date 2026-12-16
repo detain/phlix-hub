@@ -54,6 +54,7 @@ final class MetricsServicesProvider implements ServiceProviderInterface
      *
      * @since S4
      */
+    #[\Override]
     public function register(ContainerBuilder $builder, array $appConfig): void
     {
         $config = $this->resolveConfig($appConfig);

@@ -74,6 +74,7 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
 
     private TokenSessionRepository $store;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

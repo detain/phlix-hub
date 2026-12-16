@@ -47,6 +47,7 @@ final class WorkermanProcessReloader implements ProcessReloaderInterface
      */
     private const float SIGNAL_DELAY_SECONDS = 0.2;
 
+    #[\Override]
     public function isSignallable(int $pid): bool
     {
         // Signal 0 performs the permission + existence check without delivering
@@ -55,6 +56,7 @@ final class WorkermanProcessReloader implements ProcessReloaderInterface
         return posix_kill($pid, 0);
     }
 
+    #[\Override]
     public function readCmdline(int $pid): ?string
     {
         $path = '/proc/' . $pid . '/cmdline';
@@ -66,6 +68,7 @@ final class WorkermanProcessReloader implements ProcessReloaderInterface
         return $raw === false ? null : $raw;
     }
 
+    #[\Override]
     public function scheduleGracefulReload(int $pid): void
     {
         // One-shot: the trailing `false` is REQUIRED — Workerman's Timer::add()

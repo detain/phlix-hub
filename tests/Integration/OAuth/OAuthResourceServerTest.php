@@ -137,6 +137,7 @@ final class OAuthResourceServerTest extends RealDatabaseTestCase
 
     private string $displayName = 'Ada Lovelace';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -194,6 +195,7 @@ final class OAuthResourceServerTest extends RealDatabaseTestCase
         );
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         AuthMiddleware::resetCache();

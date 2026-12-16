@@ -95,6 +95,7 @@ final class SizeRotatingFileHandler extends StreamHandler
         parent::__construct($this->baseFile, $level, true, null, true);
     }
 
+    #[\Override]
     protected function write(LogRecord $record): void
     {
         $this->rotateIfOversized();

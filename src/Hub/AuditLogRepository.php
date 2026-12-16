@@ -25,6 +25,8 @@ use Phlix\Shared\Database\RowMap;
  *
  * @package Phlix\Hub\Hub
  * @since   H.5b (Hub audit log infrastructure — DB-backed)
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class AuditLogRepository
 {

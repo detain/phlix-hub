@@ -46,6 +46,7 @@ use PHPUnit\Framework\TestCase;
 
 final class CuratedHookDeliveryProbeTest extends TestCase
 {
+    #[\Override]
     public static function tearDownAfterClass(): void
     {
         // Process-wide contamination guard (measured the hard way in the
@@ -61,6 +62,7 @@ final class CuratedHookDeliveryProbeTest extends TestCase
         }
     }
 
+    #[\Override]
     protected function setUp(): void
     {
         if (!extension_loaded('swoole') || !function_exists('curl_init')) {

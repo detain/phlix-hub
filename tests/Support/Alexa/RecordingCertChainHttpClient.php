@@ -121,6 +121,7 @@ final class RecordingCertChainHttpClient extends Client
     /**
      * @param array<array-key, mixed> $options
      */
+    #[\Override]
     public function request(string $url, array $options = []): mixed
     {
         $success = is_callable($options['success'] ?? null) ? $options['success'] : null;

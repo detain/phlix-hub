@@ -91,7 +91,7 @@ use function strtolower;
  * @package Phlix\Hub\Http
  * @since 0.12.0
  */
-class BodylessResponse extends WorkermanResponse
+final class BodylessResponse extends WorkermanResponse
 {
     /**
      * Render the response, suppressing Workerman's generated `Content-Length`.

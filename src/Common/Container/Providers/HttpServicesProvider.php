@@ -48,6 +48,7 @@ final class HttpServicesProvider implements ServiceProviderInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function register(ContainerBuilder $builder, array $appConfig): void
     {
         $builder->addDefinitions([

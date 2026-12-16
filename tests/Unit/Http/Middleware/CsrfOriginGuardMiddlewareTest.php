@@ -47,6 +47,7 @@ final class CsrfOriginGuardMiddlewareTest extends TestCase
     /** The server's ratified rejection bytes, mirrored verbatim. */
     private const REJECT_FRAME = '{"error":"CSRF validation failed","code":"csrf.invalid_origin"}';
 
+    #[\Override]
     protected function setUp(): void
     {
         if (class_exists(Context::class)) {

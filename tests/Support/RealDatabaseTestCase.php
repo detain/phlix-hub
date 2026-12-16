@@ -93,6 +93,7 @@ abstract class RealDatabaseTestCase extends TestCase
     /** Live connection to the test database, opened fresh for every test. */
     protected Connection $db;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -134,6 +135,7 @@ abstract class RealDatabaseTestCase extends TestCase
         self::fail('unexpected cell type in leakage probe: ' . get_debug_type($cell));
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if (isset($this->db)) {

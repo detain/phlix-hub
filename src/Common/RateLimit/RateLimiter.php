@@ -139,6 +139,7 @@ final class RateLimiter implements RateLimiterInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function hit(string $key): RateLimitState
     {
         $now = ($this->clock)();
@@ -172,6 +173,7 @@ final class RateLimiter implements RateLimiterInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function reset(string $key): void
     {
         unset($this->buckets[$key], $this->lruIndex[$key]);
@@ -180,6 +182,7 @@ final class RateLimiter implements RateLimiterInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function peek(string $key): RateLimitState
     {
         $now = ($this->clock)();

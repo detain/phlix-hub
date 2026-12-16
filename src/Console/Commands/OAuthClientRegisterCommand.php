@@ -133,6 +133,7 @@ final class OAuthClientRegisterCommand extends Command
         parent::__construct();
     }
 
+    #[\Override]
     protected function configure(): void
     {
         $this
@@ -173,6 +174,7 @@ final class OAuthClientRegisterCommand extends Command
     /**
      * Validate, register, and print the credentials exactly once.
      */
+    #[\Override]
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $clientId = trim(self::stringArgument($input, 'client-id'));

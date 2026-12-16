@@ -41,12 +41,14 @@ final class FederationWorkerTlsMaterialTest extends TestCase
     /** @var array<int, string> Scratch paths removed in tearDown(). */
     private array $scratchFiles = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
         FederationWorker::reset();
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

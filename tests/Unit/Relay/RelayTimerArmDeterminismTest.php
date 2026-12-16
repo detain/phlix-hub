@@ -86,6 +86,7 @@ final class RelayTimerArmDeterminismTest extends TestCase
      * `php://memory` config of our own; {@see LoggerFactoryIsolation} puts the
      * previous values back after tearDown().
      */
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -103,6 +104,7 @@ final class RelayTimerArmDeterminismTest extends TestCase
         LoggerFactory::init($configPath);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();
@@ -446,6 +448,7 @@ final class RelayTimerArmDeterminismTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -455,6 +458,7 @@ final class RelayTimerArmDeterminismTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return $id === MetricsCollector::class

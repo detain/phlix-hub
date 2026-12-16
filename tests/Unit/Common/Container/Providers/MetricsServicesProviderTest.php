@@ -17,6 +17,7 @@ final class MetricsServicesProviderTest extends TestCase
 {
     private MetricsServicesProvider $provider;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

@@ -69,6 +69,7 @@ final class FrameWireCorpusTest extends TestCase
 
     private FrameEncoder $encoder;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

@@ -125,6 +125,7 @@ final class DbRateLimiter implements RateLimiterInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function hit(string $key): RateLimitState
     {
         $now = ($this->clock)();
@@ -161,6 +162,7 @@ final class DbRateLimiter implements RateLimiterInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function reset(string $key): void
     {
         $this->db->query(
@@ -172,6 +174,7 @@ final class DbRateLimiter implements RateLimiterInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function peek(string $key): RateLimitState
     {
         $now = ($this->clock)();

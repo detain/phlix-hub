@@ -46,6 +46,7 @@ final class MyServersFlowTest extends RealDatabaseTestCase
     private ServerListController $serverListController;
     private ServerManageController $serverManageController;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

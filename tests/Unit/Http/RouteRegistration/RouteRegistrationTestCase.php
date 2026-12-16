@@ -120,6 +120,7 @@ abstract class RouteRegistrationTestCase extends TestCase
 
     protected RouteRegistrationContainer $container;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -167,6 +168,7 @@ abstract class RouteRegistrationTestCase extends TestCase
         ]);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         AuthMiddleware::resetCache();

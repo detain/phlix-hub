@@ -32,6 +32,8 @@ use Phlix\Shared\Database\RowMap;
  *   - Prune closed session history beyond the retention window (idle-reaper tick)
  *
  * @package Phlix\Hub\Hub
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class RelaySessionManager
 {

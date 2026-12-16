@@ -22,6 +22,8 @@ use Workerman\MySQL\Connection;
  * offers (peers → this hub).
  *
  * @package Phlix\Hub\Federation
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class FederationLibraryShareRepository
 {

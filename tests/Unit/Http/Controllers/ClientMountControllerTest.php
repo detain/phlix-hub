@@ -34,6 +34,7 @@ final class ClientMountControllerTest extends TestCase
 {
     private ClientMountController $controller;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

@@ -66,6 +66,7 @@ final class RelayWorkerObservabilityTest extends TestCase
     private StructuredLogger $managerLogger;
     private TunnelManager $tunnelManager;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -122,6 +123,7 @@ final class RelayWorkerObservabilityTest extends TestCase
             . '.' . $b64('signature');
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         RelayWorker::reset();
@@ -282,6 +284,7 @@ final class RelayWorkerObservabilityTest extends TestCase
             ) {
             }
 
+            #[\Override]
             public function get(string $id): mixed
             {
                 return match ($id) {
@@ -291,6 +294,7 @@ final class RelayWorkerObservabilityTest extends TestCase
                 };
             }
 
+            #[\Override]
             public function has(string $id): bool
             {
                 return in_array($id, [

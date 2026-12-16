@@ -120,6 +120,7 @@ final class ChannelPendingCommandPusher implements PendingCommandPusherInterface
      *
      * @return int Sockets actually written to; `0` means nobody received it.
      */
+    #[\Override]
     public function pushPlayMedia(string $userId, string $serverId, string $mediaId, string $title): int
     {
         $requestId = bin2hex(random_bytes(16));

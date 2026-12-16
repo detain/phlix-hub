@@ -45,6 +45,7 @@ final class WorkermanHeaderBoundaryTest extends TestCase
 
     private EnrollmentJwtService $jwtService;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -56,6 +57,7 @@ final class WorkermanHeaderBoundaryTest extends TestCase
         );
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();

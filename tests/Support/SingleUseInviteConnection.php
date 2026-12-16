@@ -103,6 +103,7 @@ final class SingleUseInviteConnection extends Connection
      *
      * @return list<array<string, mixed>>|int
      */
+    #[\Override]
     public function query($query = '', $params = null, $fetchmode = PDO::FETCH_ASSOC)
     {
         $sql = (string) $query;

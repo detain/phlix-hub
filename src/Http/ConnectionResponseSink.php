@@ -302,13 +302,14 @@ final class ConnectionResponseSink implements RelayResponseSink
                 throw new RuntimeException('hrtime() is unavailable; cannot read the hub throttle clock.');
             }
 
-            return $baseSeconds + (($nanos - $baseNanos) / 1_000_000_000);
+            return $baseSeconds + ((float) ($nanos - $baseNanos) / 1_000_000_000.0);
         };
     }
 
     /**
      * {@inheritDoc}
      */
+    #[\Override]
     public function head(int $status, array $headers): void
     {
         if ($this->headSent) {
@@ -382,6 +383,7 @@ final class ConnectionResponseSink implements RelayResponseSink
     /**
      * {@inheritDoc}
      */
+    #[\Override]
     public function body(string $bytes): bool
     {
         if ($this->closed) {
@@ -496,6 +498,7 @@ final class ConnectionResponseSink implements RelayResponseSink
     /**
      * {@inheritDoc}
      */
+    #[\Override]
     public function end(): void
     {
         if ($this->closed) {
@@ -518,6 +521,7 @@ final class ConnectionResponseSink implements RelayResponseSink
     /**
      * {@inheritDoc}
      */
+    #[\Override]
     public function abort(): void
     {
         if ($this->closed) {

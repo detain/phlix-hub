@@ -32,7 +32,7 @@ use Workerman\Protocols\Http\Request as WorkermanRequest;
  *
  * @package Phlix\Hub\Http
  */
-class Request
+final class Request
 {
     public string $method = 'GET';
 

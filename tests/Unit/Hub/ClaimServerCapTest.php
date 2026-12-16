@@ -42,6 +42,7 @@ final class ClaimServerCapTest extends TestCase
     /** @var callable(string, array<string, mixed>): mixed */
     private $responder;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -61,6 +62,7 @@ final class ClaimServerCapTest extends TestCase
             });
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach (glob($this->tmpDir . '/*') ?: [] as $file) {

@@ -66,6 +66,7 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
 
     private string $logFile = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -93,6 +94,7 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
         (new ReflectionProperty(Timer::class, 'tasks'))->setValue(null, []);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();
@@ -232,6 +234,7 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
             {
             }
 
+            #[\Override]
             public function hit(string $key): \Phlix\Hub\Common\RateLimit\RateLimitState
             {
                 $this->hits[] = $key;
@@ -239,10 +242,12 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
                 return new \Phlix\Hub\Common\RateLimit\RateLimitState(1, 5, time() + 60, false, 6);
             }
 
+            #[\Override]
             public function reset(string $key): void
             {
             }
 
+            #[\Override]
             public function peek(string $key): \Phlix\Hub\Common\RateLimit\RateLimitState
             {
                 return new \Phlix\Hub\Common\RateLimit\RateLimitState(0, 6, 0, false, 6);
@@ -376,6 +381,7 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
             {
             }
 
+            #[\Override]
             public function hit(string $key): \Phlix\Hub\Common\RateLimit\RateLimitState
             {
                 $this->hits[] = $key;
@@ -383,10 +389,12 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
                 return new \Phlix\Hub\Common\RateLimit\RateLimitState(1, 1, time() + 60, true, 1);
             }
 
+            #[\Override]
             public function reset(string $key): void
             {
             }
 
+            #[\Override]
             public function peek(string $key): \Phlix\Hub\Common\RateLimit\RateLimitState
             {
                 return new \Phlix\Hub\Common\RateLimit\RateLimitState(0, 1, 0, true, 1);
@@ -622,15 +630,18 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
     public function testThrowingFrameLimiterFailsOpenWithOneContainmentLine(): void
     {
         $limiter = new class () implements \Phlix\Hub\Common\RateLimit\RateLimiterInterface {
+            #[\Override]
             public function hit(string $key): \Phlix\Hub\Common\RateLimit\RateLimitState
             {
                 throw new \RuntimeException('dead pool: hit() cannot read');
             }
 
+            #[\Override]
             public function reset(string $key): void
             {
             }
 
+            #[\Override]
             public function peek(string $key): \Phlix\Hub\Common\RateLimit\RateLimitState
             {
                 throw new \RuntimeException('dead pool: peek() cannot read');

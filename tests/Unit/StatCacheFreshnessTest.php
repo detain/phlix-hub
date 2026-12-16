@@ -27,6 +27,7 @@ final class StatCacheFreshnessTest extends TestCase
 {
     private string $dir;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -46,6 +47,7 @@ final class StatCacheFreshnessTest extends TestCase
         self::assertSame(0, $code, 'external command failed: ' . implode("\n", $out));
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach (glob($this->dir . '/*') ?: [] as $f) {

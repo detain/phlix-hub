@@ -87,6 +87,7 @@ final class RegistrationTransactionWiringTest extends RealDatabaseTestCase
 
     private ContainerInterface $container;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -125,6 +126,7 @@ final class RegistrationTransactionWiringTest extends RealDatabaseTestCase
         );
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if (!isset($this->db)) {

@@ -18,6 +18,7 @@ final class ResponseTest extends TestCase
      * Restore the HUB_COOKIE_INSECURE override after each test so the
      * secure-by-default assertion in one test cannot leak into another.
      */
+    #[\Override]
     protected function tearDown(): void
     {
         putenv('HUB_COOKIE_INSECURE');

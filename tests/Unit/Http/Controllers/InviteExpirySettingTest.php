@@ -31,6 +31,7 @@ final class InviteExpirySettingTest extends TestCase
     /** @var array<string, mixed>|null */
     private ?array $capturedCall = null;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

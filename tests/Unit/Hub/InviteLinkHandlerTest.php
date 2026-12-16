@@ -26,6 +26,7 @@ final class InviteLinkHandlerTest extends TestCase
     private StructuredLogger&MockObject $logger;
     private InviteLinkHandler $handler;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

@@ -315,7 +315,7 @@ foreach ($corpus as $path) {
         $path,
         count($seen),
         count($onDisk),
-        count($onDisk) === 0 ? 0 : (int) round(count($seen) / count($onDisk) * 100),
+        count($onDisk) === 0 ? 0 : (int) round((float) (count($seen) / count($onDisk)) * 100.0),
         $floor,
     );
 

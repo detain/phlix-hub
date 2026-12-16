@@ -14,6 +14,7 @@ class RelayServerHandlerTest extends TestCase
 {
     private string $tmpDir;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -21,6 +22,7 @@ class RelayServerHandlerTest extends TestCase
         mkdir($this->tmpDir, 0755, true);
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         if (is_dir($this->tmpDir)) {

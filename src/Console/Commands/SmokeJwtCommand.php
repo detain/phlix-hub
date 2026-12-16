@@ -48,6 +48,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 #[AsCommand(name: 'smoke:jwt', description: 'Smoke-test the JWT create/validate round-trip')]
 final class SmokeJwtCommand extends Command
 {
+    #[\Override]
     protected function configure(): void
     {
         $this
@@ -79,6 +80,7 @@ final class SmokeJwtCommand extends Command
      * when validation does not return a {@see JwtClaims} — including the
      * deliberate red-arm probes configured by the options above.
      */
+    #[\Override]
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $mintSecret = str_repeat('s', 64);

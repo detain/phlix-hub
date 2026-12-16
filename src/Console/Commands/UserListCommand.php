@@ -62,6 +62,7 @@ final class UserListCommand extends Command
         parent::__construct();
     }
 
+    #[\Override]
     protected function configure(): void
     {
         $this->addOption('json', null, InputOption::VALUE_NONE, 'Emit machine-readable {"ok":true,"data":[...]} JSON');
@@ -73,6 +74,7 @@ final class UserListCommand extends Command
      * @return int {@see Command::FAILURE} (1) when the repository throws; else
      *         {@see Command::SUCCESS} (0).
      */
+    #[\Override]
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         try {

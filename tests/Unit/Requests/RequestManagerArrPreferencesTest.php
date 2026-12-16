@@ -45,6 +45,7 @@ final class RequestManagerArrPreferencesTest extends TestCase
     /** @var list<array{message: string, context: array<string, mixed>}> */
     private array $warnings = [];
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();

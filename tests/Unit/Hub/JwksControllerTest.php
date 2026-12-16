@@ -23,6 +23,7 @@ final class JwksControllerTest extends TestCase
 {
     private string $tmpDir;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -36,6 +37,7 @@ final class JwksControllerTest extends TestCase
     /** @var RateLimiterInterface */
     private $rateLimiter;
 
+    #[\Override]
     protected function tearDown(): void
     {
         parent::tearDown();
@@ -166,6 +168,7 @@ final class JwksControllerTest extends TestCase
             /** @var list<string> */
             public array $hits = [];
 
+            #[\Override]
             public function hit(string $key): RateLimitState
             {
                 $this->hits[] = $key;
@@ -173,10 +176,12 @@ final class JwksControllerTest extends TestCase
                 return new RateLimitState(1, 119, time() + 60, false, 120);
             }
 
+            #[\Override]
             public function reset(string $key): void
             {
             }
 
+            #[\Override]
             public function peek(string $key): RateLimitState
             {
                 return new RateLimitState(0, 120, 0, false, 120);

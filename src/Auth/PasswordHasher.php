@@ -138,6 +138,11 @@ final class PasswordHasher
      * password_verify() reads the algorithm and cost parameters embedded in
      * the hash itself, so this accepts canonical mints and every legacy
      * format still present in the users table alike.
+     *
+     * @phpstan-impure The comparison is itself the point for callers such as
+     * UserRepository::burnPasswordVerifyTime, which invoke this solely for the
+     * deliberate password_verify CPU burn that flattens user-enumeration
+     * timing; the call carries that side effect even when the bool is dropped.
      */
     public static function verify(string $password, string $hash): bool
     {

@@ -1642,6 +1642,7 @@ final class ServerProxyControllerTest extends TestCase
             {
             }
 
+            #[\Override]
             public function send(mixed $sendBuffer, bool $raw = false): bool
             {
                 Assert::assertIsString($sendBuffer);
@@ -6230,6 +6231,7 @@ final class ServerProxyControllerTest extends TestCase
     /** @var list<string> Fixture files to remove after each test. */
     private array $fixtures = [];
 
+    #[\Override]
     protected function tearDown(): void
     {
         foreach ($this->fixtures as $path) {

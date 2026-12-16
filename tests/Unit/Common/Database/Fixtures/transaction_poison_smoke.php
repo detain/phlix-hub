@@ -40,8 +40,9 @@ $order = [];
         /**
          * @param array<int, mixed> $options
          */
+        #[\Override]
         #[\ReturnTypeWillChange]
-        public function prepare(string $query, array $options = [])
+        public function prepare(string $query, array $options = []): \PDOStatement|false
         {
             $e = new \PDOException('MySQL server has gone away');
             $e->errorInfo = ['HY000', 2006, 'MySQL server has gone away'];

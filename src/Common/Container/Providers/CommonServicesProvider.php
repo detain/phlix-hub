@@ -78,6 +78,7 @@ final class CommonServicesProvider implements ServiceProviderInterface
     /**
      * @inheritDoc
      */
+    #[\Override]
     public function register(ContainerBuilder $builder, array $appConfig): void
     {
         /**

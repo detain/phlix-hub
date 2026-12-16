@@ -35,6 +35,7 @@ final class WebSocketCloseFrameTest extends TestCase
 
     private string $logConfigDir = '';
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
@@ -52,6 +53,7 @@ final class WebSocketCloseFrameTest extends TestCase
         $this->logConfigDir = $configDir;
     }
 
+    #[\Override]
     protected function tearDown(): void
     {
         LoggerFactory::reset();

@@ -58,6 +58,7 @@ final class FakeProcessReloader implements ProcessReloaderInterface
         $this->signallable = $signallable;
     }
 
+    #[\Override]
     public function isSignallable(int $pid): bool
     {
         $this->probes[] = $pid;
@@ -65,11 +66,13 @@ final class FakeProcessReloader implements ProcessReloaderInterface
         return $this->signallable ?? true;
     }
 
+    #[\Override]
     public function readCmdline(int $pid): ?string
     {
         return $this->cmdline;
     }
 
+    #[\Override]
     public function scheduleGracefulReload(int $pid): void
     {
         $this->scheduled[] = $pid;

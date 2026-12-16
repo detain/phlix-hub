@@ -46,6 +46,8 @@ use Workerman\MySQL\Connection;
  * the app log instead of failing the mint.
  *
  * @package Phlix\Hub\Hub
+  *
+ * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class RenewHandler
 {

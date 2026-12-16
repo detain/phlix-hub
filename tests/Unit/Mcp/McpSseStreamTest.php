@@ -445,6 +445,7 @@ final class McpSseStreamTest extends TestCase
 
                 private int $nextId = 1;
 
+                #[\Override]
                 public function add(int $intervalSeconds, callable $callback, bool $persistent): int|false
                 {
                     if (!$persistent) {
@@ -456,6 +457,7 @@ final class McpSseStreamTest extends TestCase
                     return $id;
                 }
 
+                #[\Override]
                 public function del(int $timerId): void
                 {
                     $this->cancelled[] = $timerId;

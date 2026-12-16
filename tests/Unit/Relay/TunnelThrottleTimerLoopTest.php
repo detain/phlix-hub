@@ -158,6 +158,7 @@ final class TunnelThrottleTimerLoopTest extends TestCase
     private StructuredLogger $clientLogger;
     private RelaySessionManager $sessionManager;
 
+    #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
