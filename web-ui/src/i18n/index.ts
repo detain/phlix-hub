@@ -13,9 +13,9 @@
  * from this client (the estate i18n audit finding this wiring closes).
  *
  * Unlike the vendored-bundle clients (Tizen, Windows), this consumer's
- * `@phlix/ui` pin (the `v1.1.0` release tag) IS the catalog SSOT here —
+ * `@phlix/ui` pin (the `v1.1.1` release tag) IS the catalog SSOT here —
  * nothing is re-vendored, and ui upgrades flow through the pin. Since the
- * v1.1.0 redesign (phlix-ui-shell-009 / S-ui-shell-25) the six catalogs ship
+ * v1.1.1 redesign (phlix-ui-shell-009 / S-ui-shell-25) the six catalogs ship
  * as LAZY loaders off the main entry — `loadLocaleMessages(code)` /
  * `LOCALE_CODES` / `PhlixLocaleCode` — each a dynamic-import chunk, so hosting
  * the app never drags six translations into the entry graph. The cost of the
@@ -111,7 +111,7 @@ function englishNoop(): PhlixMessagesConfig {
 }
 
 /**
- * Locale → catalog factory. Since the v1.1.0 loader redesign each non-English
+ * Locale → catalog factory. Since the v1.1.1 loader redesign each non-English
  * arm awaits ui's memoised dynamic import and hands the caller a FRESH copy —
  * the loader resolves with the identical bundle object on every call, so the
  * two-level copy is what keeps the "consumer mutation cannot poison the
@@ -201,7 +201,7 @@ export function resolveLocale(signals: LocaleSignals = {}): SupportedLocale {
 
 /**
  * The ui `PhlixAppConfig.messages` override map for a locale, resolved through
- * ui's lazy loader (v1.1.0 contract: the await resolves the locale's chunk).
+ * ui's lazy loader (v1.1.1 contract: the await resolves the locale's chunk).
  * The input is parsed (Law 2): anything unsupported — including a mistyped
  * locale — selects the fallback (empty) catalog rather than throwing at boot.
  * A failed chunk download boots English with a console notice instead: boot

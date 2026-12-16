@@ -1,322 +1,322 @@
 {
-  "_AuthRedirectNotice-G7V6w0bE-BQuCCe6P.js": {
-    "file": "assets/AuthRedirectNotice-G7V6w0bE-BQuCCe6P.js",
-    "name": "AuthRedirectNotice-G7V6w0bE",
+  "_AuthRedirectNotice-CY_sAFBT-lHYsXaHM.js": {
+    "file": "assets/AuthRedirectNotice-CY_sAFBT-lHYsXaHM.js",
+    "name": "AuthRedirectNotice-CY_sAFBT",
     "imports": [
       "index.html"
     ]
   },
-  "_Badge-WI8cqfTf-CD20Z6Gu.js": {
-    "file": "assets/Badge-WI8cqfTf-CD20Z6Gu.js",
-    "name": "Badge-WI8cqfTf",
+  "_Badge-C7GqPYGo-C7Ts9V85.js": {
+    "file": "assets/Badge-C7GqPYGo-C7Ts9V85.js",
+    "name": "Badge-C7GqPYGo",
     "imports": [
       "index.html"
     ]
   },
-  "_BulkActionBar-D_c0scF0-BR1FoLY2.js": {
-    "file": "assets/BulkActionBar-D_c0scF0-BR1FoLY2.js",
-    "name": "BulkActionBar-D_c0scF0",
+  "_BulkActionBar-C3hhCiuS-BDB7zY4K.js": {
+    "file": "assets/BulkActionBar-C3hhCiuS-BDB7zY4K.js",
+    "name": "BulkActionBar-C3hhCiuS",
     "imports": [
       "index.html",
-      "_Select-DVYWeYbz-Byv00bFn.js"
+      "_Select-DVeoh14h-WmpGiLwj.js"
     ]
   },
-  "_Card-ep8ExrNf-ClHLKcNX.js": {
-    "file": "assets/Card-ep8ExrNf-ClHLKcNX.js",
-    "name": "Card-ep8ExrNf",
+  "_Card-BURAaWuO-aWRyjNO0.js": {
+    "file": "assets/Card-BURAaWuO-aWRyjNO0.js",
+    "name": "Card-BURAaWuO",
     "imports": [
       "index.html"
     ]
   },
-  "_Chip-x5loUeCe-CR806UnX.js": {
-    "file": "assets/Chip-x5loUeCe-CR806UnX.js",
-    "name": "Chip-x5loUeCe",
+  "_Chip-DlB-E5ff-C8yzEav4.js": {
+    "file": "assets/Chip-DlB-E5ff-C8yzEav4.js",
+    "name": "Chip-DlB-E5ff",
     "imports": [
       "index.html"
     ]
   },
-  "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js": {
-    "file": "assets/ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-    "name": "ConfirmDialog-B4PIvjdY",
+  "_ConfirmDialog-DPAWyiN_-UNE21mJd.js": {
+    "file": "assets/ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+    "name": "ConfirmDialog-DPAWyiN_",
     "imports": [
       "index.html"
     ]
   },
-  "_HelpText-DnRDubLW-Drw8YEuQ.js": {
-    "file": "assets/HelpText-DnRDubLW-Drw8YEuQ.js",
-    "name": "HelpText-DnRDubLW",
+  "_HelpText-B81i5ao2-ZGc8lCDU.js": {
+    "file": "assets/HelpText-B81i5ao2-ZGc8lCDU.js",
+    "name": "HelpText-B81i5ao2",
     "imports": [
       "index.html"
     ]
   },
-  "_Input-DzvRKhje-CnTsCyRE.js": {
-    "file": "assets/Input-DzvRKhje-CnTsCyRE.js",
-    "name": "Input-DzvRKhje",
+  "_Input-D34ps3FM-BKa0McF-.js": {
+    "file": "assets/Input-D34ps3FM-BKa0McF-.js",
+    "name": "Input-D34ps3FM",
     "imports": [
       "index.html"
     ]
   },
-  "_MediaGrid-BI_WeZQO-D-ucLBXn.js": {
-    "file": "assets/MediaGrid-BI_WeZQO-D-ucLBXn.js",
-    "name": "MediaGrid-BI_WeZQO",
+  "_MediaGrid-GEWjIlIN-DWsY21uc.js": {
+    "file": "assets/MediaGrid-GEWjIlIN-DWsY21uc.js",
+    "name": "MediaGrid-GEWjIlIN",
     "imports": [
       "index.html",
-      "_virtual-grid-I6U7_iMI-C6Cgxqed.js"
+      "_virtual-grid-CmYMePGo-DyZM-zX1.js"
     ]
   },
-  "_MusicAlbumCard-BqUojsVL-Bul5-ocJ.js": {
-    "file": "assets/MusicAlbumCard-BqUojsVL-Bul5-ocJ.js",
-    "name": "MusicAlbumCard-BqUojsVL",
+  "_MusicAlbumCard-CgKlZRL6-DPzG1r_8.js": {
+    "file": "assets/MusicAlbumCard-CgKlZRL6-DPzG1r_8.js",
+    "name": "MusicAlbumCard-CgKlZRL6",
     "imports": [
       "index.html"
     ]
   },
-  "_MusicPager-CGspkrBs-dxM2svTk.js": {
-    "file": "assets/MusicPager-CGspkrBs-dxM2svTk.js",
-    "name": "MusicPager-CGspkrBs",
+  "_MusicPager-DDunf7V_-B0yUaZy8.js": {
+    "file": "assets/MusicPager-DDunf7V_-B0yUaZy8.js",
+    "name": "MusicPager-DDunf7V_",
     "imports": [
       "index.html"
     ]
   },
-  "_MusicTrackList-CCnJeWDg-BFQrZxrX.js": {
-    "file": "assets/MusicTrackList-CCnJeWDg-BFQrZxrX.js",
-    "name": "MusicTrackList-CCnJeWDg",
+  "_MusicTrackList-BOvV0S92-C7F5fj_j.js": {
+    "file": "assets/MusicTrackList-BOvV0S92-C7F5fj_j.js",
+    "name": "MusicTrackList-BOvV0S92",
     "imports": [
       "index.html"
     ]
   },
-  "_PageHint-DW6JDPyw-Dupa3puB.js": {
-    "file": "assets/PageHint-DW6JDPyw-Dupa3puB.js",
-    "name": "PageHint-DW6JDPyw",
+  "_PageHint-CjVXuhQ7-D7un9Q6j.js": {
+    "file": "assets/PageHint-CjVXuhQ7-D7un9Q6j.js",
+    "name": "PageHint-CjVXuhQ7",
     "imports": [
       "index.html"
     ]
   },
-  "_PosterPicker-Dgn6Rezg-BiNN0nMx.js": {
-    "file": "assets/PosterPicker-Dgn6Rezg-BiNN0nMx.js",
-    "name": "PosterPicker-Dgn6Rezg",
+  "_PosterPicker-CST1pTnE-COxtLvTE.js": {
+    "file": "assets/PosterPicker-CST1pTnE-COxtLvTE.js",
+    "name": "PosterPicker-CST1pTnE",
     "imports": [
       "index.html"
     ]
   },
-  "_Select-DVYWeYbz-Byv00bFn.js": {
-    "file": "assets/Select-DVYWeYbz-Byv00bFn.js",
-    "name": "Select-DVYWeYbz",
+  "_Select-DVeoh14h-WmpGiLwj.js": {
+    "file": "assets/Select-DVeoh14h-WmpGiLwj.js",
+    "name": "Select-DVeoh14h",
     "imports": [
       "index.html"
     ]
   },
-  "_Slider-mcAmkIHp-DqzXU_V7.js": {
-    "file": "assets/Slider-mcAmkIHp-DqzXU_V7.js",
-    "name": "Slider-mcAmkIHp",
+  "_Slider-Ca05Cnt--CaLqOUI5.js": {
+    "file": "assets/Slider-Ca05Cnt--CaLqOUI5.js",
+    "name": "Slider-Ca05Cnt-",
     "imports": [
       "index.html"
     ]
   },
-  "_Switch-Fjrzr4Hv-X5wJlhBW.js": {
-    "file": "assets/Switch-Fjrzr4Hv-X5wJlhBW.js",
-    "name": "Switch-Fjrzr4Hv",
+  "_Switch-DVaqt9p5-C63pwmsP.js": {
+    "file": "assets/Switch-DVaqt9p5-C63pwmsP.js",
+    "name": "Switch-DVaqt9p5",
     "imports": [
       "index.html"
     ]
   },
-  "_SyncPlayModal-BuGTLwNZ-BwJ2Gbnf.js": {
-    "file": "assets/SyncPlayModal-BuGTLwNZ-BwJ2Gbnf.js",
-    "name": "SyncPlayModal-BuGTLwNZ",
+  "_SyncPlayModal-B-UxK2wu-DVwqDgB0.js": {
+    "file": "assets/SyncPlayModal-B-UxK2wu-DVwqDgB0.js",
+    "name": "SyncPlayModal-B-UxK2wu",
     "imports": [
       "index.html"
     ]
   },
-  "_Tabs-DBneqHxm-D4iCmFD1.js": {
-    "file": "assets/Tabs-DBneqHxm-D4iCmFD1.js",
-    "name": "Tabs-DBneqHxm",
+  "_Tabs-Dp0UBpC_-C4d01778.js": {
+    "file": "assets/Tabs-Dp0UBpC_-C4d01778.js",
+    "name": "Tabs-Dp0UBpC_",
     "imports": [
       "index.html"
     ]
   },
-  "_backup-CIwjacqr-BbO4Dtk2.js": {
-    "file": "assets/backup-CIwjacqr-BbO4Dtk2.js",
-    "name": "backup-CIwjacqr",
+  "_backup-DuUaKwG5-ufIVL_Eu.js": {
+    "file": "assets/backup-DuUaKwG5-ufIVL_Eu.js",
+    "name": "backup-DuUaKwG5",
     "imports": [
       "index.html"
     ]
   },
-  "_captions-COuo64bv-CLoaP3rg.js": {
-    "file": "assets/captions-COuo64bv-CLoaP3rg.js",
-    "name": "captions-COuo64bv",
+  "_captions-D6h3WwuV-BKibJMQ1.js": {
+    "file": "assets/captions-D6h3WwuV-BKibJMQ1.js",
+    "name": "captions-D6h3WwuV",
     "imports": [
       "index.html"
     ]
   },
-  "_debounce-BnRz-bwe-OBbTtS_g.js": {
-    "file": "assets/debounce-BnRz-bwe-OBbTtS_g.js",
-    "name": "debounce-BnRz-bwe"
+  "_debounce-Cz3OzTuk-vi303NBL.js": {
+    "file": "assets/debounce-Cz3OzTuk-vi303NBL.js",
+    "name": "debounce-Cz3OzTuk"
   },
-  "_episode-order-DBEVgrOE-CdQH38cn.js": {
-    "file": "assets/episode-order-DBEVgrOE-CdQH38cn.js",
-    "name": "episode-order-DBEVgrOE"
+  "_episode-order-DnHnQpR4-CUSMYGJ_.js": {
+    "file": "assets/episode-order-DnHnQpR4-CUSMYGJ_.js",
+    "name": "episode-order-DnHnQpR4"
   },
-  "_helpLinks-BiOTyPos-wN-kGHf8.js": {
-    "file": "assets/helpLinks-BiOTyPos-wN-kGHf8.js",
-    "name": "helpLinks-BiOTyPos"
+  "_helpLinks-CN9XVFOD-D2rtzsSm.js": {
+    "file": "assets/helpLinks-CN9XVFOD-D2rtzsSm.js",
+    "name": "helpLinks-CN9XVFOD"
   },
-  "_hubHelpLinks-Cd1Fx0ej-CNUGvmlM.js": {
-    "file": "assets/hubHelpLinks-Cd1Fx0ej-CNUGvmlM.js",
-    "name": "hubHelpLinks-Cd1Fx0ej"
+  "_hubHelpLinks-D0zq6Fpj-CJ3ocYLD.js": {
+    "file": "assets/hubHelpLinks-D0zq6Fpj-CJ3ocYLD.js",
+    "name": "hubHelpLinks-D0zq6Fpj"
   },
-  "_libraries-CGkf2JS9-D19x_pNN.js": {
-    "file": "assets/libraries-CGkf2JS9-D19x_pNN.js",
-    "name": "libraries-CGkf2JS9",
+  "_libraries-JTrMSfUh-DEkXVaXv.js": {
+    "file": "assets/libraries-JTrMSfUh-DEkXVaXv.js",
+    "name": "libraries-JTrMSfUh",
     "imports": [
       "index.html"
     ]
   },
-  "_normalize-BFykafcz-BPmzD5uB.js": {
-    "file": "assets/normalize-BFykafcz-BPmzD5uB.js",
-    "name": "normalize-BFykafcz"
+  "_normalize-C0eYP52c-xlY27WD3.js": {
+    "file": "assets/normalize-C0eYP52c-xlY27WD3.js",
+    "name": "normalize-C0eYP52c"
   },
-  "_recommendations-BcfmbNnF-DtbbZ_l9.js": {
-    "file": "assets/recommendations-BcfmbNnF-DtbbZ_l9.js",
-    "name": "recommendations-BcfmbNnF"
+  "_recommendations-D2RXXa4e-BtFAlmQT.js": {
+    "file": "assets/recommendations-D2RXXa4e-BtFAlmQT.js",
+    "name": "recommendations-D2RXXa4e"
   },
-  "_rolldown-runtime-CGnMp29N-B5_lAjLm.js": {
-    "file": "assets/rolldown-runtime-CGnMp29N-B5_lAjLm.js",
-    "name": "rolldown-runtime-CGnMp29N"
+  "_rolldown-runtime-BMBA7GOT-CvkraoSF.js": {
+    "file": "assets/rolldown-runtime-BMBA7GOT-CvkraoSF.js",
+    "name": "rolldown-runtime-BMBA7GOT"
   },
-  "_updates-Btut8b5z-jPQc0JsE.js": {
-    "file": "assets/updates-Btut8b5z-jPQc0JsE.js",
-    "name": "updates-Btut8b5z",
+  "_updates-CKo5ylMv-B-Gr19r1.js": {
+    "file": "assets/updates-CKo5ylMv-B-Gr19r1.js",
+    "name": "updates-CKo5ylMv",
     "imports": [
       "index.html"
     ]
   },
-  "_useItemInspector-ByTs-jQv-C9WvbWnB.js": {
-    "file": "assets/useItemInspector-ByTs-jQv-C9WvbWnB.js",
-    "name": "useItemInspector-ByTs-jQv",
+  "_useItemInspector-DW8eHSCz-Ceh0IZp4.js": {
+    "file": "assets/useItemInspector-DW8eHSCz-Ceh0IZp4.js",
+    "name": "useItemInspector-DW8eHSCz",
     "imports": [
       "index.html"
     ]
   },
-  "_useMusicPlayer-B0obRFcK-DySTSb8d.js": {
-    "file": "assets/useMusicPlayer-B0obRFcK-DySTSb8d.js",
-    "name": "useMusicPlayer-B0obRFcK",
+  "_useMusicPlayer-C6VIkCVw-BnQ4dPAH.js": {
+    "file": "assets/useMusicPlayer-C6VIkCVw-BnQ4dPAH.js",
+    "name": "useMusicPlayer-C6VIkCVw",
     "imports": [
       "index.html"
     ]
   },
-  "_usePlaySupersedator-BqN9vMJF-BM-b_brz.js": {
-    "file": "assets/usePlaySupersedator-BqN9vMJF-BM-b_brz.js",
-    "name": "usePlaySupersedator-BqN9vMJF",
+  "_usePlaySupersedator-CNi4hqDf-BoPtZRMT.js": {
+    "file": "assets/usePlaySupersedator-CNi4hqDf-BoPtZRMT.js",
+    "name": "usePlaySupersedator-CNi4hqDf",
     "imports": [
       "index.html"
     ]
   },
-  "_useResolvePlayable-C1Fgbq2a-CknVu_Vb.js": {
-    "file": "assets/useResolvePlayable-C1Fgbq2a-CknVu_Vb.js",
-    "name": "useResolvePlayable-C1Fgbq2a",
+  "_useResolvePlayable-DFhYnnyU-BlOeWWTp.js": {
+    "file": "assets/useResolvePlayable-DFhYnnyU-BlOeWWTp.js",
+    "name": "useResolvePlayable-DFhYnnyU",
     "imports": [
-      "_episode-order-DBEVgrOE-CdQH38cn.js",
+      "_episode-order-DnHnQpR4-CUSMYGJ_.js",
       "index.html"
     ]
   },
-  "_useSequencedFetch-0ec7MUMi-C5AKV9DR.js": {
-    "file": "assets/useSequencedFetch-0ec7MUMi-C5AKV9DR.js",
-    "name": "useSequencedFetch-0ec7MUMi"
+  "_useSequencedFetch-CL2OpUsD-CN4C90eH.js": {
+    "file": "assets/useSequencedFetch-CL2OpUsD-CN4C90eH.js",
+    "name": "useSequencedFetch-CL2OpUsD"
   },
-  "_virtual-grid-I6U7_iMI-C6Cgxqed.js": {
-    "file": "assets/virtual-grid-I6U7_iMI-C6Cgxqed.js",
-    "name": "virtual-grid-I6U7_iMI"
+  "_virtual-grid-CmYMePGo-DyZM-zX1.js": {
+    "file": "assets/virtual-grid-CmYMePGo-DyZM-zX1.js",
+    "name": "virtual-grid-CmYMePGo"
   },
-  "_webhooks-DSwUMjmT-CkdtHa57.js": {
-    "file": "assets/webhooks-DSwUMjmT-CkdtHa57.js",
-    "name": "webhooks-DSwUMjmT",
+  "_webhooks-DMiczkEr-BKruztlD.js": {
+    "file": "assets/webhooks-DMiczkEr-BKruztlD.js",
+    "name": "webhooks-DMiczkEr",
     "imports": [
       "index.html"
     ]
   },
   "index.html": {
-    "file": "assets/index-BJFYAaSY.js",
+    "file": "assets/index-B0l9Uf2D.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
     "dynamicImports": [
-      "node_modules/@phlix/ui/dist/es-D3ntldOo.js",
-      "node_modules/@phlix/ui/dist/fr-C54Bt56P.js",
-      "node_modules/@phlix/ui/dist/de-C62Ww_nm.js",
-      "node_modules/@phlix/ui/dist/it-BOrcwQz9.js",
-      "node_modules/@phlix/ui/dist/pt_BR-tFT3ScrQ.js",
-      "node_modules/@phlix/ui/dist/ja-BzavYbPE.js",
-      "node_modules/@phlix/ui/dist/es-BadOz9kv.js",
-      "node_modules/@phlix/ui/dist/fr-CW4PKEi-.js",
-      "node_modules/@phlix/ui/dist/de-CX8oAO_e.js",
-      "node_modules/@phlix/ui/dist/it-CxQ7Eknc.js",
-      "node_modules/@phlix/ui/dist/pt_BR-CqAkCB1S.js",
-      "node_modules/@phlix/ui/dist/ja-BvILTnPx.js",
-      "node_modules/@phlix/ui/dist/hls-fNqmoNsg.js",
-      "node_modules/@phlix/ui/dist/CommandPalette-DHDj04A4.js",
-      "node_modules/@phlix/ui/dist/BrowsePage-Dyb9NitT.js",
-      "node_modules/@phlix/ui/dist/MediaDetailPage-DQV2Ie84.js",
-      "node_modules/@phlix/ui/dist/SeasonPage-BWJPYT2S.js",
-      "node_modules/@phlix/ui/dist/LibraryPage-Byl3jLee.js",
-      "node_modules/@phlix/ui/dist/PlayerPage-7ywBhiOq.js",
-      "node_modules/@phlix/ui/dist/LoginPage-Dz5aUUCT.js",
-      "node_modules/@phlix/ui/dist/SignupPage-yiaXlGem.js",
-      "node_modules/@phlix/ui/dist/ConnectPage-BjUPGSt4.js",
-      "node_modules/@phlix/ui/dist/SettingsPage-CaS7-53p.js",
-      "node_modules/@phlix/ui/dist/ExplorePage-DoakT5lG.js",
-      "node_modules/@phlix/ui/dist/RecommendationsPage-Dg8wUto6.js",
-      "node_modules/@phlix/ui/dist/WatchHistoryPage-DQSFH8FY.js",
-      "node_modules/@phlix/ui/dist/SyncPlayPage-45jfparM.js",
-      "node_modules/@phlix/ui/dist/MusicLibraryPage-Db_DxzLn.js",
-      "node_modules/@phlix/ui/dist/ParentalControlsPage-DQbkyWY9.js",
-      "node_modules/@phlix/ui/dist/ProfilesPage-B-HMZX91.js",
-      "node_modules/@phlix/ui/dist/PlaylistsPage-C9hpvV33.js",
-      "node_modules/@phlix/ui/dist/PlaylistDetailPage-CEmlitEQ.js",
-      "node_modules/@phlix/ui/dist/McpTokensPage-D9qB5m0M.js",
-      "node_modules/@phlix/ui/dist/DashboardPage-CyMUoT4_.js",
-      "node_modules/@phlix/ui/dist/UsersPage-DObKcvIO.js",
-      "node_modules/@phlix/ui/dist/LogsPage-mmLfNonM.js",
-      "node_modules/@phlix/ui/dist/WebhooksPage-Bg-FLFQv.js",
-      "node_modules/@phlix/ui/dist/WebhookLogsPage-DWHwdgyi.js",
-      "node_modules/@phlix/ui/dist/ServicesPage-DY0_lILn.js",
-      "node_modules/@phlix/ui/dist/IntegrationsPage-CuZ2_IQK.js",
-      "node_modules/@phlix/ui/dist/BackupPage-BBeJeFGp.js",
-      "node_modules/@phlix/ui/dist/CastDevicesPage-DXYNHb5k.js",
-      "node_modules/@phlix/ui/dist/DlnaServerPage-D2wWvcMV.js",
-      "node_modules/@phlix/ui/dist/RemoteAccessPage-C7K9nFlt.js",
-      "node_modules/@phlix/ui/dist/LiveTvPage-W7Wvjyaf.js",
-      "node_modules/@phlix/ui/dist/CollectionsPage-CgLnwtE2.js",
-      "node_modules/@phlix/ui/dist/HistoryPage-DdZmlygv.js",
-      "node_modules/@phlix/ui/dist/SyncPlayPage-H_qMAiz9.js",
-      "node_modules/@phlix/ui/dist/LibrariesPage-CHP4jlVO.js",
-      "node_modules/@phlix/ui/dist/DuplicatesPage-BOAh-0Tt.js",
-      "node_modules/@phlix/ui/dist/PluginsPage-8Eku0fH6.js",
-      "node_modules/@phlix/ui/dist/TasksPage-CZbSeplA.js",
-      "node_modules/@phlix/ui/dist/TranscodingSettingsPage-DMBah3z7.js",
-      "node_modules/@phlix/ui/dist/SettingsPage-Df52asop.js",
-      "node_modules/@phlix/ui/dist/HubDashboardPage-CyLNbItH.js",
-      "node_modules/@phlix/ui/dist/MetricsPage-Tr1ud3XF.js",
-      "node_modules/@phlix/ui/dist/AuditLogsPage-CWkSLXGJ.js",
-      "node_modules/@phlix/ui/dist/RequestsPage-Bhyny0kN.js",
-      "node_modules/@phlix/ui/dist/AdminLayout-aNnsdkWj.js",
-      "node_modules/@phlix/ui/dist/MyServersPage-CUPcJ7x0.js",
-      "node_modules/@phlix/ui/dist/ServerDetailPage-CELMiK-q.js",
-      "node_modules/@phlix/ui/dist/FederationPage-Bi536Kh5.js",
-      "node_modules/@phlix/ui/dist/FederationSharesPage-DdRbkYH_.js",
-      "node_modules/@phlix/ui/dist/ManageSharesPage--bGIwx8V.js",
-      "node_modules/@phlix/ui/dist/RequestsPage-Cr1-LOP8.js",
-      "node_modules/@phlix/ui/dist/InviteLinksPage-LXzeSbUD.js",
-      "node_modules/@phlix/ui/dist/AcceptInvitePage-CogHF3Aj.js",
-      "node_modules/@phlix/ui/dist/SearchPage-CIfwOpPG.js",
-      "node_modules/@phlix/ui/dist/DeviceSessionsPage-C7HrKEgR.js",
-      "node_modules/@phlix/ui/dist/MusicAlbumPage-BAlrgy52.js",
-      "node_modules/@phlix/ui/dist/MusicArtistsPage-Jo40r5Cp.js",
-      "node_modules/@phlix/ui/dist/MusicArtistPage-DlOr5NB_.js",
-      "node_modules/@phlix/ui/dist/MusicTracksPage-PKe78TQj.js",
-      "node_modules/@phlix/ui/dist/MusicPlayerPage-BVIh__Sy.js"
+      "node_modules/@phlix/ui/dist/es-i1gWjoXw.js",
+      "node_modules/@phlix/ui/dist/fr-BXBM6wIz.js",
+      "node_modules/@phlix/ui/dist/de-DDcy_Gh0.js",
+      "node_modules/@phlix/ui/dist/it-Db1a2eIx.js",
+      "node_modules/@phlix/ui/dist/pt_BR-B5kdh5x7.js",
+      "node_modules/@phlix/ui/dist/ja-9Ut-yHuz.js",
+      "node_modules/@phlix/ui/dist/es-C-SYZMoj.js",
+      "node_modules/@phlix/ui/dist/fr-Bfp48p7S.js",
+      "node_modules/@phlix/ui/dist/de-Dkc0-P0A.js",
+      "node_modules/@phlix/ui/dist/it-Vhh7lkJG.js",
+      "node_modules/@phlix/ui/dist/pt_BR-BfEzNR1N.js",
+      "node_modules/@phlix/ui/dist/ja-BhiTk21t.js",
+      "node_modules/@phlix/ui/dist/hls-Df8fQsM9.js",
+      "node_modules/@phlix/ui/dist/CommandPalette-Bvtawt5W.js",
+      "node_modules/@phlix/ui/dist/BrowsePage-CqIG1S95.js",
+      "node_modules/@phlix/ui/dist/MediaDetailPage-Hw7DvJsg.js",
+      "node_modules/@phlix/ui/dist/SeasonPage-CupheVY8.js",
+      "node_modules/@phlix/ui/dist/LibraryPage-CLun-5KL.js",
+      "node_modules/@phlix/ui/dist/PlayerPage-CruPMnW3.js",
+      "node_modules/@phlix/ui/dist/LoginPage-DjaLcEDo.js",
+      "node_modules/@phlix/ui/dist/SignupPage-Bv9DwmVL.js",
+      "node_modules/@phlix/ui/dist/ConnectPage-BmN6qvQ5.js",
+      "node_modules/@phlix/ui/dist/SettingsPage-BQJoNdN9.js",
+      "node_modules/@phlix/ui/dist/ExplorePage-ClQxjwXU.js",
+      "node_modules/@phlix/ui/dist/RecommendationsPage-BOP76hib.js",
+      "node_modules/@phlix/ui/dist/WatchHistoryPage-CaoJQUi0.js",
+      "node_modules/@phlix/ui/dist/SyncPlayPage-DwsG1u9D.js",
+      "node_modules/@phlix/ui/dist/MusicLibraryPage-BSGFlDy_.js",
+      "node_modules/@phlix/ui/dist/ParentalControlsPage-Cdtve0oN.js",
+      "node_modules/@phlix/ui/dist/ProfilesPage-bXh_SoYO.js",
+      "node_modules/@phlix/ui/dist/PlaylistsPage-Drz5odYy.js",
+      "node_modules/@phlix/ui/dist/PlaylistDetailPage-DyMtFFdD.js",
+      "node_modules/@phlix/ui/dist/McpTokensPage-BSZ6NG6L.js",
+      "node_modules/@phlix/ui/dist/DashboardPage-BjoUsFd7.js",
+      "node_modules/@phlix/ui/dist/UsersPage-BszXvO7k.js",
+      "node_modules/@phlix/ui/dist/LogsPage-BwvT5-yV.js",
+      "node_modules/@phlix/ui/dist/WebhooksPage-CTu-mlyd.js",
+      "node_modules/@phlix/ui/dist/WebhookLogsPage-DKjTirIT.js",
+      "node_modules/@phlix/ui/dist/ServicesPage-C5v9glnx.js",
+      "node_modules/@phlix/ui/dist/IntegrationsPage-CKa3zGAs.js",
+      "node_modules/@phlix/ui/dist/BackupPage-CHw-oYKD.js",
+      "node_modules/@phlix/ui/dist/CastDevicesPage-BKtsms5f.js",
+      "node_modules/@phlix/ui/dist/DlnaServerPage-DhRUABy8.js",
+      "node_modules/@phlix/ui/dist/RemoteAccessPage-CmMOVBoG.js",
+      "node_modules/@phlix/ui/dist/LiveTvPage-BTHkzLTt.js",
+      "node_modules/@phlix/ui/dist/CollectionsPage-CvcENYo0.js",
+      "node_modules/@phlix/ui/dist/HistoryPage-CPDuPxCK.js",
+      "node_modules/@phlix/ui/dist/SyncPlayPage-C2x-wdoi.js",
+      "node_modules/@phlix/ui/dist/LibrariesPage-Gk2I7E3g.js",
+      "node_modules/@phlix/ui/dist/DuplicatesPage-Dgyuexch.js",
+      "node_modules/@phlix/ui/dist/PluginsPage-DLy67hz7.js",
+      "node_modules/@phlix/ui/dist/TasksPage-Cc3zW2U8.js",
+      "node_modules/@phlix/ui/dist/TranscodingSettingsPage-DOpzbbHK.js",
+      "node_modules/@phlix/ui/dist/SettingsPage-BOcxVLPI.js",
+      "node_modules/@phlix/ui/dist/HubDashboardPage-C0TcCshI.js",
+      "node_modules/@phlix/ui/dist/MetricsPage-DnazqvaN.js",
+      "node_modules/@phlix/ui/dist/AuditLogsPage-DYYi4ior.js",
+      "node_modules/@phlix/ui/dist/RequestsPage-Cjwo3VRZ.js",
+      "node_modules/@phlix/ui/dist/AdminLayout-QLDf5NXE.js",
+      "node_modules/@phlix/ui/dist/MyServersPage-Mv6mgiGp.js",
+      "node_modules/@phlix/ui/dist/ServerDetailPage-zsKTptEU.js",
+      "node_modules/@phlix/ui/dist/FederationPage-CywYxJjN.js",
+      "node_modules/@phlix/ui/dist/FederationSharesPage-Bs0K7D5l.js",
+      "node_modules/@phlix/ui/dist/ManageSharesPage-DCmjXf11.js",
+      "node_modules/@phlix/ui/dist/RequestsPage-Ct6eZXmN.js",
+      "node_modules/@phlix/ui/dist/InviteLinksPage-CHCfWwcX.js",
+      "node_modules/@phlix/ui/dist/AcceptInvitePage-DEJ4s9k9.js",
+      "node_modules/@phlix/ui/dist/SearchPage-uVf4qOPw.js",
+      "node_modules/@phlix/ui/dist/DeviceSessionsPage-DiK8WCtG.js",
+      "node_modules/@phlix/ui/dist/MusicAlbumPage-DlWMk-aI.js",
+      "node_modules/@phlix/ui/dist/MusicArtistsPage-6vnOho03.js",
+      "node_modules/@phlix/ui/dist/MusicArtistPage-CgFL_4VM.js",
+      "node_modules/@phlix/ui/dist/MusicTracksPage-CrLqVWic.js",
+      "node_modules/@phlix/ui/dist/MusicPlayerPage-CLOJ-zLz.js"
     ],
     "css": [
-      "assets/index-DsVrId1r.css"
+      "assets/index-CvN6d0NE.css"
     ],
     "assets": [
       "assets/fraunces-var-latin-DihXLNYH.woff2",
@@ -324,814 +324,814 @@
       "assets/jetbrains-mono-var-latin-6fWv1k7M.woff2"
     ]
   },
-  "node_modules/@phlix/ui/dist/AcceptInvitePage-CogHF3Aj.js": {
-    "file": "assets/AcceptInvitePage-CogHF3Aj-nEWZ7H0_.js",
-    "name": "AcceptInvitePage-CogHF3Aj",
-    "src": "node_modules/@phlix/ui/dist/AcceptInvitePage-CogHF3Aj.js",
+  "node_modules/@phlix/ui/dist/AcceptInvitePage-DEJ4s9k9.js": {
+    "file": "assets/AcceptInvitePage-DEJ4s9k9-gkER7AAA.js",
+    "name": "AcceptInvitePage-DEJ4s9k9",
+    "src": "node_modules/@phlix/ui/dist/AcceptInvitePage-DEJ4s9k9.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html"
     ]
   },
-  "node_modules/@phlix/ui/dist/AdminLayout-aNnsdkWj.js": {
-    "file": "assets/AdminLayout-aNnsdkWj-wdWS1agx.js",
-    "name": "AdminLayout-aNnsdkWj",
-    "src": "node_modules/@phlix/ui/dist/AdminLayout-aNnsdkWj.js",
+  "node_modules/@phlix/ui/dist/AdminLayout-QLDf5NXE.js": {
+    "file": "assets/AdminLayout-QLDf5NXE-BbWlGv5D.js",
+    "name": "AdminLayout-QLDf5NXE",
+    "src": "node_modules/@phlix/ui/dist/AdminLayout-QLDf5NXE.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_updates-Btut8b5z-jPQc0JsE.js"
+      "_updates-CKo5ylMv-B-Gr19r1.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/AuditLogsPage-CWkSLXGJ.js": {
-    "file": "assets/AuditLogsPage-CWkSLXGJ-BjNkyh7E.js",
-    "name": "AuditLogsPage-CWkSLXGJ",
-    "src": "node_modules/@phlix/ui/dist/AuditLogsPage-CWkSLXGJ.js",
+  "node_modules/@phlix/ui/dist/AuditLogsPage-DYYi4ior.js": {
+    "file": "assets/AuditLogsPage-DYYi4ior-C1IxBEBu.js",
+    "name": "AuditLogsPage-DYYi4ior",
+    "src": "node_modules/@phlix/ui/dist/AuditLogsPage-DYYi4ior.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/BackupPage-BBeJeFGp.js": {
-    "file": "assets/BackupPage-BBeJeFGp-Be3MDweg.js",
-    "name": "BackupPage-BBeJeFGp",
-    "src": "node_modules/@phlix/ui/dist/BackupPage-BBeJeFGp.js",
+  "node_modules/@phlix/ui/dist/BackupPage-CHw-oYKD.js": {
+    "file": "assets/BackupPage-CHw-oYKD-mNjUyZtK.js",
+    "name": "BackupPage-CHw-oYKD",
+    "src": "node_modules/@phlix/ui/dist/BackupPage-CHw-oYKD.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_backup-CIwjacqr-BbO4Dtk2.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js"
+      "_backup-DuUaKwG5-ufIVL_Eu.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/BrowsePage-Dyb9NitT.js": {
-    "file": "assets/BrowsePage-Dyb9NitT-IU06wdkH.js",
-    "name": "BrowsePage-Dyb9NitT",
-    "src": "node_modules/@phlix/ui/dist/BrowsePage-Dyb9NitT.js",
+  "node_modules/@phlix/ui/dist/BrowsePage-CqIG1S95.js": {
+    "file": "assets/BrowsePage-CqIG1S95-vci4Sqrm.js",
+    "name": "BrowsePage-CqIG1S95",
+    "src": "node_modules/@phlix/ui/dist/BrowsePage-CqIG1S95.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useItemInspector-ByTs-jQv-C9WvbWnB.js",
-      "_PosterPicker-Dgn6Rezg-BiNN0nMx.js",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-      "_recommendations-BcfmbNnF-DtbbZ_l9.js",
-      "_useResolvePlayable-C1Fgbq2a-CknVu_Vb.js"
+      "_useItemInspector-DW8eHSCz-Ceh0IZp4.js",
+      "_PosterPicker-CST1pTnE-COxtLvTE.js",
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+      "_recommendations-D2RXXa4e-BtFAlmQT.js",
+      "_useResolvePlayable-DFhYnnyU-BlOeWWTp.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/CastDevicesPage-DXYNHb5k.js": {
-    "file": "assets/CastDevicesPage-DXYNHb5k-D9wtbKMp.js",
-    "name": "CastDevicesPage-DXYNHb5k",
-    "src": "node_modules/@phlix/ui/dist/CastDevicesPage-DXYNHb5k.js",
+  "node_modules/@phlix/ui/dist/CastDevicesPage-BKtsms5f.js": {
+    "file": "assets/CastDevicesPage-BKtsms5f-WvvWtia4.js",
+    "name": "CastDevicesPage-BKtsms5f",
+    "src": "node_modules/@phlix/ui/dist/CastDevicesPage-BKtsms5f.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Slider-mcAmkIHp-DqzXU_V7.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Slider-Ca05Cnt--CaLqOUI5.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/CollectionsPage-CgLnwtE2.js": {
-    "file": "assets/CollectionsPage-CgLnwtE2-C7wn8kxq.js",
-    "name": "CollectionsPage-CgLnwtE2",
-    "src": "node_modules/@phlix/ui/dist/CollectionsPage-CgLnwtE2.js",
+  "node_modules/@phlix/ui/dist/CollectionsPage-CvcENYo0.js": {
+    "file": "assets/CollectionsPage-CvcENYo0-7Tzipvll.js",
+    "name": "CollectionsPage-CvcENYo0",
+    "src": "node_modules/@phlix/ui/dist/CollectionsPage-CvcENYo0.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Select-DVYWeYbz-Byv00bFn.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Select-DVeoh14h-WmpGiLwj.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/CommandPalette-DHDj04A4.js": {
-    "file": "assets/CommandPalette-DHDj04A4-DyfqTZMH.js",
-    "name": "CommandPalette-DHDj04A4",
-    "src": "node_modules/@phlix/ui/dist/CommandPalette-DHDj04A4.js",
+  "node_modules/@phlix/ui/dist/CommandPalette-Bvtawt5W.js": {
+    "file": "assets/CommandPalette-Bvtawt5W-Nd0pDxsO.js",
+    "name": "CommandPalette-Bvtawt5W",
+    "src": "node_modules/@phlix/ui/dist/CommandPalette-Bvtawt5W.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html"
     ]
   },
-  "node_modules/@phlix/ui/dist/ConnectPage-BjUPGSt4.js": {
-    "file": "assets/ConnectPage-BjUPGSt4-DbmzWbxB.js",
-    "name": "ConnectPage-BjUPGSt4",
-    "src": "node_modules/@phlix/ui/dist/ConnectPage-BjUPGSt4.js",
+  "node_modules/@phlix/ui/dist/ConnectPage-BmN6qvQ5.js": {
+    "file": "assets/ConnectPage-BmN6qvQ5-DHwcEM7E.js",
+    "name": "ConnectPage-BmN6qvQ5",
+    "src": "node_modules/@phlix/ui/dist/ConnectPage-BmN6qvQ5.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html"
     ]
   },
-  "node_modules/@phlix/ui/dist/DashboardPage-CyMUoT4_.js": {
-    "file": "assets/DashboardPage-CyMUoT4_-CxcJCzWu.js",
-    "name": "DashboardPage-CyMUoT4_",
-    "src": "node_modules/@phlix/ui/dist/DashboardPage-CyMUoT4_.js",
+  "node_modules/@phlix/ui/dist/DashboardPage-BjoUsFd7.js": {
+    "file": "assets/DashboardPage-BjoUsFd7-Dpi29iDo.js",
+    "name": "DashboardPage-BjoUsFd7",
+    "src": "node_modules/@phlix/ui/dist/DashboardPage-BjoUsFd7.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useSequencedFetch-0ec7MUMi-C5AKV9DR.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Select-DVYWeYbz-Byv00bFn.js"
+      "_useSequencedFetch-CL2OpUsD-CN4C90eH.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Select-DVeoh14h-WmpGiLwj.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/DeviceSessionsPage-C7HrKEgR.js": {
-    "file": "assets/DeviceSessionsPage-C7HrKEgR-BmUC_NIz.js",
-    "name": "DeviceSessionsPage-C7HrKEgR",
-    "src": "node_modules/@phlix/ui/dist/DeviceSessionsPage-C7HrKEgR.js",
+  "node_modules/@phlix/ui/dist/DeviceSessionsPage-DiK8WCtG.js": {
+    "file": "assets/DeviceSessionsPage-DiK8WCtG-BBhGIUjt.js",
+    "name": "DeviceSessionsPage-DiK8WCtG",
+    "src": "node_modules/@phlix/ui/dist/DeviceSessionsPage-DiK8WCtG.js",
     "isDynamicEntry": true,
     "imports": [
-      "_rolldown-runtime-CGnMp29N-B5_lAjLm.js",
+      "_rolldown-runtime-BMBA7GOT-CvkraoSF.js",
       "index.html",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js"
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/DlnaServerPage-D2wWvcMV.js": {
-    "file": "assets/DlnaServerPage-D2wWvcMV-XS6-QH3u.js",
-    "name": "DlnaServerPage-D2wWvcMV",
-    "src": "node_modules/@phlix/ui/dist/DlnaServerPage-D2wWvcMV.js",
+  "node_modules/@phlix/ui/dist/DlnaServerPage-DhRUABy8.js": {
+    "file": "assets/DlnaServerPage-DhRUABy8-DoxMLued.js",
+    "name": "DlnaServerPage-DhRUABy8",
+    "src": "node_modules/@phlix/ui/dist/DlnaServerPage-DhRUABy8.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js"
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/DuplicatesPage-BOAh-0Tt.js": {
-    "file": "assets/DuplicatesPage-BOAh-0Tt-BOaunAMF.js",
-    "name": "DuplicatesPage-BOAh-0Tt",
-    "src": "node_modules/@phlix/ui/dist/DuplicatesPage-BOAh-0Tt.js",
+  "node_modules/@phlix/ui/dist/DuplicatesPage-Dgyuexch.js": {
+    "file": "assets/DuplicatesPage-Dgyuexch-1-FcXzG9.js",
+    "name": "DuplicatesPage-Dgyuexch",
+    "src": "node_modules/@phlix/ui/dist/DuplicatesPage-Dgyuexch.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_libraries-CGkf2JS9-D19x_pNN.js",
-      "_useSequencedFetch-0ec7MUMi-C5AKV9DR.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Select-DVYWeYbz-Byv00bFn.js"
+      "_libraries-JTrMSfUh-DEkXVaXv.js",
+      "_useSequencedFetch-CL2OpUsD-CN4C90eH.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Select-DVeoh14h-WmpGiLwj.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/ExplorePage-DoakT5lG.js": {
-    "file": "assets/ExplorePage-DoakT5lG-zinIzx-z.js",
-    "name": "ExplorePage-DoakT5lG",
-    "src": "node_modules/@phlix/ui/dist/ExplorePage-DoakT5lG.js",
+  "node_modules/@phlix/ui/dist/ExplorePage-ClQxjwXU.js": {
+    "file": "assets/ExplorePage-ClQxjwXU-6x1-LM3d.js",
+    "name": "ExplorePage-ClQxjwXU",
+    "src": "node_modules/@phlix/ui/dist/ExplorePage-ClQxjwXU.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_MediaGrid-BI_WeZQO-D-ucLBXn.js",
-      "_useItemInspector-ByTs-jQv-C9WvbWnB.js",
-      "_useResolvePlayable-C1Fgbq2a-CknVu_Vb.js",
-      "_usePlaySupersedator-BqN9vMJF-BM-b_brz.js"
+      "_MediaGrid-GEWjIlIN-DWsY21uc.js",
+      "_useItemInspector-DW8eHSCz-Ceh0IZp4.js",
+      "_useResolvePlayable-DFhYnnyU-BlOeWWTp.js",
+      "_usePlaySupersedator-CNi4hqDf-BoPtZRMT.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/FederationPage-Bi536Kh5.js": {
-    "file": "assets/FederationPage-Bi536Kh5-CccmSMPJ.js",
-    "name": "FederationPage-Bi536Kh5",
-    "src": "node_modules/@phlix/ui/dist/FederationPage-Bi536Kh5.js",
+  "node_modules/@phlix/ui/dist/FederationPage-CywYxJjN.js": {
+    "file": "assets/FederationPage-CywYxJjN-DJIi8_GA.js",
+    "name": "FederationPage-CywYxJjN",
+    "src": "node_modules/@phlix/ui/dist/FederationPage-CywYxJjN.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_hubHelpLinks-Cd1Fx0ej-CNUGvmlM.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_hubHelpLinks-D0zq6Fpj-CJ3ocYLD.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/FederationSharesPage-DdRbkYH_.js": {
-    "file": "assets/FederationSharesPage-DdRbkYH_-CZKQR5mb.js",
-    "name": "FederationSharesPage-DdRbkYH_",
-    "src": "node_modules/@phlix/ui/dist/FederationSharesPage-DdRbkYH_.js",
+  "node_modules/@phlix/ui/dist/FederationSharesPage-Bs0K7D5l.js": {
+    "file": "assets/FederationSharesPage-Bs0K7D5l-clTaDh0y.js",
+    "name": "FederationSharesPage-Bs0K7D5l",
+    "src": "node_modules/@phlix/ui/dist/FederationSharesPage-Bs0K7D5l.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_hubHelpLinks-Cd1Fx0ej-CNUGvmlM.js",
-      "_normalize-BFykafcz-BPmzD5uB.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_hubHelpLinks-D0zq6Fpj-CJ3ocYLD.js",
+      "_normalize-C0eYP52c-xlY27WD3.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/HistoryPage-DdZmlygv.js": {
-    "file": "assets/HistoryPage-DdZmlygv-BX4SUHrc.js",
-    "name": "HistoryPage-DdZmlygv",
-    "src": "node_modules/@phlix/ui/dist/HistoryPage-DdZmlygv.js",
+  "node_modules/@phlix/ui/dist/HistoryPage-CPDuPxCK.js": {
+    "file": "assets/HistoryPage-CPDuPxCK-BmTcBA1h.js",
+    "name": "HistoryPage-CPDuPxCK",
+    "src": "node_modules/@phlix/ui/dist/HistoryPage-CPDuPxCK.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/HubDashboardPage-CyLNbItH.js": {
-    "file": "assets/HubDashboardPage-CyLNbItH-CTey2Dc7.js",
-    "name": "HubDashboardPage-CyLNbItH",
-    "src": "node_modules/@phlix/ui/dist/HubDashboardPage-CyLNbItH.js",
+  "node_modules/@phlix/ui/dist/HubDashboardPage-C0TcCshI.js": {
+    "file": "assets/HubDashboardPage-C0TcCshI-CKRifqHj.js",
+    "name": "HubDashboardPage-C0TcCshI",
+    "src": "node_modules/@phlix/ui/dist/HubDashboardPage-C0TcCshI.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/IntegrationsPage-CuZ2_IQK.js": {
-    "file": "assets/IntegrationsPage-CuZ2_IQK-Dhkjq6NC.js",
-    "name": "IntegrationsPage-CuZ2_IQK",
-    "src": "node_modules/@phlix/ui/dist/IntegrationsPage-CuZ2_IQK.js",
+  "node_modules/@phlix/ui/dist/IntegrationsPage-CKa3zGAs.js": {
+    "file": "assets/IntegrationsPage-CKa3zGAs-CY57CV3s.js",
+    "name": "IntegrationsPage-CKa3zGAs",
+    "src": "node_modules/@phlix/ui/dist/IntegrationsPage-CKa3zGAs.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Switch-Fjrzr4Hv-X5wJlhBW.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Switch-DVaqt9p5-C63pwmsP.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/InviteLinksPage-LXzeSbUD.js": {
-    "file": "assets/InviteLinksPage-LXzeSbUD-CreCMqCv.js",
-    "name": "InviteLinksPage-LXzeSbUD",
-    "src": "node_modules/@phlix/ui/dist/InviteLinksPage-LXzeSbUD.js",
+  "node_modules/@phlix/ui/dist/InviteLinksPage-CHCfWwcX.js": {
+    "file": "assets/InviteLinksPage-CHCfWwcX-DmtdywMc.js",
+    "name": "InviteLinksPage-CHCfWwcX",
+    "src": "node_modules/@phlix/ui/dist/InviteLinksPage-CHCfWwcX.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_hubHelpLinks-Cd1Fx0ej-CNUGvmlM.js",
-      "_Select-DVYWeYbz-Byv00bFn.js"
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_hubHelpLinks-D0zq6Fpj-CJ3ocYLD.js",
+      "_Select-DVeoh14h-WmpGiLwj.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/LibrariesPage-CHP4jlVO.js": {
-    "file": "assets/LibrariesPage-CHP4jlVO-BFY5MXSF.js",
-    "name": "LibrariesPage-CHP4jlVO",
-    "src": "node_modules/@phlix/ui/dist/LibrariesPage-CHP4jlVO.js",
+  "node_modules/@phlix/ui/dist/LibrariesPage-Gk2I7E3g.js": {
+    "file": "assets/LibrariesPage-Gk2I7E3g-wV7zJnOX.js",
+    "name": "LibrariesPage-Gk2I7E3g",
+    "src": "node_modules/@phlix/ui/dist/LibrariesPage-Gk2I7E3g.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_libraries-CGkf2JS9-D19x_pNN.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_useSequencedFetch-0ec7MUMi-C5AKV9DR.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_Switch-Fjrzr4Hv-X5wJlhBW.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js"
+      "_libraries-JTrMSfUh-DEkXVaXv.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_useSequencedFetch-CL2OpUsD-CN4C90eH.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_Switch-DVaqt9p5-C63pwmsP.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/LibraryPage-Byl3jLee.js": {
-    "file": "assets/LibraryPage-Byl3jLee-CAmdEDGS.js",
-    "name": "LibraryPage-Byl3jLee",
-    "src": "node_modules/@phlix/ui/dist/LibraryPage-Byl3jLee.js",
+  "node_modules/@phlix/ui/dist/LibraryPage-CLun-5KL.js": {
+    "file": "assets/LibraryPage-CLun-5KL-DnNR2nlj.js",
+    "name": "LibraryPage-CLun-5KL",
+    "src": "node_modules/@phlix/ui/dist/LibraryPage-CLun-5KL.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_MediaGrid-BI_WeZQO-D-ucLBXn.js",
-      "_virtual-grid-I6U7_iMI-C6Cgxqed.js",
-      "_Chip-x5loUeCe-CR806UnX.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_debounce-BnRz-bwe-OBbTtS_g.js",
-      "_useItemInspector-ByTs-jQv-C9WvbWnB.js",
-      "_PosterPicker-Dgn6Rezg-BiNN0nMx.js",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-      "_useResolvePlayable-C1Fgbq2a-CknVu_Vb.js",
-      "_BulkActionBar-D_c0scF0-BR1FoLY2.js"
+      "_MediaGrid-GEWjIlIN-DWsY21uc.js",
+      "_virtual-grid-CmYMePGo-DyZM-zX1.js",
+      "_Chip-DlB-E5ff-C8yzEav4.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_debounce-Cz3OzTuk-vi303NBL.js",
+      "_useItemInspector-DW8eHSCz-Ceh0IZp4.js",
+      "_PosterPicker-CST1pTnE-COxtLvTE.js",
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+      "_useResolvePlayable-DFhYnnyU-BlOeWWTp.js",
+      "_BulkActionBar-C3hhCiuS-BDB7zY4K.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/LiveTvPage-W7Wvjyaf.js": {
-    "file": "assets/LiveTvPage-W7Wvjyaf-BB7mOp2W.js",
-    "name": "LiveTvPage-W7Wvjyaf",
-    "src": "node_modules/@phlix/ui/dist/LiveTvPage-W7Wvjyaf.js",
+  "node_modules/@phlix/ui/dist/LiveTvPage-BTHkzLTt.js": {
+    "file": "assets/LiveTvPage-BTHkzLTt-77e4ty0u.js",
+    "name": "LiveTvPage-BTHkzLTt",
+    "src": "node_modules/@phlix/ui/dist/LiveTvPage-BTHkzLTt.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useSequencedFetch-0ec7MUMi-C5AKV9DR.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_Switch-Fjrzr4Hv-X5wJlhBW.js"
+      "_useSequencedFetch-CL2OpUsD-CN4C90eH.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_Switch-DVaqt9p5-C63pwmsP.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/LoginPage-Dz5aUUCT.js": {
-    "file": "assets/LoginPage-Dz5aUUCT-9_N2IZZI.js",
-    "name": "LoginPage-Dz5aUUCT",
-    "src": "node_modules/@phlix/ui/dist/LoginPage-Dz5aUUCT.js",
+  "node_modules/@phlix/ui/dist/LoginPage-DjaLcEDo.js": {
+    "file": "assets/LoginPage-DjaLcEDo-SlIcc8wf.js",
+    "name": "LoginPage-DjaLcEDo",
+    "src": "node_modules/@phlix/ui/dist/LoginPage-DjaLcEDo.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_AuthRedirectNotice-G7V6w0bE-BQuCCe6P.js"
+      "_AuthRedirectNotice-CY_sAFBT-lHYsXaHM.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/LogsPage-mmLfNonM.js": {
-    "file": "assets/LogsPage-mmLfNonM-Bu5Kigl_.js",
-    "name": "LogsPage-mmLfNonM",
-    "src": "node_modules/@phlix/ui/dist/LogsPage-mmLfNonM.js",
+  "node_modules/@phlix/ui/dist/LogsPage-BwvT5-yV.js": {
+    "file": "assets/LogsPage-BwvT5-yV-Bj4K69Jm.js",
+    "name": "LogsPage-BwvT5-yV",
+    "src": "node_modules/@phlix/ui/dist/LogsPage-BwvT5-yV.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useSequencedFetch-0ec7MUMi-C5AKV9DR.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Switch-Fjrzr4Hv-X5wJlhBW.js"
+      "_useSequencedFetch-CL2OpUsD-CN4C90eH.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Switch-DVaqt9p5-C63pwmsP.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/ManageSharesPage--bGIwx8V.js": {
-    "file": "assets/ManageSharesPage--bGIwx8V-C_ySbMCa.js",
-    "name": "ManageSharesPage--bGIwx8V",
-    "src": "node_modules/@phlix/ui/dist/ManageSharesPage--bGIwx8V.js",
+  "node_modules/@phlix/ui/dist/ManageSharesPage-DCmjXf11.js": {
+    "file": "assets/ManageSharesPage-DCmjXf11-TARQ9Loz.js",
+    "name": "ManageSharesPage-DCmjXf11",
+    "src": "node_modules/@phlix/ui/dist/ManageSharesPage-DCmjXf11.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-      "_normalize-BFykafcz-BPmzD5uB.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_hubHelpLinks-Cd1Fx0ej-CNUGvmlM.js"
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+      "_normalize-C0eYP52c-xlY27WD3.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_hubHelpLinks-D0zq6Fpj-CJ3ocYLD.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/McpTokensPage-D9qB5m0M.js": {
-    "file": "assets/McpTokensPage-D9qB5m0M-DcR6AedH.js",
-    "name": "McpTokensPage-D9qB5m0M",
-    "src": "node_modules/@phlix/ui/dist/McpTokensPage-D9qB5m0M.js",
+  "node_modules/@phlix/ui/dist/McpTokensPage-BSZ6NG6L.js": {
+    "file": "assets/McpTokensPage-BSZ6NG6L-DQRL2JYY.js",
+    "name": "McpTokensPage-BSZ6NG6L",
+    "src": "node_modules/@phlix/ui/dist/McpTokensPage-BSZ6NG6L.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_Input-DzvRKhje-CnTsCyRE.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_hubHelpLinks-Cd1Fx0ej-CNUGvmlM.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_Input-D34ps3FM-BKa0McF-.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_hubHelpLinks-D0zq6Fpj-CJ3ocYLD.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/MediaDetailPage-DQV2Ie84.js": {
-    "file": "assets/MediaDetailPage-DQV2Ie84-LGus-5Z6.js",
-    "name": "MediaDetailPage-DQV2Ie84",
-    "src": "node_modules/@phlix/ui/dist/MediaDetailPage-DQV2Ie84.js",
+  "node_modules/@phlix/ui/dist/MediaDetailPage-Hw7DvJsg.js": {
+    "file": "assets/MediaDetailPage-Hw7DvJsg-BuWtK7AS.js",
+    "name": "MediaDetailPage-Hw7DvJsg",
+    "src": "node_modules/@phlix/ui/dist/MediaDetailPage-Hw7DvJsg.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Chip-x5loUeCe-CR806UnX.js",
-      "_episode-order-DBEVgrOE-CdQH38cn.js",
-      "_useItemInspector-ByTs-jQv-C9WvbWnB.js",
-      "_PosterPicker-Dgn6Rezg-BiNN0nMx.js",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-      "_useResolvePlayable-C1Fgbq2a-CknVu_Vb.js"
+      "_Chip-DlB-E5ff-C8yzEav4.js",
+      "_episode-order-DnHnQpR4-CUSMYGJ_.js",
+      "_useItemInspector-DW8eHSCz-Ceh0IZp4.js",
+      "_PosterPicker-CST1pTnE-COxtLvTE.js",
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+      "_useResolvePlayable-DFhYnnyU-BlOeWWTp.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/MetricsPage-Tr1ud3XF.js": {
-    "file": "assets/MetricsPage-Tr1ud3XF-BlFogwGq.js",
-    "name": "MetricsPage-Tr1ud3XF",
-    "src": "node_modules/@phlix/ui/dist/MetricsPage-Tr1ud3XF.js",
+  "node_modules/@phlix/ui/dist/MetricsPage-DnazqvaN.js": {
+    "file": "assets/MetricsPage-DnazqvaN-Cx2FUu0r.js",
+    "name": "MetricsPage-DnazqvaN",
+    "src": "node_modules/@phlix/ui/dist/MetricsPage-DnazqvaN.js",
     "isDynamicEntry": true,
     "imports": [
-      "_rolldown-runtime-CGnMp29N-B5_lAjLm.js",
+      "_rolldown-runtime-BMBA7GOT-CvkraoSF.js",
       "index.html",
-      "_useSequencedFetch-0ec7MUMi-C5AKV9DR.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js"
+      "_useSequencedFetch-CL2OpUsD-CN4C90eH.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js"
     ],
     "dynamicImports": [
-      "node_modules/@phlix/ui/dist/vue3-apexcharts-core-DYUQQnaF.js"
+      "node_modules/@phlix/ui/dist/vue3-apexcharts-core-DiIbDU6J.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/MusicAlbumPage-BAlrgy52.js": {
-    "file": "assets/MusicAlbumPage-BAlrgy52-BKurVa5z.js",
-    "name": "MusicAlbumPage-BAlrgy52",
-    "src": "node_modules/@phlix/ui/dist/MusicAlbumPage-BAlrgy52.js",
+  "node_modules/@phlix/ui/dist/MusicAlbumPage-DlWMk-aI.js": {
+    "file": "assets/MusicAlbumPage-DlWMk-aI-CH8C9sHK.js",
+    "name": "MusicAlbumPage-DlWMk-aI",
+    "src": "node_modules/@phlix/ui/dist/MusicAlbumPage-DlWMk-aI.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useMusicPlayer-B0obRFcK-DySTSb8d.js",
-      "_MusicTrackList-CCnJeWDg-BFQrZxrX.js"
+      "_useMusicPlayer-C6VIkCVw-BnQ4dPAH.js",
+      "_MusicTrackList-BOvV0S92-C7F5fj_j.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/MusicArtistPage-DlOr5NB_.js": {
-    "file": "assets/MusicArtistPage-DlOr5NB_-Diw54-8k.js",
-    "name": "MusicArtistPage-DlOr5NB_",
-    "src": "node_modules/@phlix/ui/dist/MusicArtistPage-DlOr5NB_.js",
+  "node_modules/@phlix/ui/dist/MusicArtistPage-CgFL_4VM.js": {
+    "file": "assets/MusicArtistPage-CgFL_4VM-BTUQNbaR.js",
+    "name": "MusicArtistPage-CgFL_4VM",
+    "src": "node_modules/@phlix/ui/dist/MusicArtistPage-CgFL_4VM.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_MusicAlbumCard-BqUojsVL-Bul5-ocJ.js",
-      "_MusicPager-CGspkrBs-dxM2svTk.js"
+      "_MusicAlbumCard-CgKlZRL6-DPzG1r_8.js",
+      "_MusicPager-DDunf7V_-B0yUaZy8.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/MusicArtistsPage-Jo40r5Cp.js": {
-    "file": "assets/MusicArtistsPage-Jo40r5Cp-14cT7GfI.js",
-    "name": "MusicArtistsPage-Jo40r5Cp",
-    "src": "node_modules/@phlix/ui/dist/MusicArtistsPage-Jo40r5Cp.js",
+  "node_modules/@phlix/ui/dist/MusicArtistsPage-6vnOho03.js": {
+    "file": "assets/MusicArtistsPage-6vnOho03-BBx6lSl1.js",
+    "name": "MusicArtistsPage-6vnOho03",
+    "src": "node_modules/@phlix/ui/dist/MusicArtistsPage-6vnOho03.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_MusicPager-CGspkrBs-dxM2svTk.js"
+      "_MusicPager-DDunf7V_-B0yUaZy8.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/MusicLibraryPage-Db_DxzLn.js": {
-    "file": "assets/MusicLibraryPage-Db_DxzLn-CaVNl8NG.js",
-    "name": "MusicLibraryPage-Db_DxzLn",
-    "src": "node_modules/@phlix/ui/dist/MusicLibraryPage-Db_DxzLn.js",
+  "node_modules/@phlix/ui/dist/MusicLibraryPage-BSGFlDy_.js": {
+    "file": "assets/MusicLibraryPage-BSGFlDy_-9JG4sT0O.js",
+    "name": "MusicLibraryPage-BSGFlDy_",
+    "src": "node_modules/@phlix/ui/dist/MusicLibraryPage-BSGFlDy_.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useMusicPlayer-B0obRFcK-DySTSb8d.js",
-      "_MusicAlbumCard-BqUojsVL-Bul5-ocJ.js",
-      "_MusicTrackList-CCnJeWDg-BFQrZxrX.js",
-      "_MusicPager-CGspkrBs-dxM2svTk.js"
+      "_useMusicPlayer-C6VIkCVw-BnQ4dPAH.js",
+      "_MusicAlbumCard-CgKlZRL6-DPzG1r_8.js",
+      "_MusicTrackList-BOvV0S92-C7F5fj_j.js",
+      "_MusicPager-DDunf7V_-B0yUaZy8.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/MusicPlayerPage-BVIh__Sy.js": {
-    "file": "assets/MusicPlayerPage-BVIh__Sy-BaxF0FNO.js",
-    "name": "MusicPlayerPage-BVIh__Sy",
-    "src": "node_modules/@phlix/ui/dist/MusicPlayerPage-BVIh__Sy.js",
+  "node_modules/@phlix/ui/dist/MusicPlayerPage-CLOJ-zLz.js": {
+    "file": "assets/MusicPlayerPage-CLOJ-zLz-MKQD5-nU.js",
+    "name": "MusicPlayerPage-CLOJ-zLz",
+    "src": "node_modules/@phlix/ui/dist/MusicPlayerPage-CLOJ-zLz.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useMusicPlayer-B0obRFcK-DySTSb8d.js"
+      "_useMusicPlayer-C6VIkCVw-BnQ4dPAH.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/MusicTracksPage-PKe78TQj.js": {
-    "file": "assets/MusicTracksPage-PKe78TQj-DZYYbBAz.js",
-    "name": "MusicTracksPage-PKe78TQj",
-    "src": "node_modules/@phlix/ui/dist/MusicTracksPage-PKe78TQj.js",
+  "node_modules/@phlix/ui/dist/MusicTracksPage-CrLqVWic.js": {
+    "file": "assets/MusicTracksPage-CrLqVWic-GX2HAtvb.js",
+    "name": "MusicTracksPage-CrLqVWic",
+    "src": "node_modules/@phlix/ui/dist/MusicTracksPage-CrLqVWic.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useMusicPlayer-B0obRFcK-DySTSb8d.js",
-      "_MusicPager-CGspkrBs-dxM2svTk.js"
+      "_useMusicPlayer-C6VIkCVw-BnQ4dPAH.js",
+      "_MusicPager-DDunf7V_-B0yUaZy8.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/MyServersPage-CUPcJ7x0.js": {
-    "file": "assets/MyServersPage-CUPcJ7x0-D71LyUeW.js",
-    "name": "MyServersPage-CUPcJ7x0",
-    "src": "node_modules/@phlix/ui/dist/MyServersPage-CUPcJ7x0.js",
+  "node_modules/@phlix/ui/dist/MyServersPage-Mv6mgiGp.js": {
+    "file": "assets/MyServersPage-Mv6mgiGp-ZM9c2IHk.js",
+    "name": "MyServersPage-Mv6mgiGp",
+    "src": "node_modules/@phlix/ui/dist/MyServersPage-Mv6mgiGp.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_normalize-BFykafcz-BPmzD5uB.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_hubHelpLinks-Cd1Fx0ej-CNUGvmlM.js"
+      "_normalize-C0eYP52c-xlY27WD3.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_hubHelpLinks-D0zq6Fpj-CJ3ocYLD.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/ParentalControlsPage-DQbkyWY9.js": {
-    "file": "assets/ParentalControlsPage-DQbkyWY9-D11jVo4k.js",
-    "name": "ParentalControlsPage-DQbkyWY9",
-    "src": "node_modules/@phlix/ui/dist/ParentalControlsPage-DQbkyWY9.js",
+  "node_modules/@phlix/ui/dist/ParentalControlsPage-Cdtve0oN.js": {
+    "file": "assets/ParentalControlsPage-Cdtve0oN-DQmP7Z9H.js",
+    "name": "ParentalControlsPage-Cdtve0oN",
+    "src": "node_modules/@phlix/ui/dist/ParentalControlsPage-Cdtve0oN.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Tabs-DBneqHxm-D4iCmFD1.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_Input-DzvRKhje-CnTsCyRE.js",
-      "_Switch-Fjrzr4Hv-X5wJlhBW.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_Card-ep8ExrNf-ClHLKcNX.js"
+      "_Tabs-Dp0UBpC_-C4d01778.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_Input-D34ps3FM-BKa0McF-.js",
+      "_Switch-DVaqt9p5-C63pwmsP.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_Card-BURAaWuO-aWRyjNO0.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/PlayerPage-7ywBhiOq.js": {
-    "file": "assets/PlayerPage-7ywBhiOq-DH7jcYh3.js",
-    "name": "PlayerPage-7ywBhiOq",
-    "src": "node_modules/@phlix/ui/dist/PlayerPage-7ywBhiOq.js",
+  "node_modules/@phlix/ui/dist/PlayerPage-CruPMnW3.js": {
+    "file": "assets/PlayerPage-CruPMnW3--PAmpgcQ.js",
+    "name": "PlayerPage-CruPMnW3",
+    "src": "node_modules/@phlix/ui/dist/PlayerPage-CruPMnW3.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Slider-mcAmkIHp-DqzXU_V7.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_captions-COuo64bv-CLoaP3rg.js",
-      "_Chip-x5loUeCe-CR806UnX.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_SyncPlayModal-BuGTLwNZ-BwJ2Gbnf.js",
-      "_episode-order-DBEVgrOE-CdQH38cn.js"
+      "_Slider-Ca05Cnt--CaLqOUI5.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_captions-D6h3WwuV-BKibJMQ1.js",
+      "_Chip-DlB-E5ff-C8yzEav4.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_SyncPlayModal-B-UxK2wu-DVwqDgB0.js",
+      "_episode-order-DnHnQpR4-CUSMYGJ_.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/PlaylistDetailPage-CEmlitEQ.js": {
-    "file": "assets/PlaylistDetailPage-CEmlitEQ-BEB2mcRs.js",
-    "name": "PlaylistDetailPage-CEmlitEQ",
-    "src": "node_modules/@phlix/ui/dist/PlaylistDetailPage-CEmlitEQ.js",
+  "node_modules/@phlix/ui/dist/PlaylistDetailPage-DyMtFFdD.js": {
+    "file": "assets/PlaylistDetailPage-DyMtFFdD-DGkMP1r0.js",
+    "name": "PlaylistDetailPage-DyMtFFdD",
+    "src": "node_modules/@phlix/ui/dist/PlaylistDetailPage-DyMtFFdD.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useResolvePlayable-C1Fgbq2a-CknVu_Vb.js",
-      "_BulkActionBar-D_c0scF0-BR1FoLY2.js",
-      "_virtual-grid-I6U7_iMI-C6Cgxqed.js"
+      "_useResolvePlayable-DFhYnnyU-BlOeWWTp.js",
+      "_BulkActionBar-C3hhCiuS-BDB7zY4K.js",
+      "_virtual-grid-CmYMePGo-DyZM-zX1.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/PlaylistsPage-C9hpvV33.js": {
-    "file": "assets/PlaylistsPage-C9hpvV33-D-Ke_v2i.js",
-    "name": "PlaylistsPage-C9hpvV33",
-    "src": "node_modules/@phlix/ui/dist/PlaylistsPage-C9hpvV33.js",
+  "node_modules/@phlix/ui/dist/PlaylistsPage-Drz5odYy.js": {
+    "file": "assets/PlaylistsPage-Drz5odYy-BMe-vaIJ.js",
+    "name": "PlaylistsPage-Drz5odYy",
+    "src": "node_modules/@phlix/ui/dist/PlaylistsPage-Drz5odYy.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html"
     ]
   },
-  "node_modules/@phlix/ui/dist/PluginsPage-8Eku0fH6.js": {
-    "file": "assets/PluginsPage-8Eku0fH6-mnxvTxnd.js",
-    "name": "PluginsPage-8Eku0fH6",
-    "src": "node_modules/@phlix/ui/dist/PluginsPage-8Eku0fH6.js",
+  "node_modules/@phlix/ui/dist/PluginsPage-DLy67hz7.js": {
+    "file": "assets/PluginsPage-DLy67hz7-CNYRjOLj.js",
+    "name": "PluginsPage-DLy67hz7",
+    "src": "node_modules/@phlix/ui/dist/PluginsPage-DLy67hz7.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Switch-Fjrzr4Hv-X5wJlhBW.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_HelpText-DnRDubLW-Drw8YEuQ.js",
-      "_useSequencedFetch-0ec7MUMi-C5AKV9DR.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Switch-DVaqt9p5-C63pwmsP.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_HelpText-B81i5ao2-ZGc8lCDU.js",
+      "_useSequencedFetch-CL2OpUsD-CN4C90eH.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/ProfilesPage-B-HMZX91.js": {
-    "file": "assets/ProfilesPage-B-HMZX91-BlPDMaWh.js",
-    "name": "ProfilesPage-B-HMZX91",
-    "src": "node_modules/@phlix/ui/dist/ProfilesPage-B-HMZX91.js",
+  "node_modules/@phlix/ui/dist/ProfilesPage-bXh_SoYO.js": {
+    "file": "assets/ProfilesPage-bXh_SoYO-B94gQssi.js",
+    "name": "ProfilesPage-bXh_SoYO",
+    "src": "node_modules/@phlix/ui/dist/ProfilesPage-bXh_SoYO.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js"
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/RecommendationsPage-Dg8wUto6.js": {
-    "file": "assets/RecommendationsPage-Dg8wUto6-BPRumRf4.js",
-    "name": "RecommendationsPage-Dg8wUto6",
-    "src": "node_modules/@phlix/ui/dist/RecommendationsPage-Dg8wUto6.js",
+  "node_modules/@phlix/ui/dist/RecommendationsPage-BOP76hib.js": {
+    "file": "assets/RecommendationsPage-BOP76hib-DzuT0EeH.js",
+    "name": "RecommendationsPage-BOP76hib",
+    "src": "node_modules/@phlix/ui/dist/RecommendationsPage-BOP76hib.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_MediaGrid-BI_WeZQO-D-ucLBXn.js",
-      "_useItemInspector-ByTs-jQv-C9WvbWnB.js",
-      "_useResolvePlayable-C1Fgbq2a-CknVu_Vb.js",
-      "_usePlaySupersedator-BqN9vMJF-BM-b_brz.js",
-      "_recommendations-BcfmbNnF-DtbbZ_l9.js"
+      "_MediaGrid-GEWjIlIN-DWsY21uc.js",
+      "_useItemInspector-DW8eHSCz-Ceh0IZp4.js",
+      "_useResolvePlayable-DFhYnnyU-BlOeWWTp.js",
+      "_usePlaySupersedator-CNi4hqDf-BoPtZRMT.js",
+      "_recommendations-D2RXXa4e-BtFAlmQT.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/RemoteAccessPage-C7K9nFlt.js": {
-    "file": "assets/RemoteAccessPage-C7K9nFlt-BR_W9Uy2.js",
-    "name": "RemoteAccessPage-C7K9nFlt",
-    "src": "node_modules/@phlix/ui/dist/RemoteAccessPage-C7K9nFlt.js",
+  "node_modules/@phlix/ui/dist/RemoteAccessPage-CmMOVBoG.js": {
+    "file": "assets/RemoteAccessPage-CmMOVBoG-BVS80Yjt.js",
+    "name": "RemoteAccessPage-CmMOVBoG",
+    "src": "node_modules/@phlix/ui/dist/RemoteAccessPage-CmMOVBoG.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/RequestsPage-Bhyny0kN.js": {
-    "file": "assets/RequestsPage-Bhyny0kN-BQqzlpJG.js",
-    "name": "RequestsPage-Bhyny0kN",
-    "src": "node_modules/@phlix/ui/dist/RequestsPage-Bhyny0kN.js",
+  "node_modules/@phlix/ui/dist/RequestsPage-Cjwo3VRZ.js": {
+    "file": "assets/RequestsPage-Cjwo3VRZ-BhIWm6a5.js",
+    "name": "RequestsPage-Cjwo3VRZ",
+    "src": "node_modules/@phlix/ui/dist/RequestsPage-Cjwo3VRZ.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useSequencedFetch-0ec7MUMi-C5AKV9DR.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_Input-DzvRKhje-CnTsCyRE.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js"
+      "_useSequencedFetch-CL2OpUsD-CN4C90eH.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_Input-D34ps3FM-BKa0McF-.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/RequestsPage-Cr1-LOP8.js": {
-    "file": "assets/RequestsPage-Cr1-LOP8-BIq2UmVW.js",
-    "name": "RequestsPage-Cr1-LOP8",
-    "src": "node_modules/@phlix/ui/dist/RequestsPage-Cr1-LOP8.js",
+  "node_modules/@phlix/ui/dist/RequestsPage-Ct6eZXmN.js": {
+    "file": "assets/RequestsPage-Ct6eZXmN-DbdQmB-O.js",
+    "name": "RequestsPage-Ct6eZXmN",
+    "src": "node_modules/@phlix/ui/dist/RequestsPage-Ct6eZXmN.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_debounce-BnRz-bwe-OBbTtS_g.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_hubHelpLinks-Cd1Fx0ej-CNUGvmlM.js",
-      "_Input-DzvRKhje-CnTsCyRE.js"
+      "_debounce-Cz3OzTuk-vi303NBL.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_hubHelpLinks-D0zq6Fpj-CJ3ocYLD.js",
+      "_Input-D34ps3FM-BKa0McF-.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/SearchPage-CIfwOpPG.js": {
-    "file": "assets/SearchPage-CIfwOpPG-DyGVnLy2.js",
-    "name": "SearchPage-CIfwOpPG",
-    "src": "node_modules/@phlix/ui/dist/SearchPage-CIfwOpPG.js",
+  "node_modules/@phlix/ui/dist/SearchPage-uVf4qOPw.js": {
+    "file": "assets/SearchPage-uVf4qOPw-DOBXusyt.js",
+    "name": "SearchPage-uVf4qOPw",
+    "src": "node_modules/@phlix/ui/dist/SearchPage-uVf4qOPw.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_MediaGrid-BI_WeZQO-D-ucLBXn.js",
-      "_useItemInspector-ByTs-jQv-C9WvbWnB.js",
-      "_PosterPicker-Dgn6Rezg-BiNN0nMx.js",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-      "_useResolvePlayable-C1Fgbq2a-CknVu_Vb.js",
-      "_debounce-BnRz-bwe-OBbTtS_g.js"
+      "_MediaGrid-GEWjIlIN-DWsY21uc.js",
+      "_useItemInspector-DW8eHSCz-Ceh0IZp4.js",
+      "_PosterPicker-CST1pTnE-COxtLvTE.js",
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+      "_useResolvePlayable-DFhYnnyU-BlOeWWTp.js",
+      "_debounce-Cz3OzTuk-vi303NBL.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/SeasonPage-BWJPYT2S.js": {
-    "file": "assets/SeasonPage-BWJPYT2S-CJ9laTTU.js",
-    "name": "SeasonPage-BWJPYT2S",
-    "src": "node_modules/@phlix/ui/dist/SeasonPage-BWJPYT2S.js",
+  "node_modules/@phlix/ui/dist/SeasonPage-CupheVY8.js": {
+    "file": "assets/SeasonPage-CupheVY8-CmQn8n-c.js",
+    "name": "SeasonPage-CupheVY8",
+    "src": "node_modules/@phlix/ui/dist/SeasonPage-CupheVY8.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useResolvePlayable-C1Fgbq2a-CknVu_Vb.js",
-      "_episode-order-DBEVgrOE-CdQH38cn.js"
+      "_useResolvePlayable-DFhYnnyU-BlOeWWTp.js",
+      "_episode-order-DnHnQpR4-CUSMYGJ_.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/ServerDetailPage-CELMiK-q.js": {
-    "file": "assets/ServerDetailPage-CELMiK-q-CE5yrDBf.js",
-    "name": "ServerDetailPage-CELMiK-q",
-    "src": "node_modules/@phlix/ui/dist/ServerDetailPage-CELMiK-q.js",
+  "node_modules/@phlix/ui/dist/ServerDetailPage-zsKTptEU.js": {
+    "file": "assets/ServerDetailPage-zsKTptEU-jHGwfFHd.js",
+    "name": "ServerDetailPage-zsKTptEU",
+    "src": "node_modules/@phlix/ui/dist/ServerDetailPage-zsKTptEU.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_hubHelpLinks-Cd1Fx0ej-CNUGvmlM.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_hubHelpLinks-D0zq6Fpj-CJ3ocYLD.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/ServicesPage-DY0_lILn.js": {
-    "file": "assets/ServicesPage-DY0_lILn-B6G-A6-9.js",
-    "name": "ServicesPage-DY0_lILn",
-    "src": "node_modules/@phlix/ui/dist/ServicesPage-DY0_lILn.js",
+  "node_modules/@phlix/ui/dist/ServicesPage-C5v9glnx.js": {
+    "file": "assets/ServicesPage-C5v9glnx-CWz5zxEp.js",
+    "name": "ServicesPage-C5v9glnx",
+    "src": "node_modules/@phlix/ui/dist/ServicesPage-C5v9glnx.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js"
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/SettingsPage-CaS7-53p.js": {
-    "file": "assets/SettingsPage-CaS7-53p-BqXRVUgV.js",
-    "name": "SettingsPage-CaS7-53p",
-    "src": "node_modules/@phlix/ui/dist/SettingsPage-CaS7-53p.js",
-    "isDynamicEntry": true,
-    "imports": [
-      "_Tabs-DBneqHxm-D4iCmFD1.js",
-      "_Switch-Fjrzr4Hv-X5wJlhBW.js",
-      "_Slider-mcAmkIHp-DqzXU_V7.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "index.html",
-      "_captions-COuo64bv-CLoaP3rg.js",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-      "node_modules/@phlix/ui/dist/DeviceSessionsPage-C7HrKEgR.js"
-    ]
-  },
-  "node_modules/@phlix/ui/dist/SettingsPage-Df52asop.js": {
-    "file": "assets/SettingsPage-Df52asop-DfJA0dM2.js",
-    "name": "SettingsPage-Df52asop",
-    "src": "node_modules/@phlix/ui/dist/SettingsPage-Df52asop.js",
+  "node_modules/@phlix/ui/dist/SettingsPage-BOcxVLPI.js": {
+    "file": "assets/SettingsPage-BOcxVLPI-BZAcdiGV.js",
+    "name": "SettingsPage-BOcxVLPI",
+    "src": "node_modules/@phlix/ui/dist/SettingsPage-BOcxVLPI.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_Switch-Fjrzr4Hv-X5wJlhBW.js",
-      "_Tabs-DBneqHxm-D4iCmFD1.js",
-      "_HelpText-DnRDubLW-Drw8YEuQ.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_Switch-DVaqt9p5-C63pwmsP.js",
+      "_Tabs-Dp0UBpC_-C4d01778.js",
+      "_HelpText-B81i5ao2-ZGc8lCDU.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/SignupPage-yiaXlGem.js": {
-    "file": "assets/SignupPage-yiaXlGem-DG2cQjQQ.js",
-    "name": "SignupPage-yiaXlGem",
-    "src": "node_modules/@phlix/ui/dist/SignupPage-yiaXlGem.js",
+  "node_modules/@phlix/ui/dist/SettingsPage-BQJoNdN9.js": {
+    "file": "assets/SettingsPage-BQJoNdN9-CrRf4Tuo.js",
+    "name": "SettingsPage-BQJoNdN9",
+    "src": "node_modules/@phlix/ui/dist/SettingsPage-BQJoNdN9.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_AuthRedirectNotice-G7V6w0bE-BQuCCe6P.js"
+      "_Tabs-Dp0UBpC_-C4d01778.js",
+      "_Switch-DVaqt9p5-C63pwmsP.js",
+      "_Slider-Ca05Cnt--CaLqOUI5.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_captions-D6h3WwuV-BKibJMQ1.js",
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+      "node_modules/@phlix/ui/dist/DeviceSessionsPage-DiK8WCtG.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/SyncPlayPage-45jfparM.js": {
-    "file": "assets/SyncPlayPage-45jfparM-DJXKQPhD.js",
-    "name": "SyncPlayPage-45jfparM",
-    "src": "node_modules/@phlix/ui/dist/SyncPlayPage-45jfparM.js",
+  "node_modules/@phlix/ui/dist/SignupPage-Bv9DwmVL.js": {
+    "file": "assets/SignupPage-Bv9DwmVL-YzWpPC6g.js",
+    "name": "SignupPage-Bv9DwmVL",
+    "src": "node_modules/@phlix/ui/dist/SignupPage-Bv9DwmVL.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_SyncPlayModal-BuGTLwNZ-BwJ2Gbnf.js",
-      "_ConfirmDialog-B4PIvjdY-BGSt6WCh.js",
-      "_Card-ep8ExrNf-ClHLKcNX.js"
+      "_AuthRedirectNotice-CY_sAFBT-lHYsXaHM.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/SyncPlayPage-H_qMAiz9.js": {
-    "file": "assets/SyncPlayPage-H_qMAiz9-B05gipFH.js",
-    "name": "SyncPlayPage-H_qMAiz9",
-    "src": "node_modules/@phlix/ui/dist/SyncPlayPage-H_qMAiz9.js",
+  "node_modules/@phlix/ui/dist/SyncPlayPage-C2x-wdoi.js": {
+    "file": "assets/SyncPlayPage-C2x-wdoi-QvT5YHww.js",
+    "name": "SyncPlayPage-C2x-wdoi",
+    "src": "node_modules/@phlix/ui/dist/SyncPlayPage-C2x-wdoi.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/TasksPage-CZbSeplA.js": {
-    "file": "assets/TasksPage-CZbSeplA-BRbjZuvG.js",
-    "name": "TasksPage-CZbSeplA",
-    "src": "node_modules/@phlix/ui/dist/TasksPage-CZbSeplA.js",
+  "node_modules/@phlix/ui/dist/SyncPlayPage-DwsG1u9D.js": {
+    "file": "assets/SyncPlayPage-DwsG1u9D-Co6o85OW.js",
+    "name": "SyncPlayPage-DwsG1u9D",
+    "src": "node_modules/@phlix/ui/dist/SyncPlayPage-DwsG1u9D.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_backup-CIwjacqr-BbO4Dtk2.js",
-      "_updates-Btut8b5z-jPQc0JsE.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js"
+      "_SyncPlayModal-B-UxK2wu-DVwqDgB0.js",
+      "_ConfirmDialog-DPAWyiN_-UNE21mJd.js",
+      "_Card-BURAaWuO-aWRyjNO0.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/TranscodingSettingsPage-DMBah3z7.js": {
-    "file": "assets/TranscodingSettingsPage-DMBah3z7-8fizWznY.js",
-    "name": "TranscodingSettingsPage-DMBah3z7",
-    "src": "node_modules/@phlix/ui/dist/TranscodingSettingsPage-DMBah3z7.js",
+  "node_modules/@phlix/ui/dist/TasksPage-Cc3zW2U8.js": {
+    "file": "assets/TasksPage-Cc3zW2U8-BnD9Dxup.js",
+    "name": "TasksPage-Cc3zW2U8",
+    "src": "node_modules/@phlix/ui/dist/TasksPage-Cc3zW2U8.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_Switch-Fjrzr4Hv-X5wJlhBW.js"
+      "_backup-DuUaKwG5-ufIVL_Eu.js",
+      "_updates-CKo5ylMv-B-Gr19r1.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/UsersPage-DObKcvIO.js": {
-    "file": "assets/UsersPage-DObKcvIO-DZuC7Vza.js",
-    "name": "UsersPage-DObKcvIO",
-    "src": "node_modules/@phlix/ui/dist/UsersPage-DObKcvIO.js",
+  "node_modules/@phlix/ui/dist/TranscodingSettingsPage-DOpzbbHK.js": {
+    "file": "assets/TranscodingSettingsPage-DOpzbbHK-NvqtgwcU.js",
+    "name": "TranscodingSettingsPage-DOpzbbHK",
+    "src": "node_modules/@phlix/ui/dist/TranscodingSettingsPage-DOpzbbHK.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_Switch-Fjrzr4Hv-X5wJlhBW.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_Switch-DVaqt9p5-C63pwmsP.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/WatchHistoryPage-DQSFH8FY.js": {
-    "file": "assets/WatchHistoryPage-DQSFH8FY-C_-TO6uA.js",
-    "name": "WatchHistoryPage-DQSFH8FY",
-    "src": "node_modules/@phlix/ui/dist/WatchHistoryPage-DQSFH8FY.js",
+  "node_modules/@phlix/ui/dist/UsersPage-BszXvO7k.js": {
+    "file": "assets/UsersPage-BszXvO7k-g-eOVNky.js",
+    "name": "UsersPage-BszXvO7k",
+    "src": "node_modules/@phlix/ui/dist/UsersPage-BszXvO7k.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_useResolvePlayable-C1Fgbq2a-CknVu_Vb.js",
-      "_usePlaySupersedator-BqN9vMJF-BM-b_brz.js"
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_Switch-DVaqt9p5-C63pwmsP.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/WebhookLogsPage-DWHwdgyi.js": {
-    "file": "assets/WebhookLogsPage-DWHwdgyi-YwulSf8n.js",
-    "name": "WebhookLogsPage-DWHwdgyi",
-    "src": "node_modules/@phlix/ui/dist/WebhookLogsPage-DWHwdgyi.js",
+  "node_modules/@phlix/ui/dist/WatchHistoryPage-CaoJQUi0.js": {
+    "file": "assets/WatchHistoryPage-CaoJQUi0-7_5ro5RR.js",
+    "name": "WatchHistoryPage-CaoJQUi0",
+    "src": "node_modules/@phlix/ui/dist/WatchHistoryPage-CaoJQUi0.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_webhooks-DSwUMjmT-CkdtHa57.js",
-      "_useSequencedFetch-0ec7MUMi-C5AKV9DR.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_Select-DVYWeYbz-Byv00bFn.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js"
+      "_useResolvePlayable-DFhYnnyU-BlOeWWTp.js",
+      "_usePlaySupersedator-CNi4hqDf-BoPtZRMT.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/WebhooksPage-Bg-FLFQv.js": {
-    "file": "assets/WebhooksPage-Bg-FLFQv-CtYp_hFV.js",
-    "name": "WebhooksPage-Bg-FLFQv",
-    "src": "node_modules/@phlix/ui/dist/WebhooksPage-Bg-FLFQv.js",
+  "node_modules/@phlix/ui/dist/WebhookLogsPage-DKjTirIT.js": {
+    "file": "assets/WebhookLogsPage-DKjTirIT-CSU_Fe29.js",
+    "name": "WebhookLogsPage-DKjTirIT",
+    "src": "node_modules/@phlix/ui/dist/WebhookLogsPage-DKjTirIT.js",
     "isDynamicEntry": true,
     "imports": [
       "index.html",
-      "_webhooks-DSwUMjmT-CkdtHa57.js",
-      "_Badge-WI8cqfTf-CD20Z6Gu.js",
-      "_PageHint-DW6JDPyw-Dupa3puB.js",
-      "_helpLinks-BiOTyPos-wN-kGHf8.js"
+      "_webhooks-DMiczkEr-BKruztlD.js",
+      "_useSequencedFetch-CL2OpUsD-CN4C90eH.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_Select-DVeoh14h-WmpGiLwj.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js"
     ]
   },
-  "node_modules/@phlix/ui/dist/de-C62Ww_nm.js": {
-    "file": "assets/de-C62Ww_nm-C9EK8Z8r.js",
-    "name": "de-C62Ww_nm",
-    "src": "node_modules/@phlix/ui/dist/de-C62Ww_nm.js",
+  "node_modules/@phlix/ui/dist/WebhooksPage-CTu-mlyd.js": {
+    "file": "assets/WebhooksPage-CTu-mlyd-CQbm1tm4.js",
+    "name": "WebhooksPage-CTu-mlyd",
+    "src": "node_modules/@phlix/ui/dist/WebhooksPage-CTu-mlyd.js",
+    "isDynamicEntry": true,
+    "imports": [
+      "index.html",
+      "_webhooks-DMiczkEr-BKruztlD.js",
+      "_Badge-C7GqPYGo-C7Ts9V85.js",
+      "_PageHint-CjVXuhQ7-D7un9Q6j.js",
+      "_helpLinks-CN9XVFOD-D2rtzsSm.js"
+    ]
+  },
+  "node_modules/@phlix/ui/dist/de-DDcy_Gh0.js": {
+    "file": "assets/de-DDcy_Gh0-Z79GZHi6.js",
+    "name": "de-DDcy_Gh0",
+    "src": "node_modules/@phlix/ui/dist/de-DDcy_Gh0.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/de-CX8oAO_e.js": {
-    "file": "assets/de-CX8oAO_e-zoco5Ez9.js",
-    "name": "de-CX8oAO_e",
-    "src": "node_modules/@phlix/ui/dist/de-CX8oAO_e.js",
+  "node_modules/@phlix/ui/dist/de-Dkc0-P0A.js": {
+    "file": "assets/de-Dkc0-P0A-4ze6rmFb.js",
+    "name": "de-Dkc0-P0A",
+    "src": "node_modules/@phlix/ui/dist/de-Dkc0-P0A.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/es-BadOz9kv.js": {
-    "file": "assets/es-BadOz9kv-Dkt6XfNT.js",
-    "name": "es-BadOz9kv",
-    "src": "node_modules/@phlix/ui/dist/es-BadOz9kv.js",
+  "node_modules/@phlix/ui/dist/es-C-SYZMoj.js": {
+    "file": "assets/es-C-SYZMoj-BfiUZpP8.js",
+    "name": "es-C-SYZMoj",
+    "src": "node_modules/@phlix/ui/dist/es-C-SYZMoj.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/es-D3ntldOo.js": {
-    "file": "assets/es-D3ntldOo-CrIXDXmJ.js",
-    "name": "es-D3ntldOo",
-    "src": "node_modules/@phlix/ui/dist/es-D3ntldOo.js",
+  "node_modules/@phlix/ui/dist/es-i1gWjoXw.js": {
+    "file": "assets/es-i1gWjoXw-DDaUYC-O.js",
+    "name": "es-i1gWjoXw",
+    "src": "node_modules/@phlix/ui/dist/es-i1gWjoXw.js",
     "isDynamicEntry": true
   },
   "node_modules/@phlix/ui/dist/fonts/fraunces-var-latin.woff2": {
@@ -1146,68 +1146,68 @@
     "file": "assets/jetbrains-mono-var-latin-6fWv1k7M.woff2",
     "src": "node_modules/@phlix/ui/dist/fonts/jetbrains-mono-var-latin.woff2"
   },
-  "node_modules/@phlix/ui/dist/fr-C54Bt56P.js": {
-    "file": "assets/fr-C54Bt56P-CV4T5x9a.js",
-    "name": "fr-C54Bt56P",
-    "src": "node_modules/@phlix/ui/dist/fr-C54Bt56P.js",
+  "node_modules/@phlix/ui/dist/fr-BXBM6wIz.js": {
+    "file": "assets/fr-BXBM6wIz-bSy5Lp66.js",
+    "name": "fr-BXBM6wIz",
+    "src": "node_modules/@phlix/ui/dist/fr-BXBM6wIz.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/fr-CW4PKEi-.js": {
-    "file": "assets/fr-CW4PKEi--DdpnD1t5.js",
-    "name": "fr-CW4PKEi-",
-    "src": "node_modules/@phlix/ui/dist/fr-CW4PKEi-.js",
+  "node_modules/@phlix/ui/dist/fr-Bfp48p7S.js": {
+    "file": "assets/fr-Bfp48p7S-C8vfjama.js",
+    "name": "fr-Bfp48p7S",
+    "src": "node_modules/@phlix/ui/dist/fr-Bfp48p7S.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/hls-fNqmoNsg.js": {
-    "file": "assets/hls-fNqmoNsg-BwATGe2A.js",
-    "name": "hls-fNqmoNsg",
-    "src": "node_modules/@phlix/ui/dist/hls-fNqmoNsg.js",
+  "node_modules/@phlix/ui/dist/hls-Df8fQsM9.js": {
+    "file": "assets/hls-Df8fQsM9-1XLkiP_7.js",
+    "name": "hls-Df8fQsM9",
+    "src": "node_modules/@phlix/ui/dist/hls-Df8fQsM9.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/it-BOrcwQz9.js": {
-    "file": "assets/it-BOrcwQz9-q9yQoP2Q.js",
-    "name": "it-BOrcwQz9",
-    "src": "node_modules/@phlix/ui/dist/it-BOrcwQz9.js",
+  "node_modules/@phlix/ui/dist/it-Db1a2eIx.js": {
+    "file": "assets/it-Db1a2eIx-DMhwyffv.js",
+    "name": "it-Db1a2eIx",
+    "src": "node_modules/@phlix/ui/dist/it-Db1a2eIx.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/it-CxQ7Eknc.js": {
-    "file": "assets/it-CxQ7Eknc-CweC-ZRL.js",
-    "name": "it-CxQ7Eknc",
-    "src": "node_modules/@phlix/ui/dist/it-CxQ7Eknc.js",
+  "node_modules/@phlix/ui/dist/it-Vhh7lkJG.js": {
+    "file": "assets/it-Vhh7lkJG-PfSl63NH.js",
+    "name": "it-Vhh7lkJG",
+    "src": "node_modules/@phlix/ui/dist/it-Vhh7lkJG.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/ja-BvILTnPx.js": {
-    "file": "assets/ja-BvILTnPx-CzLdAPIp.js",
-    "name": "ja-BvILTnPx",
-    "src": "node_modules/@phlix/ui/dist/ja-BvILTnPx.js",
+  "node_modules/@phlix/ui/dist/ja-9Ut-yHuz.js": {
+    "file": "assets/ja-9Ut-yHuz-CefbwRVm.js",
+    "name": "ja-9Ut-yHuz",
+    "src": "node_modules/@phlix/ui/dist/ja-9Ut-yHuz.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/ja-BzavYbPE.js": {
-    "file": "assets/ja-BzavYbPE-C5-c_ykd.js",
-    "name": "ja-BzavYbPE",
-    "src": "node_modules/@phlix/ui/dist/ja-BzavYbPE.js",
+  "node_modules/@phlix/ui/dist/ja-BhiTk21t.js": {
+    "file": "assets/ja-BhiTk21t-0rdb4rm4.js",
+    "name": "ja-BhiTk21t",
+    "src": "node_modules/@phlix/ui/dist/ja-BhiTk21t.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/pt_BR-CqAkCB1S.js": {
-    "file": "assets/pt_BR-CqAkCB1S-CSdYviqt.js",
-    "name": "pt_BR-CqAkCB1S",
-    "src": "node_modules/@phlix/ui/dist/pt_BR-CqAkCB1S.js",
+  "node_modules/@phlix/ui/dist/pt_BR-B5kdh5x7.js": {
+    "file": "assets/pt_BR-B5kdh5x7-DIUKDp68.js",
+    "name": "pt_BR-B5kdh5x7",
+    "src": "node_modules/@phlix/ui/dist/pt_BR-B5kdh5x7.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/pt_BR-tFT3ScrQ.js": {
-    "file": "assets/pt_BR-tFT3ScrQ-Be9EnX_B.js",
-    "name": "pt_BR-tFT3ScrQ",
-    "src": "node_modules/@phlix/ui/dist/pt_BR-tFT3ScrQ.js",
+  "node_modules/@phlix/ui/dist/pt_BR-BfEzNR1N.js": {
+    "file": "assets/pt_BR-BfEzNR1N-BXT9SUUQ.js",
+    "name": "pt_BR-BfEzNR1N",
+    "src": "node_modules/@phlix/ui/dist/pt_BR-BfEzNR1N.js",
     "isDynamicEntry": true
   },
-  "node_modules/@phlix/ui/dist/vue3-apexcharts-core-DYUQQnaF.js": {
-    "file": "assets/vue3-apexcharts-core-DYUQQnaF-CRLovcgZ.js",
-    "name": "vue3-apexcharts-core-DYUQQnaF",
-    "src": "node_modules/@phlix/ui/dist/vue3-apexcharts-core-DYUQQnaF.js",
+  "node_modules/@phlix/ui/dist/vue3-apexcharts-core-DiIbDU6J.js": {
+    "file": "assets/vue3-apexcharts-core-DiIbDU6J-R4kHJrv0.js",
+    "name": "vue3-apexcharts-core-DiIbDU6J",
+    "src": "node_modules/@phlix/ui/dist/vue3-apexcharts-core-DiIbDU6J.js",
     "isDynamicEntry": true,
     "imports": [
-      "node_modules/@phlix/ui/dist/MetricsPage-Tr1ud3XF.js",
-      "index.html"
+      "index.html",
+      "node_modules/@phlix/ui/dist/MetricsPage-DnazqvaN.js"
     ]
   }
 }

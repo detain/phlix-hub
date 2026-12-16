@@ -1,2 +1,0 @@
-import{Ar as e,Nn as t,Yn as n,dr as r,pr as i,tr as a}from"./index-BJFYAaSY.js";var o=t(a({__name:`Card`,props:{padding:{type:Boolean,default:!0}},setup(t){return(a,o)=>(r(),n(`div`,{class:e([`phlix-card`,{"phlix-card--no-padding":!t.padding}])},[i(a.$slots,`default`,{},void 0,!0)],2))}}),[[`__scopeId`,`data-v-0e99c3b2`]]);export{o as t};
-//# sourceMappingURL=Card-ep8ExrNf-ClHLKcNX.js.map

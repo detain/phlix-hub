@@ -12,6 +12,44 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+- Re-vendored the web-ui pins `@phlix/ui` `v1.1.0` → `v1.1.1` (tarball
+  `refs/tags/v1.1.1.tar.gz`, integrity `sha512-/Cv9KKHN…`, tag obj `0ba17a5f`
+  peel `6f96158c`) and `@phlix/syncplay` `#v0.1.10` → `#v0.1.11` (tag obj
+  `1c54dd0e` peel `8a091322`), and regenerated the committed `/app` SPA.
+  ui v1.1.1 is the px-grammar theme-token acceptance fix (`89dbc3e8`) plus a
+  dist republish under the current toolchain (ui chunk names rotate, e.g.
+  `AcceptInvitePage-CogHF3Aj → DEJ4s9k9`); no barrel surface moved (the
+  `dist/index.d.ts:17` hubRelay stamp the watch-party pin cites stays TRUE at
+  v1.1.1, verified). syncplay v0.1.11 is provenance-current pinning: ui
+  v1.1.1 still declares `#v0.1.10` transitively and its dist INLINES the
+  syncplay wire (zero imports), and `web-ui/src` imports neither package, so
+  the hoisted node is graph hygiene, not a bundle change. The lock is the
+  seven-line re-pin shape (root deps 2 lines, ui node
+  version/resolved/integrity, syncplay node version/resolved); npm 11's
+  git-dep committish cache held the hoisted node at the stale `#c2fbc3e8`
+  resolution even under the new root spec, so the node was re-resolved to the
+  tag peel surgically — same cure the 2026-12-16 absorb entry recorded — and
+  the result was validated CI-shape: `NPM_CONFIG_USERCONFIG=/dev/null npm ci`
+  rc0 installs syncplay `0.1.11` + ui `1.1.1` (installed `phlix-ui.js` md5
+  `28f5316ebf99e5e2935429337c50bffd`, `player.js` md5
+  `68b068c5be163246883d51e39b888d54`, matching the release wave's rider
+  identity exactly) and a follow-up `npm install` leaves the lock stable.
+  M-HUB-12 coordinate stamps rotated `v1.1.0` → `v1.1.1` across the five
+  stamped files red-first (measured 10-fail set = baseline 5 + the 5 new
+  coordinate arms; after rotation 246 pass / 5 fail = SET-EQUAL to the
+  pre-existing PHP-drift cross-language tripwires, zero new reds). `/app`
+  rebuilt twice byte-identical after the stamp rotation (aggregate md5
+  `e97b76d3135ec6387174369fdf1a0f23`, 232 files; the v1.1.1 `player.js`
+  px-grammar regex `[Pp][Xx]` greps present in the new
+  `index-B0l9Uf2D.js(+.map)` and absent from the previous committed tree —
+  rider payload proven inside the bundle), node 24.20.0 (the CI web-ui
+  job's pin). No PHP touched; the full hub battery stands at
+  `lanes/hub/HUB-BATTERY-RESULT.md` (7572T/90572A/0E/0F/9S) and S439 keeps
+  this lane JS-gated. The S181 ui-pin-skew job computes skew live with no
+  version constants and ui `v1.1.1` is the latest tag, so it reports zero at
+  this tip.
+  — 2026-12-16
+
 - Dependency-wave absorb + toolchain cures (dep-wave 2026-12-16). The
   `updated libs` carrier (`7ac73447`, lock-only) landed phpstan 2.4.0,
   psalm 6.21.5 and phpunit 12.5.50 with zero companion code; this entry

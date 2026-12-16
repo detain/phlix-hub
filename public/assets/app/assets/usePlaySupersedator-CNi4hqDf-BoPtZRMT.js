@@ -1,0 +1,2 @@
+import{Cr as e,xr as t}from"./index-B0l9Uf2D.js";function n(){let n=null;return t()&&e(()=>{n?.abort()}),{begin:function(){n?.abort();let e=typeof AbortController<`u`?new AbortController:null;return n=e,{signal:e?.signal,stale:()=>e!==n}}}}export{n as t};
+//# sourceMappingURL=usePlaySupersedator-CNi4hqDf-BoPtZRMT.js.map

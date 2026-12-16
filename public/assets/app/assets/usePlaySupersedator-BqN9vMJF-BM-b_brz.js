@@ -1,2 +1,0 @@
-import{Sr as e,br as t}from"./index-BJFYAaSY.js";function n(){let n=null;return t()&&e(()=>{n?.abort()}),{begin:function(){n?.abort();let e=typeof AbortController<`u`?new AbortController:null;return n=e,{signal:e?.signal,stale:()=>e!==n}}}}export{n as t};
-//# sourceMappingURL=usePlaySupersedator-BqN9vMJF-BM-b_brz.js.map
