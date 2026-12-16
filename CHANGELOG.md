@@ -12,6 +12,49 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+- Dependency-wave absorb + toolchain cures (dep-wave 2026-12-16). The
+  `updated libs` carrier (`7ac73447`, lock-only) landed phpstan 2.4.0,
+  psalm 6.21.5 and phpunit 12.5.50 with zero companion code; this entry
+  covers the absorb across the three new-leg conviction families:
+  phpstan (3) — `@phpstan-impure` on `PasswordHasher::verify` (the burn
+  call is a deliberate CPU-timing side effect; the pure model made its
+  bare call a `resultUnused`), `Narrow::string()` on the TLS handshake
+  probe's always-present `protocol` key, and a stronger
+  `assertArrayHasKey('0-1', snapshot)` pin replacing two trivially-true
+  `assertNotEmpty` re-calls in `MetricsRegistryTest`; psalm src/scripts
+  (172) — 123 `#[\Override]` attributes, `ClassMustBeFinal` resolved as
+  7 classes final + 30 test seams declared public API via `@api` (their
+  test doubles createMock/subclass them, so `final` would break the
+  corpus and stripping the seams would rewrite ~170 mock sites), 13
+  `InvalidOperand` strict-operands rewrites as explicit float casts
+  (hrtime/percentile/throttle/timer math, values unchanged), and the
+  `Router` handler params typed `callable(Request, array<string,string>):
+  Response|array{...}` so the `__invoke` call site stops arity-flagging
+  single-arg closures (psalm 6.21 `TooManyArguments`); psalm tests
+  corpus (579) — 588 `#[\Override]` across 253 files plus an explicit
+  `\PDOStatement|false` return on the poison-smoke fixture's throwing
+  `prepare()` override. PHPUnit 12.5.50 itself is honest-zero for hub:
+  no snake_case test names, no `@dataProvider` docblocks (attributes
+  already used). phpstan/psalm/phpcs-corpus all re-verified rc0 in the
+  CI-faithful venue (PHP_INI_SCAN_DIR minus swoole/ast per leg).
+  Simultaneously: web-ui `vite ^8.4.0 → ^8.4.4` (registry latest,
+  superseding dependabot #327's target), the `@phlix/contracts`
+  `0.5.8`/`@phlix/syncplay` `0.1.7` hoisted nodes re-resolved to the
+  tag peels `#v0.5.9`(`a7ec45cc`)/`#v0.1.10`(`c2fbc3e8`) (their lock
+  metadata had rotated in the v1.1.0 wave while stale nodes persisted
+  through npm's git-dep committish cache), `@phlix/ui` stays pinned at
+  the `#v1.1.0` tag, the committed `/app` SPA bundle was regenerated
+  deterministically x2 under the new rolldown 1.5.1 toolchain (356→232
+  tracked files = pure chunk consolidation; all non-logical renames,
+  CSS byte-identical, manifest import/file refs proven self-consistent),
+  and `tests/E2E/Mcp` cross-spawn `7.0.6 → 7.1.2` — the lawful ceiling
+  under `@modelcontextprotocol/sdk 1.32.2`'s `^7.0.5` (registry 8.0.0
+  is out of range; recorded, not forced). `composer` pins needed no
+  change (`phlix-shared ^0.60.0` already current in lock) and CI action
+  seats were already canonical (checkout v7.0.1 / setup-node v7.2.0 /
+  setup-php 2.40.0 pins; hub carries no codeql seats).
+  — 2026-12-16
+
 - Re-vendored the web-ui `@phlix/ui` pin `v1.0.3` → `v1.1.0`
   (tarball `refs/tags/v1.1.0.tar.gz`, peel `ad76a8b5`), rebuilt the committed
   `/app` SPA, and migrated the hub shell to the v1.1.0 lazy locale-loader
