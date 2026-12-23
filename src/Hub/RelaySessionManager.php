@@ -109,8 +109,9 @@ class RelaySessionManager
      * Maximum expired closed rows pruned per {@see reapStaleSessions()} call.
      * Two-phase keyed delete mirrors the heartbeat pruner
      * ({@see \Phlix\Hub\ServerReaper::sweepHeartbeats()}): a non-locking SELECT
-     * picks the expired PKs in primary-key order, then a `DELETE ... WHERE id
-     * IN (...)` locks exactly those rows by PK — avoiding the next-key/gap
+     * picks the expired PKs in `closed_at` order — the order of the index it
+     * scans — then a `DELETE ... WHERE id IN (...)` locks exactly those rows by
+     * PK, in PK order — avoiding the next-key/gap
      * locks a range `DELETE ... WHERE closed_at < cutoff LIMIT n` would take on
      * `idx_relay_sessions_closed_at` against concurrent session-close writes.
      */
@@ -454,7 +455,9 @@ class RelaySessionManager
      *
      *  1. A plain, non-locking consistent SELECT picks the primary keys of up
      *     to {@see RELAY_SESSION_PRUNE_BATCH_SIZE} expired rows, ordered by
-     *     `id`. The `idx_relay_sessions_closed_at` index (migration 057) —
+     *     `closed_at` — the column the scan rides, so the batch drains oldest
+     *     history first without a filesort. The
+     *     `idx_relay_sessions_closed_at` index (migration 057) —
      *     added for exactly this range scan — keeps it tight.
      *  2. `DELETE ... WHERE id IN (:id_0, …)` removes exactly those rows by
      *     PRIMARY KEY (colon-free named placeholders; workerman/mysql prepends
@@ -473,7 +476,7 @@ class RelaySessionManager
             'SELECT id FROM relay_sessions
              WHERE closed_at IS NOT NULL
                AND closed_at < NOW() - INTERVAL :retention DAY
-             ORDER BY id
+             ORDER BY closed_at
              LIMIT ' . self::RELAY_SESSION_PRUNE_BATCH_SIZE,
             ['retention' => $retentionDays],
         );

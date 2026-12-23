@@ -700,8 +700,10 @@ final class ServerReaper
      * session the peer manager still counts on.
      *
      * Two-phase keyed delete (deadlock avoidance), exactly as in
-     * {@see sweepHeartbeats()}: a non-locking PK-ordered SELECT of expired
-     * ids, then `DELETE ... WHERE id IN (...)` by PRIMARY KEY. The predicate
+     * {@see sweepHeartbeats()}: a non-locking SELECT of expired ids ordered by
+     * `last_heartbeat_at` — the indexed scan column, so the batch drains the
+     * oldest-dead rows first without a filesort (hub-tunnel-050) — then
+     * `DELETE ... WHERE id IN (...)` by PRIMARY KEY. The predicate
      * rides `idx_last_heartbeat`; the `alive = 0` filter is checked per row.
      * `last_heartbeat_at` is never rewritten once a row is dead, so the
      * cutoff is stable — no row re-enters the window.
@@ -717,7 +719,7 @@ final class ServerReaper
                     'SELECT id FROM federation_sessions
                      WHERE alive = 0
                        AND last_heartbeat_at < NOW() - INTERVAL :retention DAY
-                     ORDER BY id
+                     ORDER BY last_heartbeat_at
                      LIMIT ' . self::FEDERATION_SESSION_SWEEP_BATCH_SIZE,
                     ['retention' => self::DEFAULT_FEDERATION_SESSION_RETENTION_DAYS],
                 );

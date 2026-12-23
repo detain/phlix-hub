@@ -185,7 +185,10 @@ final class RelaySessionManagerTest extends TestCase
         self::assertStringContainsString('SELECT id FROM relay_sessions', $select['sql']);
         self::assertStringContainsString('closed_at IS NOT NULL', $select['sql']);
         self::assertStringContainsString('NOW() - INTERVAL :retention DAY', $select['sql']);
-        self::assertStringContainsString('ORDER BY id', $select['sql']);
+        // hub-tunnel-050: the batch is ordered by the indexed SCAN column, not
+        // by `id` (which forced a filesort over the whole expired set).
+        self::assertStringContainsString('ORDER BY closed_at', $select['sql']);
+        self::assertStringNotContainsString('ORDER BY id', $select['sql']);
         self::assertStringContainsString('LIMIT 1000', $select['sql']);
         self::assertSame(['retention' => 90], $select['params']);
 

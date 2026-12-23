@@ -710,7 +710,11 @@ final class ServerReaperTest extends TestCase
             'last_heartbeat_at < NOW() - INTERVAL :retention DAY',
             $selectSql,
         );
-        self::assertStringContainsString('ORDER BY id', $selectSql);
+        // hub-tunnel-050: ordered by `last_heartbeat_at`, the column
+        // `idx_last_heartbeat` scans, not by `id` (a filesort over the expired
+        // set). The heartbeat/audit sweeps above keep their PK order.
+        self::assertStringContainsString('ORDER BY last_heartbeat_at', $selectSql);
+        self::assertStringNotContainsString('ORDER BY id', $selectSql);
         self::assertSame(
             ['retention' => ServerReaper::DEFAULT_FEDERATION_SESSION_RETENTION_DAYS],
             $selectParams,
