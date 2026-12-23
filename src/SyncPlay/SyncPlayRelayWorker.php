@@ -1364,6 +1364,15 @@ final class SyncPlayRelayWorker
         $ownerCache = [];
         $closed = 0;
 
+        // Resolved once per sweep instead of once per client mount (hub-tunnel-074),
+        // mirroring the method-at-top fetches above and in
+        // {@see self::validateClientAuth()}. The fail-open `instanceof` guard stays
+        // INSIDE the loop: a container that cannot hand back a ServerInfoHandler
+        // must still sever every mount that already earned a reason earlier in the
+        // iteration, exactly as before this hoist.
+        /** @var ServerInfoHandler $serverInfo */
+        $serverInfo = $this->container->get(ServerInfoHandler::class);
+
         foreach (self::$clients as $connId => $client) {
             $hash = self::$connTokenHashes[$connId] ?? null;
             if ($hash === null) {
@@ -1377,8 +1386,6 @@ final class SyncPlayRelayWorker
             } elseif ($bound['server_id'] !== $client->serverId || $bound['user_id'] !== $client->userId) {
                 $reason = 'token binding drifted';
             } else {
-                /** @var ServerInfoHandler $serverInfo */
-                $serverInfo = $this->container->get(ServerInfoHandler::class);
                 if (!$serverInfo instanceof ServerInfoHandler) {
                     // Ownership cannot be confirmed this tick — keep every mount
                     // (fail-open); the next tick retries.
