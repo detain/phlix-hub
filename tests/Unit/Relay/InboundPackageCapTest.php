@@ -76,6 +76,29 @@ final class InboundPackageCapTest extends TestCase
         'new Worker(WsTlsContext::listenString(',
     ];
 
+    /**
+     * hub-tunnel-020 — every id a connection built by THIS class registered in
+     * Workerman's process-wide table. The vendor constructor books the id
+     * (`TcpConnection.php:444`) and only `destroy()` releases it (`:1277`), so
+     * a case that merely fcloses its socket pair leaves the object live for the
+     * rest of the run. Booking the ids is what lets the suite ASSERT the
+     * release law instead of trusting it.
+     *
+     * @var list<int>
+     */
+    private static array $bookedConnectionIds = [];
+
+    #[\Override]
+    protected function tearDown(): void
+    {
+        // `executionOrder="random"` (phpunit.xml:2) can run the named guard
+        // case BELOW before the case that builds a connection, so the same
+        // assertion has to fire from tearDown to bite on every ordering.
+        self::assertRegistryHoldsNoBookedConnections();
+
+        parent::tearDown();
+    }
+
     private static function bindsWebsocket(string $source): bool
     {
         foreach (self::WEBSOCKET_BIND_MARKERS as $marker) {
@@ -120,6 +143,7 @@ final class InboundPackageCapTest extends TestCase
         /** @var array{0: resource, 1: resource} $pair */
         $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
         $connection = new TcpConnection(new Select(), $pair[0]);
+        self::$bookedConnectionIds[] = $connection->id;
 
         try {
             (InboundPackageCap::onConnect())($connection);
@@ -130,9 +154,47 @@ final class InboundPackageCapTest extends TestCase
                 'the assignment must hit the vendor property the input layer consults',
             );
         } finally {
-            fclose($pair[0]);
+            // hub-tunnel-020: destroy() is the ONLY thing that unregisters a
+            // connection from Workerman's process-wide static table, and it
+            // fcloses $this->socket itself — so only the peer end is left to
+            // close here. Re-closing $pair[0] would trip failOnWarning="true"
+            // (phpunit.xml:2) and turn this cure into a red suite.
+            $connection->destroy();
             fclose($pair[1]);
         }
+    }
+
+    /**
+     * hub-tunnel-020 guard case: the release law asserted, not trusted. The
+     * check is scoped to the ids THIS class booked, because a global "registry
+     * is empty" assertion would go red on the tests/Unit/Http sites that are
+     * still fclose-only — those leak too, but they are another seat's row.
+     *
+     * With executionOrder="random" this case can run BEFORE the case that
+     * builds a connection, so the same helper also fires from tearDown().
+     */
+    public function testTheWorkermanRegistryHoldsNoConnectionsBuiltByThisClass(): void
+    {
+        self::assertRegistryHoldsNoBookedConnections();
+    }
+
+    private static function assertRegistryHoldsNoBookedConnections(): void
+    {
+        $leaked = [];
+        foreach (self::$bookedConnectionIds as $id) {
+            if (array_key_exists($id, TcpConnection::$connections)) {
+                $leaked[] = $id;
+            }
+        }
+
+        self::assertSame(
+            [],
+            $leaked,
+            'every TcpConnection built by this class must be destroy()d: the vendor '
+                . 'constructor registers the id (TcpConnection.php:444) and only '
+                . 'destroy() unregisters it (:1277), so an fclose-only teardown '
+                . 'leaves the connection live for the rest of the run',
+        );
     }
 
     public function testEveryWebsocketWorkerAssignsTheCap(): void
