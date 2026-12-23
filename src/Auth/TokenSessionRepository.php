@@ -576,6 +576,21 @@ class TokenSessionRepository
      * capability-neutral — every family past the newest 200 is still
      * individually revocable by id through the DELETE endpoint.
      *
+     * The sort keys on COALESCE(last_used_at, created_at), not the bare column
+     * (hub-identity-025): a family that has never rotated has no use to sort
+     * by, and MySQL puts NULL last on a DESC page — so the just-signed-in
+     * device is the row a user pruning "old" sessions cannot see, and the
+     * password-reset drain in {@see AuthManager::completePasswordReset()}
+     * iterates exactly this list. Creation is that family's only activity and
+     * the honest fallback key. On the 055 shape `last_used_at` is NOT NULL
+     * DEFAULT CURRENT_TIMESTAMP, so a fresh row already carries its mint
+     * instant: the COALESCE states the ordering guarantee in the query instead
+     * of inheriting it from a column default a hand-patched deploy could
+     * widen. The trade is the sort expression no longer matches the 061
+     * composite's trailing column, so that index serves the (user_id, status)
+     * pair and the page is filesorted — the cost identity-025 accepts to keep
+     * the newest device on it.
+     *
      * @param string $userId Owner.
      *
      * @return list<array{id: string, created_at: string, last_used_at: string,
@@ -587,7 +602,7 @@ class TokenSessionRepository
         $rows = $this->db->query(
             'SELECT id, created_at, last_used_at, device_type, device_name'
             . " FROM auth_token_sessions WHERE user_id = :user_id AND status = 'active'"
-            . ' ORDER BY last_used_at DESC'
+            . ' ORDER BY COALESCE(last_used_at, created_at) DESC'
             . ' LIMIT ' . self::MAX_LISTED_SESSIONS,
             ['user_id' => $userId],
         );
