@@ -305,10 +305,26 @@ final class McpTokenService
     }
 
     /**
-     * Record that a token was just used successfully.
+     * Record that a token was just used successfully, at minute granularity.
      *
      * Separate from {@see validate()} (which must stay a pure read) so the
-     * write happens once per authenticated request rather than once per lookup.
+     * write happens on the authenticated request rather than once per lookup.
+     *
+     * The write is COARSENED in SQL (hub-identity-029): the extra WHERE arm
+     * `AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL 60 SECOND)`
+     * matches the row only when its stored value is outside the window, so the
+     * first touch of a token in any 60-second span changes the row and every
+     * later touch inside that span matches nothing and affects 0 rows. A busy
+     * MCP client therefore costs one UPDATE per minute per token instead of one
+     * per JSON-RPC message — that is what removes the same-row lock churn and
+     * the redo amplification on the shared `mcp_tokens` table. Nothing is lost:
+     * the column only feeds the management list's "last used" value, and
+     * `IS NULL` keeps a never-used token's first touch writable, so "never
+     * used" stays distinguishable from "used this minute".
+     *
+     * MySQL evaluates WHERE against the stored row (the SET applies afterwards),
+     * so the guard needs no read-then-write dance: it stays the single
+     * statement it always was, with the id bound as a named `:id` placeholder.
      *
      * @param string $tokenId `mcp_tokens.id` of the row to touch.
      */
@@ -319,7 +335,9 @@ final class McpTokenService
         }
 
         $this->db->query(
-            'UPDATE mcp_tokens SET last_used_at = NOW() WHERE id = :id',
+            'UPDATE mcp_tokens SET last_used_at = NOW()'
+                . ' WHERE id = :id'
+                . ' AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL 60 SECOND)',
             ['id' => $tokenId],
         );
     }

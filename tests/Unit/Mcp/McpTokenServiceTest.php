@@ -347,14 +347,25 @@ final class McpTokenServiceTest extends TestCase
         self::assertSame(['active'], array_keys($survivors));
     }
 
-    public function testTouchUpdatesLastUsedAndIgnoresAnEmptyId(): void
+    /**
+     * hub-identity-029: touch() still issues exactly one statement per call
+     * (the empty-id short-circuit is unaffected), but the statement is the
+     * guarded shape — the SET plus the minute-window arm — pinned verbatim so
+     * a future edit that drops the guard or re-interpolates the id reddens here.
+     */
+    public function testTouchIssuesOneGuardedStatementAndIgnoresAnEmptyId(): void
     {
         $db = $this->createMock(Connection::class);
         $db->expects(self::once())
             ->method('query')
             ->willReturnCallback(function (string $sql, array $params): int {
-                self::assertStringContainsString('last_used_at = NOW()', $sql);
-                self::assertSame('row-1', $params['id']);
+                self::assertSame(
+                    'UPDATE mcp_tokens SET last_used_at = NOW()'
+                        . ' WHERE id = :id'
+                        . ' AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL 60 SECOND)',
+                    $sql,
+                );
+                self::assertSame(['id' => 'row-1'], $params);
 
                 return 1;
             });
@@ -362,6 +373,58 @@ final class McpTokenServiceTest extends TestCase
         $service = new McpTokenService($db);
         $service->touch('');
         $service->touch('row-1');
+    }
+
+    /**
+     * hub-identity-029 acceptance: two touches inside the window ⇒ the second
+     * statement affects 0 rows. The fake below emulates MySQL's UPDATE
+     * semantics — WHERE is evaluated against the STORED row and SET applies
+     * only to rows that match — so the guard is under test, not narrated: a
+     * touch() that dropped the window arm would return 1 twice and redden the
+     * middle assertion. The `IS NULL` arm is exercised too: a never-used token
+     * is writable on its first touch, keeping "never used" distinguishable
+     * from "used this minute" for the admin list.
+     */
+    public function testTwoTouchesInsideTheWindowAndTheSecondAffectsZeroRows(): void
+    {
+        $now = time();
+        /** @var array<string, int|null> $stored row id => stored last_used_at (unix seconds, null = never used) */
+        $stored = ['row-1' => null];
+
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::exactly(3))
+            ->method('query')
+            ->willReturnCallback(function (string $sql, array $params) use (&$stored, $now): int {
+                self::assertSame(
+                    'UPDATE mcp_tokens SET last_used_at = NOW()'
+                        . ' WHERE id = :id'
+                        . ' AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL 60 SECOND)',
+                    $sql,
+                );
+                /** @var array<string, string> $params */
+                $id = $params['id'];
+                $prev = $stored[$id];
+                if ($prev !== null && $prev >= $now - 60) {
+                    // Inside the window: MySQL matches no row, writes nothing.
+                    return 0;
+                }
+
+                $stored[$id] = $now;
+
+                return 1;
+            });
+
+        $service = new McpTokenService($db);
+
+        $service->touch('row-1');
+        self::assertSame($now, $stored['row-1'], 'first touch of a never-used token must write');
+
+        $service->touch('row-1');
+        self::assertSame($now, $stored['row-1'], 'a second touch inside the window must affect 0 rows');
+
+        $stored['row-1'] = $now - 61;
+        $service->touch('row-1');
+        self::assertSame($now, $stored['row-1'], 'once the window lapses the next touch writes again');
     }
 
     /**
