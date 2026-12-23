@@ -458,7 +458,23 @@ class UserRepository
             $this->db->commitTrans();
             return true;
         } catch (Throwable $e) {
-            $this->db->rollBackTrans();
+            // The rollback is best-effort: when the connection is sick enough
+            // that ROLLBACK itself throws, that secondary failure must not
+            // mask the original persist error (hub-identity-024). Guard the
+            // rollback in its own try/catch, log the secondary through the
+            // repo's un-logged-class idiom (no logger is injected here), and
+            // rethrow $e so the caller still sees why the mutation failed.
+            // Mirrors AuthManager::register()'s rollback shape.
+            try {
+                $this->db->rollBackTrans();
+            } catch (Throwable $rollbackError) {
+                error_log(
+                    '[phlix-hub][UserRepository::mutateRemovingAdmin] roll back of a failed'
+                    . ' last-admin mutation threw; original failure rethrown: '
+                    . $rollbackError->getMessage(),
+                );
+            }
+
             throw $e;
         }
     }

@@ -88,6 +88,9 @@ final class LastAdminAtomicGuardTest extends TestCase
 
     private bool $failNextWrite = false;
 
+    /** When true the next rollBackTrans() throws — models a sick connection. */
+    private bool $failNextRollback = false;
+
     private Connection $db;
 
     #[\Override]
@@ -98,6 +101,7 @@ final class LastAdminAtomicGuardTest extends TestCase
         $this->pending = [];
         $this->inTx = false;
         $this->failNextWrite = false;
+        $this->failNextRollback = false;
         $this->db = $this->makeRecorder();
     }
 
@@ -301,6 +305,48 @@ final class LastAdminAtomicGuardTest extends TestCase
         self::assertSame(1, $this->isAdminFlag('alice'));
     }
 
+    public function testRollbackFailurePreservesOriginalExceptionAndLogsSecondary(): void
+    {
+        $this->seedRow('u-1', 'alice', 1);
+        $this->seedRow('u-2', 'bob', 1);
+        $this->failNextWrite = true;
+        $this->failNextRollback = true;
+
+        // UserRepository has no injected logger, so the repo idiom for a
+        // class that cannot reach LoggerFactory is error_log() (see
+        // PasswordResetService). Point the ini target at a temp file and
+        // assert the secondary lands there.
+        $logFile = tempnam(sys_get_temp_dir(), 'px-identity-021-');
+        self::assertIsString($logFile);
+        $previousLog = ini_get('error_log');
+        ini_set('error_log', $logFile);
+
+        try {
+            try {
+                (new UserRepository($this->db))->setAdminGuardingLastAdmin('u-1', false);
+                self::fail('expected the persist failure to survive a throwing rollback');
+            } catch (RuntimeException $e) {
+                // The ORIGINAL failure surfaces — an unguarded rollback call
+                // would have replaced this with 'rollback connection dead'
+                // and lost the persist error entirely (hub-identity-024).
+                self::assertSame('db down', $e->getMessage());
+            }
+
+            self::assertSame(['BEGIN', 'LOCK', 'WRITE', 'ROLLBACK'], $this->events);
+            $logged = file_get_contents($logFile);
+            self::assertIsString($logged);
+            self::assertStringContainsString('roll back of a failed', $logged);
+            self::assertStringContainsString('rollback connection dead', $logged);
+        } finally {
+            ini_set('error_log', (string) $previousLog);
+            unlink($logFile);
+        }
+
+        // The rollback still discarded the staged write: the demote never
+        // lands, whatever the failed ROLLBACK did to the connection.
+        self::assertSame(1, $this->isAdminFlag('alice'));
+    }
+
     private function promoteTester(): CommandTester
     {
         $application = new Application();
@@ -355,6 +401,13 @@ final class LastAdminAtomicGuardTest extends TestCase
             $this->events[] = 'ROLLBACK';
             $this->pending = [];
             $this->inTx = false;
+            if ($this->failNextRollback) {
+                // A connection sick enough to fail its own ROLLBACK: the
+                // secondary throws out of rollBackTrans() (hub-identity-024).
+                $this->failNextRollback = false;
+
+                throw new RuntimeException('rollback connection dead');
+            }
 
             return true;
         });
