@@ -140,7 +140,8 @@ final class MigrateCommand extends Command
         try {
             /** @var mixed $lockResult */
             $lockResult = $lock->query(
-                "SELECT GET_LOCK('" . self::LOCK_NAME . "', " . self::LOCK_TIMEOUT_SECONDS . ") AS acquired",
+                'SELECT GET_LOCK(:lock_name, :lock_timeout) AS acquired',
+                ['lock_name' => self::LOCK_NAME, 'lock_timeout' => self::LOCK_TIMEOUT_SECONDS],
             );
             if (is_array($lockResult)) {
                 /** @var mixed $lockRow */
@@ -180,7 +181,10 @@ final class MigrateCommand extends Command
             // Best-effort release: even if this statement dies, MySQL frees
             // the lock when the holding session ends (process exit closes it).
             try {
-                $lock->query("SELECT RELEASE_LOCK('" . self::LOCK_NAME . "') AS released");
+                $lock->query(
+                    'SELECT RELEASE_LOCK(:lock_name) AS released',
+                    ['lock_name' => self::LOCK_NAME],
+                );
             } catch (Throwable) {
                 // Ignored — session teardown is the backstop.
             }

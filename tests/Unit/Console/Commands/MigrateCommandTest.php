@@ -51,6 +51,14 @@ final class MigrateCommandTest extends TestCase
      */
     private array $lockSqls = [];
 
+    /**
+     * Bind array the lock double last saw, keyed by arm. The lock identity
+     * (name + timeout) now travels as named :param values, never as SQL text.
+     *
+     * @var array<string, mixed>
+     */
+    private array $lockBinds = [];
+
     /** How many times the default/explicit lock provider was invoked. */
     private int $lockProviderInvocations = 0;
 
@@ -107,10 +115,12 @@ final class MigrateCommandTest extends TestCase
     ): Connection {
         $lock = $this->createMock(Connection::class);
         $lock->method('query')->willReturnCallback(
-            function (string $sql) use ($getLockResult, $getError): mixed {
+            /** @param mixed $binds the named-placeholder bind array the command passed */
+            function (string $sql, mixed $binds = null) use ($getLockResult, $getError): mixed {
                 if (str_contains($sql, 'GET_LOCK')) {
                     $this->calls[] = 'get';
                     $this->lockSqls['get'] = $sql;
+                    $this->lockBinds['get'] = $binds;
                     if ($getError !== null) {
                         throw $getError;
                     }
@@ -120,6 +130,7 @@ final class MigrateCommandTest extends TestCase
 
                 $this->calls[] = 'release';
                 $this->lockSqls['release'] = $sql;
+                $this->lockBinds['release'] = $binds;
 
                 return [['released' => 1]];
             }
@@ -141,8 +152,16 @@ final class MigrateCommandTest extends TestCase
         // The whole point of S-hub-once-26: the console path must request the
         // SAME server-wide lock name and timeout as scripts/run-migrations.php
         // (that identity is what makes the two appliers mutually exclusive).
-        self::assertStringContainsString("GET_LOCK('phlix_hub_migrations', 300)", $this->lockSqls['get']);
-        self::assertStringContainsString("RELEASE_LOCK('phlix_hub_migrations')", $this->lockSqls['release']);
+        // hub-identity-034: the identity travels as named :param binds — the
+        // statements must stay interpolation-free, so the pins check the
+        // placeholder SQL text AND the bound values.
+        self::assertSame('SELECT GET_LOCK(:lock_name, :lock_timeout) AS acquired', $this->lockSqls['get']);
+        self::assertSame(
+            ['lock_name' => 'phlix_hub_migrations', 'lock_timeout' => 300],
+            $this->lockBinds['get'],
+        );
+        self::assertSame('SELECT RELEASE_LOCK(:lock_name) AS released', $this->lockSqls['release']);
+        self::assertSame(['lock_name' => 'phlix_hub_migrations'], $this->lockBinds['release']);
         // Strict sandwich: acquire → apply → release.
         self::assertSame(['get', 'apply', 'release'], $this->calls);
     }
