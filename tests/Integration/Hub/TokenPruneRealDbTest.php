@@ -26,8 +26,9 @@ use PHPUnit\Framework\Attributes\Group;
  *  - expired-BEYOND-grace rows go (arm A),
  *  - a row expired only INSIDE the grace window survives (the 1-day / 30-day
  *    grace is real, not decorative),
- *  - revoked-but-unexpired rows go (arm B — the arm that previously had NO
- *    index at all),
+ *  - revoked PAST the grace rows go (arm B — the arm that previously had NO
+ *    index at all), and — hub-identity-032 on the MCP table — a freshly
+ *    revoked row survives the next tick so its owner can still see it,
  *  - fresh active rows survive,
  *  - a row matched by BOTH arms is deleted once, and the second tick is a
  *    clean zero,
@@ -85,18 +86,33 @@ final class TokenPruneRealDbTest extends RealDatabaseTestCase
 
     public function testMcpPruneArmsHonourTheThirtyDayGrace(): void
     {
+        // a: expired 31 days ago, never revoked            → arm A deletes
+        // b: expired 29 days ago                           → must survive (grace)
+        // c: revoked 1 h ago, expiry in the future         → must survive
+        //    (hub-identity-032: the revoked arm carries the same 30-day grace
+        //    as the expired arm — a freshly revoked PAT stays listable so the
+        //    owner's post-incident history is real, not one sweep tick long)
+        // d: revoked 31 days ago, expiry in the future     → arm B deletes
+        //    at day-30, once the grace has passed
         $this->insertMcpToken('bbbbbbbb-0000-4000-8000-00000000000a', -31 * 86400, null);
         $this->insertMcpToken('bbbbbbbb-0000-4000-8000-00000000000b', -29 * 86400, null);
         $this->insertMcpToken('bbbbbbbb-0000-4000-8000-00000000000c', 86400, -3600);
+        $this->insertMcpToken('bbbbbbbb-0000-4000-8000-00000000000d', 86400, -31 * 86400);
 
         $service = new McpTokenService($this->db);
 
         self::assertSame(
             2,
             $service->pruneExpiredTokens(),
-            'a (31-day-expired) and c (revoked) go; b (29-day) keeps its grace',
+            'a (31-day-expired) and d (31-day-revoked) go; b (29-day expiry) and '
+                . 'c (freshly revoked) keep their grace',
         );
-        self::assertSame(['bbbbbbbb-0000-4000-8000-00000000000b'], $this->remainingMcpTokenIds());
+        self::assertSame(
+            ['bbbbbbbb-0000-4000-8000-00000000000b', 'bbbbbbbb-0000-4000-8000-00000000000c'],
+            $this->remainingMcpTokenIds(),
+        );
+
+        self::assertSame(0, $service->pruneExpiredTokens(), 'second tick must be a clean zero');
     }
 
     public function testMigration051CreatesBothRevokedAtIndexes(): void

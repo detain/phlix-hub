@@ -282,8 +282,14 @@ final class McpTokenServiceTest extends TestCase
     /**
      * Review hub Minor 42 (mirror of the client-relay-token law): the MCP
      * prune is two independent indexed batch arms — expired-by-30-days and
-     * revoked — each a non-locking PK SELECT (capped at 1000) followed by a
-     * keyed DELETE. The old joined single DELETE is the shape this pin kills.
+     * revoked-by-30-days — each a non-locking PK SELECT (capped at 1000)
+     * followed by a keyed DELETE. The old joined single DELETE is the shape
+     * this pin kills.
+     *
+     * hub-identity-032: the revoked arm carries the SAME grace as the expired
+     * arm (one shared width), so a freshly revoked PAT survives the next tick
+     * and stays listable; at day-30 it goes. The bare `revoked_at IS NOT NULL`
+     * arm that deleted at the next sweep is the shape this half kills.
      */
     public function testPruneRemovesLongExpiredOrRevokedRows(): void
     {
@@ -291,7 +297,8 @@ final class McpTokenServiceTest extends TestCase
         $day = 86400;
         $rows = [
             'expired' => ['id' => 'expired', 'expires_at' => $now - 31 * $day, 'revoked_at' => null],
-            'revoked' => ['id' => 'revoked', 'expires_at' => $now + 86400,     'revoked_at' => $now - $day],
+            'revoked' => ['id' => 'revoked', 'expires_at' => $now + 86400,     'revoked_at' => $now - 31 * $day],
+            'fresh-revoked' => ['id' => 'fresh-revoked', 'expires_at' => $now + 86400, 'revoked_at' => $now - 60],
             'active'  => ['id' => 'active',  'expires_at' => $now + 86400,     'revoked_at' => null],
         ];
 
@@ -310,7 +317,8 @@ final class McpTokenServiceTest extends TestCase
                     foreach ($survivors as $row) {
                         $hit = match ($arm[1]) {
                             'expires_at < NOW() - INTERVAL 30 DAY' => $row['expires_at'] < $now - 30 * $day,
-                            'revoked_at IS NOT NULL' => $row['revoked_at'] !== null,
+                            'revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL 30 DAY'
+                                => $row['revoked_at'] !== null && $row['revoked_at'] < $now - 30 * $day,
                             default => self::fail('unexpected prune arm: ' . $arm[1]),
                         };
                         if ($hit) {
@@ -341,10 +349,12 @@ final class McpTokenServiceTest extends TestCase
         self::assertSame([
             'SELECT id FROM mcp_tokens WHERE expires_at < NOW() - INTERVAL 30 DAY ORDER BY id LIMIT 1000',
             'DELETE FROM mcp_tokens WHERE id IN (:id_0)',
-            'SELECT id FROM mcp_tokens WHERE revoked_at IS NOT NULL ORDER BY id LIMIT 1000',
+            'SELECT id FROM mcp_tokens WHERE revoked_at IS NOT NULL'
+                . ' AND revoked_at < NOW() - INTERVAL 30 DAY'
+                . ' ORDER BY id LIMIT 1000',
             'DELETE FROM mcp_tokens WHERE id IN (:id_0)',
         ], $seen);
-        self::assertSame(['active'], array_keys($survivors));
+        self::assertSame(['fresh-revoked', 'active'], array_keys($survivors));
     }
 
     /**

@@ -91,6 +91,29 @@ final class McpTokenService
     private const int PRUNE_BATCH_SIZE = 1000;
 
     /**
+     * Janitor grace window carried by BOTH arms of
+     * {@see self::pruneExpiredTokens()} — how long a dead row (expired OR
+     * revoked) stays in `mcp_tokens`, and therefore stays listable by
+     * {@see self::listForUser()}.
+     *
+     * ONE width for both arms is the point (hub-identity-032): the expired arm
+     * always had it, while the revoked arm deleted at the next sweep tick, so
+     * the owner-visible history of a revocation was whatever fell between
+     * {@see self::revokeForUser()} and the reaper's cadence — effectively
+     * nothing — against a listing docblock that promises revoked rows are
+     * included "so the owner can see the history". Post-incident review asks
+     * "which PAT did the attacker mint, and when were they cut off?", and only
+     * a surviving revoked row can answer the second half.
+     *
+     * No security cost: the credential is already dead at revoke time, because
+     * {@see self::validate()} reads `revoked_at` on every request.
+     *
+     * Interpolated into SQL as a bounded compile-time int — this file's own
+     * `LIMIT ' . self::MAX_LISTED_TOKENS` idiom — never from input.
+     */
+    private const int PRUNE_GRACE_DAYS = 30;
+
+    /**
      * Listing page ceiling for {@see self::listForUser()}.
      *
      * Law parity with TokenSessionRepository::MAX_LISTED_SESSIONS (D1a): an
@@ -348,6 +371,11 @@ final class McpTokenService
      * Returns metadata ONLY — never `token_hash`, and there is no column that
      * could return the plaintext. Revoked and expired rows are included so the
      * owner can see the history; each row carries the flags to render that.
+     * The history is real, not decorative (hub-identity-032): a revoked or
+     * expired row stays in the table — and therefore listable here — for
+     * {@see self::PRUNE_GRACE_DAYS} days before
+     * {@see self::pruneExpiredTokens()} sweeps it, so a post-incident review
+     * can still ask which PAT was minted and when its owner was cut off.
      * The page is capped at {@see self::MAX_LISTED_TOKENS} newest rows; a row
      * past the tail is still revocable, because revocation keys on the id and
      * never consults this list.
@@ -484,29 +512,39 @@ final class McpTokenService
     }
 
     /**
-     * Prune tokens that expired more than 30 days ago OR were revoked.
+     * Prune tokens that expired more than {@see self::PRUNE_GRACE_DAYS} days
+     * ago OR were revoked more than that same grace ago.
      *
      * Mirrors {@see \Phlix\Hub\Hub\ClientRelayTokenService::pruneExpiredTokens()},
      * with a wider grace window because MCP tokens are long-lived and an
      * operator investigating "why did my agent stop working" wants the expired
      * row to still be listable for a while.
      *
+     * hub-identity-032: BOTH arms carry that same grace. The revoked arm used
+     * to be a bare `revoked_at IS NOT NULL`, so a freshly revoked PAT vanished
+     * at the next sweep tick — the owner-visible history of a revocation was
+     * whatever fell between {@see self::revokeForUser()} and the reaper's
+     * cadence, which contradicted {@see self::listForUser()}'s promise that
+     * revoked rows stay listable. Now a revoked row survives 30 days and goes
+     * at the same width as an expired one, one shared constant.
+     *
      * H-D2's OR is STRUCTURAL here (review hub Minor 42): two independent
-     * {@see KeySweeper} arms — expired-by-grace and revoked — whose deletions
-     * sum, each bounded per tick and keyed by PRIMARY KEY through the
-     * `idx_mcp_tokens_expires_at` (044) and `idx_mcp_tokens_revoked_at` (051)
-     * indexes. An AND-style single statement is no longer expressible, which
-     * is the point: the old text needed precedence commentary precisely because
-     * the one-character regression was live.
+     * {@see KeySweeper} arms — expired-by-grace and revoked-by-grace — whose
+     * deletions sum, each bounded per tick and keyed by PRIMARY KEY through
+     * the `idx_mcp_tokens_expires_at` (044) and `idx_mcp_tokens_revoked_at`
+     * (051) indexes. An AND-style single statement is no longer expressible,
+     * which is the point: the old text needed precedence commentary precisely
+     * because the one-character regression was live.
      *
      * @return int Number of rows deleted across both arms.
      */
     public function pruneExpiredTokens(): int
     {
         $sweeper = new KeySweeper($this->db, 'mcp_tokens', self::PRUNE_BATCH_SIZE);
+        $grace = ' INTERVAL ' . self::PRUNE_GRACE_DAYS . ' DAY';
 
-        return $sweeper->sweep('expires_at < NOW() - INTERVAL 30 DAY')
-            + $sweeper->sweep('revoked_at IS NOT NULL');
+        return $sweeper->sweep('expires_at < NOW() -' . $grace)
+            + $sweeper->sweep('revoked_at IS NOT NULL AND revoked_at < NOW() -' . $grace);
     }
 
     /**

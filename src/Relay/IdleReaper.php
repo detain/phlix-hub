@@ -573,7 +573,10 @@ final class IdleReaper
      *    maintenance pass is where the stale sidecar is actually reclaimed
      *    instead of lingering until the next {@see Ed25519KeyManager::rotate()}.
      *  - S62 {@see McpTokenService::pruneExpiredTokens()}: prune MCP personal
-     *    access tokens that expired more than 30 days ago OR were revoked. This
+     *    access tokens that expired more than 30 days ago OR were revoked more
+     *    than 30 days ago (hub-identity-032: the revoked arm carries the same
+     *    grace as the expired arm, so a freshly revoked PAT stays listable for
+     *    post-incident review). This
      *    pruner lives HERE rather than on a timer of its own deliberately: a
      *    bare `Timer::add(86400, …)` never fires on a box that restarts more
      *    often than once a day, so a daily self-armed timer would silently never
