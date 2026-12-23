@@ -349,7 +349,7 @@ final class AuthControllerTest extends TestCase
     {
         $mgr = $this->authMgr();
         $mgr->method('register')->willThrowException(
-            new InvalidArgumentException('Password must be at least 8 characters')
+            new InvalidArgumentException('Password must be at least 8 bytes')
         );
 
         $controller = $this->controller($mgr);

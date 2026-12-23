@@ -205,11 +205,11 @@ final class PasswordHasherMintSiteCensusTest extends TestCase
         $this->assertSame(4096, PasswordHasher::MAX_PASSWORD_LENGTH);
 
         $this->assertSame(
-            'Password must be at least 8 characters',
+            'Password must be at least 8 bytes',
             PasswordHasher::lengthPolicyFailure('short7'),
         );
         $this->assertSame(
-            'Password must be at most 4096 characters',
+            'Password must be at most 4096 bytes',
             PasswordHasher::lengthPolicyFailure(str_repeat('a', 4097)),
         );
         $this->assertNull(PasswordHasher::lengthPolicyFailure('abcdefgh'));

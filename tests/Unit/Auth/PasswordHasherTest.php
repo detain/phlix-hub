@@ -166,4 +166,63 @@ final class PasswordHasherTest extends TestCase
                 . 'same — regenerate the dummy hash in lockstep with any options change.'
         );
     }
+
+    /**
+     * hub-identity-023: the length policy seam measures BYTES — both guards
+     * are strlen() — and the refusal text says so. This multibyte dataset
+     * pins the boundary semantics the old "characters" wording lied about:
+     * a secret is accepted or refused by its UTF-8 byte length even where
+     * that diverges from its character count, and each refusal names bytes.
+     *
+     * @return iterable<string, array{string, int, int, string|null}>
+     *         password, its byte length, its character length, expected refusal
+     */
+    public static function multibyteLengthPolicyProvider(): iterable
+    {
+        // Three 4-byte emoji are 12 bytes but only 3 characters: the byte
+        // floor accepts what a character floor would refuse.
+        yield 'emoji-above-byte-floor' => ['😀😀😀', 12, 3, null];
+
+        // Three 2-byte é are 6 bytes: refused on bytes, and the refusal
+        // text says bytes.
+        yield 'accent-floor-refusal' => [
+            'ééé',
+            6,
+            3,
+            'Password must be at least 8 bytes',
+        ];
+
+        // Exactly 8 bytes (4 × 2-byte é) sits ON the inclusive floor:
+        // accepted even though it is only 4 characters.
+        yield 'accent-exact-byte-floor' => ['éééé', 8, 4, null];
+
+        // 2048 × 2-byte é are exactly 4096 bytes: ON the inclusive ceiling,
+        // while counting only 2048 characters.
+        yield 'accent-exact-byte-ceiling' => [str_repeat('é', 2048), 4096, 2048, null];
+
+        // One more é crosses the ceiling at 4098 bytes while still being
+        // only 2049 characters — a character bound would accept it, the
+        // byte bound refuses with the bytes wording.
+        yield 'accent-ceiling-refusal' => [
+            str_repeat('é', 2049),
+            4098,
+            2049,
+            'Password must be at most 4096 bytes',
+        ];
+    }
+
+    #[DataProvider('multibyteLengthPolicyProvider')]
+    public function testLengthPolicyMeasuresBytesAndSaysBytes(
+        string $password,
+        int $bytes,
+        int $chars,
+        ?string $expectedFailure,
+    ): void {
+        // Dataset self-check: the two measures really do diverge in each
+        // case, or the case would not prove which one the seam applies.
+        $this->assertSame($bytes, strlen($password));
+        $this->assertSame($chars, mb_strlen($password, 'UTF-8'));
+
+        $this->assertSame($expectedFailure, PasswordHasher::lengthPolicyFailure($password));
+    }
 }

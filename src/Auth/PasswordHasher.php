@@ -111,10 +111,10 @@ final class PasswordHasher
     public static function lengthPolicyFailure(string $password): ?string
     {
         if (strlen($password) < self::MIN_PASSWORD_LENGTH) {
-            return 'Password must be at least ' . self::MIN_PASSWORD_LENGTH . ' characters';
+            return 'Password must be at least ' . self::MIN_PASSWORD_LENGTH . ' bytes';
         }
         if (strlen($password) > self::MAX_PASSWORD_LENGTH) {
-            return 'Password must be at most ' . self::MAX_PASSWORD_LENGTH . ' characters';
+            return 'Password must be at most ' . self::MAX_PASSWORD_LENGTH . ' bytes';
         }
 
         return null;

@@ -254,7 +254,7 @@ final class UserCreateCommandTest extends TestCase
         );
 
         self::assertSame(Command::INVALID, $exitCode);
-        self::assertSame("Password must be at least 8 characters\n", $tester->getDisplay());
+        self::assertSame("Password must be at least 8 bytes\n", $tester->getDisplay());
     }
 
     public function testCliRegistrationFieldParityRefusesOversizedPasswordWithRegisterMessage(): void
@@ -269,7 +269,7 @@ final class UserCreateCommandTest extends TestCase
         );
 
         self::assertSame(Command::INVALID, $exitCode);
-        self::assertSame("Password must be at most 4096 characters\n", $tester->getDisplay());
+        self::assertSame("Password must be at most 4096 bytes\n", $tester->getDisplay());
     }
 
     /**

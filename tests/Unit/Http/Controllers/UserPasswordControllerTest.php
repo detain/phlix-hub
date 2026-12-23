@@ -104,7 +104,7 @@ final class UserPasswordControllerTest extends TestCase
     {
         $auth = $this->authMgr();
         $auth->method('changePassword')
-            ->willThrowException(new InvalidArgumentException('Password must be at least 8 characters'));
+            ->willThrowException(new InvalidArgumentException('Password must be at least 8 bytes'));
 
         $response = $this->controller($auth)->changePassword(
             $this->request(['current_password' => 'current-secret', 'new_password' => 'short']),
@@ -113,7 +113,7 @@ final class UserPasswordControllerTest extends TestCase
         self::assertSame(400, $response->statusCode);
         $payload = self::arrayNode(json_decode($response->body, true));
         self::assertSame('validation_failed', $payload['code']);
-        self::assertSame('Password must be at least 8 characters', $payload['error']);
+        self::assertSame('Password must be at least 8 bytes', $payload['error']);
     }
 
     public function testExhaustedBudgetReturns429WithRetryAfter(): void

@@ -317,7 +317,7 @@ final class AuthManagerPasswordResetTest extends TestCase
             $manager->completePasswordReset('good-token', 'short', self::IP);
             self::fail('expected the public policy rejection');
         } catch (InvalidArgumentException $e) {
-            self::assertSame('Password must be at least 8 characters', $e->getMessage());
+            self::assertSame('Password must be at least 8 bytes', $e->getMessage());
         }
 
         // A typo must NOT burn the token or the budget: the owner retries.

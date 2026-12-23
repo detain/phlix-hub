@@ -124,7 +124,7 @@ final class AuthManagerTest extends TestCase
         $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
 
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Password must be at least 8 characters');
+        $this->expectExceptionMessage('Password must be at least 8 bytes');
         $mgr->register('alice', 'a@example.com', 'short');
     }
 

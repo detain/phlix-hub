@@ -185,7 +185,7 @@ final class PasswordResetControllerTest extends TestCase
     {
         $auth = $this->authMgr();
         $auth->method('completePasswordReset')
-            ->willThrowException(new InvalidArgumentException('Password must be at least 8 characters'));
+            ->willThrowException(new InvalidArgumentException('Password must be at least 8 bytes'));
 
         $response = $this->controller($auth)->reset($this->request([
             'token' => 't-1',
@@ -195,7 +195,7 @@ final class PasswordResetControllerTest extends TestCase
         self::assertSame(400, $response->statusCode);
         $payload = $this->arrayNode(json_decode($response->body, true));
         self::assertSame('validation_failed', $payload['code']);
-        self::assertSame('Password must be at least 8 characters', $payload['error']);
+        self::assertSame('Password must be at least 8 bytes', $payload['error']);
     }
 
     public function testResetRateLimitIsTheShared429Fold(): void

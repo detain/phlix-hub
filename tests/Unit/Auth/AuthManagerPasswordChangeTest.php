@@ -131,7 +131,7 @@ final class AuthManagerPasswordChangeTest extends TestCase
         $repo->expects(self::never())->method('update');
 
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Password must be at least 8 characters');
+        $this->expectExceptionMessage('Password must be at least 8 bytes');
         $mgr->changePassword('u-1', 'current-secret', 'short');
     }
 
@@ -144,7 +144,7 @@ final class AuthManagerPasswordChangeTest extends TestCase
         $repo->expects(self::never())->method('update');
 
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Password must be at most 4096 characters');
+        $this->expectExceptionMessage('Password must be at most 4096 bytes');
         $mgr->changePassword('u-1', 'current-secret', str_repeat('a', 4097));
     }
 
@@ -309,7 +309,7 @@ final class AuthManagerPasswordChangeTest extends TestCase
             $mgr->changePassword('u-1', 'current-secret', 'short');
             self::fail('Expected the policy InvalidArgumentException');
         } catch (InvalidArgumentException $e) {
-            self::assertSame('Password must be at least 8 characters', $e->getMessage());
+            self::assertSame('Password must be at least 8 bytes', $e->getMessage());
         }
     }
 
