@@ -847,7 +847,30 @@ final class RelayWorker
                 null,
             );
         } catch (Throwable $e) {
-            $connection->close('internal_error');
+            // HUB-OBS-002: this catch swallowed the Throwable in total silence.
+            // A container miss above, or the wiring/DB InvalidArgumentException
+            // that Tunnel::handleHelloFrame() deliberately rethrows, closed the
+            // socket and vanished from the relay channel — while every boundary
+            // reject just above logs its reason. LOG-ONLY: the close reason on
+            // the wire is unchanged.
+            //
+            // REDACTION LAW (see {@see rejectHelloBeforeTunnel()}): `remote_ip`
+            // is the only correlator here. $serverId and everything else decoded
+            // from this HELLO are payload-derived and stay out of the context —
+            // the payload carries the server's durable enrollment JWT.
+            $closeReason = 'internal_error';
+
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'Relay: server HELLO handler threw; closing connection',
+                [
+                    'reason'    => $closeReason,
+                    'remote_ip' => $connection->getRemoteIp(),
+                    'error'     => $e->getMessage(),
+                    'class'     => get_class($e),
+                ],
+            );
+
+            $connection->close($closeReason);
         }
     }
 

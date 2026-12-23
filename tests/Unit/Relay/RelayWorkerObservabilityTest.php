@@ -25,6 +25,7 @@ use Workerman\Connection\TcpConnection;
 
 use function in_array;
 use function json_encode;
+use function substr_count;
 
 /**
  * Observability pins for {@see RelayWorker} — F-3/F-4 of the live-host review
@@ -216,6 +217,82 @@ final class RelayWorkerObservabilityTest extends TestCase
         self::assertStringNotContainsString(self::FAKE_JWT, $log);
     }
 
+    // ---- HUB-OBS-002: the Throwable catch now logs before it closes -------
+
+    public function testHelloHandlerThrowLogsOneRecordWithReasonAndPeerIdBeforeTheClose(): void
+    {
+        // HUB-OBS-002: the catch at the end of handleHello() used to close the
+        // socket in total silence, so a container miss vanished from the relay
+        // channel. This drives that catch through the container arm and pins
+        // the acceptance: exactly ONE record, carrying the close reason and the
+        // peer id, and the unchanged close on the wire.
+        $relay = new RelayWorker($this->buildMissingTunnelManagerContainer(), 0);
+
+        $serverWs = $this->createMock(TcpConnection::class);
+        $serverWs->method('getRemoteIp')->willReturn('203.0.113.44');
+        // LOG-ONLY law: the wire close is byte-identical to the pre-observability
+        // behavior — same reason, still exactly once.
+        $serverWs->expects($this->once())->method('close')->with('internal_error');
+
+        $relay->onMessage($serverWs, (string) json_encode([
+            'type' => 'hello',
+            'server_id' => 'unresolvable-server',
+            'enrollment_jwt' => self::FAKE_JWT,
+        ], JSON_THROW_ON_ERROR));
+
+        $log = $this->capturedLoggerOutput();
+        self::assertSame(1, substr_count($log, "\n"), 'the handler fault must emit exactly one record');
+        self::assertStringContainsString('Relay: server HELLO handler threw; closing connection', $log);
+        self::assertStringContainsString('"reason":"internal_error"', $log);
+        self::assertStringContainsString('"remote_ip":"203.0.113.44"', $log);
+        // REDACTION LAW with teeth: the payload carried a (fake) durable bearer
+        // credential and a server_id — neither may reach the log.
+        self::assertStringNotContainsString(self::FAKE_JWT, $log);
+        self::assertStringNotContainsString('unresolvable-server', $log);
+        self::assertSame(0, RelayWorker::getActiveConnectionCount());
+    }
+
+    public function testHelloHandlerRethrownWiringFaultLogsTheThrowableIdentityOnceAndStillCloses(): void
+    {
+        // The arm the finding names: Tunnel::handleHelloFrame() deliberately
+        // rethrows any InvalidArgumentException that is NOT the row-gone
+        // sentinel (src/Relay/Tunnel.php:557), so a wiring/DB fault lands in the
+        // same catch. The throwable class and message ride along so the operator
+        // can name the fault; the close stays unchanged.
+        $fault = new \InvalidArgumentException('relay_session_pool_exhausted');
+
+        $sessionManager = $this->createMock(RelaySessionManager::class);
+        $sessionManager->method('registerServer')->willThrowException($fault);
+
+        $tunnelManager = new TunnelManager(
+            $sessionManager,
+            $this->codec,
+            $this->managerLogger,
+            $this->selfDecodingJwtService(),
+        );
+
+        $relay = new RelayWorker($this->buildContainerWith($tunnelManager, $sessionManager), 0);
+
+        $serverWs = $this->createMock(TcpConnection::class);
+        $serverWs->method('getRemoteIp')->willReturn('203.0.113.45');
+        $serverWs->method('send')->willReturn(true);
+        $serverWs->expects($this->once())->method('close')->with('internal_error');
+
+        $relay->onMessage($serverWs, (string) json_encode([
+            'type' => 'hello',
+            'server_id' => 'rethrow-server',
+            'enrollment_jwt' => $this->enrollmentJwtFor('rethrow-server'),
+        ], JSON_THROW_ON_ERROR));
+
+        $log = $this->capturedLoggerOutput();
+        self::assertSame(1, substr_count($log, "\n"), 'the rethrown fault must emit exactly one record');
+        self::assertStringContainsString('"reason":"internal_error"', $log);
+        self::assertStringContainsString('"remote_ip":"203.0.113.45"', $log);
+        self::assertStringContainsString('"error":"relay_session_pool_exhausted"', $log);
+        self::assertStringContainsString('"class":"InvalidArgumentException"', $log);
+        self::assertStringNotContainsString('rethrow-server', $log);
+    }
+
     // ---- F-3: stalled-handshake closes now log the lifecycle event --------
 
     public function testCloseWithoutTunnelLogsAcceptedConnectionLifecycleEvent(): void
@@ -274,9 +351,17 @@ final class RelayWorkerObservabilityTest extends TestCase
      */
     private function buildContainer(): ContainerInterface
     {
-        $tunnelManager = $this->tunnelManager;
-        $sessionManager = $this->sessionManager;
+        return $this->buildContainerWith($this->tunnelManager, $this->sessionManager);
+    }
 
+    /**
+     * Same container shape as {@see buildContainer()}, wired with the given
+     * collaborators so one case can drive a wiring fault (HUB-OBS-002).
+     */
+    private function buildContainerWith(
+        TunnelManager $tunnelManager,
+        RelaySessionManager $sessionManager,
+    ): ContainerInterface {
         return new class ($tunnelManager, $sessionManager) implements ContainerInterface {
             public function __construct(
                 private readonly TunnelManager $tunnelManager,
@@ -302,6 +387,27 @@ final class RelayWorkerObservabilityTest extends TestCase
                     TunnelManagerInterface::class,
                     RelaySessionManager::class,
                 ], true);
+            }
+        };
+    }
+
+    /**
+     * A container that cannot resolve the TunnelManager at all — the fault the
+     * HUB-OBS-002 catch is meant to make visible.
+     */
+    private function buildMissingTunnelManagerContainer(): ContainerInterface
+    {
+        return new class () implements ContainerInterface {
+            #[\Override]
+            public function get(string $id): mixed
+            {
+                throw new \RuntimeException("Unknown service: {$id}");
+            }
+
+            #[\Override]
+            public function has(string $id): bool
+            {
+                return false;
             }
         };
     }
