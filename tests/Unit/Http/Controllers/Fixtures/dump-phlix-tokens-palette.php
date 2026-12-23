@@ -33,8 +33,20 @@
  * outside CI: regenerate at tokens tag time (after checking out the new tag in
  * a sibling `phlix-tokens` clone) and commit the regenerated fixture alongside
  * any resulting `ThemesController` value corrections, in the SAME commit.
- * `--check` byte-compares a live regeneration against the committed fixture
- * and fails (exit 1) without writing — run it whenever tokens moves.
+ * `--check` compares a live regeneration against the committed fixture and
+ * fails (exit 1) without writing — run it whenever tokens moves.
+ *
+ * ### What the verdict is made of (S-tokens-023, de-poisoning tokens-015)
+ *
+ * The DIST BYTES are authoritative: `--check` goes red on a changed
+ * `source_dist_sha256`, a changed served payload, or a count that no longer
+ * describes the surface. `source_sha`/`source_tag` are PROVENANCE — they record
+ * which tokens checkout produced the snapshot — and any commit to tokens master
+ * after the tag moves HEAD without touching `dist/tokens.json`. Byte-comparing
+ * the whole document let one ordinary commit make the oracle permanently red
+ * with no hub-side repair (measured at landing: fixture stamped the v0.2.4 peel
+ * `9b210f98`, live HEAD `8aa54e1`, identical dist bytes). Provenance lag is now
+ * reported as a non-failing NOTE; only a real package move fails the check.
  *
  * ## Usage
  *
@@ -45,8 +57,10 @@
  *  - `tokens-root` defaults to `<hub-repo>/../phlix-tokens`.
  *  - Without `--check`: writes the fixture in place (and prints the pair
  *    count + dist sha256 + source sha/tag).
- *  - With `--check`: regenerates in memory and fails (exit 1) unless a
- *    byte-identical copy is already committed. Writes nothing.
+ *  - With `--check`: regenerates in memory and fails (exit 1) unless the
+ *    committed fixture still pins the live dist bytes, the same served payload
+ *    and the same counts. A provenance stamp that merely lags behind tokens
+ *    master prints a non-failing NOTE instead. Writes nothing.
  *
  * @package Phlix\Hub
  */
@@ -129,6 +143,26 @@ const SERVED_TOKEN_KEYS = [
     '--color-warning-bg',
     '--color-info',
     '--color-info-bg',
+];
+
+/**
+ * The fields the `--check` verdict is made of: the dist-bytes pin, the served
+ * payload and the counts that describe it. `source_sha` and `source_tag` are
+ * DELIBERATELY ABSENT — they are git provenance, and provenance that lags
+ * behind tokens master is informational, never a failure (S-tokens-023:
+ * every post-tag commit to tokens master used to make `--check` permanently
+ * red with no hub-side repair possible).
+ *
+ * @var list<string>
+ */
+const VERDICT_FIELDS = [
+    'generator',
+    'source_repo',
+    'source_dist_sha256',
+    'theme_count',
+    'token_count',
+    'pair_count',
+    'themes',
 ];
 
 /**
@@ -304,20 +338,99 @@ if (!$check) {
     exit(0);
 }
 
+/**
+ * Project a fixture snapshot onto the fields the verdict is made of
+ * ({@see VERDICT_FIELDS}), so the comparison can never be widened back to a
+ * whole-document byte-compare by accident.
+ *
+ * @param array<string, mixed> $snapshot
+ *
+ * @return array<string, mixed>
+ */
+$verdictFields = static function (array $snapshot): array {
+    $projection = [];
+    foreach (VERDICT_FIELDS as $field) {
+        $projection[$field] = $snapshot[$field] ?? null;
+    }
+
+    return $projection;
+};
+
 $committed = file_get_contents($fixtureFile);
-if ($committed === $rendered) {
-    printf(
-        "OK: committed fixture is byte-identical to a live regeneration (dist_sha256=%s)\n",
-        $distSha256,
-    );
-    exit(0);
+if (!is_string($committed)) {
+    fwrite(STDERR, sprintf("cannot read the committed fixture at %s\n", FIXTURE_PATH));
+    exit(2);
 }
 
-fwrite(STDERR, sprintf(
-    "STALE: the committed fixture is not byte-identical to a live regeneration of %s "
-    . "(live dist_sha256=%s). Re-run the generator and commit the regenerated fixture together "
-    . "with any ThemesController value corrections.\n",
-    $distPath,
+/** @var mixed $committedFixture */
+$committedFixture = json_decode($committed, true);
+if (!is_array($committedFixture)) {
+    fwrite(STDERR, sprintf("the committed fixture at %s is not a JSON object\n", FIXTURE_PATH));
+    exit(1);
+}
+
+$drift = [];
+$liveVerdict = $verdictFields($fixture);
+$committedVerdict = $verdictFields($committedFixture);
+foreach ($liveVerdict as $field => $liveValue) {
+    if ($liveValue === ($committedVerdict[$field] ?? null)) {
+        continue;
+    }
+
+    $drift[] = match ($field) {
+        'source_dist_sha256' => sprintf(
+            'the package dist bytes moved (fixture pins %s, live dist/tokens.json is %s)',
+            is_string($committedVerdict[$field]) ? $committedVerdict[$field] : 'unpinned',
+            $distSha256,
+        ),
+        'themes' => 'the served token payload no longer matches the live dist/tokens.json values',
+        default => sprintf("the fixture field '%s' no longer matches a live regeneration", $field),
+    };
+}
+
+if ($drift !== []) {
+    fwrite(STDERR, sprintf(
+        "STALE: the committed fixture no longer pins the live dist bytes of %s "
+        . "(live dist_sha256=%s):\n - %s\nRe-run the generator and commit the regenerated fixture "
+        . "together with any ThemesController value corrections.\n",
+        $distPath,
+        $distSha256,
+        implode("\n - ", $drift),
+    ));
+    exit(1);
+}
+
+printf(
+    "OK: committed fixture still pins the live dist bytes (dist_sha256=%s, %d themes x %d tokens "
+    . "= %d pairs)\n",
     $distSha256,
-));
-exit(1);
+    count($themes),
+    count(SERVED_TOKEN_KEYS),
+    $pairCount,
+);
+
+/**
+ * Provenance lag: the stamp records the tokens checkout that produced the
+ * snapshot, and any commit to tokens master after the tag moves HEAD without
+ * touching `dist/tokens.json`. Reported, never fatal — the fixture is only
+ * re-stamped as part of the tag-time regeneration ritual.
+ */
+$lag = [];
+foreach (['source_sha' => $sourceSha, 'source_tag' => $sourceTag] as $field => $liveValue) {
+    $stamped = $committedFixture[$field] ?? null;
+    if (!is_string($stamped)) {
+        $lag[] = sprintf('%s is not stamped in the committed fixture', $field);
+    } elseif ($stamped !== $liveValue) {
+        $lag[] = sprintf('%s=%s (live %s=%s)', $field, $stamped, $field, $liveValue);
+    }
+}
+
+if ($lag !== []) {
+    printf(
+        "NOTE: non-failing provenance lag — %s. dist/tokens.json is unchanged, so the palette "
+        . "pin holds; the stamp is refreshed by the next tag-time regeneration.\n",
+        implode(', ', $lag),
+    );
+}
+
+exit(0);
