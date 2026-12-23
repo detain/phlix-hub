@@ -41,6 +41,7 @@ use Phlix\Hub\Common\RateLimit\RateLimiter;
 use Phlix\Hub\Http\Middleware\AuthMiddleware;
 use Phlix\Hub\Http\Request;
 use Phlix\Shared\Auth\JwtClaims;
+use Phlix\Shared\Auth\SessionFamily;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -803,7 +804,7 @@ final class TokenSessionFamilyTest extends TestCase
         // it must die only when the family itself is already killed.
         self::assertNotNull($grants[$consumedJti]['consumedAt'], 'premise: the replayed grant is already consumed');
         self::assertGreaterThanOrEqual(
-            time() - 10,
+            time() - SessionFamily::ROTATION_GRACE_SECONDS,
             $grants[$consumedJti]['consumedAt'],
             'premise: inside the grace window',
         );
