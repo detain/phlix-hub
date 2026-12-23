@@ -16,6 +16,7 @@ use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Common\Time\MonotonicClock;
 use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Relay\FrameDecoder;
 use Phlix\Hub\Relay\FrameEncoder;
@@ -1114,10 +1115,17 @@ class FederationPeerManager
 
     /**
      * Emit the plaintext-dial advisory at most once per window (S-tunnel-08).
+     *
+     * The window clock is MonotonicClock::now(), not wall time (S-tunnel-004,
+     * finding hub-tunnel-004): an NTP step BACKWARD stalled the advisory
+     * (the stored anchor would sit ahead of every later read, silencing the
+     * warning indefinitely), a step FORWARD burst it — the same defect class
+     * already cured for the byte buckets at TokenBucket.php:29-35. Epoch-domain
+     * like the old read, so values written into the marker stay comparable.
      */
     private static function advisoryPlaintextDial(string $masterUrl): void
     {
-        $now = microtime(true);
+        $now = MonotonicClock::now();
         if (
             self::$lastPlaintextDialAdvisoryAt !== null
             && $now - self::$lastPlaintextDialAdvisoryAt < self::PLAINTEXT_DIAL_ADVISORY_WINDOW_SECONDS

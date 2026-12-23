@@ -655,6 +655,43 @@ final class FederationMasterTlsDialTest extends TestCase
     }
 
     /**
+     * S-tunnel-004 (finding hub-tunnel-004): the advisory throttle's window
+     * clock is sourced from MonotonicClock, not wall time — an NTP step
+     * BACKWARD stalls the once-per-window advisory, a step FORWARD bursts it
+     * (the same defect class already cured for the byte buckets at
+     * TokenBucket.php:29-35). Pin the BODY of advisoryPlaintextDial(): it
+     * must read MonotonicClock::now() and must not read microtime(). The
+     * marker shift in
+     * testDefaultWarnsExactlyOncePerWindowAndStillBuildsThePlaintextPlan()
+     * keeps its own wall-clock bookkeeping on purpose: MonotonicClock is
+     * epoch-domain, so those writes stay comparable.
+     */
+    public function testAdvisoryThrottleIsSourcedFromTheMonotonicClock(): void
+    {
+        $method = new ReflectionMethod(FederationPeerManager::class, 'advisoryPlaintextDial');
+        $lines = (array) file((string) $method->getFileName());
+        $body = implode(
+            "\n",
+            array_slice(
+                $lines,
+                $method->getStartLine() - 1,
+                $method->getEndLine() - $method->getStartLine() + 1,
+            ),
+        );
+
+        self::assertStringContainsString(
+            'MonotonicClock::now()',
+            $body,
+            'advisoryPlaintextDial() must read the hub monotonic clock — wall time was finding hub-tunnel-004',
+        );
+        self::assertStringNotContainsString(
+            'microtime',
+            $body,
+            'advisoryPlaintextDial() must not consult wall time — an NTP step would stall or burst the window',
+        );
+    }
+
+    /**
      * Pre-memoize a warning-recording StructuredLogger into LoggerFactory
      * (same seed idiom as FederationWorkerTlsPostureTest::seedRecordingLogger):
      * the advisory rides LogChannels::RELAY — the channel every dial escape
