@@ -27,7 +27,9 @@ use Workerman\Timer;
  * W5 `federation.enabled` gate tests for the wire-transport halves: the frame
  * handler (inbound) and the peer manager (outbound dial).
  *
- * Pins: disabled -> inbound text refused with an audit trail, inbound binary
+ * Pins: disabled -> inbound text refused with a throttled file log + aggregate
+ * counter and ZERO audit-DB writes (hub-tunnel-014: the arm is unauthenticated,
+ * so per M-HUB-11 it must not amplify into a row per frame), inbound binary
  * dropped without touching session state, outbound dial returns BEFORE any
  * repository read or enabled-path state mutation.
  *
@@ -55,6 +57,12 @@ use Workerman\Timer;
 final class FederationDisabledTransportTest extends TestCase
 {
     use WorkermanTimerRuntimeControl;
+
+    /**
+     * The file-log line the FEDERATION_DISABLED arm writes (hub-tunnel-014) —
+     * the observable that replaces the audit DB row.
+     */
+    private const KILL_SWITCH_LOG_MARKER = 'text frame refused, federation disabled';
 
     private FederationConnectionManager $connMgr;
 
@@ -154,12 +162,17 @@ final class FederationDisabledTransportTest extends TestCase
 
     // -------------------------------------------------------- frame handler
 
-    public function testDisabledTextFrameIsRefusedWithAuditTrail(): void
+    /**
+     * hub-tunnel-014 cure: the FEDERATION_DISABLED arm is fully
+     * unauthenticated, so it must produce an app-log line + aggregate counter
+     * and ZERO relay to AuditLogger — no insert on this arm. A hostile peer
+     * driving a churned socket cannot amplify refusals into DB writes
+     * (the M-HUB-11 law this file's sibling refusals already obey).
+     */
+    public function testDisabledTextFrameIsRefusedWithoutAuditWrite(): void
     {
         $audit = $this->createMock(AuditLogger::class);
-        $audit->expects(self::once())
-            ->method('logFailedAuth')
-            ->with('FEDERATION_DISABLED', ['hub_id' => 'hub-9']);
+        $audit->expects(self::never())->method('logFailedAuth');
         $this->hubRepo->expects(self::never())->method('getPeerByPublicKey');
 
         $handler = $this->frameHandler(static fn (): bool => false, $audit);
@@ -171,6 +184,41 @@ final class FederationDisabledTransportTest extends TestCase
         );
 
         self::assertSame('federation_disabled', $refused);
+        self::assertSame(1, $handler->getKillSwitchRefusals(), 'refusal counted in the aggregate');
+
+        $log = (string) file_get_contents($this->logFile);
+        self::assertStringContainsString(self::KILL_SWITCH_LOG_MARKER, $log, 'the arm is loud in the file log');
+        self::assertStringContainsString('suppressed-pre-auth', $log, 'the file log states no audit row was written');
+    }
+
+    /**
+     * Amplification pin: 21 refusals on the disabled arm produce ZERO audit-DB
+     * writes while the counter climbs to 21, and the file log stays throttled
+     * to first + every 20th rather than one line per frame.
+     */
+    public function testDisabledTextFrameRefusalsAmplifyIntoCounterNotLogFlood(): void
+    {
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->expects(self::never())->method('logFailedAuth');
+
+        $handler = $this->frameHandler(static fn (): bool => false, $audit);
+        $conn    = $this->createMock(ConnectionInterface::class);
+
+        for ($frame = 0; $frame < 21; $frame++) {
+            self::assertSame(
+                'federation_disabled',
+                $handler->handleTextFrame('hub-9', '{"type":"hub_hello","public_key":"abc"}', $conn),
+            );
+        }
+
+        self::assertSame(21, $handler->getKillSwitchRefusals());
+
+        $log = (string) file_get_contents($this->logFile);
+        self::assertSame(
+            2,
+            substr_count($log, self::KILL_SWITCH_LOG_MARKER),
+            'throttled to first + every 20th, not once per frame',
+        );
     }
 
     public function testDisabledBinaryFrameDropsWithoutTouchingPeerState(): void
@@ -214,7 +262,9 @@ final class FederationDisabledTransportTest extends TestCase
     {
         $on    = true;
         $audit = $this->createMock(AuditLogger::class);
-        $audit->expects(self::once())->method('logFailedAuth')->with('FEDERATION_DISABLED', ['hub_id' => 'hub-9']);
+        // hub-tunnel-014: the disabled arm reached by the flip below writes no
+        // audit row at all — the refusal is a file-log line + counter.
+        $audit->expects(self::never())->method('logFailedAuth');
 
         $handler = $this->frameHandler(static function () use (&$on): bool {
             return $on;
@@ -227,6 +277,7 @@ final class FederationDisabledTransportTest extends TestCase
 
         $on = false;
         self::assertSame('federation_disabled', $handler->handleTextFrame('hub-9', '{"type":"unknown_type"}', $conn));
+        self::assertSame(1, $handler->getKillSwitchRefusals(), 'the flip into the off arm is counted');
     }
 
     // -------------------------------------------------------- peer manager

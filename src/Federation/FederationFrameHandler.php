@@ -70,6 +70,17 @@ final class FederationFrameHandler
     private int $malformedDataDrops = 0;
 
     /**
+     * Aggregate counter for the FEDERATION_DISABLED kill-switch text-frame
+     * refusals (finding hub-tunnel-014): replaces the per-frame audit DB write
+     * with a file log + counter, so an unauthenticated peer driving a churned
+     * socket cannot amplify this arm into DB writes (the M-HUB-11 law this
+     * class already states for the pre-proof HELLO_AUTH refusals).
+     *
+     * @see self::noteKillSwitchRefusal()
+     */
+    private int $killSwitchRefusals = 0;
+
+    /**
      * Statuses from which a `hub_hello` is accepted. 'pending' is the first
      * hello; 'connected' re-attaches after a crash that never fired onClose
      * (registerSession retires the stale live row); 'disconnected' is the
@@ -117,6 +128,41 @@ final class FederationFrameHandler
     }
 
     /**
+     * Total FEDERATION_DISABLED text-frame refusals counted by this process
+     * (finding hub-tunnel-014). The aggregate behind {@see
+     * self::noteKillSwitchRefusal()}'s throttled file log: an operator sees the
+     * outage in the relay channel and the count in metrics without one audit
+     * row per unauthenticated frame.
+     */
+    public function getKillSwitchRefusals(): int
+    {
+        return $this->killSwitchRefusals;
+    }
+
+    /**
+     * Count one kill-switch text-frame refusal and attribute it in the file
+     * log. Throttled to first + every 20th like the sibling hot-path counters
+     * (the M-HUB-11 amplification law and FederationConnectionManager's
+     * noteEvictionRefusal): an attacker driving this arm at the connect-limit
+     * must not amplify into a log flood, and — the point of hub-tunnel-014 —
+     * must not amplify into a DB write. NO audit row: the peer here is
+     * pre-auth, so the file log is the honest venue; audit rows belong to
+     * identities and this socket has none.
+     */
+    private function noteKillSwitchRefusal(string $hubId): void
+    {
+        ++$this->killSwitchRefusals;
+
+        if ($this->killSwitchRefusals === 1 || $this->killSwitchRefusals % 20 === 0) {
+            $this->log()->warning('FederationFrameHandler: text frame refused, federation disabled', [
+                'hub_id' => $hubId,
+                'total_refused' => $this->killSwitchRefusals,
+                'audit' => 'suppressed-pre-auth',
+            ]);
+        }
+    }
+
+    /**
      * Handle an incoming text frame (`hub_hello` / `hub_hello_ack` / `hub_hello_auth`).
      *
      * Returns null to keep the connection open, or a string error message
@@ -136,8 +182,11 @@ final class FederationFrameHandler
     public function handleTextFrame(string $hubId, string $jsonPayload, ConnectionInterface $connection): ?string
     {
         // W5: whole-subsystem kill switch, checked before any state read.
+        // hub-tunnel-014: this arm is fully unauthenticated, so it must NOT
+        // write an audit DB row per frame — file log + aggregate counter only;
+        // DB audit rows are reserved for authenticated transitions.
         if (!$this->federationEnabled()) {
-            $this->audit->logFailedAuth('FEDERATION_DISABLED', ['hub_id' => $hubId]);
+            $this->noteKillSwitchRefusal($hubId);
 
             return 'federation_disabled';
         }
