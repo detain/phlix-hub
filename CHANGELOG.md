@@ -12,6 +12,32 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-identity-016] — Alexa gateway shape-guards spoken ids before the proxy is entered — 2026-12-24
+
+- `AlexaMediaGateway::media()` interpolated a slot-supplied `mediaId` straight
+  into the detail path, and `relay()` interpolated a slot-supplied `serverId`
+  into the proxy route, with no shape check at the boundary (finding
+  phlix-hub-identity-019). `mediaId` now passes through
+  `McpArguments::id()` — the CALL, not a copy, so the single-segment regex
+  stays one SSOT for the MCP and Alexa caller families — and `serverId` must
+  satisfy the shared kernel's `Uuid::isV4()`, the same boundary check the
+  estate uses before a UUID reaches a file path, since hub server ids are
+  minted only by `Ids::uuidV4()`.
+- Either refusal answers the ordinary `server.not_found` 404, byte-identical
+  to the proxy's own not-found (M-HUB-27 law), built through the same
+  `Response::error()` + `decode()` funnel so it cannot drift from the
+  production body; `ServerProxyController` is never entered.
+- `tests/Unit/Alexa/AlexaMediaGatewayTest.php` grows claim (e): providers
+  plant `/`, `%2f`, `?`, dot-segments, control and NUL bytes, and blank in
+  both slots, discriminating "the gateway refused" from "the controller
+  refused" by the recorded relay calls (`$forwarded === []`) plus a
+  well-shaped-ids control, a byte-identical comparison against a live
+  production 404, and a reflection pin that the gateway delegates to
+  `McpArguments::id()` rather than copying its character class. The three
+  Alexa suites' `srv-alexa-1` fixtures move to a canonical v4 UUID, which
+  itself proves the guard is load-bearing: with the old fixture shape the
+  gateway would now refuse every call.
+
 ### Fixed [S-identity-010] — Reset-table prune failure routes through the AUTH channel like its siblings — 2026-12-24
 
 - `PasswordResetService::issue()` swallowed a failing expiry prune with the

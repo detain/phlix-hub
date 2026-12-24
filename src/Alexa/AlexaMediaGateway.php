@@ -15,6 +15,9 @@ use Phlix\Hub\Http\Controllers\ServerListController;
 use Phlix\Hub\Http\Controllers\ServerProxyController;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
+use Phlix\Hub\Mcp\McpArguments;
+use Phlix\Hub\Mcp\McpInvalidArgumentsException;
+use Phlix\Shared\Database\Uuid;
 
 use function array_combine;
 use function array_keys;
@@ -75,6 +78,21 @@ use function ltrim;
  * reason to reach the bridge another way: a second door silently re-opens
  * everything those maps exist to close.
  *
+ * ## Shape guards at the boundary (S-identity-016)
+ *
+ * A slot value is whatever a stranger said to a microphone, and both proxy
+ * methods interpolate one into a path. So before anything is interpolated:
+ * the `serverId` must be a canonical hub-minted UUID, and the `mediaId` a
+ * single id segment by the SAME rule {@see \Phlix\Hub\Mcp\McpArguments::id()}
+ * enforces for MCP tool arguments — the check DELEGATES to that method rather
+ * than copying it, so the regex stays one SSOT for both caller families and
+ * cannot drift here alone. Either refusal answers the ordinary
+ * `server.not_found` not-found, byte-identical to what the proxy itself says
+ * for a server that is not there (M-HUB-27), and `ServerProxyController` is
+ * never entered. The inherited gates still apply to well-shaped ids; these
+ * guards only close the "does the slot even look like an id" question at the
+ * boundary where the answer is cheap and the refusal is already expressible.
+ *
  * ## The request handed to the controllers is built here, not forwarded
  *
  * The inbound `POST /alexa/skill` request is NOT passed through. A fresh
@@ -131,9 +149,10 @@ final class AlexaMediaGateway
      * concatenated, so a spoken title containing `&`, `=` or a space cannot
      * invent a second query parameter.
      *
-     * @param string $serverId Server UUID. NOT trusted: the proxy controller
-     *        resolves the row and answers 404/403 when the linked user does not
-     *        own it.
+     * @param string $serverId Server UUID. NOT trusted: shape-guarded here as
+     *        a canonical hub-minted UUID (S-identity-016), and the proxy
+     *        controller resolves the row and answers 404/403 when the linked
+     *        user does not own it.
      * @param string $query    Free-text search term (a slot value).
      * @param int    $limit    Result cap.
      *
@@ -153,12 +172,25 @@ final class AlexaMediaGateway
      *
      * @param string $serverId Server UUID. NOT trusted; see {@see search()}.
      * @param string $mediaId  Media item id, as returned by {@see search()}.
+     *        NOT trusted either: it is interpolated into the detail path, so
+     *        it must first prove it is a single id segment under the
+     *        {@see McpArguments::id()} rule (S-identity-016).
      *
      * @return array{status: int, payload: array<string, mixed>}
      */
     public function media(string $serverId, string $mediaId): array
     {
-        return $this->relay($serverId, self::MEDIA_PATH_PREFIX . $mediaId, '');
+        // Parse, don't validate: the value that passes the check is the value
+        // that is interpolated — the trimmed return of id(), not the raw slot.
+        // A refusal answers the ordinary not-found (see {@see notFound()});
+        // ServerProxyController is never entered with a malformed id.
+        try {
+            $safeMediaId = McpArguments::id(['mediaId' => $mediaId], 'mediaId');
+        } catch (McpInvalidArgumentsException) {
+            return self::notFound();
+        }
+
+        return $this->relay($serverId, self::MEDIA_PATH_PREFIX . $safeMediaId, '');
     }
 
     /**
@@ -174,6 +206,18 @@ final class AlexaMediaGateway
      */
     private function relay(string $serverId, string $path, string $query): array
     {
+        // S-identity-016: hub server ids are minted only by Ids::uuidV4()
+        // (ClaimRequestHandler), so anything that is not a canonical UUID
+        // cannot name a server row. Refusing here — rather than interpolating
+        // a stranger's slot value into the proxy path and trusting the
+        // downstream lookup to shrug — answers the ordinary not-found and
+        // never enters ServerProxyController. The validator is the shared
+        // kernel's own boundary check, the same one the estate uses to prove
+        // a UUID before it reaches a file path.
+        if (!Uuid::isV4($serverId)) {
+            return self::notFound();
+        }
+
         $normalisedPath = '/' . ltrim($path, '/');
         $request = $this->subRequest(
             'GET',
@@ -230,6 +274,23 @@ final class AlexaMediaGateway
         $request->userId = $this->userId;
 
         return $request;
+    }
+
+    /**
+     * The ordinary not-found the proxy itself answers for a server that is
+     * not there (M-HUB-27 byte-identical law): 404 `server.not_found`,
+     * "Server not found". Built through the same `Response::error()` shape
+     * the controller uses and run back through {@see self::decode()} — the
+     * same funnel real replies take — so this refusal cannot drift from the
+     * production body without the gateway's own 404 tests saying so.
+     *
+     * @return array{status: int, payload: array<string, mixed>}
+     */
+    private static function notFound(): array
+    {
+        return self::decode(
+            (new Response())->error(404, 'server.not_found', 'Not Found', ['message' => 'Server not found']),
+        );
     }
 
     /**

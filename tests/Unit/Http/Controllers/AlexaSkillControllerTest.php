@@ -92,7 +92,9 @@ final class AlexaSkillControllerTest extends TestCase
 
     private const USER_ID = 'user-linked-1';
 
-    private const SERVER_ID = 'srv-alexa-1';
+    // S-identity-016: the gateway shape-guards serverIds against the hub's
+    // mint (Ids::uuidV4), so fixtures carry a canonical v4 UUID.
+    private const SERVER_ID = '7a5f1c93-2b4e-4c81-9d3a-6f0e2b8c4a11';
 
     private const HUB_BASE_URL = 'https://hub.phlix.test/';
 

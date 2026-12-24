@@ -12,13 +12,19 @@ use Phlix\Hub\Hub\ServerInfoHandler;
 use Phlix\Hub\Http\Controllers\ServerListController;
 use Phlix\Hub\Http\Controllers\ServerProxyController;
 use Phlix\Hub\Http\Request;
+use Phlix\Hub\Mcp\McpArguments;
 use Phlix\Hub\Relay\RelayProxyBridge;
 use Phlix\Shared\Hub\ServerInfoDto;
 use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionClass;
 
 use function array_column;
 use function array_keys;
+use function dirname;
+use function file_get_contents;
+use function json_encode;
 use function parse_str;
 use function sort;
 use function str_starts_with;
@@ -44,7 +50,13 @@ use function str_starts_with;
  * question is better answered by the returned status (the 403/404 cases), the
  * status is what is asserted.
  *
- * ## The four claims
+ * ## The claims
+ *
+ * (a)-(d) are the S91 claims this suite shipped with. (e) is S-identity-016:
+ * the gateway's own shape guards — a non-UUID serverId or a multi-segment
+ * mediaId is refused with the ordinary not-found BEFORE the proxy is entered,
+ * proved by `$forwarded === []` plus a control that shows well-shaped ids
+ * still reach the relay under the same harness.
  *
  * **(a) The user id is the gateway's, never the caller's.** Driven by giving the
  * gateway a user who does NOT own the server: the production ownership gate must
@@ -73,7 +85,9 @@ final class AlexaMediaGatewayTest extends TestCase
 {
     use DecodedJsonAssertions;
 
-    private const SERVER_ID = 'srv-alexa-1';
+    // S-identity-016: the gateway shape-guards serverIds against the hub's
+    // mint (Ids::uuidV4), so fixtures carry a canonical v4 UUID.
+    private const SERVER_ID = '7a5f1c93-2b4e-4c81-9d3a-6f0e2b8c4a11';
 
     private const OWNER = 'user-ctor';
 
@@ -166,6 +180,180 @@ final class AlexaMediaGatewayTest extends TestCase
         self::assertSame([self::SERVER_ID], array_column($rows, 'serverId'));
         self::assertTrue($rows[0]['relayActive']);
         self::assertSame([], $forwarded, 'the server list is not a relay call');
+    }
+
+    // ------------------------------------------------------------------
+    // (e) S-identity-016 — shape guards at the boundary
+    // ------------------------------------------------------------------
+
+    /**
+     * A slot value that is not a single id segment is refused HERE, and the
+     * proxy is never entered.
+     *
+     * The discriminator is `$forwarded === []`, not the 404: the harness's
+     * `getOwnerAndStatus()` answers every server id with a matching owner and
+     * a live tunnel, so WITHOUT the guard these payloads would sail through
+     * the controller and reach the relay publisher — the bridge would record
+     * a traversal-shaped path. The 404 alone could not tell "the gateway
+     * refused" from "the controller refused"; an empty `$forwarded` can.
+     *
+     * @return array<string, array{0: string}>
+     */
+    public static function malformedMediaIds(): array
+    {
+        return [
+            'path separator' => ['media/../x'],
+            'leading slash' => ['/etc/passwd'],
+            'encoded slash' => ['media%2Fx'],
+            'encoded slash (upper)' => ['media%2FX'],
+            'query marker' => ['media?extra=1'],
+            'dot segment' => ['..'],
+            'control byte' => ["media\x01id"],
+            'NUL byte' => ["media\x00id"],
+            'blank' => [''],
+            'whitespace only' => ['   '],
+        ];
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function malformedServerIds(): array
+    {
+        return [
+            'legacy fixture shape' => ['srv-alexa-1'],
+            'path separator' => ['srv/1'],
+            'encoded slash' => ['srv%2f1'],
+            'query marker' => ['srv?1'],
+            'control byte' => ["srv\x1f1"],
+            'not an id at all' => ['my-server'],
+            'blank' => [''],
+        ];
+    }
+
+    #[DataProvider('malformedMediaIds')]
+    public function testAMalformedMediaIdIsRefusedAtTheGatewayAndNeverReachesTheProxy(string $mediaId): void
+    {
+        $forwarded = [];
+        $gateway = $this->gateway($forwarded, self::OWNER, '{"item":{"runtime":148}}');
+
+        $result = $gateway->media(self::SERVER_ID, $mediaId);
+
+        self::assertSame(404, $result['status'], 'mediaId: ' . json_encode($mediaId));
+        self::assertSame('server.not_found', $result['payload']['code'] ?? null);
+        self::assertSame(
+            [],
+            $forwarded,
+            'a slot value that is not a single id segment must not reach ServerProxyController at all',
+        );
+    }
+
+    #[DataProvider('malformedServerIds')]
+    public function testANonUuidServerIdIsRefusedAtTheGatewayAndNeverReachesTheProxy(string $serverId): void
+    {
+        $forwarded = [];
+        $gateway = $this->gateway($forwarded, self::OWNER, '{"items":[]}');
+
+        $result = $gateway->search($serverId, 'Inception', 5);
+
+        self::assertSame(404, $result['status'], 'serverId: ' . json_encode($serverId));
+        self::assertSame('server.not_found', $result['payload']['code'] ?? null);
+        self::assertSame([], $forwarded);
+    }
+
+    /**
+     * CONTROL for both guards above: the same harness, the same calls, with
+     * well-shaped ids, does reach the relay. Without this the two provider
+     * tests above would pass even if the harness were broken such that nothing
+     * ever forwarded — the refusal would be unfalsifiable.
+     */
+    public function testWellShapedIdsStillReachTheProxyUnderTheSameHarness(): void
+    {
+        $forwarded = [];
+        $gateway = $this->gateway($forwarded, self::OWNER, '{"item":{"runtime":148}}');
+
+        self::assertSame(200, $gateway->media(self::SERVER_ID, 'media-42')['status']);
+        self::assertSame(200, $gateway->search(self::SERVER_ID, 'Inception', 5)['status']);
+        self::assertCount(2, $forwarded);
+    }
+
+    /**
+     * The refusal is the ORDINARY not-found, byte-identical to what the proxy
+     * itself answers for a server that is not there (M-HUB-27), rather than a
+     * new error shape the skill would have to learn.
+     *
+     * The discriminator between the two 404s is the ownership LOOKUP, not the
+     * forwarded list: the controller's unknown-server arm also forwards
+     * nothing, so `$forwarded === []` cannot tell "the guard refused" from
+     * "the controller refused". `getOwnerAndStatus()` can — the controller
+     * calls it, the guard never lets the call reach the controller. Compared
+     * against a live production 404 rather than a hardcoded body: if the
+     * controller's not-found shape ever changes, the guard's copy has to
+     * change with it and this test is what says so.
+     */
+    public function testTheShapeGuardRefusalIsByteIdenticalToTheProxysOwnNotFound(): void
+    {
+        // The proxy's own 404: well-shaped ids, no row behind the server id.
+        // The lookup is EXPECTED — that is the proof the controller was entered.
+        $controllerInfo = $this->createMock(ServerInfoHandler::class);
+        $controllerInfo->expects(self::once())
+            ->method('getOwnerAndStatus')
+            ->willReturn(null);
+        $controllerForwarded = [];
+        $productionGateway = new AlexaMediaGateway(
+            $this->proxyController($controllerInfo, $controllerForwarded, '{}'),
+            new ServerListController($controllerInfo),
+            self::OWNER,
+            self::CLIENT_IP,
+        );
+        $production = $productionGateway->media(self::SERVER_ID, 'media-42');
+
+        // The gateway's guard 404: a traversal-shaped media id. The lookup is
+        // FORBIDDEN — that is the proof the controller was never entered.
+        $guardInfo = $this->createMock(ServerInfoHandler::class);
+        $guardInfo->expects(self::never())->method('getOwnerAndStatus');
+        $guardForwarded = [];
+        $guardGateway = new AlexaMediaGateway(
+            $this->proxyController($guardInfo, $guardForwarded, '{}'),
+            new ServerListController($guardInfo),
+            self::OWNER,
+            self::CLIENT_IP,
+        );
+        $guard = $guardGateway->media(self::SERVER_ID, 'media%2F..%2Fx');
+
+        self::assertSame(404, $production['status'], 'sanity: the control must be a 404');
+        self::assertSame($production['status'], $guard['status']);
+        self::assertSame(
+            $production['payload'],
+            $guard['payload'],
+            'the boundary refusal must be indistinguishable on the wire from the proxy\'s own not-found',
+        );
+        self::assertSame([], $guardForwarded, 'nothing may reach the relay from a guarded call');
+    }
+
+    /**
+     * The mediaId rule is not a second regex that can drift — it is the MCP
+     * tool-argument rule, called. Pinned by reflection on the pattern
+     * `McpArguments::id()` uses, so re-implementing a local copy in the
+     * gateway (however well-intentioned) reddens here.
+     */
+    public function testTheMediaIdGuardReusesTheMcpArgumentsSsotRatherThanCopyingItsRegex(): void
+    {
+        $pattern = (new ReflectionClass(McpArguments::class))->getConstant('ID_PATTERN');
+
+        self::assertIsString($pattern, 'McpArguments no longer exposes its id pattern as a constant');
+
+        $gatewaySource = (string) file_get_contents(
+            dirname(__DIR__, 3) . '/src/Alexa/AlexaMediaGateway.php',
+        );
+
+        self::assertStringNotContainsString(
+            'A-Za-z0-9._~-',
+            $gatewaySource,
+            'the gateway grew its own copy of the single-segment character class; it must delegate to '
+            . 'McpArguments::id() so one regex governs both caller families',
+        );
+        self::assertStringContainsString('McpArguments::id(', $gatewaySource);
     }
 
     // ------------------------------------------------------------------
