@@ -1886,11 +1886,12 @@ to open); a native `wss://` on `:8805` itself exists only when the
 `HUB_FEDERATION_TLS*` set is configured (see `docs/websockets.md`,
 *`:8805` — hub federation*).
 
-**Before you start — get a session token.** Every `$…_JWT` below is the `access_token` from a login. Mint one (it lasts `HUB_JWT_ACCESS_TTL`, 3600 s = 1 hour by default — re-run the login or call `/api/v1/auth/refresh` when calls start answering 401). Never put the password in a `-d` argument: curl's argv is visible to every local process via `ps`, and the whole command line stays in your shell history. Read it with `read -rs` (no echo, nothing recorded) and pipe the JSON body in on stdin with `--data-binary @-`:
+**Before you start — get a session token.** Every `$…_JWT` below is the `access_token` from a login. Mint one (it lasts `HUB_JWT_ACCESS_TTL`, 3600 s = 1 hour by default — re-run the login or call `/api/v1/auth/refresh` when calls start answering 401). Never put the password in a `-d` argument: curl's argv is visible to every local process via `ps`, and the whole command line stays in your shell history. And never interpolate it into JSON with a raw `printf '%s'` — a password containing a quote or backslash breaks the body or injects fields into it. Read it with `read -rs` (no echo, nothing recorded), build the body with `jq --arg` (which JSON-escapes the value by construction), and pipe it in on stdin with `--data-binary @-`:
 
 ```bash
-read -rs 'PASS?Hub password (not echoed): ' && printf '\n'
-HUB_JWT=$(printf '{"email": "you@example.com", "password": "%s"}' "$PASS" |
+read -rs -p 'Hub password (not echoed): ' PASS && printf '\n'
+HUB_JWT=$(jq -n --arg email 'you@example.com' --arg password "$PASS" \
+    '{email: $email, password: $password}' |
   curl -s -X POST -H "Content-Type: application/json" \
     --data-binary @- https://YOUR-HUB/api/v1/auth/login | jq -r .access_token)
 unset PASS
@@ -2171,11 +2172,23 @@ composer psalm    # Psalm (errorLevel 1)
 `HUB_TEST_DB_*` variables are absent, so `composer test` on a box without MySQL
 runs the unit suite only. Point them at a throwaway database — the suite builds
 its tables there and empties data between tests, so never
-aim them at a database you care about:
+aim them at a database you care about. Create a dedicated test
+user rather than reusing root; generate its password instead of
+typing a literal one into the command line or your shell history:
 
 ```bash
+# Mint a one-off password for the dedicated test user (never root/root).
+TEST_DB_PASS=$(openssl rand -base64 24)
+sudo mysql <<SQL
+CREATE DATABASE IF NOT EXISTS phlix_hub_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS 'phlix_hub_test'@'127.0.0.1' IDENTIFIED BY '${TEST_DB_PASS}';
+ALTER USER 'phlix_hub_test'@'127.0.0.1' IDENTIFIED BY '${TEST_DB_PASS}';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES ON phlix_hub_test.* TO 'phlix_hub_test'@'127.0.0.1';
+FLUSH PRIVILEGES
+SQL
+
 HUB_TEST_DB_HOST=127.0.0.1 HUB_TEST_DB_PORT=3306 \
-HUB_TEST_DB_USER=root HUB_TEST_DB_PASSWORD=root HUB_TEST_DB_NAME=phlix_hub_test \
+HUB_TEST_DB_USER=phlix_hub_test HUB_TEST_DB_PASSWORD="$TEST_DB_PASS" HUB_TEST_DB_NAME=phlix_hub_test \
   ./vendor/bin/phpunit --testsuite Integration
 ```
 

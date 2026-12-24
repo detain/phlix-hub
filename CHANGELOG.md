@@ -12,6 +12,28 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Security [S-once-008] — README secret-example hygiene: JSON-escaped login body, dedicated test DB user — 2026-12-24
+
+- Findings phlix-hub-once-056/057: two README examples taught bad password
+  habits. The federation login example interpolated the password into the
+  JSON body with a raw `printf '%s'` — a password containing a quote or
+  backslash breaks the body or injects fields into it — and its
+  `read -rs 'PASS?…'` prompt line was invalid bash to begin with (`read`
+  rejects it as a non-identifier, so the example died on step one). The
+  Integration-suite example shipped `HUB_TEST_DB_USER=root
+  HUB_TEST_DB_PASSWORD=root` — the root/root credential operators copy
+  straight onto a real server.
+- The login example now mints the body with `jq -n --arg` (JSON-escaped by
+  construction), reads the password with `read -rs -p`, and keeps the
+  stdin-piped `--data-binary @-` posture — nothing about the argv law
+  changed, only the escaping and the working prompt.
+- The Integration example now creates a dedicated least-privilege
+  `phlix_hub_test` user (schema-scoped grants, plus the `DROP` the harness
+  needs for its drift drop-and-re-apply) with a one-off `openssl rand`
+  password; the SQL rides `sudo mysql` on stdin so the generated secret
+  never enters an argv, and the suite receives it as an env assignment
+  prefix, which is environment, not command line.
+
 ### Test [S-identity-033] — Alexa fixture trust story: dated refresh duty, out-of-reach record — 2026-12-24
 
 - Finding hub-identity-036: the only real-world Alexa certificate fixture
