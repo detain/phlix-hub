@@ -13,10 +13,12 @@ namespace Phlix\Hub\Tests\Unit\Common\Database;
 
 use Phlix\Hub\Common\Database\ConfigException;
 use Phlix\Hub\Common\Database\ConnectionPool;
+use Phlix\Hub\Common\Database\PooledMySQLConnection;
 use Phlix\Hub\Tests\Support\InMemoryHubSettingsConnection;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use RuntimeException;
+use Workerman\MySQL\Connection;
 
 /**
  * Minor 37 — the uninitialised pool must fail fast with ONE descriptive
@@ -113,6 +115,137 @@ final class ConnectionPoolGuardTest extends TestCase
                         self::fail('a non-array config must throw');
                     } catch (ConfigException $e) {
                         self::assertStringContainsString('must return an array', $e->getMessage());
+                    }
+                },
+                $configFile
+            );
+        } finally {
+            unlink($configFile);
+        }
+    }
+
+    /**
+     * phlix-hub-edge-030: the credential block was read through blind casts —
+     * `(string) $connConfig['host']`, `(int) ...['port']` and the same for
+     * user/password/database, with no presence or type test. A pool missing
+     * host raised raw undefined-index warnings and dialled on an empty host;
+     * a non-string user/password coerced onward into the credentials. Each
+     * required key is now checked before anything is cast, and the throw names
+     * the pool AND the key — the same contract as the pool-name guard above.
+     *
+     * Each leg is [override, dropKey, expectedKey]: a valid block is built,
+     * `override` merged over it, then `dropKey` (when non-null) removed — so a
+     * "missing" leg omits the key entirely while a "malformed" leg leaves it
+     * present but wrong-typed. `expectedKey` is the key the message must name.
+     *
+     * @return array<string, array{0: array<string, mixed>, 1: string|null, 2: string}>
+     */
+    public static function malformedPoolBlocks(): array
+    {
+        return [
+            'missing host'          => [[], 'host', 'host'],
+            'missing port'          => [[], 'port', 'port'],
+            'missing user'          => [[], 'user', 'user'],
+            'missing password'      => [[], 'password', 'password'],
+            'missing database'      => [[], 'database', 'database'],
+            'non-string user'       => [['user' => 42], null, 'user'],
+            'non-string password'   => [['password' => ['secret']], null, 'password'],
+            'non-string host'       => [['host' => 1.5], null, 'host'],
+            'non-numeric port'      => [['port' => 'not-a-port'], null, 'port'],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $override   Values merged over the valid block.
+     * @param string|null          $dropKey    Key to remove after merging, or null.
+     * @param string               $expectedKey The key the message must name.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('malformedPoolBlocks')]
+    public function testMalformedPoolBlockThrowsConfigExceptionNamingPoolAndKey(
+        array $override,
+        ?string $dropKey,
+        string $expectedKey
+    ): void {
+        $block = array_merge([
+            'host'         => '127.0.0.1',
+            'port'         => 3306,
+            'user'         => 'pool-user',
+            'password'     => 'pool-pass',
+            'database'     => 'pool-db',
+            'pool_enabled' => true,
+        ], $override);
+        if ($dropKey !== null) {
+            unset($block[$dropKey]);
+        }
+
+        $this->poolBlockLeg(
+            $block,
+            static function (ConfigException $e) use ($expectedKey): void {
+                // Names the pool ("mysql") AND the offending key.
+                self::assertStringContainsString('mysql', $e->getMessage());
+                self::assertStringContainsString($expectedKey, $e->getMessage());
+            }
+        );
+    }
+
+    public function testValidPoolBlockResolvesUnchanged(): void
+    {
+        // Acceptance's "valid configs unchanged" leg: a full block must sail
+        // through the new guards. pool_enabled=true routes to
+        // PooledMySQLConnection, which deliberately never calls the parent
+        // constructor and opens no socket until a query leases one — so this
+        // proves the happy path WITHOUT dialling MySQL.
+        $this->poolBlockLeg(
+            [
+                'host'         => '127.0.0.1',
+                'port'         => 3306,
+                'user'         => 'pool-user',
+                'password'     => 'pool-pass',
+                'database'     => 'pool-db',
+                'pool_enabled' => true,
+            ],
+            null,
+            static function (Connection $got): void {
+                self::assertInstanceOf(PooledMySQLConnection::class, $got);
+            }
+        );
+    }
+
+    /**
+     * Write a single-pool config file for `mysql`, run getConnection('mysql')
+     * inside the uninitialised-pool seam, and assert either the ConfigException
+     * the malformed legs expect ($onThrow) or the resolved connection the
+     * happy leg expects ($onResolve). The throw legs never reach a constructor,
+     * so nothing dials.
+     *
+     * @param array<string, mixed>      $block
+     * @param (callable(ConfigException): void)|null $onThrow
+     * @param (callable(Connection): void)|null      $onResolve
+     */
+    private function poolBlockLeg(array $block, ?callable $onThrow, ?callable $onResolve = null): void
+    {
+        $configFile = sys_get_temp_dir() . '/hubpool_' . uniqid('cfg', true) . '.php';
+        file_put_contents(
+            $configFile,
+            "<?php\nreturn ['mysql' => " . var_export($block, true) . "];\n"
+        );
+
+        try {
+            $this->withUninitialisedPool(
+                static function () use ($onThrow, $onResolve): void {
+                    try {
+                        $got = ConnectionPool::getConnection('mysql');
+                        if ($onThrow !== null) {
+                            self::fail('a malformed pool block must throw ConfigException');
+                        }
+                        if ($onResolve !== null) {
+                            $onResolve($got);
+                        }
+                    } catch (ConfigException $e) {
+                        if ($onThrow === null) {
+                            self::fail('a valid pool block must not throw: ' . $e->getMessage());
+                        }
+                        $onThrow($e);
                     }
                 },
                 $configFile

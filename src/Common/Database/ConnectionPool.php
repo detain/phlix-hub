@@ -114,8 +114,23 @@ final class ConnectionPool
                         : ' (known pools: ' . implode(', ', $knownPools) . ')'
                 ));
             }
-            /** @var array<string, scalar> $connConfig */
+            /** @var array<string, mixed> $connConfig */
             $connConfig = $config[$name];
+
+            // Fail loud on the credential block too (phlix-hub-edge-030): the
+            // constructors below read it through blind casts —
+            // `(string) $connConfig['host']`, `(int) ...['port']` and the same
+            // for user/password/database, with no presence or type test. A pool
+            // missing host raised PHP warnings and dialled on an empty host, and
+            // a non-string user/password coerced onward into the credentials,
+            // while every other miss in this file answers with a named
+            // ConfigException. Each required key is now checked BEFORE anything
+            // is cast, and the message names the pool and the key.
+            $host = self::poolText($connConfig, $name, 'host');
+            $port = self::poolPort($connConfig, $name);
+            $user = self::poolText($connConfig, $name, 'user');
+            $password = self::poolText($connConfig, $name, 'password');
+            $database = self::poolText($connConfig, $name, 'database');
 
             $poolEnabled = (bool) ($connConfig['pool_enabled'] ?? false);
             $poolSize = is_numeric($connConfig['pool_size'] ?? null)
@@ -139,11 +154,11 @@ final class ConnectionPool
                 // ON) via `pool_enabled`; set DB_POOL_ENABLED=0 to fall back to
                 // the single mutex-serialised socket.
                 self::$connections[$name] = new PooledMySQLConnection(
-                    (string) $connConfig['host'],
-                    (int) $connConfig['port'],
-                    (string) $connConfig['user'],
-                    (string) $connConfig['password'],
-                    (string) $connConfig['database'],
+                    $host,
+                    $port,
+                    $user,
+                    $password,
+                    $database,
                     $poolSize > 0 ? $poolSize : 8,
                 );
             } else {
@@ -152,15 +167,101 @@ final class ConnectionPool
                 // on PHP 8.x) and serialises cross-coroutine access via its
                 // per-connection mutex. Type-compatible with the parent.
                 self::$connections[$name] = new PhlixMySQLConnection(
-                    (string) $connConfig['host'],
-                    (int) $connConfig['port'],
-                    (string) $connConfig['user'],
-                    (string) $connConfig['password'],
-                    (string) $connConfig['database'],
+                    $host,
+                    $port,
+                    $user,
+                    $password,
+                    $database,
                 );
             }
         }
         return self::$connections[$name];
+    }
+
+    /**
+     * Read one required string credential (host/user/password/database) from a
+     * pool block, failing loud rather than blind-casting.
+     *
+     * The constructors used to receive `(string) $connConfig[$key]` straight
+     * from the config array: a pool missing the key raised a raw
+     * undefined-index warning and dialled on `''`, and a non-string value
+     * (an array, an object, a stray int) coerced onward into the credentials.
+     * Same contract as the pool-name guard in {@see getConnection()} — one
+     * named {@see ConfigException} that says which pool and which key to fix.
+     * An empty string is a legitimate password, so only presence and type are
+     * tested, never emptiness.
+     *
+     * @param array<string, mixed> $connConfig One pool's config block.
+     * @param string               $pool       Pool name, for the message.
+     * @param string               $key        Credential key to read.
+     *
+     * @return string The value, proven a string.
+     */
+    private static function poolText(array $connConfig, string $pool, string $key): string
+    {
+        if (!array_key_exists($key, $connConfig)) {
+            throw new ConfigException(sprintf(
+                'ConnectionPool::getConnection() pool "%s" is missing the required config key "%s"'
+                    . ' in %s — every pool block must define host, port, user, password and database.',
+                $pool,
+                $key,
+                self::$configPath
+            ));
+        }
+
+        $value = $connConfig[$key];
+        if (!is_string($value)) {
+            throw new ConfigException(sprintf(
+                'ConnectionPool::getConnection() pool "%s" config key "%s" must be a string,'
+                    . ' %s given in %s.',
+                $pool,
+                $key,
+                get_debug_type($value),
+                self::$configPath
+            ));
+        }
+
+        return $value;
+    }
+
+    /**
+     * Read the required numeric port from a pool block, failing loud rather
+     * than blind-casting.
+     *
+     * `(int) $connConfig['port']` turned a missing or non-numeric port into a
+     * silent `0` (plus a warning) that then dialled the wrong socket. The
+     * shipped config always carries an int (EnvConfig::integer), so this only
+     * changes the answer for a malformed block — which now throws naming the
+     * pool and key instead of opening on port 0.
+     *
+     * @param array<string, mixed> $connConfig One pool's config block.
+     * @param string               $pool       Pool name, for the message.
+     *
+     * @return int The port, proven numeric.
+     */
+    private static function poolPort(array $connConfig, string $pool): int
+    {
+        if (!array_key_exists('port', $connConfig)) {
+            throw new ConfigException(sprintf(
+                'ConnectionPool::getConnection() pool "%s" is missing the required config key "port"'
+                    . ' in %s — every pool block must define host, port, user, password and database.',
+                $pool,
+                self::$configPath
+            ));
+        }
+
+        $value = $connConfig['port'];
+        if (!is_numeric($value)) {
+            throw new ConfigException(sprintf(
+                'ConnectionPool::getConnection() pool "%s" config key "port" must be numeric,'
+                    . ' %s given in %s.',
+                $pool,
+                get_debug_type($value),
+                self::$configPath
+            ));
+        }
+
+        return (int) $value;
     }
 
     /**

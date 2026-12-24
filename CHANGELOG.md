@@ -12,6 +12,19 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-edge-025] — ConnectionPool fails loud on missing/malformed pool config keys — 2026-12-24
+
+- `ConnectionPool::getConnection()` read the credential block through blind
+  casts — `(string) $connConfig['host']`, `(int) ...['port']` and the same for
+  user/password/database, with no presence or type test. A pool block missing
+  `host` raised raw undefined-index warnings and dialled on an empty host; a
+  non-string `user`/`password` coerced onward into the credentials, while every
+  other miss in the file (unknown pool name, non-array config) already answered
+  with a named `ConfigException`. Each required key is now validated before
+  anything is cast, and the throw names the pool AND the key (finding
+  phlix-hub-edge-030). A fully valid block is unchanged — `ConnectionPoolGuardTest`
+  pins the new throw legs and the pass-through of a good config.
+
 ### Fixed [S-once-027] — CHANGELOG structural hygiene: duplicated Unreleased sections merged — 2026-12-24
 
 - The mid-history duplicate `## [Unreleased]` heading (the 0.4.0-era one, sitting
