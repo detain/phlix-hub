@@ -28,8 +28,9 @@ date. Deviations already in the history below are recorded, not rewritten, in th
   stdin-piped `--data-binary @-` posture — nothing about the argv law
   changed, only the escaping and the working prompt.
 - The Integration example now creates a dedicated least-privilege
-  `phlix_hub_test` user (schema-scoped grants, plus the `DROP` the harness
-  needs for its drift drop-and-re-apply) with a one-off `openssl rand`
+  `phlix_hub_test` user (schema-scoped grants, plus the `DROP` and `TRIGGER`
+  the harness needs — for its drift drop-and-re-apply and the registration
+  failure-trigger wiring test) with a one-off `openssl rand`
   password; the SQL rides `sudo mysql` on stdin so the generated secret
   never enters an argv, and the suite receives it as an env assignment
   prefix, which is environment, not command line.
