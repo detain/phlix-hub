@@ -102,8 +102,11 @@ final class McpToolContext
      * @param ServerProxyController $proxy       The production relay proxy controller —
      *        the same instance type `/api/v1/servers/{id}/proxy/…` is served by.
      * @param ServerListController  $serverList  The production server-list controller.
-     * @param string                $clientIp    Client IP of the inbound `/mcp` request,
-     *        carried through so the proxy's `X-Forwarded-For` stamp is truthful.
+     * @param string                $clientIp    The TRUSTED client IP of the inbound
+     *        `/mcp` request (resolved by `McpController` via
+     *        {@see Request::getTrustedClientIp()}, S-edge-014), carried through so
+     *        the proxy's `X-Forwarded-For` stamp is the real client and not the
+     *        loopback HAProxy peer.
      */
     public function __construct(
         private readonly McpToken $token,

@@ -188,11 +188,22 @@ final class McpController
             return $refusal;
         }
 
+        // S-edge-014: the TRUSTED client IP, not the raw TCP peer. The hub is
+        // fronted by HAProxy over loopback, so `$request->remoteIp` here IS the
+        // front end (127.0.0.1). McpToolContext stamps the IP it is handed onto
+        // every sub-request it mints as that request's peer, and the proxy leg
+        // then resolves it into the forwarded `X-Forwarded-For` — so carrying
+        // the raw peer made every MCP tool call reach the media server wearing
+        // the front-end's address, poisoning the server-side audit and
+        // rate-limit identity the proxy's own S-hub-edge-07 law exists to keep
+        // truthful. The raw peer still does its job: it is the address
+        // getTrustedClientIp() reasons about to decide trust — it just no
+        // longer travels on as the client identity.
         $context = new McpToolContext(
             $token,
             $this->proxy,
             $this->serverList,
-            $request->remoteIp,
+            $request->getTrustedClientIp(),
         );
 
         return $this->dispatchJsonRpc($request, $context);
