@@ -488,6 +488,50 @@ final class LibrarySharingHandlerTest extends TestCase
         self::assertNull($result[0]->createdAt);
     }
 
+    /**
+     * S-tunnel-53 (finding hub-tunnel-059): the stored hostname-candidates
+     * column is read through the shared Json::decodeInbound seam with an
+     * explicit depth. A malformed column takes the seam's documented null
+     * arm and degrades to NO access URLs on the DTO — the same answer the
+     * bare decode's false produced, never a throw into the listing.
+     */
+    public function testGetSharedWithMeDegradesMalformedHostnameColumnToNoUrls(): void
+    {
+        $rows = [
+            $this->livenessRow(['hostname_candidates_json' => '["https://ok.example.com",']),
+        ];
+
+        $this->db->method('query')->willReturn($rows);
+
+        $result = $this->handler->getSharedWithMe('collab-1');
+
+        self::assertCount(1, $result);
+        self::assertSame([], $result[0]->accessUrls, 'malformed stored JSON is the null arm: zero URLs, no throw');
+    }
+
+    /**
+     * The seam's second class: a column nested past the flat-list ceiling is
+     * a structural impossibility for candidates this hub wrote (they are a
+     * list of strings), so the seam rethrows — and this display path maps it
+     * onto the same zero-URLs degradation (the JwtHeader adoption precedent):
+     * one poisoned server row never takes the shares listing down.
+     */
+    public function testGetSharedWithMeDegradesOverDeepHostnameColumnToNoUrls(): void
+    {
+        $rows = [
+            // 2 bracket levels — one past the seam's depth-2 list cap (k
+            // levels need k+1; PHP counts the root in the budget).
+            $this->livenessRow(['hostname_candidates_json' => '[["nested"]]']),
+        ];
+
+        $this->db->method('query')->willReturn($rows);
+
+        $result = $this->handler->getSharedWithMe('collab-1');
+
+        self::assertCount(1, $result);
+        self::assertSame([], $result[0]->accessUrls, 'depth exhaustion degrades to zero URLs, same as malformed');
+    }
+
     public function testGetSharedWithMeEmpty(): void
     {
         $this->db->method('query')->willReturn([]);

@@ -21,6 +21,7 @@ use Phlix\Shared\Hub\ClaimRequest;
 use Phlix\Shared\Hub\ClaimResponse;
 use Workerman\MySQL\Connection;
 use Phlix\Shared\Database\RowMap;
+use Phlix\Shared\Support\Json;
 
 /**
  * On `handleClaimCode`:
@@ -76,7 +77,8 @@ class ClaimRequestHandler
      * pairings at the floor-gated aggregate rate (1000 rows / 600 s ≈ 1.7/s
      * → a ~30 s window of interleaving) with 30× headroom over steady state.
      * Per-row cost is bounded by the two caps above plus the controller body
-     * cap: one json_decode of a ≤1 KB JWK column each.
+     * cap: one Json::decodeInbound of a ≤1 KB JWK column each, at the
+     * explicit {@see self::STORED_JWK_MAX_DEPTH} ceiling.
      */
     private const int CLAIM_LOOKUP_WINDOW = 50;
 
@@ -108,6 +110,19 @@ class ClaimRequestHandler
      * @var array<string, true>
      */
     private const array JWK_ALLOWED_MEMBERS = ['kty' => true, 'crv' => true, 'x' => true, 'kid' => true, 'alg' => true];
+
+    /**
+     * Depth ceiling for decoding a stored JWK column (S-tunnel-53 /
+     * finding hub-tunnel-059): the canonical member set above is a FLAT
+     * object of strings — one bracket level, which the seam counts with
+     * its root at a depth argument of 2. 4 admits two nesting levels
+     * inside a member that a pre-whitelist row could still carry (the same
+     * ceiling EnrollmentJwtService's header read takes), while
+     * anything deeper is the seam's structural class — never key
+     * material the hub wrote, so both stored-decode sites refuse/skip
+     * it instead of parsing it with PHP's 512 default.
+     */
+    private const int STORED_JWK_MAX_DEPTH = 4;
 
     /**
      * @param Connection          $db         MySQL connection.
@@ -450,8 +465,19 @@ class ClaimRequestHandler
             // rebuild canonically for this INSERT too, and fail closed (the
             // existing 400 server.key_invalid envelope via mapError) on a
             // stored column that is not a JSON object at all.
-            /** @var array<array-key, mixed>|null $storedJwk */
-            $storedJwk = json_decode(RowMap::str($row, 'public_key_jwk', ''), true);
+            // S-tunnel-53 (hub-tunnel-059): the read rides the shared inbound
+            // seam under the named JWK cap. Malformed bytes take its null arm
+            // and land in the refusal below exactly as the bare decode's false
+            // did; an over-deep document is the seam's structural class, and
+            // this site answers it with the same refusal — an unusable stored
+            // key is unusable whichever class made it so (the JwtHeader
+            // adoption precedent).
+            try {
+                /** @var array<array-key, mixed>|null $storedJwk */
+                $storedJwk = Json::decodeInbound(RowMap::str($row, 'public_key_jwk', ''), self::STORED_JWK_MAX_DEPTH);
+            } catch (\JsonException) {
+                $storedJwk = null;
+            }
             if (!is_array($storedJwk) || $storedJwk === [] || array_is_list($storedJwk)) {
                 $this->logger->warning('Server claim refused: stored public key is malformed', [
                     'event' => 'auth_failure',
@@ -863,19 +889,27 @@ class ClaimRequestHandler
             $claimRow = $row;
             /** @var string|null */
             $existingJwkRaw = $claimRow['public_key_jwk'] ?? null;
-            /** @var array<string, mixed>|null $existingJwk */
-            $existingJwk = is_string($existingJwkRaw) ? json_decode($existingJwkRaw, true) : null;
-            if (!is_array($existingJwk)) {
-                continue;
-            }
             try {
+                // S-tunnel-53 (hub-tunnel-059): stored-column read on the
+                // shared seam with the named JWK cap; malformed arrives as
+                // the null below (the !is_array skip the bare decode's false
+                // already took) and depth exhaustion rethrows into the skip —
+                // a document past the cap can never carry THIS retry's
+                // canonical fingerprint either.
+                /** @var array<string, mixed>|null $existingJwk */
+                $existingJwk = is_string($existingJwkRaw)
+                    ? Json::decodeInbound($existingJwkRaw, self::STORED_JWK_MAX_DEPTH)
+                    : null;
+                if (!is_array($existingJwk)) {
+                    continue;
+                }
                 // S-tunnel-20 (tunnel-049): legacy rows predating the write
                 // whitelist can carry peer-chosen extras — canonicalising
                 // BOTH sides keeps dedupe matching (the request side enters
                 // already canonical by construction in handleNewClaim).
                 $existingFp = $this->jwkFingerprint(self::canonicalJwk($existingJwk));
             } catch (\JsonException) {
-                continue; // unencodable stored JWK can never match
+                continue; // unencodable / structurally impossible stored JWK can never match
             }
             if ($existingFp === $fingerprint) {
                 return $claimRow;

@@ -563,6 +563,164 @@ final class ClaimRequestHandlerTest extends TestCase
         self::assertTrue($found, 'success INFO must carry claim_code_fp');
     }
 
+    /**
+     * S-tunnel-53 (finding hub-tunnel-059): the stored-JSON reads ride the
+     * shared {@see \Phlix\Shared\Support\Json::decodeInbound()} seam. A
+     * malformed stored `public_key_jwk` column takes the seam's documented
+     * NULL arm and lands in the existing fail-closed refusal — the same
+     * 400 server.key_invalid envelope (via mapError) the bare decode's
+     * `false` produced, so the wire contract holds while the parse gains
+     * an explicit depth ceiling.
+     */
+    public function testClaimCodeRefusesMalformedStoredJwkViaSeamNullArm(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $db->method('query')
+            ->willReturnCallback(static function (string $sql) {
+                if (str_contains($sql, 'FOR UPDATE')) {
+                    return [[
+                        'id' => 'claim-bad-jwk-1',
+                        'expires_at' => time() + 600,
+                        'claimed_by' => null,
+                        'public_key_jwk' => '{"kty":"OKP",',
+                        'hostname_candidates_json' => '[]',
+                        'server_name' => 'Bad JWK',
+                        'version' => '0.12.0',
+                    ]];
+                }
+                return [];
+            });
+        $handler = $this->makeHandler($db);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('SERVER_KEY_INVALID');
+        $handler->handleClaimCode('dr4q-7axb', 'user-bad-jwk-1');
+    }
+
+    /**
+     * The seam's SECOND class: a stored column nested past the named JWK
+     * ceiling is a structural impossibility for legitimate key material, so
+     * the seam RETHROWS JsonException — and this site maps it onto the same
+     * fail-closed refusal (an unusable stored key is unusable whichever
+     * class made it so; the JwtHeader adoption precedent).
+     */
+    public function testClaimCodeRefusesOverDeepStoredJwkViaSeamThrowArm(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $db->method('query')
+            ->willReturnCallback(static function (string $sql) {
+                if (str_contains($sql, 'FOR UPDATE')) {
+                    return [[
+                        'id' => 'claim-deep-jwk-1',
+                        'expires_at' => time() + 600,
+                        'claimed_by' => null,
+                        // Four bracket levels — past the stored-JWK seam
+                        // cap of 4 (k levels need a depth argument of k+1;
+                        // PHP counts the root, so the cap admits three). The
+                        // member NAME matches the whitelist, so a bare
+                        // 512-depth decode would hand back an array whose
+                        // 'kty' key survives canonicalJwk() and the claim
+                        // would proceed on garbage key material; the seam
+                        // answers it as the structural class instead.
+                        'public_key_jwk' => '{"kty":{"a":{"b":{"c":1}}}}',
+                        'hostname_candidates_json' => '[]',
+                        'server_name' => 'Deep JWK',
+                        'version' => '0.12.0',
+                    ]];
+                }
+                return [];
+            });
+        $handler = $this->makeHandler($db);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('SERVER_KEY_INVALID');
+        $handler->handleClaimCode('dr4q-7axb', 'user-deep-jwk-1');
+    }
+
+    /**
+     * The dedupe window scan reads every row's stored JWK column: rows whose
+     * column is malformed (seam null arm) or over-deep (seam throw arm) must
+     * be SKIPPED, not fatal and not a match — the scan then still finds the
+     * well-formed twin later in the window and rotates its code instead of
+     * growing the table.
+     */
+    public function testDuplicateLookupSkipsPoisonedStoredJwkRows(): void
+    {
+        $existingClaimId = 'claim-existing-456';
+        $sharedJwk = $this->validEd25519Jwk();
+
+        $db = $this->createMock(Connection::class);
+        $inserts = 0;
+        $db->method('query')
+            ->willReturnCallback(function (string $sql) use ($existingClaimId, $sharedJwk, &$inserts) {
+                if (str_contains($sql, 'SELECT') && str_contains($sql, 'claimed_by IS NULL')) {
+                    return [
+                        [
+                            'id' => 'claim-poison-malformed',
+                            'expires_at' => time() + 300,
+                            'public_key_jwk' => 'not-json{',
+                        ],
+                        [
+                            'id' => 'claim-poison-deep',
+                            'expires_at' => time() + 300,
+                            'public_key_jwk' => '[[[["kty"]]]]',
+                        ],
+                        [
+                            'id' => $existingClaimId,
+                            'expires_at' => time() + 300,
+                            'public_key_jwk' => json_encode($sharedJwk),
+                        ],
+                    ];
+                }
+                if (str_contains($sql, 'INSERT INTO server_claims')) {
+                    $inserts++;
+                }
+                return [];
+            });
+
+        $handler = $this->makeHandler($db);
+        $request = new ClaimRequest(
+            serverName: 'Poisoned Window Server',
+            version: '0.11.0',
+            publicKeysJwk: $sharedJwk,
+            hostnameCandidates: [],
+            protocolVersion: 'v1',
+        );
+
+        $response = $handler->handleNewClaim($request);
+
+        self::assertSame($existingClaimId, $response->claimId, 'poisoned rows skip; the scan must still find the twin');
+        self::assertSame(0, $inserts, 'a matched retry never INSERTs, poisoned neighbours or not');
+    }
+
+    /**
+     * hub-tunnel-059 grep extinction pin (S-tunnel-53): the four inventoried
+     * bare `json_decode()` sites in the group paths now carry an explicit
+     * depth via Json::decodeInbound; zero bare calls may remain in any of
+     * the three files (the same-source pin idiom FrameDecoderTest uses).
+     */
+    public function testBareJsonDecodeIsExtinctFromTheGroupPaths(): void
+    {
+        $targets = [
+            ClaimRequestHandler::class,
+            \Phlix\Hub\Hub\LibrarySharingHandler::class,
+            \Phlix\Hub\Federation\FederationPushDispatcher::class,
+        ];
+
+        foreach ($targets as $class) {
+            $file = (new \ReflectionClass($class))->getFileName();
+            self::assertIsString($file, $class . ': source path must resolve');
+            $source = file_get_contents($file);
+            self::assertIsString($source, $class . ': source must be readable');
+
+            self::assertSame(
+                0,
+                substr_count($source, 'json_decode('),
+                $class . ' still carries a bare json_decode() call; stored-JSON reads ride Json::decodeInbound.',
+            );
+        }
+    }
+
     private function makeHandler(Connection $db): ClaimRequestHandler
     {
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');

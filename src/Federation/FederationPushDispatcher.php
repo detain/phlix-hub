@@ -15,6 +15,7 @@ use Channel\Client as ChannelClient;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Relay\FrameEncoder;
 use Phlix\Shared\Relay\RelayFrameType;
+use Phlix\Shared\Support\Json;
 use Throwable;
 
 use function getenv;
@@ -22,7 +23,6 @@ use function hash_equals;
 use function in_array;
 use function is_array;
 use function is_string;
-use function json_decode;
 use function json_encode;
 
 use const JSON_THROW_ON_ERROR;
@@ -346,8 +346,21 @@ final class FederationPushDispatcher
                 return;
             }
 
-            /** @var mixed $decoded */
-            $decoded = json_decode($payload, true);
+            // S-tunnel-53 (hub-tunnel-059): the command payload is a FLAT
+            // object of strings — every key is re-narrowed through
+            // self::field() below, so one bracket level (depth argument 2 with
+            // the seam's root count) is the entire legitimate shape; anything
+            // deeper is the seam's structural class. Malformed bytes take its
+            // null arm and the measured-false reply below, as the bare
+            // decode's false did; the depth class is mapped onto the same
+            // honest `delivered: false` answer (the JwtHeader adoption
+            // precedent) — nothing undecodable is ever half-sent.
+            try {
+                /** @var mixed $decoded */
+                $decoded = Json::decodeInbound($payload, 2);
+            } catch (\JsonException) {
+                $decoded = null;
+            }
             if (!is_array($decoded)) {
                 // Understood action, undecodable request fields: nothing could
                 // be sent. Measured false — not the silence of a no-op.

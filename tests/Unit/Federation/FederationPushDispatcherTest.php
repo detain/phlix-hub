@@ -6,6 +6,7 @@ namespace Phlix\Hub\Tests\Unit\Federation;
 
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Federation\FederationConnectionManager;
+use Phlix\Hub\Federation\FederationPeerManager;
 use Phlix\Hub\Federation\FederationPushBridge;
 use Phlix\Hub\Federation\FederationPushDispatcher;
 use Phlix\Hub\Federation\FederationPushProtocol;
@@ -153,6 +154,134 @@ final class FederationPushDispatcherTest extends TestCase
             $published[0]['data'],
             'delivered:false here is executeLeaf\'s measured "no leaf peer wired" answer, '
             . 'which only runs AFTER the secret gate passed',
+        );
+    }
+
+    /**
+     * S-tunnel-53 (finding hub-tunnel-059): the leaf command payload is read
+     * through the shared Json::decodeInbound seam with an explicit depth.
+     * Malformed bytes take the seam's documented null arm and land in the
+     * existing measured-false reply — the same honest `delivered: false` the
+     * bare decode's false produced, and the peer manager is never touched.
+     */
+    public function testAMalformedLeafPayloadAnswersMeasuredFalse(): void
+    {
+        $peerManager = $this->createMock(FederationPeerManager::class);
+        $peerManager->expects(self::never())->method('pushLibraryShare');
+
+        $published = [];
+        $dispatcher = new FederationPushDispatcher(
+            new StructuredLogger('fed-push-dispatcher-test', []),
+            new FederationConnectionManager(),
+            static function (string $event, mixed $data) use (&$published): void {
+                $published[] = ['event' => $event, 'data' => $data];
+            },
+            $peerManager,
+            self::SECRET,
+        );
+
+        $envelope = self::leafOfferEnvelope(self::SECRET);
+        $envelope['payload'] = '{"share_id":"share-1",';
+
+        $dispatcher->onCommand($envelope);
+
+        self::assertCount(1, $published, 'undecodable payload is answered, not silenced — the false was measured');
+        self::assertSame(
+            ['request_id' => 'req-1', 'delivered' => false],
+            $published[0]['data'],
+        );
+    }
+
+    /**
+     * The seam's second class: a payload nested past the flat-object ceiling
+     * is a structural impossibility for a command envelope this controller
+     * mints (every field is re-narrowed as a string), so the seam RETHROWS
+     * JsonException — and this site maps it onto the same measured-false
+     * answer (the JwtHeader adoption precedent). Nothing may throw out of a
+     * resident channel subscriber, and nothing undecodable is half-sent.
+     */
+    public function testAnOverDeepLeafPayloadAnswersMeasuredFalse(): void
+    {
+        $peerManager = $this->createMock(FederationPeerManager::class);
+        $peerManager->expects(self::never())->method('pushLibraryShare');
+
+        $published = [];
+        $dispatcher = new FederationPushDispatcher(
+            new StructuredLogger('fed-push-dispatcher-test', []),
+            new FederationConnectionManager(),
+            static function (string $event, mixed $data) use (&$published): void {
+                $published[] = ['event' => $event, 'data' => $data];
+            },
+            $peerManager,
+            self::SECRET,
+        );
+
+        $envelope = self::leafOfferEnvelope(self::SECRET);
+        // Nested four levels deep — past the seam's depth-2 flat-object cap
+        // (k levels need a depth argument of k+1; PHP counts the root, so
+        // the cap admits one). Every offer field IS present at the top
+        // level, so a bare 512-depth decode would decode this and call
+        // pushLibraryShare — which this test forbids. The ceiling is what
+        // refuses it, as the seam's structural class.
+        $envelope['payload'] = json_encode([
+            'share_id' => 'share-1',
+            'library_id' => 'lib-1',
+            'library_name' => 'My Movies',
+            'permission' => 'read',
+            'junk' => ['a' => ['b' => 1]],
+        ], JSON_THROW_ON_ERROR);
+
+        $dispatcher->onCommand($envelope);
+
+        self::assertCount(1, $published, 'depth exhaustion takes the same honest delivered:false arm');
+        self::assertSame(
+            ['request_id' => 'req-1', 'delivered' => false],
+            $published[0]['data'],
+        );
+    }
+
+    /**
+     * The cap must not break the legitimate shape: the controller mints the
+     * offer payload as a FLAT object of strings (FederationController's
+     * json_encode of share_id/library_id/library_name/permission) — one
+     * bracket level, inside the seam's depth-2 ceiling — and it must still
+     * reach the push arm intact.
+     */
+    public function testTheFlatLeafOfferPayloadStillCrossesTheSeamCap(): void
+    {
+        $peerManager = $this->createMock(FederationPeerManager::class);
+        $peerManager->expects(self::once())
+            ->method('pushLibraryShare')
+            ->with('share-1', 'lib-1', 'My Movies', 'read')
+            ->willReturn(true);
+
+        $published = [];
+        $dispatcher = new FederationPushDispatcher(
+            new StructuredLogger('fed-push-dispatcher-test', []),
+            new FederationConnectionManager(),
+            static function (string $event, mixed $data) use (&$published): void {
+                $published[] = ['event' => $event, 'data' => $data];
+            },
+            $peerManager,
+            self::SECRET,
+        );
+
+        $envelope = self::leafOfferEnvelope(self::SECRET);
+        // The exact shape FederationController mints for a leaf offer.
+        $envelope['payload'] = json_encode([
+            'share_id' => 'share-1',
+            'library_id' => 'lib-1',
+            'library_name' => 'My Movies',
+            'permission' => 'read',
+        ], JSON_THROW_ON_ERROR);
+
+        $dispatcher->onCommand($envelope);
+
+        self::assertCount(1, $published);
+        self::assertSame(
+            ['request_id' => 'req-1', 'delivered' => true],
+            $published[0]['data'],
+            'the depth cap admits the real wire shape — adoption held the contract',
         );
     }
 

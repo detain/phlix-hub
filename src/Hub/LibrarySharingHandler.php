@@ -21,6 +21,7 @@ use RuntimeException;
 use Throwable;
 use Workerman\MySQL\Connection;
 use Phlix\Shared\Database\RowMap;
+use Phlix\Shared\Support\Json;
 
 /**
  * Handles library sharing business logic.
@@ -624,8 +625,20 @@ class LibrarySharingHandler
             /** @var mixed $hostnameJson */
             $hostnameJson = $row['hostname_candidates_json'] ?? null;
             if (is_string($hostnameJson) && $hostnameJson !== '') {
-                /** @var mixed $decoded */
-                $decoded = json_decode($hostnameJson, true);
+                // S-tunnel-53 (hub-tunnel-059): the stored candidates column is
+                // a FLAT list of strings — one bracket level, which the seam
+                // counts with its root at a depth argument of 2. Malformed
+                // bytes take the seam's null arm and yield no access URLs,
+                // exactly as the bare decode's false did; an over-deep document
+                // is the seam's structural class and this display path answers
+                // it the same way (the JwtHeader adoption precedent) — zero
+                // hostnames, never a 500 on the shares listing.
+                try {
+                    /** @var mixed $decoded */
+                    $decoded = Json::decodeInbound($hostnameJson, 2);
+                } catch (\JsonException) {
+                    $decoded = null;
+                }
                 if (is_array($decoded)) {
                     /** @var mixed $h */
                     foreach ($decoded as $h) {
