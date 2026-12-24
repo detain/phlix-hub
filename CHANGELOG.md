@@ -12,6 +12,28 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-once-027] — CHANGELOG structural hygiene: duplicated Unreleased sections merged — 2026-12-24
+
+- The mid-history duplicate `## [Unreleased]` heading (the 0.4.0-era one, sitting
+  between `[0.4.0]` and `[0.2.0]`) was re-headed to
+  `## [Pre-0.5.0 Snapshot — Phase 6 / Web UI]` on 2026-12-24 by `9245b6f7` (plan
+  step phlix-hub__once::S-once-027, launched by the cum-d23gn reopen of the prior
+  inherit-red stop). The merge is heading-only: every content line of the snapshot
+  block — including the 2026-11-10 Disambiguation blockquote beneath the old
+  heading — stands byte-identical. The verbatim-history object is the block
+  content, not the stale heading; the blockquote's self-reference ("This
+  mid-history heading … was never re-headed") is left verbatim as the 2026-11-10
+  record, and this entry is the later record superseding it. The file now carries
+  exactly one `## [Unreleased]` — the live head, above the newest release
+  `[0.5.0]`. `tests/Unit/VersionLockstepGuardTest.php` is unaffected: its
+  released-heading regex requires a digit after the bracket, so the snapshot
+  heading is invisible to it.
+- `docs/release-ritual.md` §2 step 2 and §6 told the release committer that the
+  mid-history duplicate "must NOT be deleted or re-headed"; both passages no
+  longer matched the tree and were reconciled in this fix round (verdict r1,
+  major) to record the re-heading and that the `grep '^## '` structure check now
+  yields one `## [Unreleased]`.
+
 - Re-vendored the web-ui pins `@phlix/ui` `v1.1.0` → `v1.1.1` (tarball
   `refs/tags/v1.1.1.tar.gz`, integrity `sha512-/Cv9KKHN…`, tag obj `0ba17a5f`
   peel `6f96158c`) and `@phlix/syncplay` `#v0.1.10` → `#v0.1.11` (tag obj
