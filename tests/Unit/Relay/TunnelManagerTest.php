@@ -147,6 +147,94 @@ class TunnelManagerTest extends TestCase
         $this->assertNull($manager->getTunnelForServer('server-abc'));
     }
 
+    public function testCloseTunnelRefusesWhenRoutingEntryIsNotTheExpectedTunnel(): void
+    {
+        // hub-tunnel-042 / S-tunnel-026: the identity gate, closeTunnel's twin
+        // of removeTunnel's — a close that carries an expected instance must
+        // touch NOTHING when the routing entry has since become a different
+        // tunnel (a promoted re-attach), and must leave a pending HELLO for
+        // that newer connection parked too.
+        $manager = new TunnelManager(
+            $this->sessionManager,
+            $this->codec,
+            $this->logger,
+        );
+
+        $serverWs1 = $this->createMock(TcpConnection::class);
+        $serverWs2 = $this->createMock(TcpConnection::class);
+
+        $sessionId = 'session-123';
+        $this->sessionManager
+            ->method('registerServer')
+            ->willReturn($sessionId);
+
+        $tunnel1 = $manager->acceptServer('server-abc', $serverWs1);
+        $tunnel1->relaySessionId = $sessionId;
+        $tunnel1->status = Tunnel::STATUS_ACTIVE;
+
+        // Reconnect parks tunnel2 pending; tunnel1 is still the routing entry.
+        $tunnel2 = $manager->acceptServer('server-abc', $serverWs2);
+
+        // A close aimed at the OLD tunnel while the map still holds it must be
+        // refused, and must not disturb the parked pending entry either.
+        // tunnel1 never hard-closes (only drains); tunnel2's connection closes
+        // exactly once — at the unqualified sever at the end of the test.
+        $serverWs1->expects($this->never())->method('close');
+        $serverWs2->expects($this->once())->method('close');
+
+        $manager->closeTunnel('server-abc', 'timeout', $tunnel2);
+
+        $this->assertSame($tunnel1, $manager->getTunnelForServer('server-abc'));
+        $this->assertNotSame(Tunnel::STATUS_CLOSED, $tunnel1->status);
+
+        // Promote the fresh tunnel into the routing slot (validated re-attach).
+        $tunnel2->status = Tunnel::STATUS_ACTIVE;
+        $manager->finalizeServerConnection('server-abc');
+
+        // The stale close, now carrying the OLD instance, is refused: the
+        // fresh tunnel survives ACTIVE and routable.
+        $manager->closeTunnel('server-abc', 'timeout', $tunnel1);
+
+        $this->assertSame($tunnel2, $manager->getTunnelForServer('server-abc'));
+        $this->assertSame(Tunnel::STATUS_ACTIVE, $tunnel2->status);
+
+        // The same call with no identity guard is the unqualified sever the
+        // deregister path uses: it closes whatever holds the slot.
+        $manager->closeTunnel('server-abc', 'server_deregistered');
+
+        $this->assertNull($manager->getTunnelForServer('server-abc'));
+        $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel2->status);
+    }
+
+    public function testCloseTunnelWithMatchingIdentityClosesTheRoutedTunnel(): void
+    {
+        // The gate must not break the honest path: when the routing entry IS
+        // the expected tunnel, closeTunnel severs it exactly as before.
+        $manager = new TunnelManager(
+            $this->sessionManager,
+            $this->codec,
+            $this->logger,
+        );
+
+        $serverWs = $this->createMock(TcpConnection::class);
+
+        $sessionId = 'session-123';
+        $this->sessionManager
+            ->method('registerServer')
+            ->willReturn($sessionId);
+
+        $tunnel = $manager->acceptServer('server-abc', $serverWs);
+        $tunnel->relaySessionId = $sessionId;
+        $tunnel->status = Tunnel::STATUS_ACTIVE;
+
+        $serverWs->expects($this->once())->method('close');
+
+        $manager->closeTunnel('server-abc', 'timeout', $tunnel);
+
+        $this->assertNull($manager->getTunnelForServer('server-abc'));
+        $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel->status);
+    }
+
     public function testHandleTunnelCloseEventSeversLiveTunnel(): void
     {
         $manager = new TunnelManager(

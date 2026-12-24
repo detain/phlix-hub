@@ -397,23 +397,49 @@ final class TunnelManager implements TunnelManagerInterface
      * finalizeServerConnection()) is evicted and closed too, so a sever
      * cannot leave a ghost HELLO in flight.
      *
-     * @param string $serverId Server UUID.
-     * @param string $reason   Human-readable close reason.
+     * hub-tunnel-042: when an expected tunnel instance is supplied the close
+     * is IDENTITY-GATED exactly like {@see removeTunnel()} gates eviction —
+     * nothing is touched unless the routing entry still IS that exact tunnel.
+     * A caller that decided from a snapshot (the idle reaper) passes the
+     * instance it snapshotted, so a validated re-attach promoted into the
+     * same server ID between snapshot and close keeps its fresh tunnel: the
+     * stale verdict belongs to the OLD tunnel only. The pending map is not
+     * touched on the identity-gated path either — a HELLO parked for this
+     * server belongs to a newer connection the caller never saw.
+     *
+     * @param string               $serverId Server UUID.
+     * @param string               $reason   Human-readable close reason.
+     * @param TunnelInterface|null $expected When non-null, only close if the
+     *                                       routing entry IS this exact tunnel
+     *                                       (identity, not equality).
      *
      * @return void
      */
     #[\Override]
-    public function closeTunnel(string $serverId, string $reason): void
+    public function closeTunnel(string $serverId, string $reason, ?TunnelInterface $expected = null): void
     {
-        $pending = $this->pendingTunnels[$serverId] ?? null;
-        if ($pending !== null) {
-            unset($this->pendingTunnels[$serverId]);
-            $pending->close($reason);
+        if ($expected === null) {
+            $pending = $this->pendingTunnels[$serverId] ?? null;
+            if ($pending !== null) {
+                unset($this->pendingTunnels[$serverId]);
+                $pending->close($reason);
+            }
         }
 
         $tunnel = $this->tunnels[$serverId] ?? null;
 
         if ($tunnel === null) {
+            return;
+        }
+
+        if ($expected !== null && $tunnel !== $expected) {
+            $this->logger->info('Relay: close refused; tunnel identity changed since snapshot', [
+                'server_id' => $serverId,
+                'expected_tunnel_id' => $expected->getTunnelId(),
+                'current_tunnel_id' => $tunnel->tunnelId,
+                'reason' => $reason,
+            ]);
+
             return;
         }
 

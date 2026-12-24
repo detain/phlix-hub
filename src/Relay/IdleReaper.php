@@ -493,6 +493,13 @@ final class IdleReaper
         // longer ACTIVE, and allTunnels() yields ACTIVE only — so the next
         // tick never re-closes it (no double-delete) while the maintenance
         // worker's reapStaleSessions() backstops the orphaned open DB row.
+        //
+        // hub-tunnel-042: the close carries the SNAPSHOTTED tunnel instance
+        // as identity guard. A validated re-attach can promote a fresh tunnel
+        // into the same serverId between this snapshot and the close (the DB
+        // I/O of each prior close is an await point); without the guard the
+        // close-by-serverId would evict the NEW tunnel. The manager refuses
+        // the close when the routing entry is no longer this exact instance.
         foreach ($staleTunnels as $serverId => $tunnel) {
             $this->logger->info('Relay: reaping stale tunnel', [
                 'server_id' => $serverId,
@@ -503,7 +510,7 @@ final class IdleReaper
             ]);
 
             try {
-                $this->tunnelManager->closeTunnel($serverId, 'timeout');
+                $this->tunnelManager->closeTunnel($serverId, 'timeout', $tunnel);
                 $reapedCount++;
             } catch (\Throwable $e) {
                 $this->logger->error('Relay: idle reaper failed to close stale tunnel', [

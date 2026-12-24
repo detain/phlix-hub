@@ -72,12 +72,25 @@ interface TunnelManagerInterface
     /**
      * Close a tunnel by server ID.
      *
-     * @param string $serverId Server UUID.
-     * @param string $reason   Human-readable close reason.
+     * When an expected tunnel instance is supplied the close is IDENTITY-GATED,
+     * the same law {@see removeTunnel()} applies to eviction: NOTHING is touched
+     * unless the routing entry still IS that exact tunnel. A caller that decided
+     * from a snapshot (the idle reaper) must pass the instance it snapshotted,
+     * otherwise a validated re-attach promoted into the same server ID between
+     * the snapshot and this call has its FRESH tunnel closed in place of the
+     * stale one (hub-tunnel-042). With no expected tunnel the call is
+     * unqualified — sever the named server however it is currently represented
+     * (the deregister path).
+     *
+     * @param string                 $serverId Server UUID.
+     * @param string                 $reason   Human-readable close reason.
+     * @param TunnelInterface|null   $expected When non-null, only close if the
+     *                                         routing entry IS this exact tunnel
+     *                                         (identity, not equality).
      *
      * @return void
      */
-    public function closeTunnel(string $serverId, string $reason): void;
+    public function closeTunnel(string $serverId, string $reason, ?TunnelInterface $expected = null): void;
 
     /**
      * Get all active tunnels as a generator.

@@ -10,15 +10,25 @@ use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Hub\HeartbeatHandler;
 use Phlix\Hub\Hub\RelaySessionManager;
 use Phlix\Hub\Mcp\McpTokenService;
+use Phlix\Hub\Relay\FrameDecoder;
 use Phlix\Hub\Relay\IdleReaper;
+use Phlix\Hub\Relay\Tunnel;
 use Phlix\Hub\Relay\TunnelInterface;
+use Phlix\Hub\Relay\TunnelManager;
 use Phlix\Hub\Relay\TunnelManagerInterface;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
 use PHPUnit\Framework\TestCase;
+use Workerman\Connection\TcpConnection;
 use Workerman\MySQL\Connection;
 
 class IdleReaperTest extends TestCase
 {
+    // The hub-tunnel-042 acceptance test drives the REAL TunnelManager, whose
+    // displacement path reaches Workerman\Timer; the trait snapshots and
+    // restores those process-global statics (TunnelManagerTest idiom).
+    use WorkermanTimerRuntimeControl;
+
     private StructuredLogger $logger;
 
     /**
@@ -85,10 +95,12 @@ class IdleReaperTest extends TestCase
         $staleTunnel->expects($this->once())->method('isStale')->with(90)->willReturn(true);
         $activeTunnel->expects($this->once())->method('isStale')->with(90)->willReturn(false);
 
+        // hub-tunnel-042: the reap carries the SNAPSHOTTED instance as the
+        // manager's identity guard, not just the serverId.
         $tunnelManager
             ->expects($this->once())
             ->method('closeTunnel')
-            ->with('server-stale', 'timeout');
+            ->with('server-stale', 'timeout', $staleTunnel);
 
         $reaper = new IdleReaper(
             $tunnelManager,
@@ -269,7 +281,7 @@ class IdleReaperTest extends TestCase
         $tunnelManager
             ->expects($this->once())
             ->method('closeTunnel')
-            ->with('server-1', 'timeout');
+            ->with('server-1', 'timeout', $tunnel);
 
         $reaper = new IdleReaper(
             $tunnelManager,
@@ -481,7 +493,7 @@ class IdleReaperTest extends TestCase
         $tunnelManager
             ->expects($this->once())
             ->method('closeTunnel')
-            ->with('server-stale', 'timeout');
+            ->with('server-stale', 'timeout', $staleTunnel);
 
         // In-memory accumulators must be flushed on the tick; DB pruners must NOT.
         $sessionManager = $this->createMock(RelaySessionManager::class);
@@ -537,6 +549,89 @@ class IdleReaperTest extends TestCase
         );
 
         $reaper->reapDbMaintenance();
+    }
+
+    /**
+     * hub-tunnel-042 / S-tunnel-026 acceptance pin: a validated re-attach
+     * promoted into the same serverId BETWEEN the reaper's stale snapshot and
+     * its close must keep the FRESH tunnel alive.
+     *
+     * Driven end-to-end against the REAL {@see TunnelManager} — a mocked
+     * manager cannot express "the routing entry changed identity since your
+     * snapshot". The seam is the reaper's own 'reaping stale tunnel' log, which
+     * fires after the snapshot loop and before the closeTunnel() call: the
+     * reattach (HELLO parks pending → validates ACTIVE → finalize promotes)
+     * lands exactly in that window. The reaper hands closeTunnel() the
+     * snapshotted instance, the manager's identity gate refuses, and the fresh
+     * tunnel survives untouched.
+     */
+    public function testReattachBetweenSnapshotAndReapKeepsTheFreshTunnelAlive(): void
+    {
+        $managerLogger = $this->createMock(StructuredLogger::class);
+        /** @var list<string> $managerLogs */
+        $managerLogs = [];
+        $managerLogger
+            ->method('info')
+            ->willReturnCallback(
+                static function (string $message) use (&$managerLogs): void {
+                    $managerLogs[] = $message;
+                },
+            );
+
+        $manager = new TunnelManager(
+            $this->createMock(RelaySessionManager::class),
+            new FrameDecoder(),
+            $managerLogger,
+        );
+
+        $serverWs1 = $this->createMock(TcpConnection::class);
+        $serverWs2 = $this->createMock(TcpConnection::class);
+
+        // Incumbent: ACTIVE and far past the stale window.
+        $stale = $manager->acceptServer('server-x', $serverWs1);
+        $stale->status = Tunnel::STATUS_ACTIVE;
+        $stale->lastFrameAt = time() - 200;
+
+        /** @var Tunnel|null $fresh */
+        $fresh = null;
+        $reattached = false;
+
+        $reaperLogger = $this->createMock(StructuredLogger::class);
+        $reaperLogger
+            ->method('info')
+            ->willReturnCallback(
+                function (string $message) use (&$reattached, &$fresh, $manager, $serverWs2): void {
+                    if ($message === 'Relay: reaping stale tunnel' && !$reattached) {
+                        $reattached = true;
+                        // Validated re-attach for the SAME serverId, in the
+                        // snapshot→close window: acceptServer parks the new
+                        // tunnel pending, HELLO validation makes it ACTIVE,
+                        // finalize promotes it into the routing slot.
+                        $candidate = $manager->acceptServer('server-x', $serverWs2);
+                        $candidate->status = Tunnel::STATUS_ACTIVE;
+                        $manager->finalizeServerConnection('server-x');
+                        $fresh = $candidate;
+                    }
+                },
+            );
+
+        $reaper = new IdleReaper($manager, $reaperLogger, 60, 90);
+        $reaper->tick();
+
+        self::assertNotNull($fresh, 'the reattach seam did not fire');
+        // The fresh tunnel survives: still the routing entry, still ACTIVE.
+        self::assertSame($fresh, $manager->getTunnelForServer('server-x'));
+        self::assertSame(Tunnel::STATUS_ACTIVE, $fresh->status);
+        // The displaced incumbent was NOT hard-closed by the reap either — it
+        // sits in the H-R6 drain its displacement put it in; the stale verdict
+        // belongs to it alone and its own close path owns it from here.
+        self::assertSame(Tunnel::STATUS_CLOSING, $stale->status);
+        // And the refusal is what the identity gate actually logged.
+        self::assertContains(
+            'Relay: close refused; tunnel identity changed since snapshot',
+            $managerLogs,
+            'closeTunnel() must refuse on identity mismatch (removeTunnel precedent).',
+        );
     }
 
     /**
