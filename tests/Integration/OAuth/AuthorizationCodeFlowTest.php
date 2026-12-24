@@ -113,17 +113,7 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
         // id (nothing here ever inserted a users row), so seed the one
         // identity the tests mint grants for. resetAllTableData() (the
         // parent) empties `users` too, so the insert is collision-free.
-        $this->db->query(
-            'INSERT INTO users (id, username, email, password_hash, display_name, is_admin)'
-                . ' VALUES (:id, :username, :email, :hash, :displayName, 0)',
-            [
-                'id'          => self::USER,
-                'username'    => 'flow-user',
-                'email'       => 'flow-user@example.test',
-                'hash'        => 'seeded-hash-not-authenticated-here',
-                'displayName' => 'Flow User',
-            ],
-        );
+        $this->seedUser();
 
         $this->controller = new OAuthController(
             $this->clients,
@@ -150,6 +140,26 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
     // =====================================================================
     // Helpers
     // =====================================================================
+
+    /**
+     * Seed the one `users` row this file's flows mint grants for. Shared by
+     * setUp() and by the liveness test's restore leg so the two INSERTs
+     * cannot drift apart (S-identity-028 fix round, minor finding).
+     */
+    private function seedUser(): void
+    {
+        $this->db->query(
+            'INSERT INTO users (id, username, email, password_hash, display_name, is_admin)'
+                . ' VALUES (:id, :username, :email, :hash, :displayName, 0)',
+            [
+                'id'          => self::USER,
+                'username'    => 'flow-user',
+                'email'       => 'flow-user@example.test',
+                'hash'        => 'seeded-hash-not-authenticated-here',
+                'displayName' => 'Flow User',
+            ],
+        );
+    }
 
     /**
      * @param array<string, string> $overrides Query-parameter overrides; a value
@@ -1177,17 +1187,7 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
 
         // The code stays burned: restore the user row and re-present it and
         // the exchange is still refused — it is now a replay, not a retry.
-        $this->db->query(
-            'INSERT INTO users (id, username, email, password_hash, display_name, is_admin)'
-                . ' VALUES (:id, :username, :email, :hash, :displayName, 0)',
-            [
-                'id'          => self::USER,
-                'username'    => 'flow-user',
-                'email'       => 'flow-user@example.test',
-                'hash'        => 'seeded-hash-not-authenticated-here',
-                'displayName' => 'Flow User',
-            ],
-        );
+        $this->seedUser();
 
         $replayed = $this->controller->token($this->tokenRequest($ghostCode));
         self::assertSame(400, $replayed->statusCode, 'a liveness-refused code must not be re-exchangeable');

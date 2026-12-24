@@ -117,6 +117,24 @@ final class OAuthAdminSurfaceTest extends RealDatabaseTestCase
         );
 
         $this->userId = Ids::uuidV4();
+
+        // S-identity-028: the authorization-code exchange now re-checks that
+        // the grant's user still exists (the refresh arm's S-hub-identity-03b
+        // gate, mirrored). This file's flows trust this minted identity and
+        // nothing here ever inserted a users row, so seed the one user every
+        // flow mints codes for. resetAllTableData() (the parent) empties
+        // `users` too, so the insert is collision-free.
+        $this->db->query(
+            'INSERT INTO users (id, username, email, password_hash, display_name, is_admin)'
+                . ' VALUES (:id, :username, :email, :hash, :displayName, 0)',
+            [
+                'id'          => $this->userId,
+                'username'    => 'admin-surface-user',
+                'email'       => 'admin-surface-user@example.test',
+                'hash'        => 'seeded-hash-not-authenticated-here',
+                'displayName' => 'Admin Surface User',
+            ],
+        );
     }
 
     // =====================================================================
