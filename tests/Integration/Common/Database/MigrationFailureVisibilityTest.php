@@ -60,6 +60,25 @@ final class MigrationFailureVisibilityTest extends RealDatabaseTestCase
     #[\Override]
     protected function tearDown(): void
     {
+        if (!isset($this->db)) {
+            // setUp() skipped before provisioning (no HUB_TEST_DB_* venue): the
+            // typed $db is uninitialized, so dereferencing it below converts a
+            // clean skip into an ERROR. Same guard as
+            // \Phlix\Hub\Tests\Integration\Container\RegistrationTransactionWiringTest::tearDown()
+            // — the repo's law is that a skip must not break the build (S173).
+            foreach ($this->scratchDirs as $dir) {
+                foreach (glob($dir . '/*.sql') ?: [] as $file) {
+                    @unlink($file);
+                }
+                @rmdir($dir);
+            }
+            $this->scratchDirs = [];
+
+            parent::tearDown();
+
+            return;
+        }
+
         foreach ($this->createdTables as $table) {
             /** @var string $table */
             $this->db->query('DROP TABLE IF EXISTS `' . $table . '`');
