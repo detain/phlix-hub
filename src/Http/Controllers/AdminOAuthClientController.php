@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Http\Controllers;
 
 use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Http\ControllerErrorFrames;
 use Phlix\Hub\Http\ControllerRequests;
 use Phlix\Hub\Http\Request;
@@ -22,12 +23,10 @@ use Phlix\Hub\OAuth\OAuthScopes;
 use function array_diff;
 use function array_key_exists;
 use function array_values;
-use function bin2hex;
 use function implode;
 use function is_array;
 use function is_bool;
 use function is_string;
-use function random_bytes;
 use function trim;
 
 /**
@@ -203,7 +202,7 @@ final class AdminOAuthClientController
         // rides the response, once.
         $generated = false;
         if ($secret === null && $confidential) {
-            $secret    = bin2hex(random_bytes(self::SECRET_BYTES));
+            $secret    = Ids::token(self::SECRET_BYTES);
             $generated = true;
         }
 

@@ -13,16 +13,15 @@ namespace Phlix\Hub\Federation;
 
 use Channel\Client as ChannelClient;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\Support\Ids;
 use Throwable;
 use Workerman\Coroutine\Channel;
 
-use function bin2hex;
 use function getenv;
 use function getmypid;
 use function is_array;
 use function is_bool;
 use function is_string;
-use function random_bytes;
 
 /**
  * HTTP-worker side of the cross-process federation master push.
@@ -118,7 +117,7 @@ final class FederationPushBridge
         $pid = getmypid();
         $this->replyEvent = $replyEvent
             ?? ('phlix.federation.push.reply.' . ($pid === false ? 0 : $pid)
-                . '.' . bin2hex(random_bytes(4)));
+                . '.' . Ids::token(4));
 
         if ($commandSecret !== null && $commandSecret !== '') {
             $this->commandSecret = $commandSecret;
@@ -156,7 +155,7 @@ final class FederationPushBridge
      */
     public function dispatch(string $action, string $leafHubId, string $payload): bool
     {
-        $requestId = bin2hex(random_bytes(16));
+        $requestId = Ids::token(16);
         $channel = new Channel(1);
         $this->pending[$requestId] = $channel;
 

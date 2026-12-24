@@ -13,15 +13,14 @@ namespace Phlix\Hub\SyncPlay;
 
 use Channel\Client as ChannelClient;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\Support\Ids;
 use Workerman\Coroutine\Channel;
 
-use function bin2hex;
 use function getmypid;
 use function is_array;
 use function is_int;
 use function is_numeric;
 use function is_string;
-use function random_bytes;
 
 /**
  * HTTP-worker side of the cross-process pending-command push (S93).
@@ -94,7 +93,7 @@ final class ChannelPendingCommandPusher implements PendingCommandPusherInterface
         $pid = getmypid();
         $this->replyEvent = $replyEvent
             ?? ('phlix.syncplay.pending_command.reply.' . ($pid === false ? 0 : $pid)
-                . '.' . bin2hex(random_bytes(4)));
+                . '.' . Ids::token(4));
     }
 
     /**
@@ -123,7 +122,7 @@ final class ChannelPendingCommandPusher implements PendingCommandPusherInterface
     #[\Override]
     public function pushPlayMedia(string $userId, string $serverId, string $mediaId, string $title): int
     {
-        $requestId = bin2hex(random_bytes(16));
+        $requestId = Ids::token(16);
         $channel = new Channel(1);
         $this->pending[$requestId] = $channel;
 

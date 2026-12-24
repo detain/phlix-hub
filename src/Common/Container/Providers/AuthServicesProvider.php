@@ -27,6 +27,7 @@ use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
 use Phlix\Hub\Common\RateLimit\RateLimitProfiles;
+use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Hub\AuditLogRepository;
 use Phlix\Hub\Hub\HubSettingsRepository;
 use Psr\EventDispatcher\EventDispatcherInterface;
@@ -440,7 +441,7 @@ final class AuthServicesProvider implements ServiceProviderInterface
         }
 
         self::warnDevFallback();
-        return bin2hex(random_bytes(32));
+        return Ids::token(32);
     }
 
     /**

@@ -981,7 +981,7 @@ final class RelayProxyManager
      * Handle a CANCEL_EVENT from an HTTP worker (browser abandoned the request).
      *
      * The published payload carries `server_id` and the HTTP-worker's internal
-     * `request_id` (the client's `bin2hex(random_bytes(16))`), not the hub's
+     * `request_id` (the client's `Ids::token(16)`), not the hub's
      * relay request id. We look up the pending entry by that client request id
      * to find the relay request id, then call {@see cancelRequest()}.
      *

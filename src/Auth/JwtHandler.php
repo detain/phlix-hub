@@ -14,6 +14,7 @@ namespace Phlix\Hub\Auth;
 use InvalidArgumentException;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Common\Support\Ids;
 use Phlix\Shared\Auth\JwtClaims;
 use Phlix\Shared\Auth\SessionFamily;
 use Phlix\Shared\Security\Jwt;
@@ -320,7 +321,7 @@ final class JwtHandler
             exp: $now + $this->getRefreshTtl(),
             nbf: null,
             type: JwtClaims::TYPE_REFRESH,
-            jti: bin2hex(random_bytes(16)),
+            jti: Ids::token(16),
             scope: [],
             serverId: null,
         );

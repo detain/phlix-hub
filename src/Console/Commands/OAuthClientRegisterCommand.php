@@ -13,6 +13,7 @@ namespace Phlix\Hub\Console\Commands;
 
 use InvalidArgumentException;
 use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Console\Commands\Concerns\CliAudit;
 use Phlix\Hub\OAuth\OAuthClientRegistry;
 use Phlix\Hub\OAuth\OAuthScopes;
@@ -29,7 +30,6 @@ use Throwable;
 
 use function array_diff;
 use function array_values;
-use function bin2hex;
 use function fclose;
 use function fgets;
 use function fopen;
@@ -37,7 +37,6 @@ use function implode;
 use function is_array;
 use function is_resource;
 use function is_string;
-use function random_bytes;
 use function rtrim;
 use function sprintf;
 use function trim;
@@ -297,7 +296,7 @@ final class OAuthClientRegisterCommand extends Command
 
         if ($explicit === self::SECRET_UNSET) {
             return $input->getOption('confidential') === true
-                ? bin2hex(random_bytes(self::SECRET_BYTES))
+                ? Ids::token(self::SECRET_BYTES)
                 : null;
         }
 

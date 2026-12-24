@@ -13,6 +13,7 @@ namespace Phlix\Hub\Relay;
 
 use Channel\Client as ChannelClient;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Http\Response;
 use Phlix\Hub\Stats\Metrics\MetricsCollector;
 use Swoole\Coroutine;
@@ -21,13 +22,11 @@ use Workerman\Coroutine\Channel;
 
 use function array_shift;
 use function base64_encode;
-use function bin2hex;
 use function count;
 use function getmypid;
 use function is_array;
 use function is_int;
 use function is_string;
-use function random_bytes;
 
 /**
  * HTTP-worker side of the cross-process relay proxy.
@@ -200,7 +199,7 @@ final class RelayProxyBridge
         });
         $pid = getmypid();
         $this->replyEvent = $replyEvent
-            ?? ('phlix.relay.proxy.reply.' . ($pid === false ? 0 : $pid) . '.' . bin2hex(random_bytes(4)));
+            ?? ('phlix.relay.proxy.reply.' . ($pid === false ? 0 : $pid) . '.' . Ids::token(4));
     }
 
     /**
@@ -240,7 +239,7 @@ final class RelayProxyBridge
         string $body,
         float $timeout,
     ): ?array {
-        $requestId = bin2hex(random_bytes(16));
+        $requestId = Ids::token(16);
         $channel = new Channel(1);
         // Register the pending entry BEFORE publishing: a reply that arrives
         // during the publish call itself (same-process broker echo, as tests
@@ -347,7 +346,7 @@ final class RelayProxyBridge
         float $timeout,
         RelayResponseSink $sink,
     ): void {
-        $requestId = bin2hex(random_bytes(16));
+        $requestId = Ids::token(16);
         $channel = new Channel(self::STREAM_CHANNEL_CAPACITY);
         // Register the pending entry BEFORE publishing (see request()): a
         // phased reply that arrives during the publish call itself must find
