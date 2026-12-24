@@ -31,6 +31,32 @@ use Phlix\Shared\Database\RowMap;
 class AuditLogRepository
 {
     /**
+     * Allow-listed WHERE fragments for {@see self::find()} (hub-tunnel-070).
+     *
+     * Every supported filter key maps to exactly one literal SQL predicate plus
+     * the name of the bound parameter that predicate already names — no filter
+     * VALUE is ever concatenated into the statement text. Keys absent from this
+     * map are ignored, so the set of predicates `find()` can emit is closed by
+     * the map itself. {@see \Phlix\Hub\Tests\Unit\Hub\AuditLogRepositoryTest}
+     * enumerates this constant by reflection and replays every entry through
+     * {@see \Phlix\Hub\Tests\Support\BindingContractConnection}, so a key added
+     * here is covered by the pin the moment it is added: widening the allow-list
+     * is a reviewed act, not an accident. The only values that reach the SQL text
+     * are the clamped int LIMIT/OFFSET literals assembled in {@see self::find()}.
+     *
+     * @var array<string, array{sql: string, param: string}>
+     */
+    private const array FILTER_FRAGMENTS = [
+        'event'    => ['sql' => 'al.event = :event', 'param' => 'event'],
+        'user_id'  => ['sql' => 'al.user_id = :userId', 'param' => 'userId'],
+        'resource' => ['sql' => 'al.resource = :resource', 'param' => 'resource'],
+        'action'   => ['sql' => 'al.action = :action', 'param' => 'action'],
+        'success'  => ['sql' => 'al.success = :success', 'param' => 'success'],
+        'from'     => ['sql' => 'al.created_at >= FROM_UNIXTIME(:from)', 'param' => 'from'],
+        'to'       => ['sql' => 'al.created_at <= FROM_UNIXTIME(:to)', 'param' => 'to'],
+    ];
+
+    /**
      * @param Connection $db Async MySQL connection used for all queries.
      *
      * @since H.5b
@@ -115,42 +141,26 @@ class AuditLogRepository
      */
     public function find(array $filters = []): array
     {
+        // hub-tunnel-070: the WHERE clause is assembled ONLY from the
+        // FILTER_FRAGMENTS allow-list. The predicate TEXT comes from that
+        // constant and every filter VALUE leaves through the bound :param the
+        // fragment names, so nothing caller-supplied is concatenated into SQL.
         $conditions = ['1=1'];
         $params = [];
 
-        if (isset($filters['event']) && is_string($filters['event'])) {
-            $conditions[] = 'al.event = :event';
-            $params['event'] = $filters['event'];
-        }
+        foreach (self::FILTER_FRAGMENTS as $key => $fragment) {
+            if (!array_key_exists($key, $filters)) {
+                continue;
+            }
 
-        if (isset($filters['user_id']) && is_string($filters['user_id'])) {
-            $conditions[] = 'al.user_id = :userId';
-            $params['userId'] = $filters['user_id'];
-        }
+            $bound = self::bindValueFor($key, $filters[$key]);
 
-        if (isset($filters['resource']) && is_string($filters['resource'])) {
-            $conditions[] = 'al.resource = :resource';
-            $params['resource'] = $filters['resource'];
-        }
+            if ($bound === null) {
+                continue;
+            }
 
-        if (isset($filters['action']) && is_string($filters['action'])) {
-            $conditions[] = 'al.action = :action';
-            $params['action'] = $filters['action'];
-        }
-
-        if (isset($filters['success']) && is_bool($filters['success'])) {
-            $conditions[] = 'al.success = :success';
-            $params['success'] = $filters['success'] ? 1 : 0;
-        }
-
-        if (isset($filters['from']) && is_numeric($filters['from'])) {
-            $conditions[] = 'al.created_at >= FROM_UNIXTIME(:from)';
-            $params['from'] = (int) $filters['from'];
-        }
-
-        if (isset($filters['to']) && is_numeric($filters['to'])) {
-            $conditions[] = 'al.created_at <= FROM_UNIXTIME(:to)';
-            $params['to'] = (int) $filters['to'];
+            $conditions[] = $fragment['sql'];
+            $params[$fragment['param']] = $bound;
         }
 
         $where = implode(' AND ', $conditions);
@@ -163,7 +173,7 @@ class AuditLogRepository
 
         /** @var mixed $countRows */
         $countRows = $this->db->query(
-            "SELECT COUNT(*) as cnt FROM audit_logs al WHERE {$where}",
+            'SELECT COUNT(*) as cnt FROM audit_logs al WHERE ' . $where,
             $params,
         );
         $total = 0;
@@ -187,9 +197,13 @@ class AuditLogRepository
                 . " u.display_name AS actor_name, u.username AS actor_username"
                 . " FROM audit_logs al"
                 . " LEFT JOIN users u ON u.id = al.user_id"
-                . " WHERE {$where}"
-                . " ORDER BY al.created_at DESC"
-                . " LIMIT {$limit} OFFSET {$offset}",
+                . ' WHERE ' . $where
+                . ' ORDER BY al.created_at DESC'
+                // hub-tunnel-070: `%d` makes the two clamped ints the only
+                // caller-influenced bytes in this statement — a non-int can
+                // never survive the format, and both are range-clamped above.
+                // Pinned by testLimitAndOffsetAreIntLiteralsOnly().
+                . sprintf(' LIMIT %d OFFSET %d', $limit, $offset),
             $params,
         );
 
@@ -206,6 +220,31 @@ class AuditLogRepository
         }
 
         return ['entries' => $entries, 'total' => $total];
+    }
+
+    /**
+     * The typed gate for one allow-listed filter key (hub-tunnel-070).
+     *
+     * {@see self::find()} binds a predicate ONLY when this returns a value: the
+     * caller's raw filter value must have the type that predicate can carry, and
+     * what comes back is always a scalar the driver can bind — never SQL text.
+     *
+     * @param string $key   One of the {@see self::FILTER_FRAGMENTS} keys.
+     * @param mixed  $value The caller-supplied filter value.
+     *
+     * @return string|int|null The bindable value, or null to skip the predicate.
+     */
+    private static function bindValueFor(string $key, mixed $value): string|int|null
+    {
+        if ($key === 'success') {
+            return is_bool($value) ? ($value ? 1 : 0) : null;
+        }
+
+        if ($key === 'from' || $key === 'to') {
+            return is_numeric($value) ? (int) $value : null;
+        }
+
+        return is_string($value) ? $value : null;
     }
 
     /**

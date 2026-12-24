@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Hub;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Phlix\Hub\Hub\AuditLogRepository;
 use Phlix\Hub\Tests\Support\BindingContractConnection;
+use ReflectionClass;
 use Workerman\MySQL\Connection;
 
 /**
@@ -590,5 +592,141 @@ final class AuditLogRepositoryTest extends TestCase
 
         self::assertArrayHasKey('actor', $result['entries'][0]);
         self::assertNull($result['entries'][0]['actor']);
+    }
+
+    // ------------------------------------- hub-tunnel-070: allow-listed fragments
+
+    /**
+     * The `find()` WHERE allow-list, read from production instead of restated,
+     * one case per entry. A filter key added to the constant appears here as a
+     * test case with no edit to this file — which is what makes widening the
+     * allow-list a reviewed act rather than an accident.
+     *
+     * @return array<string, array{string, array{sql: string, param: string}}>
+     */
+    public static function filterAllowListProvider(): array
+    {
+        $raw = (new ReflectionClass(AuditLogRepository::class))
+            ->getConstant('FILTER_FRAGMENTS');
+        /** @var array<string, array{sql: string, param: string}> $fragments */
+        $fragments = is_array($raw) ? $raw : [];
+        self::assertNotEmpty($fragments, 'find() must keep an allow-listed fragment map');
+
+        $cases = [];
+        foreach ($fragments as $key => $fragment) {
+            $cases[$key] = [$key, $fragment];
+        }
+
+        return $cases;
+    }
+
+    /**
+     * Every allow-listed filter contributes its literal predicate and NOTHING
+     * else: the value leaves through the bound placeholder, never the SQL text.
+     */
+    /**
+     * @param array{sql: string, param: string} $fragment
+     */
+    #[DataProvider('filterAllowListProvider')]
+    public function testEveryAllowListedFilterTravelsAsABoundFragment(
+        string $key,
+        array $fragment,
+    ): void {
+        $injection = "x' OR 1=1 -- drop";
+        $value = match ($key) {
+            'success' => true,
+            'from', 'to' => 1704067200,
+            default => $injection,
+        };
+        $boundValue = $key === 'success' ? 1 : $value;
+
+        // BindingContractConnection replays workerman's real bind rule, so a
+        // fragment whose placeholder and param key disagree reddens here too.
+        $db = $this->contractDb();
+        $repo = new AuditLogRepository($db);
+
+        self::assertSame(['entries' => [], 'total' => 0], $repo->find([$key => $value]));
+        self::assertCount(2, $db->calls, 'find() runs the count SELECT, then the row SELECT');
+
+        foreach ($db->calls as $i => $call) {
+            $label = "query {$i} for filter '{$key}'";
+            self::assertStringContainsString($fragment['sql'], $call['sql'], $label);
+            self::assertStringNotContainsString($injection, $call['sql'], $label);
+            self::assertSame([$fragment['param'] => $boundValue], $call['params'], $label);
+        }
+    }
+
+    /**
+     * The map is closed: a filter key outside it contributes no predicate and
+     * no binding, so no caller-supplied name can steer the WHERE clause.
+     */
+    public function testUnknownFilterKeysEmitNoPredicate(): void
+    {
+        $db = $this->contractDb();
+        $repo = new AuditLogRepository($db);
+
+        $repo->find([
+            'event' => 'login',
+            'order_by' => 'created_at DESC, password',
+            'extra' => '1=1 OR user_id IS NULL',
+        ]);
+
+        self::assertCount(2, $db->calls);
+        foreach ($db->calls as $call) {
+            self::assertStringContainsString('al.event = :event', $call['sql']);
+            self::assertStringNotContainsString('order_by', $call['sql']);
+            self::assertStringNotContainsString('1=1 OR', $call['sql']);
+            self::assertSame(['event' => 'login'], $call['params']);
+        }
+    }
+
+    /**
+     * LIMIT/OFFSET are the only caller-influenced bytes in the statement text,
+     * and they can only ever be the int-cast, range-clamped literals.
+     */
+    public function testLimitAndOffsetAreIntLiteralsOnly(): void
+    {
+        $injection = '5; DROP TABLE audit_logs; --';
+
+        // Non-numeric pagination input falls to the defaults; it is never a
+        // literal in the SQL.
+        $sql = $this->selectSqlFor(['limit' => $injection, 'offset' => $injection]);
+        self::assertStringContainsString('LIMIT 50 OFFSET 0', $sql);
+        self::assertStringNotContainsString('DROP TABLE', $sql);
+
+        // Numeric strings arrive as integers, and the ceiling/floor clamp holds.
+        self::assertStringContainsString(
+            'LIMIT 7 OFFSET 3',
+            $this->selectSqlFor(['limit' => '7', 'offset' => '3']),
+        );
+        $clamped = $this->selectSqlFor(['limit' => 99999, 'offset' => -5]);
+        self::assertStringContainsString('LIMIT 200 OFFSET 0', $clamped);
+        self::assertMatchesRegularExpression('/ LIMIT \d+ OFFSET \d+$/', $clamped);
+    }
+
+    /**
+     * Run find() over the real binding contract and return the row-SELECT SQL.
+     *
+     * @param array<string, mixed> $filters
+     */
+    private function selectSqlFor(array $filters): string
+    {
+        $db = $this->contractDb();
+        (new AuditLogRepository($db))->find($filters);
+        self::assertCount(2, $db->calls);
+
+        return $db->calls[1]['sql'];
+    }
+
+    /**
+     * A connection double that answers the audit count + row SELECT with empty
+     * results and enforces workerman's named-parameter contract on both.
+     */
+    private function contractDb(): BindingContractConnection
+    {
+        return new BindingContractConnection([
+            'COUNT(*)'           => [['cnt' => 0]],
+            'FROM audit_logs al' => [],
+        ]);
     }
 }
