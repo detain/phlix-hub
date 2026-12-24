@@ -1143,6 +1143,57 @@ final class AuthorizationCodeFlowTest extends RealDatabaseTestCase
         self::assertSame(OAuthError::INVALID_GRANT, self::json($ghost)['error']);
     }
 
+    /**
+     * S-hub-identity-028 (finding hub-identity-031): the authorization-code
+     * arm re-checks user liveness exactly like the refresh arm above does —
+     * a code whose user row is gone is refused `invalid_grant` and mints
+     * nothing, while the SAME exchange one request earlier succeeds. The
+     * DELETE is raw SQL on purpose: it simulates the un-seamed deletion
+     * surfaces the liveness arm exists to cover.
+     *
+     * The third leg pins the consume-before-bindings law: the refusal came
+     * AFTER `consume()`, so the code stays burned even once the user row is
+     * restored — a liveness failure is a failed exchange, not a cancelled
+     * one, and the ghost identity can never retry into a mint.
+     */
+    public function testAnAuthorizationCodeExchangeForADeletedUserIsRefused(): void
+    {
+        $liveCode  = $this->obtainCode();
+        $ghostCode = $this->obtainCode();
+
+        $control = $this->controller->token($this->tokenRequest($liveCode));
+        self::assertSame(200, $control->statusCode, 'control: the same exchange succeeds while the account exists');
+        $mintedBefore = $this->countRows('oauth_tokens');
+
+        $this->db->query('DELETE FROM users WHERE id = :id', ['id' => self::USER]);
+
+        $refusal = $this->controller->token($this->tokenRequest($ghostCode));
+        self::assertSame(400, $refusal->statusCode);
+        self::assertSame(OAuthError::INVALID_GRANT, self::json($refusal)['error']);
+
+        // Zero tokens minted for the ghost identity — the refused exchange
+        // added nothing to the table the control's exchange had just written.
+        self::assertSame($mintedBefore, $this->countRows('oauth_tokens'), 'the refused exchange minted tokens');
+
+        // The code stays burned: restore the user row and re-present it and
+        // the exchange is still refused — it is now a replay, not a retry.
+        $this->db->query(
+            'INSERT INTO users (id, username, email, password_hash, display_name, is_admin)'
+                . ' VALUES (:id, :username, :email, :hash, :displayName, 0)',
+            [
+                'id'          => self::USER,
+                'username'    => 'flow-user',
+                'email'       => 'flow-user@example.test',
+                'hash'        => 'seeded-hash-not-authenticated-here',
+                'displayName' => 'Flow User',
+            ],
+        );
+
+        $replayed = $this->controller->token($this->tokenRequest($ghostCode));
+        self::assertSame(400, $replayed->statusCode, 'a liveness-refused code must not be re-exchangeable');
+        self::assertSame($mintedBefore, $this->countRows('oauth_tokens'), 'the replay minted after the fact');
+    }
+
     // =====================================================================
     // 8. Refresh rotation
     // =====================================================================

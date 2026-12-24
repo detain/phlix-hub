@@ -12,6 +12,27 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-identity-028] — Authorization-code exchange re-checks user liveness — 2026-12-24
+
+- Finding hub-identity-031: S-hub-identity-03b put a user-liveness probe on
+  the refresh-rotation arm (`oauth.token.refresh_user_gone`) but left the
+  authorization-code arm without one, so the two grant arms were asymmetric —
+  a code minted for an account whose row then disappeared (raw SQL removal,
+  a restore from before the teardown commits, or a future deletion surface
+  that skipped the seam) still minted a full token pair on exchange, handing
+  a ghost identity brand-new credentials.
+- `OAuthController::exchangeAuthorizationCode()` now mirrors the refresh
+  arm's gate as the last check before `issue()`: `UserRepository::userExists()`
+  on the code's user id, refusal via the standard `invalid_grant` envelope,
+  audited as `oauth.token.code_user_gone`. The gate sits AFTER `consume()`,
+  so the consume-before-bindings law holds — the refused exchange leaves the
+  code burned and the user's row restored cannot turn it into a retry.
+- `AuthorizationCodeFlowTest::testAnAuthorizationCodeExchangeForADeletedUserIsRefused()`
+  pins all three legs beside a control: the same exchange succeeds while the
+  account exists; after a raw-SQL delete the exchange is 400 `invalid_grant`
+  with zero new rows in `oauth_tokens`; and re-presenting the refused code
+  after restoring the user row is still refused — the burn survives.
+
 ### Fixed [S-identity-019] — Alexa sync cert fetch refuses under a live coroutine — 2026-12-24
 
 - `AlexaSignatureMiddleware::cachedVerification()` kept a pinned legacy leg: a

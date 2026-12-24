@@ -673,6 +673,30 @@ final class OAuthController
             return $this->tokenError(400, OAuthError::INVALID_GRANT, 'The authorization code is not valid.');
         }
 
+        // Last gate before minting (S-hub-identity-028, finding
+        // hub-identity-031): the account behind this code must still EXIST —
+        // the same liveness arm S-hub-identity-03b put on the refresh
+        // rotation, whose absence here left the two grant arms asymmetric.
+        // The delete path revokes grants inside the same transaction, so a
+        // live code whose user row is gone means the teardown never landed —
+        // raw SQL removal, a restore from before the teardown commits, or a
+        // future deletion surface that skipped the seam. Minting here would
+        // hand a ghost identity brand-new credentials; the row probe refuses,
+        // and the audit names it. The code was consumed at the top of this
+        // method, so this refusal leaves it BURNED: a liveness failure is a
+        // failed exchange, not a cancelled one, and the
+        // consume-before-bindings law holds. (The client-authenticated token
+        // endpoint has no user-session middleware, so nothing else on this
+        // path checks the user table.)
+        if (!$this->users->userExists($grant->userId)) {
+            $this->refuse('oauth.token.code_user_gone', [
+                'client_id' => $client->clientId,
+                'code_id'   => $grant->id,
+            ]);
+
+            return $this->tokenError(400, OAuthError::INVALID_GRANT, 'The authorization code is not valid.');
+        }
+
         // The scopes come from the CODE — i.e. from what the user was shown and
         // approved — and never from this request.
         $issued = $this->tokens->issue($grant->clientId, $grant->userId, $grant->scopes, $grant->id);
