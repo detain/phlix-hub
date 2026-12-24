@@ -82,7 +82,14 @@ use Phlix\Hub\Common\Logger\StructuredLogger;
  * cache for the retry. While a URL's fetch is in flight it never launches a
  * second one, and no more than {@see CACHE_CAPACITY} fetches may be in flight
  * per worker. A fetcher that only implements the sync contract keeps the old
- * bounded-inline behavior — the legacy path is pinned, not privileged.
+ * bounded-inline behavior OUTSIDE a coroutine — the legacy path is pinned, not
+ * privileged — and inside a live coroutine it is REFUSED outright
+ * (S-identity-019, curing hub-identity-022): a blocking syscall on a Swoole
+ * worker freezes every coroutine on the process for the fetch's whole timeout
+ * window, so the sync leg must never be asked to wait there. The challenge is
+ * answered on the existing `ALEXA_CERT_FETCH_FAILED` arm and the wiring fault
+ * behind it is logged ONCE per worker — see
+ * {@see refuseSyncFetchInCoroutine()}.
  *
  * Mitigations still load-bearing:
  *
@@ -280,6 +287,15 @@ final class AlexaSignatureMiddleware
      * @var array<string, true>
      */
     private array $pendingFetches = [];
+
+    /**
+     * S-identity-019 (hub-identity-022): whether the sync-fetch-under-coroutine
+     * wiring fault has been shouted about yet. The middleware is a per-worker
+     * singleton (pinned by `AlexaSignatureMiddlewareWiringTest`), so this is
+     * once per worker: the REFUSAL repeats on every request, the error log does
+     * not.
+     */
+    private bool $syncFetchRefusalLogged = false;
 
     /**
      * ⚠ The two S91 parameters are inserted BEFORE the optional ones. Appending
@@ -545,6 +561,10 @@ final class AlexaSignatureMiddleware
      * the retry frame rather than wait for I/O. A REJECTED result (non-null,
      * not verified) remains a definitive security verdict and still produces
      * the 400 path.
+     *
+     * Since S-identity-019 the sync leg is refused outright while a Swoole
+     * coroutine is live — see {@see refuseSyncFetchInCoroutine()} — so a
+     * sync-only fetcher can no longer stall the whole worker on a cold cache.
      */
     private function cachedVerification(string $url): ?ChainVerification
     {
@@ -566,6 +586,17 @@ final class AlexaSignatureMiddleware
             return $this->asyncVerification($fetcher, $url, $now);
         }
 
+        // S-identity-019 (hub-identity-022): a sync-only fetcher must never be
+        // asked to wait INSIDE a live coroutine. The hub's HTTP workers run on
+        // the Swoole event loop, and a plain https fetch there is a blocking
+        // syscall that freezes EVERY coroutine on the process for the fetch's
+        // whole timeout window — the exact whole-worker stall S-hub-edge-20
+        // moved the production fetch off the request path to prevent. Refuse
+        // on the already-registered ALEXA_CERT_FETCH_FAILED arm instead.
+        if (self::coroutineContextLive()) {
+            return $this->refuseSyncFetchInCoroutine();
+        }
+
         $pem = $fetcher->fetch($url);
         if ($pem === null) {
             return ChainVerification::rejected('ALEXA_CERT_FETCH_FAILED', 'chain could not be retrieved');
@@ -579,6 +610,64 @@ final class AlexaSignatureMiddleware
         $this->storeVerified($url, $verified);
 
         return $verified;
+    }
+
+    /**
+     * Is a Swoole coroutine live in this process right now?
+     *
+     * True only inside a running coroutine (`getCid() > 0`): under plain
+     * PHPUnit, CLI scripts and a non-Swoole event loop this answers false, so
+     * the pinned legacy sync behaviour keeps running wherever a blocking call
+     * stalls nothing but its own process.
+     *
+     * @psalm-suppress RedundantCondition,TypeDoesNotContainType
+     *   ext-swoole's reflected `getCid()` return type is `int`, so Psalm (which
+     *   loads swoole in CI) treats the `is_int()` guard as redundant — but
+     *   PHPStan runs WITHOUT swoole, sees the call as `mixed`, and REQUIRES the
+     *   guard to narrow it. Same split-toolchain trap as
+     *   {@see \Phlix\Hub\Common\Database\PhlixMySQLConnection::currentCoroutineId()}.
+     */
+    private static function coroutineContextLive(): bool
+    {
+        if (!class_exists(\Swoole\Coroutine::class)) {
+            return false;
+        }
+
+        $cid = \Swoole\Coroutine::getCid();
+
+        return is_int($cid) && $cid > 0;
+    }
+
+    /**
+     * S-identity-019 (hub-identity-022): the sync-fetch branch under a live
+     * coroutine is a WIRING fault, and this method renders its verdict.
+     *
+     * The refusal reuses {@see ALEXA_CERT_FETCH_FAILED} — an already-registered
+     * wire code, so the contracts registry gains nothing, the fail-closed 400 +
+     * audit path is the existing one, and no caller can mistake the refusal for
+     * an allow. The blocking call is never made.
+     *
+     * The fault is logged at `error` exactly ONCE per worker (this class is a
+     * per-worker singleton): a future provider edit that swaps in a sync-only
+     * fetcher then fails LOUD at boot through the provider's own guard, and if
+     * anything bypasses that guard the middleware refuses every affected
+     * request and shouts about it once — the stall cannot recur silently.
+     */
+    private function refuseSyncFetchInCoroutine(): ChainVerification
+    {
+        if (!$this->syncFetchRefusalLogged) {
+            $this->syncFetchRefusalLogged = true;
+            $this->logger->error(
+                'Alexa cert-chain fetcher is sync-only but a coroutine context is live; '
+                . 'refusing the blocking fetch on every request (S-identity-019)',
+                ['fetcher' => get_class($this->fetcher)],
+            );
+        }
+
+        return ChainVerification::rejected(
+            'ALEXA_CERT_FETCH_FAILED',
+            'sync-only cert fetcher refused under a coroutine context',
+        );
     }
 
     /**

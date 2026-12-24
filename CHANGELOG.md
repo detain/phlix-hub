@@ -12,6 +12,37 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-identity-019] — Alexa sync cert fetch refuses under a live coroutine — 2026-12-24
+
+- `AlexaSignatureMiddleware::cachedVerification()` kept a pinned legacy leg: a
+  fetcher implementing only the sync `CertChainFetcherInterface` contract was
+  called inline. Outside a coroutine that is bounded and survivable; inside one
+  it is a blocking https syscall that freezes EVERY coroutine on the Swoole
+  worker for the fetch's whole timeout window — the exact whole-worker stall
+  S-hub-edge-20 moved the production fetch off the request path to prevent,
+  reintroducible by any future wiring edit (finding hub-identity-022).
+- The sync leg now REFUSES outright while `Swoole\Coroutine::getCid() > 0`:
+  the challenge rides the already-registered `ALEXA_CERT_FETCH_FAILED` arm
+  (400 + audit, no new wire literal, contracts registry untouched) and the
+  blocking call is never attempted. The wiring fault behind it is logged at
+  `error` exactly once per worker — the middleware is the pinned per-worker
+  singleton — so a flood of refused challenges cannot become a log flood, and
+  the stall cannot recur silently.
+- `HubServicesProvider` fail-fasts too: the Alexa binding resolves its fetcher
+  through `requireAsyncCertChainFetcher()`, declared against the SYNC contract
+  so the capability question stays a runtime check rather than a provable
+  tautology — a boot wired with a sync-only transport now throws at container
+  build instead of degrading the gate.
+- `tests/Unit/Http/Middleware/AlexaSignatureCoroutineSyncRefusalTest.php`
+  drives the fork on a real `Coroutine\run` scheduler: sync-only fetcher inside
+  a coroutine is refused with `$fetcher->calls === []` (the fetch provably never
+  happened), the identical fetcher and request are ACCEPTED outside a coroutine
+  (the pinned legacy path survives where blocking stalls nothing — the refusal
+  tracks the context, not the fetcher), the async production leg still answers
+  a cold cache with the 429 retry frame inside a coroutine, and three refusals
+  against one instance produce exactly one error log. The provider guard's
+  teeth are pinned both ways in `AlexaSignatureMiddlewareWiringTest`.
+
 ### Fixed [S-identity-016] — Alexa gateway shape-guards spoken ids before the proxy is entered — 2026-12-24
 
 - `AlexaMediaGateway::media()` interpolated a slot-supplied `mediaId` straight

@@ -13,8 +13,10 @@ use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
 use Phlix\Hub\Http\Middleware\AlexaSignatureMiddleware;
+use Phlix\Hub\Tests\Support\Alexa\RecordingCertChainFetcher;
 use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use ReflectionProperty;
 use Workerman\MySQL\Connection;
 
@@ -117,6 +119,40 @@ final class AlexaSignatureMiddlewareWiringTest extends TestCase
             $container->get(AlexaSignatureMiddleware::class),
             $container->get(AlexaSignatureMiddleware::class),
         );
+    }
+
+    /**
+     * S-identity-019: the provider's async-capability guard must have teeth.
+     *
+     * The middleware now refuses a sync-only fetch under a live coroutine, but
+     * the belt that keeps the stall from coming back through a wiring edit is
+     * `HubServicesProvider::requireAsyncCertChainFetcher()`. A guard that
+     * accepts everything reads exactly like one that works, so this drives BOTH
+     * sides: the shipped production fetcher passes (boot is unaffected), and a
+     * sync-only transport is refused. The refusal is what a future edit swapping
+     * the fetcher for a blocking one would hit at container build.
+     */
+    public function testTheProviderRefusesASyncOnlyCertFetcherAtBoot(): void
+    {
+        $guard = new ReflectionMethod(HubServicesProvider::class, 'requireAsyncCertChainFetcher');
+        $guard->setAccessible(true);
+
+        $async = new CurlCertChainFetcher();
+        self::assertSame(
+            $async,
+            $guard->invoke(null, $async),
+            'the shipped async-capable fetcher must pass the guard untouched — production boot is unchanged',
+        );
+
+        $syncOnly = new RecordingCertChainFetcher();
+
+        try {
+            $guard->invoke(null, $syncOnly);
+            self::fail('a sync-only cert fetcher must be refused at boot (S-identity-019)');
+        } catch (\LogicException $e) {
+            self::assertStringContainsString('async-capable', $e->getMessage());
+            self::assertStringContainsString('S-identity-019', $e->getMessage());
+        }
     }
 
     /**

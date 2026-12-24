@@ -14,7 +14,9 @@ namespace Phlix\Hub\Common\Container\Providers;
 use DI\ContainerBuilder;
 use Phlix\Hub\Alexa\AlexaAccountLink;
 use Phlix\Hub\Alexa\AlexaRejectionAuditorInterface;
+use Phlix\Hub\Alexa\AsyncCertChainFetcherInterface;
 use Phlix\Hub\Alexa\AuditLogAlexaRejectionAuditor;
+use Phlix\Hub\Alexa\CertChainFetcherInterface;
 use Phlix\Hub\Alexa\CurlCertChainFetcher;
 use Phlix\Hub\Auth\JwtHandler;
 use Phlix\Hub\Auth\TokenSessionRepository;
@@ -650,8 +652,16 @@ final class HubServicesProvider implements ServiceProviderInterface
                 $alexaApplicationId,
                 $alexaIdentityRequired,
             ): AlexaSignatureMiddleware {
+                // S-identity-019 (hub-identity-022): boot must not wire a
+                // sync-only fetcher into a Swoole worker. A cold-cache cert
+                // fetch on the sync contract is a blocking syscall that
+                // freezes EVERY coroutine on the process for its whole
+                // timeout window. The middleware now REFUSES that leg under a
+                // live coroutine, but a steady refusal is not a loud boot, so
+                // the wiring itself is checked here too: a future edit that
+                // swaps in a sync-only transport fails the container build.
                 return new AlexaSignatureMiddleware(
-                    new CurlCertChainFetcher(),
+                    self::requireAsyncCertChainFetcher(new CurlCertChainFetcher()),
                     LoggerFactory::get(LogChannels::AUTH),
                     $rateLimiter,
                     $auditor,
@@ -1659,6 +1669,42 @@ final class HubServicesProvider implements ServiceProviderInterface
     private static function nullableIntPreference(mixed $value): ?int
     {
         return is_numeric($value) && (int) $value > 0 ? (int) $value : null;
+    }
+
+    /**
+     * The cert-chain transport the Alexa gate is wired with, or a boot failure
+     * (S-identity-019, curing hub-identity-022).
+     *
+     * The Alexa signature gate runs inside a resident Swoole worker, and a
+     * fetcher that can only honour the SYNC contract performs a blocking https
+     * call — a syscall that freezes every coroutine on that process for the
+     * fetch's whole timeout window. That is precisely the stall S-hub-edge-20
+     * moved the production fetch off the request path to prevent, so it must
+     * never come back through a wiring edit.
+     *
+     * The parameter is declared against the SYNC contract on purpose: the
+     * question "can this transport fetch without blocking?" has to stay a real
+     * runtime check rather than a statically provable tautology, which is what
+     * gives this guard its teeth for a future edit. The return type is the
+     * INTERSECTION of both contracts: the middleware constructor takes the sync
+     * one, and the async capability is what this method just proved, so the
+     * caller can hand back a value that satisfies both. The middleware carries
+     * the same law as a per-request refusal; this makes it a loud boot instead.
+     *
+     * @throws \LogicException when the transport cannot fetch asynchronously.
+     */
+    private static function requireAsyncCertChainFetcher(
+        CertChainFetcherInterface $fetcher,
+    ): CertChainFetcherInterface&AsyncCertChainFetcherInterface {
+        if (!$fetcher instanceof AsyncCertChainFetcherInterface) {
+            throw new \LogicException(
+                'AlexaSignatureMiddleware requires an async-capable cert-chain fetcher; '
+                . get_class($fetcher) . ' would block the Swoole worker on a cold-cache '
+                . 'chain fetch (S-identity-019).',
+            );
+        }
+
+        return $fetcher;
     }
 
     /**
