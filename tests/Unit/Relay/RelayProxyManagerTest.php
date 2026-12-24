@@ -3135,6 +3135,243 @@ final class RelayProxyManagerTest extends TestCase
     }
 
     /**
+     * S-tunnel-27 (finding hub-tunnel-043): an UNATTRIBUTED flood (no
+     * `X-Phlix-Relay-User`) is bound by the per-client-IP bucket keyed off the
+     * forwarded `X-Forwarded-For` — refusals start exactly at the bound, the
+     * refusal is the same 503 provider_unavailable admission shape, no tunnel
+     * frame leaves for a refused request, a different client IP is unaffected,
+     * and teardown (END) releases the IP slot. The default bound is 64; the
+     * test drives a smaller one the same way the per-user test does.
+     */
+    public function testAdmissionPerIpCapRefusesUnattributedFloodAtTheBound(): void
+    {
+        self::assertSame(64, RelayProxyManager::DEFAULT_MAX_PENDING_REQUESTS_PER_IP);
+
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-ip', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+            null,
+            RelayProxyManager::DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
+            0,
+            0,
+            0,
+            2,
+        );
+        $baseSent = count($sent);
+
+        $floodIp = ['X-Forwarded-For' => '203.0.113.7'];
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-ip-1',
+            'reply_event' => 'reply.ip1',
+            'server_id' => 'srv-ip',
+            'headers' => $floodIp,
+        ]));
+        $id1 = self::lastSentFrame($sent)->seq;
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-ip-2',
+            'reply_event' => 'reply.ip2',
+            'server_id' => 'srv-ip',
+            'headers' => $floodIp,
+        ]));
+        self::assertCount($baseSent + 2, $sent, 'the first two unattributed requests for the IP are admitted');
+        self::assertSame([], $this->published);
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-ip-3',
+            'reply_event' => 'reply.ip3',
+            'server_id' => 'srv-ip',
+            'headers' => $floodIp,
+        ]));
+        self::assertCount(1, $this->published, 'the third same-IP request is refused at the bound');
+        $reply = $this->published[0];
+        self::assertSame(503, $reply['data']['status']);
+        $body = $reply['data']['body'];
+        self::assertIsString($body);
+        /** @var array<string, mixed> $decodedBody */
+        $decodedBody = json_decode($body, true, 8, JSON_THROW_ON_ERROR);
+        self::assertSame('provider_unavailable', $decodedBody['code'] ?? null);
+        self::assertCount($baseSent + 2, $sent, 'refusal sends no extra tunnel frame');
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-ip-4',
+            'reply_event' => 'reply.ip4',
+            'server_id' => 'srv-ip',
+            'headers' => ['X-Forwarded-For' => '198.51.100.4'],
+        ]));
+        self::assertCount($baseSent + 3, $sent, 'a different client IP is not punished for the flood');
+        self::assertCount(1, $this->published);
+
+        $perIp = new ReflectionProperty(RelayProxyManager::class, 'pendingPerIp');
+        $perIp->setAccessible(true);
+        self::assertSame(['203.0.113.7' => 2, '198.51.100.4' => 1], $perIp->getValue($manager));
+
+        // Teardown symmetry: completing one flood request releases its IP slot
+        // and the same IP is admitted again.
+        $manager->onResponseFrame(new RelayFrame(
+            RelayFrameType::HTTP_RESPONSE,
+            $id1,
+            RelayHttpResponseCodec::encodeEnd(),
+        ), 'srv-ip');
+        self::assertSame(
+            ['203.0.113.7' => 1, '198.51.100.4' => 1],
+            $perIp->getValue($manager),
+            'END releases the IP slot',
+        );
+        // The END also publishes the assembled response for req-ip-1, so the
+        // publish log now holds exactly two entries: the one refusal (reply.ip3)
+        // and this completion reply (reply.ip1) — never a second refusal.
+        self::assertCount(2, $this->published);
+        self::assertSame('reply.ip1', $this->published[1]['event']);
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-ip-5',
+            'reply_event' => 'reply.ip5',
+            'server_id' => 'srv-ip',
+            'headers' => $floodIp,
+        ]));
+        self::assertCount($baseSent + 4, $sent, 'the freed slot admits the next same-IP request');
+        self::assertCount(2, $this->published, 'the admitted request publishes nothing yet — still one refusal');
+    }
+
+    /**
+     * S-tunnel-27 (finding hub-tunnel-043): the fallback binds ONLY when
+     * attribution is absent — an attributed request is governed by the
+     * per-user ceiling and never consumes an IP bucket, so one user behind a
+     * shared egress IP cannot exhaust (or be bounded by) the IP gate.
+     */
+    public function testAdmissionPerIpCapDoesNotBindAttributedRequests(): void
+    {
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-mix', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+            null,
+            RelayProxyManager::DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
+            0,
+            0,
+            3,
+            1,
+        );
+        $baseSent = count($sent);
+
+        // Three attributed requests from ONE IP: the per-IP cap (1) must not
+        // fire; the per-user cap (3) governs instead.
+        for ($i = 1; $i <= 3; $i++) {
+            $manager->onRequest($this->proxyPayload([
+                'request_id' => 'req-mix-' . $i,
+                'reply_event' => 'reply.mix' . $i,
+                'server_id' => 'srv-mix',
+                'headers' => [
+                    'X-Phlix-Relay-User' => 'user-mix',
+                    'X-Forwarded-For' => '203.0.113.9',
+                ],
+            ]));
+        }
+        self::assertCount($baseSent + 3, $sent, 'attributed same-IP requests are bound by the per-user cap only');
+        self::assertSame([], $this->published);
+
+        $perIp = new ReflectionProperty(RelayProxyManager::class, 'pendingPerIp');
+        $perIp->setAccessible(true);
+        self::assertSame([], $perIp->getValue($manager), 'attributed entries never consume an IP bucket');
+
+        // A fourth attributed request trips the per-user cap as before.
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-mix-4',
+            'reply_event' => 'reply.mix4',
+            'server_id' => 'srv-mix',
+            'headers' => [
+                'X-Phlix-Relay-User' => 'user-mix',
+                'X-Forwarded-For' => '203.0.113.9',
+            ],
+        ]));
+        self::assertCount(1, $this->published, 'the per-user ceiling still governs attribution present');
+    }
+
+    /**
+     * S-tunnel-27 (finding hub-tunnel-043): the IP key is the LEFT-MOST
+     * `X-Forwarded-For` entry of the hub-stamped chain (the original client);
+     * an absent or unparseable header yields '' and the gate simply does not
+     * bind — aggregate ceilings remain the last line, matching the historical
+     * behaviour for header-less payloads. Header matching is case-insensitive.
+     */
+    public function testAdmissionPerIpCapKeysLeftmostXffAndIgnoresGarbage(): void
+    {
+        $sent = [];
+        $serverWs = $this->capturingServerWs($sent);
+        $tunnel = $this->activeTunnel('srv-xff', $serverWs);
+        $tunnelManager = $this->createMock(TunnelManagerInterface::class);
+        $tunnelManager->method('getTunnelForServer')->willReturn($tunnel);
+        $manager = new RelayProxyManager(
+            $tunnelManager,
+            $this->createMock(StructuredLogger::class),
+            30,
+            $this->publisher(),
+            null,
+            RelayProxyManager::DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
+            0,
+            0,
+            0,
+            1,
+        );
+        $baseSent = count($sent);
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-xff-a',
+            'reply_event' => 'reply.xa',
+            'server_id' => 'srv-xff',
+            'headers' => ['x-forwarded-for' => '198.51.100.4, 203.0.113.7'],
+        ]));
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-xff-b',
+            'reply_event' => 'reply.xb',
+            'server_id' => 'srv-xff',
+            // Same chain, reversed order: left-most differs → different bucket.
+            'headers' => ['X-Forwarded-For' => '203.0.113.7, 198.51.100.4'],
+        ]));
+        self::assertCount($baseSent + 2, $sent, 'different left-most IPs use different buckets');
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-xff-c',
+            'reply_event' => 'reply.xc',
+            'server_id' => 'srv-xff',
+            'headers' => ['X-Forwarded-For' => ' 198.51.100.4 , 203.0.113.7'],
+        ]));
+        self::assertCount(1, $this->published, 'whitespace-padded left-most entry hits the same bucket');
+
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-xff-d',
+            'reply_event' => 'reply.xd',
+            'server_id' => 'srv-xff',
+            'headers' => ['X-Forwarded-For' => 'not-an-ip'],
+        ]));
+        $manager->onRequest($this->proxyPayload([
+            'request_id' => 'req-xff-e',
+            'reply_event' => 'reply.xe',
+            'server_id' => 'srv-xff',
+            'headers' => ['X-Forwarded-For' => 'also not an ip, 198.51.100.4'],
+        ]));
+        self::assertCount($baseSent + 4, $sent, 'unparseable left-most entries do not bind the gate');
+        self::assertCount(1, $this->published);
+
+        $perIp = new ReflectionProperty(RelayProxyManager::class, 'pendingPerIp');
+        $perIp->setAccessible(true);
+        self::assertSame(['198.51.100.4' => 1, '203.0.113.7' => 1], $perIp->getValue($manager));
+    }
+
+    /**
      * S-tunnel-11 (finding hub-tunnel-012): the absolute duration ceiling now
      * bounds BUFFERED entries too — a fresh inactivity clock (frames still
      * trickling) must not keep an over-aged buffered entry alive through sweep.

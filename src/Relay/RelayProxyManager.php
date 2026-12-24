@@ -28,10 +28,13 @@ use Throwable;
 use Workerman\Timer;
 
 use function base64_decode;
+use function explode;
+use function filter_var;
 use function is_array;
 use function is_numeric;
 use function is_string;
 use function strlen;
+use function trim;
 
 /**
  * Relay-ws-worker side of the cross-process HTTP proxy.
@@ -141,6 +144,22 @@ final class RelayProxyManager
     public const DEFAULT_MAX_PENDING_REQUESTS_PER_USER = 64;
 
     /**
+     * S-tunnel-27 (finding hub-tunnel-043): default ceiling on concurrent
+     * in-flight requests from ONE client IP for proxy requests that carry no
+     * authenticated requesting user. The per-user ceiling above binds only
+     * when the forwarded `X-Phlix-Relay-User` header is non-empty, so an
+     * unattributed flood from a single broker host slipped past it and ate
+     * into the shared 256/100MiB aggregate caps (fairness impact). This
+     * fallback bucket bounds the same 64 per client IP, keyed off the
+     * `X-Forwarded-For` header the HTTP worker stamps with the RESOLVED
+     * trusted client address (client-supplied copies are stripped first —
+     * see ServerProxyController::buildForwardHeaders). It applies ONLY when
+     * attribution is absent; an attributed request is bound by the per-user
+     * ceiling instead.
+     */
+    public const DEFAULT_MAX_PENDING_REQUESTS_PER_IP = 64;
+
+    /**
      * @var int Next request id to allocate.
      */
     private int $nextRequestId = self::FIRST_REQUEST_ID;
@@ -166,9 +185,15 @@ final class RelayProxyManager
      * S-tunnel-11 accounting keys: `user` is the authenticated requesting user
      * extracted from the `X-Phlix-Relay-User` header at admission ('' when
      * absent) and `bytes_counted` is this entry's live contribution to the
-     * aggregate buffered-byte counter; {@see dropEntry()} releases both on every
-     * terminal path. Entries injected directly by tests may lack these keys —
-     * teardown treats them as untracked (no counter math, maps still dropped).
+     * aggregate buffered-byte counter. S-tunnel-27 (finding hub-tunnel-043)
+     * adds `ip`: the client address extracted from the forwarded
+     * `X-Forwarded-For` header ('' when absent or unparseable) — only
+     * UNATTRIBUTED entries (`user` === '') consume a per-IP bucket; an
+     * attributed entry carries `ip` for context but never counts against it.
+     * {@see dropEntry()} releases byte, per-user and per-IP accounting on
+     * every terminal path. Entries injected directly by tests may lack these
+     * keys — teardown treats them as untracked (no counter math, maps still
+     * dropped).
      *
      * @todo Cancel-frame gap, deliberately deferred (D3s round 1 Finding 4):
      *       when a streaming entry's browser side is abandoned,
@@ -199,6 +224,7 @@ final class RelayProxyManager
      *     sent_at: float,
      *     lastActivityAt: float,
      *     user: string,
+     *     ip: string,
      *     bytes_counted: int
      * }>
      */
@@ -219,6 +245,16 @@ final class RelayProxyManager
      * @var array<string, int>
      */
     private array $pendingPerUser = [];
+
+    /**
+     * S-tunnel-27 (finding hub-tunnel-043): in-flight request count keyed by
+     * client IP, fed ONLY by unattributed admissions (entry `user` === '' and
+     * a non-'' entry `ip`); teardown releases under exactly the same
+     * condition. Gate value for {@see self::$maxPendingRequestsPerIp}.
+     *
+     * @var array<string, int>
+     */
+    private array $pendingPerIp = [];
 
     /**
      */
@@ -258,6 +294,12 @@ final class RelayProxyManager
      *        authenticated requesting user, enforced in the relay worker with no
      *        database involvement (a missing quota row cannot bypass it); 0
      *        disables the gate. {@see self::DEFAULT_MAX_PENDING_REQUESTS_PER_USER}.
+     * @param int                                                 $maxPendingRequestsPerIp
+     *        S-tunnel-27: admission ceiling on concurrent in-flight requests per
+     *        client IP for UNATTRIBUTED proxy requests (empty
+     *        `X-Phlix-Relay-User`), the per-IP fallback for finding
+     *        hub-tunnel-043; 0 disables the gate.
+     *        {@see self::DEFAULT_MAX_PENDING_REQUESTS_PER_IP}.
      */
     public function __construct(
         private readonly TunnelManagerInterface $tunnelManager,
@@ -269,6 +311,7 @@ final class RelayProxyManager
         private readonly int $maxPendingRequests = self::DEFAULT_MAX_PENDING_REQUESTS,
         private readonly int $maxPendingBytes = self::DEFAULT_MAX_PENDING_BYTES,
         private readonly int $maxPendingRequestsPerUser = self::DEFAULT_MAX_PENDING_REQUESTS_PER_USER,
+        private readonly int $maxPendingRequestsPerIp = self::DEFAULT_MAX_PENDING_REQUESTS_PER_IP,
     ) {
         $this->publisher = \Closure::fromCallable($publisher ?? static function (string $event, array $data): void {
             ChannelClient::publish($event, $data);
@@ -343,6 +386,7 @@ final class RelayProxyManager
         // row exists. These gates run BEFORE any pending entry is created, so a
         // refusal leaves the maps and the aggregate counters untouched.
         $user = self::requestingUser($headers);
+        $ip = self::clientIp($headers);
         if ($this->maxPendingRequests > 0 && count($this->pending) >= $this->maxPendingRequests) {
             $this->refuseAdmission($replyEvent, $clientRequestId, 'pending request count cap reached', [
                 'server_id' => $serverId,
@@ -368,6 +412,27 @@ final class RelayProxyManager
                 'server_id' => $serverId,
                 'active_for_user' => $this->pendingPerUser[$user] ?? 0,
                 'limit' => $this->maxPendingRequestsPerUser,
+            ]);
+            return;
+        }
+        // S-tunnel-27 (finding hub-tunnel-043): per-client-IP fallback. An
+        // unattributed request ($user === '') skipped the per-user ceiling
+        // entirely, so one broker host could flood the shared aggregate caps
+        // while every attributed tenant stayed bounded. The same 64-request
+        // bound now applies per resolved client IP whenever attribution is
+        // absent; an attributed request is bound by the per-user ceiling
+        // instead and never touches the IP buckets. No IP to key off (header
+        // absent/unparseable) → the aggregate ceilings keep bounding it.
+        if (
+            $user === ''
+            && $ip !== ''
+            && $this->maxPendingRequestsPerIp > 0
+            && ($this->pendingPerIp[$ip] ?? 0) >= $this->maxPendingRequestsPerIp
+        ) {
+            $this->refuseAdmission($replyEvent, $clientRequestId, 'per-client-IP in-flight cap reached', [
+                'server_id' => $serverId,
+                'active_for_ip' => $this->pendingPerIp[$ip] ?? 0,
+                'limit' => $this->maxPendingRequestsPerIp,
             ]);
             return;
         }
@@ -428,15 +493,21 @@ final class RelayProxyManager
             'lastActivityAt' => $now,
             // S-tunnel-11 accounting: the authenticated requesting user as
             // stamped by the HTTP worker ('' when absent — the per-user ceiling
-            // then does not bind, aggregate ceilings still do), and this
+            // then does not bind, but the S-tunnel-27 per-client-IP fallback
+            // may, and the aggregate ceilings still do), and this
             // entry's live contribution to the aggregate buffered-byte counter
             // (kept in lockstep with the BODY-append path in onResponseFrame()).
+            // `ip` is the S-tunnel-27 per-IP bucket key ('' when unresolvable).
             'user' => $user,
+            'ip' => $ip,
             'bytes_counted' => 0,
         ];
         $this->clientToRelayRequestId[$clientRequestId] = $requestId;
         if ($user !== '') {
             $this->pendingPerUser[$user] = ($this->pendingPerUser[$user] ?? 0) + 1;
+        } elseif ($ip !== '') {
+            // S-tunnel-27: unattributed admissions consume their client-IP bucket.
+            $this->pendingPerIp[$ip] = ($this->pendingPerIp[$ip] ?? 0) + 1;
         }
         $this->metrics?->setRelayPendingRequests(count($this->pending));
 
@@ -536,6 +607,7 @@ final class RelayProxyManager
             ? $entry['bytes_counted']
             : 0;
         $user = isset($entry['user']) && is_string($entry['user']) ? $entry['user'] : '';
+        $ip = isset($entry['ip']) && is_string($entry['ip']) ? $entry['ip'] : '';
 
         unset($this->pending[$requestId], $this->clientToRelayRequestId[$clientRequestId]);
         $this->pendingBufferedBytes = max(0, $this->pendingBufferedBytes - $trackedBytes);
@@ -546,6 +618,14 @@ final class RelayProxyManager
             } else {
                 unset($this->pendingPerUser[$user]);
             }
+        } elseif ($ip !== '') {
+            // S-tunnel-27: mirror of the unattributed admission increment.
+            $remaining = ($this->pendingPerIp[$ip] ?? 0) - 1;
+            if ($remaining > 0) {
+                $this->pendingPerIp[$ip] = $remaining;
+            } else {
+                unset($this->pendingPerIp[$ip]);
+            }
         }
         $this->metrics?->setRelayPendingRequests(count($this->pending));
     }
@@ -555,7 +635,8 @@ final class RelayProxyManager
      * request's forwarded headers — the `X-Phlix-Relay-User` value the HTTP
      * worker stamps AFTER stripping client-supplied copies. Case-insensitive key
      * scan (header casing is not guaranteed across hops); '' when absent, in
-     * which case the per-user ceiling simply does not bind.
+     * which case the per-user ceiling simply does not bind — the S-tunnel-27
+     * per-client-IP fallback ({@see self::clientIp()}) may then bind instead.
      *
      * @param array<string, string> $headers
      */
@@ -565,6 +646,35 @@ final class RelayProxyManager
             if (strcasecmp($name, 'X-Phlix-Relay-User') === 0 && $value !== '') {
                 return $value;
             }
+        }
+
+        return '';
+    }
+
+    /**
+     * S-tunnel-27 (finding hub-tunnel-043): extract the client IP a proxy
+     * request is attributed to from its forwarded headers — the
+     * `X-Forwarded-For` value the HTTP worker stamps with the RESOLVED trusted
+     * client address AFTER stripping client-supplied copies
+     * (ServerProxyController::buildForwardHeaders), so this key cannot be
+     * spoofed by the requester. Case-insensitive key scan (header casing is
+     * not guaranteed across hops). A comma chain takes its LEFT-MOST entry —
+     * the original client. '' when the header is absent or its left-most
+     * entry is not a valid IP, in which case the per-IP ceiling simply does
+     * not bind (the aggregate ceilings still do).
+     *
+     * @param array<string, string> $headers
+     */
+    private static function clientIp(array $headers): string
+    {
+        foreach ($headers as $name => $value) {
+            if (strcasecmp($name, 'X-Forwarded-For') !== 0 || $value === '') {
+                continue;
+            }
+
+            $first = trim(explode(',', $value)[0]);
+
+            return filter_var($first, FILTER_VALIDATE_IP) !== false ? $first : '';
         }
 
         return '';

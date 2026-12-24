@@ -158,5 +158,13 @@ final class RelayProxyManagerWiringTest extends TestCase
         $perUser->setAccessible(true);
         self::assertSame(RelayProxyManager::DEFAULT_MAX_PENDING_REQUESTS_PER_USER, $perUser->getValue($proxyManager));
         self::assertSame(64, $perUser->getValue($proxyManager));
+
+        // S-tunnel-27 (finding hub-tunnel-043): the per-client-IP fallback for
+        // unattributed requests must ride the DI wiring too — 0 here would
+        // silently disable the gate.
+        $perIp = new ReflectionProperty(RelayProxyManager::class, 'maxPendingRequestsPerIp');
+        $perIp->setAccessible(true);
+        self::assertSame(RelayProxyManager::DEFAULT_MAX_PENDING_REQUESTS_PER_IP, $perIp->getValue($proxyManager));
+        self::assertSame(64, $perIp->getValue($proxyManager));
     }
 }
