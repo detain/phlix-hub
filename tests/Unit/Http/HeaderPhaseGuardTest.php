@@ -322,6 +322,51 @@ final class HeaderPhaseGuardTest extends TestCase
         }
     }
 
+    // ---- monotonic measurement (phlix-hub-edge-032) ---------------------------
+
+    /**
+     * phlix-hub-edge-032 acceptance pin: `armedAt` is an hrtime-domain sample
+     * and the WARN's `elapsed_seconds` is the difference of two readings from
+     * the guard's monotonic seam — an NTP step between accept and expiry can
+     * neither warp nor invert the figure the incident log carries. The pin
+     * injects a fake nanosecond clock, advances it 12.5 s across the scripted
+     * fire, and asserts the emitted figure is the seam's difference (a
+     * wall-clock pair could not be made to answer 12.5 on command).
+     */
+    public function testElapsedSecondsIsTheMonotonicSeamDifference(): void
+    {
+        $nowNanos = 5_000_000_000;
+        HeaderPhaseGuard::setMonotonicClockForTests(static function () use (&$nowNanos): int {
+            return $nowNanos;
+        });
+
+        $connection = $this->makeSilentConnection();
+        $connection->expects($this->once())->method('close');
+
+        $this->armGuard(10.0)($connection);
+
+        // The scripted window elapses: the seam — not the kernel clock —
+        // decides what the guard measured.
+        $nowNanos += 12_500_000_000;
+        $this->loop->fire(0);
+
+        $log = $this->capturedLoggerOutput();
+        $this->assertStringContainsString('"reason":"header_phase_timeout"', $log);
+        $this->assertStringContainsString('"elapsed_seconds":12.5', $log);
+    }
+
+    /**
+     * Source pin (the ConnectionResponseSinkTest idiom): the deadline pair
+     * reads the monotonic clock, never the wall clock. A reintroduced
+     * microtime() read anywhere in the guard reddens this pin.
+     */
+    public function testDeadlineClockReadsHrtimeNeverWallClock(): void
+    {
+        $src = (string) file_get_contents(__DIR__ . '/../../../src/Http/HeaderPhaseGuard.php');
+        $this->assertStringContainsString('use function hrtime;', $src);
+        $this->assertStringNotContainsString('microtime', $src);
+    }
+
     // ---- config gate ----------------------------------------------------------
 
     public function testZeroTimeoutDisablesTheGuardButStillRunsTheInnerHandler(): void

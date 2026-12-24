@@ -12,6 +12,22 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-edge-027] — Header-phase deadline measured with hrtime, not wall clock — 2026-12-24
+
+- `HeaderPhaseGuard::arm()` stamped `armedAt` with `microtime(true)` and the
+  `header_phase_timeout` WARN derived `elapsed_seconds` from a later
+  wall-clock read, so an NTP step between accept and expiry could warp or
+  invert the elapsed figure the incident log carries (finding
+  phlix-hub-edge-032). The pair now samples the monotonic clock —
+  `hrtime(true)` nanoseconds behind a pinnable test seam (the
+  `Application::latencyNowSeconds()` idiom); the two readings are only ever
+  differenced against each other, never against a TokenBucket or a
+  persisted stamp, so the raw since-boot domain is safe. Arming, cancel and
+  close behavior are otherwise identical. `HeaderPhaseGuardTest` injects a
+  fake nanosecond clock, advances it 12.5 s across the scripted fire and
+  pins the emitted `elapsed_seconds` to the seam's difference, plus a
+  source pin that the guard never reads the wall clock.
+
 ### Fixed [S-edge-025] — ConnectionPool fails loud on missing/malformed pool config keys — 2026-12-24
 
 - `ConnectionPool::getConnection()` read the credential block through blind
