@@ -25,10 +25,11 @@ use Workerman\MySQL\Connection;
  * never the secret itself (same posture as password hashing one layer up:
  * a table dump must mint no live credentials). {@see issue()} is the ONE
  * point where the raw token exists in process memory and it returns that
- * raw value to the caller precisely so AuthManager can surface it on the
- * auth log channel for operator hand-off — Phase 1 has no mail transport,
- * and the value is never persisted, never logged by this class, and never
- * written into any response.
+ * raw value to the caller precisely so the caller can spend it inside the
+ * request — Phase-1 has no mail transport, and the value is never persisted,
+ * never written into any response, and (since finding phlix-hub-once-009)
+ * never logged: AuthManager's hand-off line carries only the token's SHA-256
+ * fingerprint. The raw secret has no outlet.
  *
  * Expiry and single-use are SQL-side facts, not caller-trusted state:
  * {@see findByToken()} only ever matches rows unspent AND unexpired at the

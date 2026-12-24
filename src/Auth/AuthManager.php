@@ -268,6 +268,29 @@ class AuthManager
     }
 
     /**
+     * Correlation fingerprint of a raw password-reset token for the log
+     * channel (finding phlix-hub-once-009, HUB-OBS-003).
+     *
+     * The reset token is a single-use bearer credential that unlocks an
+     * account's password, so it never enters a log line: this is the first 16
+     * hex chars of its SHA-256, the estate hashing idiom already used by
+     * {@see AuditLogger::identifierFingerprint()} and by the R20-04 claim-code
+     * fingerprints. Not a secret hash — the token's own one-way hash is the
+     * stored fact.
+     *
+     * Correlation is exact, not approximate: {@see
+     * PasswordResetService::issue()} persists `token_hash = hash('sha256',
+     * $rawToken)`, so this prefix matches the leading 16 chars of that column.
+     * An investigator holding a suspicious log line can therefore pin (or rule
+     * out) the DB row behind it without the trail ever carrying the spendable
+     * secret.
+     */
+    private static function resetTokenFingerprint(string $rawToken): string
+    {
+        return substr(hash('sha256', $rawToken), 0, 16);
+    }
+
+    /**
      * Build the per-IP signup rate-limit bucket key. Same collapse rule as
      * {@see rateLimitKey()}.
      */
@@ -892,11 +915,19 @@ class AuthManager
 
         $rawToken = $this->resets()->issue($userId);
 
-        // Phase-1 delivery: the ONLY outlet for the raw secret. Operator
-        // hand-off line — never the response body, never the database.
+        // Finding phlix-hub-once-009 (HUB-OBS-003): this line used to be the
+        // ONLY outlet for the raw secret, which made every log shipper, backup
+        // and reader a bearer-credential leak. It now carries the fingerprint
+        // only — the raw secret has NO outlet at all: never the response body,
+        // never the database, never the log channel. An operator who must
+        // recover a member's account without a mail transport uses the admin
+        // door (AdminUserController::resetPassword, which returns a freshly
+        // generated password once in its response), not a copied log line.
+        // Correlation survives because token_fp is the prefix of the very hash
+        // the store persists as token_hash (see the helper).
         $this->logger->warning('Password reset token issued for operator hand-off (no mail transport)', [
             'user_id' => $userId,
-            'token' => $rawToken,
+            'token_fp' => self::resetTokenFingerprint($rawToken),
             'ttl_seconds' => PasswordResetService::RESET_TTL_SECONDS,
         ]);
         $this->logger->info('Password reset requested', ['user_id' => $userId]);

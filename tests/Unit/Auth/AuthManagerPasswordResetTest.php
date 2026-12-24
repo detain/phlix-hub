@@ -106,7 +106,25 @@ final class AuthManagerPasswordResetTest extends TestCase
         $repo->method('findByEmail')->with('member@example.test')->willReturn(['id' => 'u-1']);
         $logger->expects(self::once())->method('warning')->with(
             'Password reset token issued for operator hand-off (no mail transport)',
-            ['user_id' => 'u-1', 'token' => 'raw-token-x', 'ttl_seconds' => PasswordResetService::RESET_TTL_SECONDS],
+            self::callback(static function (array $context): bool {
+                // phlix-hub-once-009 (HUB-OBS-003): the hand-off line carries
+                // the sha256 PREFIX of the minted secret and never the secret
+                // itself — a log shipper, backup or reader must not end up
+                // holding a spendable credential. The strict equality below
+                // pins the EXACT shape (a 'token' leg would fail it), and the
+                // prefix is exact rather than arbitrary: PasswordResetService
+                // ::issue() persists token_hash = hash('sha256', raw), so
+                // token_fp is the leading 16 chars of the stored column and
+                // stays correlatable.
+                $expected = [
+                    'user_id' => 'u-1',
+                    'token_fp' => substr(hash('sha256', 'raw-token-x'), 0, 16),
+                    'ttl_seconds' => PasswordResetService::RESET_TTL_SECONDS,
+                ];
+
+                return $context === $expected
+                    && !str_contains(json_encode($context) ?: '', 'raw-token-x');
+            }),
         );
 
         $manager->requestPasswordReset('member@example.test', self::IP);
