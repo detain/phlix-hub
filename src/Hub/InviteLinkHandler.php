@@ -78,7 +78,7 @@ class InviteLinkHandler
             throw new InvalidArgumentException('Maximum uses must be at least 1', 400);
         }
 
-        $token = bin2hex(random_bytes(32));
+        $token = Ids::token();
         $tokenHash = hash('sha256', $token);
 
         $now = time();
@@ -345,7 +345,7 @@ class InviteLinkHandler
     {
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
-            'SELECT id, owner_user_id, server_id, library_id, permission, token_hash, max_uses, '
+            'SELECT id, owner_user_id, server_id, library_id, permission, max_uses, '
             . 'use_count, expires_at, created_at, revoked_at FROM invite_links WHERE owner_user_id = :owner_id '
             . 'ORDER BY created_at DESC',
             ['owner_id' => $ownerId],
@@ -404,7 +404,7 @@ class InviteLinkHandler
     {
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
-            'SELECT id, owner_user_id, server_id, library_id, permission, token_hash, max_uses, '
+            'SELECT id, owner_user_id, server_id, library_id, permission, max_uses, '
             . 'use_count, expires_at, created_at, revoked_at FROM invite_links WHERE id = :id',
             ['id' => $linkId],
         );

@@ -17,6 +17,7 @@ use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
 use Phlix\Hub\Common\RateLimit\RateLimitProfiles;
+use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Common\Support\ProcessLocalTopology;
 use Phlix\Hub\Federation\FederationConnectionManager;
 use Phlix\Hub\Federation\FederationHubRepository;
@@ -31,13 +32,11 @@ use Workerman\Connection\TcpConnection;
 use Workerman\Protocols\Http\Request as WorkermanRequest;
 use Workerman\Worker;
 
-use function bin2hex;
 use function count;
 use function getenv;
 use function is_string;
 use function preg_match;
 use function putenv;
-use function random_bytes;
 use function rawurldecode;
 use function spl_object_id;
 use function time;
@@ -367,7 +366,7 @@ final class FederationWorker
             return $adopted;
         }
 
-        $secret = bin2hex(random_bytes(self::PUSH_SECRET_BYTES));
+        $secret = Ids::token(self::PUSH_SECRET_BYTES);
         putenv($envName . '=' . $secret);
         $_ENV[$envName] = $secret;
         $_SERVER[$envName] = $secret;
