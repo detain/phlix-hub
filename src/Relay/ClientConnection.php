@@ -18,8 +18,6 @@ use Phlix\Shared\Relay\RelayFrame;
 use Phlix\Shared\Relay\RelayFrameType;
 use Workerman\Connection\TcpConnection;
 
-use function time;
-
 /**
  * Represents a single client WebSocket connection multiplexed through a tunnel.
  *
@@ -68,7 +66,6 @@ final class ClientConnection
         public readonly string $sessionId = '',
         public readonly int $throttleBps = 0,
     ) {
-        $this->lastFrameAt = time();
         $this->tunnel = null;
         $this->logger = $logger;
 
@@ -101,11 +98,6 @@ final class ClientConnection
      * @var StructuredLogger Logger for relay events.
      */
     private readonly StructuredLogger $logger;
-
-    /**
-     * @var int Timestamp of the last frame received from the client.
-     */
-    public int $lastFrameAt;
 
     /**
      * @var TokenBucket|null Per-connection byte-rate token bucket enforcing this
@@ -152,8 +144,6 @@ final class ClientConnection
      */
     public function onMessage(string $data, FrameDecoder $decoder): void
     {
-        $this->lastFrameAt = time();
-
         try {
             // L-3: drain every complete frame batched into this WS message —
             // a single decode() per message left residual frames stranded in
@@ -283,15 +273,5 @@ final class ClientConnection
     public function close(): void
     {
         $this->clientWs->close();
-    }
-
-    /**
-     * Touch the last frame timestamp (called on any activity).
-     *
-     * @return void
-     */
-    public function touchLastFrame(): void
-    {
-        $this->lastFrameAt = time();
     }
 }

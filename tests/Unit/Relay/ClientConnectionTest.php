@@ -49,7 +49,6 @@ final class ClientConnectionTest extends TestCase
         $this->assertSame('client-456', $client->clientId);
         $this->assertSame('session-789', $client->sessionId);
         $this->assertNull($client->tunnel);
-        $this->assertGreaterThanOrEqual(time() - 2, $client->lastFrameAt);
     }
 
     public function testClientConnectionDefaultsEmptySessionId(): void
@@ -123,24 +122,6 @@ final class ClientConnectionTest extends TestCase
         $this->assertNotNull($client->throttleBucket);
         $this->assertSame(1_000_000.0, $client->throttleBucket->ratePerSecond());
         $this->assertSame(1_000_000.0, $client->throttleBucket->capacity());
-    }
-
-    public function testOnMessageUpdatesLastFrameAtTimestamp(): void
-    {
-        $client = new ClientConnection(
-            $this->clientWs,
-            'server-123',
-            'client-456',
-            $this->logger,
-        );
-
-        $initialLastFrameAt = $client->lastFrameAt;
-        usleep(1000);
-
-        $decoder = new FrameDecoder();
-        $client->onMessage('', $decoder);
-
-        $this->assertGreaterThanOrEqual($initialLastFrameAt, $client->lastFrameAt);
     }
 
     public function testOnMessageWithIncompleteFrameReturnsEarly(): void
@@ -525,22 +506,5 @@ final class ClientConnectionTest extends TestCase
             ->method('close');
 
         $client->close();
-    }
-
-    public function testTouchLastFrameUpdatesTimestamp(): void
-    {
-        $client = new ClientConnection(
-            $this->clientWs,
-            'server-123',
-            'client-456',
-            $this->logger,
-        );
-
-        $initialLastFrameAt = $client->lastFrameAt;
-        usleep(1000);
-
-        $client->touchLastFrame();
-
-        $this->assertGreaterThanOrEqual($initialLastFrameAt, $client->lastFrameAt);
     }
 }
