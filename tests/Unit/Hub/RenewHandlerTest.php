@@ -85,9 +85,57 @@ final class RenewHandlerTest extends TestCase
         $logger = $this->createMock(StructuredLogger::class);
         $handler = new RenewHandler($db, $jwtService, $logger);
 
+        // S-tunnel-023 (hub-tunnel-039): a malformed token is INVALID, not
+        // EXPIRED — only a token that genuinely aged out keeps the expiry
+        // string.
         $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('ENROLLMENT_TOKEN_EXPIRED');
+        $this->expectExceptionMessage('ENROLLMENT_TOKEN_INVALID');
         $handler->handle('server-bad', 'bad-token');
+    }
+
+    public function testRenewReportsBadSignatureDistinctlyFromExpiry(): void
+    {
+        $serverId = 'server-forged';
+
+        $db = $this->createMock(Connection::class);
+        $jwtService = $this->makeJwtService();
+        $logger = $this->createMock(StructuredLogger::class);
+        $handler = new RenewHandler($db, $jwtService, $logger);
+
+        // A valid-shaped token whose signature bytes were tampered with: the
+        // kid resolves, the signature check fails.
+        $token = $jwtService->createEnrollmentJwt($serverId);
+        $parts = explode('.', $token);
+        $signature = base64_decode(strtr($parts[2], '-_', '+/'), true);
+        self::assertIsString($signature);
+        $last = strlen($signature) - 1;
+        $signature[$last] = chr(ord($signature[$last]) ^ 0xFF);
+        $forged = $parts[0] . '.' . $parts[1] . '.'
+            . rtrim(strtr((string) base64_encode($signature), '+/', '-_'), '=');
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('ENROLLMENT_TOKEN_INVALID');
+        $handler->handle($serverId, $forged);
+    }
+
+    public function testRenewReportsUnknownKidDistinctlyFromExpiry(): void
+    {
+        $serverId = 'server-rotated';
+
+        $db = $this->createMock(Connection::class);
+        $jwtService = $this->makeJwtService();
+        $logger = $this->createMock(StructuredLogger::class);
+        $handler = new RenewHandler($db, $jwtService, $logger);
+
+        // A token minted under a key this service's manager never knew: the
+        // kid is unknown, so the wire reason is INVALID, not EXPIRED.
+        $otherKeyFile = $this->tmpDir . '/other-key.pem';
+        $foreignJwt = new EnrollmentJwtService(new Ed25519KeyManager($otherKeyFile), 'https://hub.example.com');
+        $token = $foreignJwt->createEnrollmentJwt($serverId);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('ENROLLMENT_TOKEN_INVALID');
+        $handler->handle($serverId, $token);
     }
 
     public function testRenewThrowsOnExpiredToken(): void

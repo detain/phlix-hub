@@ -136,18 +136,24 @@ class HeartbeatHandler
      * @param string      $enrollmentJwt  The server's enrollment JWT.
      * @param HeartbeatDto $heartbeat      Heartbeat payload.
      *
-     * @throws InvalidArgumentException When JWT is invalid (401) or server not found (404).
+     * @throws InvalidArgumentException When JWT is refused (401 — the message is the
+     *                                  truthful reason string, see
+     *                                  {@see self::enrollmentRejection()}) or server
+     *                                  not found (404).
      * @throws RateLimitException When the heartbeat rate limit for this server is exceeded (429).
      */
     public function handle(string $serverId, string $enrollmentJwt, HeartbeatDto $heartbeat): void
     {
         $tokenKid = JwtHeader::kid($enrollmentJwt);
         if ($tokenKid === null) {
-            throw new InvalidArgumentException('ENROLLMENT_TOKEN_EXPIRED');
+            // No parsable kid: JwtHeader::kid() returns null only for an
+            // unparsable/absent header, so this leg is malformed, never
+            // expired or an unknown key.
+            throw new InvalidArgumentException($this->enrollmentRejection($serverId, $enrollmentJwt, null));
         }
         $payload = $this->jwtService->validateEnrollmentJwt($enrollmentJwt, $tokenKid);
         if ($payload === null) {
-            throw new InvalidArgumentException('ENROLLMENT_TOKEN_EXPIRED');
+            throw new InvalidArgumentException($this->enrollmentRejection($serverId, $enrollmentJwt, $tokenKid));
         }
 
         if (($payload['server_id'] ?? '') !== $serverId) {
@@ -588,5 +594,37 @@ class HeartbeatHandler
         }
 
         return $totalDeleted;
+    }
+
+    /**
+     * Truthful rejection reason for a refused enrollment JWT
+     * (hub-tunnel-039 / S-tunnel-023).
+     *
+     * Only a token that genuinely aged out reports `ENROLLMENT_TOKEN_EXPIRED`;
+     * a forged signature, an unknown kid, or a malformed token report the
+     * existing `ENROLLMENT_TOKEN_INVALID` — the same pair
+     * {@see \Phlix\Hub\Http\Middleware\EnrollmentJwtMiddleware} already
+     * speaks, so no new wire codes are minted. The granular
+     * {@see EnrollmentJwtService::classifyEnrollmentJwt()} verdict is logged
+     * server-side, which is what ends the "operators chase expiry when the
+     * key is the problem" symptom: the log names the exact reason even though
+     * the wire carries the two-string vocabulary.
+     *
+     * @param string|null $tokenKid The header kid, or null when no kid could
+     *                              be parsed at all — there is nothing to
+     *                              classify against, so the granular reason
+     *                              is 'malformed' by construction.
+     */
+    private function enrollmentRejection(string $serverId, string $enrollmentJwt, ?string $tokenKid): string
+    {
+        $reason = $tokenKid === null
+            ? 'malformed'
+            : $this->jwtService->classifyEnrollmentJwt($enrollmentJwt, $tokenKid);
+        $this->logger->warning('Enrollment JWT rejected at heartbeat', [
+            'server_id' => $serverId,
+            'reason'    => $reason,
+        ]);
+
+        return $reason === 'expired' ? 'ENROLLMENT_TOKEN_EXPIRED' : 'ENROLLMENT_TOKEN_INVALID';
     }
 }

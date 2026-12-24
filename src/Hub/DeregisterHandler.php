@@ -91,14 +91,17 @@ class DeregisterHandler
      * @param string $serverId       Server UUID.
      * @param string $enrollmentJwt The server's enrollment JWT.
      *
-     * @throws InvalidArgumentException When JWT is invalid or server not found.
+     * @throws InvalidArgumentException When JWT is refused (401 — the message is the
+     *                                  truthful reason string, see
+     *                                  {@see self::enrollmentRejection()}) or server
+     *                                  not found.
      */
     public function handle(string $serverId, string $enrollmentJwt): void
     {
         $tokenKid = JwtHeader::kid($enrollmentJwt);
         $payload = $this->jwtService->validateEnrollmentJwt($enrollmentJwt, $tokenKid ?? '');
         if ($payload === null) {
-            throw new InvalidArgumentException('ENROLLMENT_TOKEN_EXPIRED');
+            throw new InvalidArgumentException($this->enrollmentRejection($serverId, $enrollmentJwt, $tokenKid));
         }
 
         if (($payload['server_id'] ?? '') !== $serverId) {
@@ -163,5 +166,37 @@ class DeregisterHandler
         $this->logger->info('Server deregistered', [
             'server_id' => $serverId,
         ]);
+    }
+
+    /**
+     * Truthful rejection reason for a refused enrollment JWT
+     * (hub-tunnel-039 / S-tunnel-023).
+     *
+     * Only a token that genuinely aged out reports `ENROLLMENT_TOKEN_EXPIRED`;
+     * a forged signature, an unknown kid, or a malformed token report the
+     * existing `ENROLLMENT_TOKEN_INVALID` — the same pair
+     * {@see \Phlix\Hub\Http\Middleware\EnrollmentJwtMiddleware} already
+     * speaks, so no new wire codes are minted. The granular
+     * {@see EnrollmentJwtService::classifyEnrollmentJwt()} verdict is logged
+     * server-side, which is what ends the "operators chase expiry when the
+     * key is the problem" symptom: the log names the exact reason even though
+     * the wire carries the two-string vocabulary.
+     *
+     * @param string|null $tokenKid The header kid, or null when no kid could
+     *                              be parsed at all — there is nothing to
+     *                              classify against, so the granular reason
+     *                              is 'malformed' by construction.
+     */
+    private function enrollmentRejection(string $serverId, string $enrollmentJwt, ?string $tokenKid): string
+    {
+        $reason = $tokenKid === null
+            ? 'malformed'
+            : $this->jwtService->classifyEnrollmentJwt($enrollmentJwt, $tokenKid);
+        $this->logger->warning('Enrollment JWT rejected at deregistration', [
+            'server_id' => $serverId,
+            'reason'    => $reason,
+        ]);
+
+        return $reason === 'expired' ? 'ENROLLMENT_TOKEN_EXPIRED' : 'ENROLLMENT_TOKEN_INVALID';
     }
 }

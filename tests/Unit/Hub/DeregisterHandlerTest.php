@@ -114,8 +114,51 @@ final class DeregisterHandlerTest extends TestCase
         // sockets in-process — inject a no-op publish.
         $handler = new DeregisterHandler($db, $jwtService, $logger, null, self::noOpSeverer());
 
+        // S-tunnel-023 (hub-tunnel-039): an unparsable token is INVALID — the
+        // EXPIRED string is reserved for a token that genuinely aged out.
         $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('ENROLLMENT_TOKEN_INVALID');
         $handler->handle('server-bad', 'bad-token');
+    }
+
+    public function testDeregisterThrowsOnExpiredToken(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
+        $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
+        $logger = $this->createMock(StructuredLogger::class);
+        $handler = new DeregisterHandler($db, $jwtService, $logger, null, self::noOpSeverer());
+
+        // TTL of -1 produces an already-expired token: the one leg that keeps
+        // reporting ENROLLMENT_TOKEN_EXPIRED.
+        $expiredToken = $jwtService->createEnrollmentJwt('server-exp', -1);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('ENROLLMENT_TOKEN_EXPIRED');
+        $handler->handle('server-exp', $expiredToken);
+    }
+
+    public function testDeregisterThrowsOnBadSignature(): void
+    {
+        $serverId = 'server-forged';
+
+        $db = $this->createMock(Connection::class);
+        $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
+        $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
+        $logger = $this->createMock(StructuredLogger::class);
+        $handler = new DeregisterHandler($db, $jwtService, $logger, null, self::noOpSeverer());
+
+        $parts = explode('.', $jwtService->createEnrollmentJwt($serverId));
+        $signature = base64_decode(strtr($parts[2], '-_', '+/'), true);
+        self::assertIsString($signature);
+        $last = strlen($signature) - 1;
+        $signature[$last] = chr(ord($signature[$last]) ^ 0xFF);
+        $forged = $parts[0] . '.' . $parts[1] . '.'
+            . rtrim(strtr((string) base64_encode($signature), '+/', '-_'), '=');
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('ENROLLMENT_TOKEN_INVALID');
+        $handler->handle($serverId, $forged);
     }
 
     public function testDeregisterThrowsOnUnknownServer(): void

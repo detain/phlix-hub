@@ -215,6 +215,13 @@ final class ErrorPromotionFramesTest extends TestCase
                 401, 'auth.enrollment_expired', 'ENROLLMENT_TOKEN_EXPIRED',
                 'Enrollment token has expired.',
             ],
+            // S-tunnel-023 (hub-tunnel-039): the handlers now reach this arm
+            // for a non-expiry refusal. The frame is byte-identical to
+            // EnrollmentJwtMiddleware::invalidToken() — no new wire vocabulary.
+            'enrollment invalid' => [
+                401, 'auth.invalid_token', 'ENROLLMENT_TOKEN_INVALID',
+                'The enrollment token is invalid or expired',
+            ],
             'server not found'   => [404, 'server.not_found', 'SERVER_NOT_FOUND', 'Server not found.'],
             'default 500'        => [500, 'hub.internal_error', 'HUB_INTERNAL_ERROR', 'An unexpected error occurred.'],
         ];

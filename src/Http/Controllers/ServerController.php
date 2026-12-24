@@ -259,6 +259,17 @@ final class ServerController
                 'ENROLLMENT_TOKEN_EXPIRED',
                 ['message' => 'Enrollment token has expired.'],
             ),
+            // S-tunnel-023 (hub-tunnel-039): the handlers now throw this twin
+            // for a non-expiry refusal (bad signature / unknown kid /
+            // malformed). The frame is byte-identical to
+            // EnrollmentJwtMiddleware::invalidToken() — same registered codes,
+            // no new wire vocabulary.
+            'ENROLLMENT_TOKEN_INVALID' => (new Response())->error(
+                401,
+                'auth.invalid_token',
+                'ENROLLMENT_TOKEN_INVALID',
+                ['message' => 'The enrollment token is invalid or expired'],
+            ),
             'SERVER_NOT_FOUND' => (new Response())->error(
                 404,
                 'server.not_found',
