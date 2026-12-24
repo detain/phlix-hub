@@ -74,9 +74,12 @@ class LibrarySharingHandler
      *
      * @return LibraryShare The created share record.
      *
-     * @throws InvalidArgumentException When collaborator email not found (404),
-     *                                   when owner doesn't own the server (403),
-     *                                   or when share already exists (409).
+     * @throws InvalidArgumentException When collaborator email not found OR the
+     *                                   grant targets the owner themselves —
+     *                                   both answer the SAME 404 refusal
+     *                                   (hub-tunnel-040) — when owner doesn't
+     *                                   own the server (403), or when share
+     *                                   already exists (409).
      */
     public function shareLibrary(
         string $ownerId,
@@ -96,7 +99,17 @@ class LibrarySharingHandler
         $collaboratorId = $collaborator['id'];
 
         if ($collaboratorId === $ownerId) {
-            throw new InvalidArgumentException('You cannot share a library with yourself', 400);
+            // hub-tunnel-040 (S-tunnel-024): a present-but-unshareable
+            // collaborator — the grant targets the owner themselves — answers
+            // with the ABSENT-user refusal, byte-identical: same message,
+            // same code. The old distinct 400 made the grant API an email
+            // existence oracle (`User not found` proved the account missing,
+            // any other answer proved it registered). The controller maps
+            // this code to the single `user_not_found` 404 frame, so the
+            // wire cannot tell the two states apart either. No new limiter
+            // here: probing stays bounded by the existing per-user rate
+            // bucket, which this fold deliberately leaves untouched.
+            throw new InvalidArgumentException('User not found', 404);
         }
 
         if (!$this->isServerOwnedByUser($serverId, $ownerId)) {

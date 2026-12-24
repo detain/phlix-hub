@@ -234,8 +234,12 @@ final class LibrarySharingHandlerTest extends TestCase
     {
         $this->users->method('findByEmail')->willReturn(['id' => 'owner-1', 'email' => 'me@example.com']);
 
+        // hub-tunnel-040 (S-tunnel-024): the self-share arm no longer answers
+        // a distinct 400 — a present-but-unshareable collaborator throws the
+        // absent-user refusal byte-for-byte (see the equality pin below).
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionCode(400);
+        $this->expectExceptionCode(404);
+        $this->expectExceptionMessage('User not found');
 
         $this->handler->shareLibrary(
             ownerId: 'owner-1',
@@ -244,6 +248,55 @@ final class LibrarySharingHandlerTest extends TestCase
             libraryId: 'lib-1',
             libraryName: 'My Movies',
         );
+    }
+
+    /**
+     * hub-tunnel-040 (S-tunnel-024) equality pin: the absent-user arm (email
+     * lookup misses) and the present-but-unshareable arm (the grant targets
+     * the owner themselves) must throw the SAME refusal — identical message
+     * and code — so the grant API is no longer an email existence oracle.
+     * The controller maps that one code to the one `user_not_found` 404
+     * frame, so status AND body are identical on the wire by construction.
+     */
+    public function testShareLibraryRefusalIsIdenticalForAbsentAndUnshareableUsers(): void
+    {
+        $this->users->method('findByEmail')->willReturnCallback(
+            static fn (string $email): ?array
+                => $email === 'me@example.com' ? ['id' => 'owner-1', 'email' => $email] : null,
+        );
+
+        $absent = null;
+        try {
+            $this->handler->shareLibrary(
+                ownerId: 'owner-1',
+                collaboratorEmail: 'ghost@example.com',
+                serverId: 'server-1',
+                libraryId: 'lib-1',
+                libraryName: 'My Movies',
+            );
+            self::fail('expected the absent-user refusal');
+        } catch (InvalidArgumentException $e) {
+            $absent = $e;
+        }
+
+        $unshareable = null;
+        try {
+            $this->handler->shareLibrary(
+                ownerId: 'owner-1',
+                collaboratorEmail: 'me@example.com',
+                serverId: 'server-1',
+                libraryId: 'lib-1',
+                libraryName: 'My Movies',
+            );
+            self::fail('expected the self-share refusal');
+        } catch (InvalidArgumentException $e) {
+            $unshareable = $e;
+        }
+
+        self::assertSame($absent->getMessage(), $unshareable->getMessage());
+        self::assertSame($absent->getCode(), $unshareable->getCode());
+        self::assertSame('User not found', $absent->getMessage());
+        self::assertSame(404, $absent->getCode());
     }
 
     public function testRevokeShareDeletesRow(): void
