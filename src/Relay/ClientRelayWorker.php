@@ -509,14 +509,30 @@ final class ClientRelayWorker
             // until it closes). Touch at least twice per flush window. spl_object_id
             // maps to the stable metrics id via self::$connMetricsIds so a reused
             // object id can never write to a departed connection's row.
+            //
+            // S-tunnel-040 (finding hub-tunnel-073): the same guard idiom as the
+            // flush arm above. Verified throw-free today, so this is the latent
+            // class, not a live defect — the asymmetry with the guarded flush
+            // sibling was the inconsistency the finding names, and an unguarded
+            // timer body on this count=1 worker is one future throw vector away
+            // from ending it.
             $touchInterval = max(1, intdiv($flushInterval, 2));
             Timer::add($touchInterval, static function () use ($collector): void {
-                foreach (self::$liveConnections as $connId => $conn) {
-                    $metricsId = self::$connMetricsIds[$connId] ?? null;
-                    if ($metricsId === null) {
-                        continue;
+                try {
+                    foreach (self::$liveConnections as $connId => $conn) {
+                        $metricsId = self::$connMetricsIds[$connId] ?? null;
+                        if ($metricsId === null) {
+                            continue;
+                        }
+                        $collector->touchConnection($metricsId, $conn->bytesRead, $conn->bytesWritten);
                     }
-                    $collector->touchConnection($metricsId, $conn->bytesRead, $conn->bytesWritten);
+                } catch (Throwable $e) {
+                    // Log-only: the gauge is observability, and a missed touch
+                    // window costs a stale panel row, never a worker.
+                    LoggerFactory::get(LogChannels::RELAY)->warning(
+                        'Metrics: client-relay touch tick failed',
+                        ['error' => $e->getMessage()],
+                    );
                 }
             });
         } catch (Throwable $e) {

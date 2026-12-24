@@ -499,22 +499,35 @@ final class RelayWorker
                     // registry between flushes so the live-connection panel shows
                     // real throughput for the whole tunnel lifetime (not a zero
                     // row until it closes). Touch at least twice per flush window.
+                    //
+                    // S-tunnel-040 (finding hub-tunnel-073): the same guard idiom
+                    // as the flush arm above. Verified throw-free today, so this
+                    // is the latent class, not a live defect — but an unguarded
+                    // timer body on a count=1 worker is one future throw vector
+                    // away from killing the relay worker, and the asymmetry with
+                    // its flush sibling was the inconsistency the finding names.
                     $touchInterval = max(1, intdiv($flushInterval, 2));
-                    Timer::add($touchInterval, static function () use ($touchTunnelManager, $collector): void {
-                        $maxBufferSize = 0;
-                        foreach ($touchTunnelManager->allTunnels() as $tunnel) {
-                            if (!$tunnel instanceof Tunnel) {
-                                continue;
+                    Timer::add($touchInterval, static function () use ($touchTunnelManager, $collector, $logger): void {
+                        try {
+                            $maxBufferSize = 0;
+                            foreach ($touchTunnelManager->allTunnels() as $tunnel) {
+                                if (!$tunnel instanceof Tunnel) {
+                                    continue;
+                                }
+                                $ws = $tunnel->serverWs;
+                                $collector->touchConnection($tunnel->tunnelId, $ws->bytesRead, $ws->bytesWritten);
+                                $bufSize = $tunnel->getDecodeBufferSize();
+                                if ($bufSize > $maxBufferSize) {
+                                    $maxBufferSize = $bufSize;
+                                }
                             }
-                            $ws = $tunnel->serverWs;
-                            $collector->touchConnection($tunnel->tunnelId, $ws->bytesRead, $ws->bytesWritten);
-                            $bufSize = $tunnel->getDecodeBufferSize();
-                            if ($bufSize > $maxBufferSize) {
-                                $maxBufferSize = $bufSize;
-                            }
+                            // Record the maximum decode buffer size across all tunnels.
+                            $collector->setRelayDecodeBufferSize($maxBufferSize);
+                        } catch (Throwable $e) {
+                            // Log-only: the gauge is observability, and a missed
+                            // touch window costs a stale panel row, never a worker.
+                            $logger->warning('Metrics: relay touch tick failed', ['error' => $e->getMessage()]);
                         }
-                        // Record the maximum decode buffer size across all tunnels.
-                        $collector->setRelayDecodeBufferSize($maxBufferSize);
                     });
                 }
             }

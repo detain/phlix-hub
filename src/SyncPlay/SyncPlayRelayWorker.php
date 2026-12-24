@@ -810,7 +810,23 @@ final class SyncPlayRelayWorker
         // mirrors the empty-room sweep above: it must run inside the live
         // event loop of the count=1 relay worker, after the process has its
         // own Timer namespace.
-        Timer::add(self::LIVENESS_PING_INTERVAL_SECONDS, [$this, 'livenessTick']);
+        //
+        // S-tunnel-040 (finding hub-tunnel-072): guarded arm + guarded tick, the
+        // same two-arm shape as the revalidation block below. This sweep is the
+        // ONLY thing that evicts a half-open ghost, so losing it to one escaped
+        // throw is the worst outcome the surface can produce — the bare route
+        // meant a single socket failure ended the count=1 process and stopped
+        // the ping/reap law for every group it served, silently and forever.
+        try {
+            Timer::add(self::LIVENESS_PING_INTERVAL_SECONDS, function (): void {
+                $this->livenessTick();
+            });
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'SyncPlay: liveness timer init failed',
+                ['error' => $e->getMessage()],
+            );
+        }
 
         // S-tunnel-16 (finding phlix-hub-tunnel-009): live-mount revalidation sweep
         // on the same 60s cadence family as the :8802 IdleReaper and the :8803 twin.
@@ -1262,37 +1278,79 @@ final class SyncPlayRelayWorker
      * `syncplay_host_elect` — a frozen party thaws on exactly the timer that
      * proves the old host dead.
      *
-     * Runs on the resident event loop; every branch is bounded and total by
-     * design — one raw write or one close per client, never a blocking call —
-     * because a throw here would kill the sole count=1 relay process
-     * (M-HUB-03 law, same as every handler on this surface).
+     * Runs on the resident event loop; every branch is bounded — one raw write
+     * or one close per client, never a blocking call.
+     *
+     * S-tunnel-040 (finding hub-tunnel-072): totality used to be ASSUMED here
+     * ("bounded and total by design"), which is not the same as enforced —
+     * `$connection->send()` and the reap's close path are both throw vectors,
+     * and Workerman installs a single loop-level error handler that answers any
+     * escaped Throwable with `Worker::stopAll(250)`. So one poisoned socket
+     * could kill the count=1 process and stop the ping/reap law for every group
+     * it served. The tick now carries the same guard idiom as its revalidation
+     * sibling: containment is PER CLIENT (one socket's failure must not skip
+     * the rest of the pass) with a last-resort barrier at the entry, log-only
+     * both ways — the sweep is periodic and idempotent, so a contained failure
+     * costs that client one window and the next tick retries.
      *
      * @return void
      */
     public function livenessTick(): void
     {
+        try {
+            $this->runLivenessTick();
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::RELAY)->warning(
+                'SyncPlay liveness: tick failed',
+                ['error' => $e->getMessage(), 'exception' => $e::class],
+            );
+        }
+    }
+
+    /**
+     * The unguarded sweep body, held by {@see self::livenessTick()}.
+     *
+     * Split out so the per-client containment is visible as its own law: a
+     * single-try-around-the-loop shape would pass "the tick did not throw"
+     * while silently skipping every client queued behind the failure — the
+     * ghosts that need reaping most are exactly the ones a mid-loop abort
+     * would spare.
+     *
+     * @return void
+     */
+    private function runLivenessTick(): void
+    {
         $now = time();
         $logger = LoggerFactory::get(LogChannels::RELAY);
 
         foreach (self::$clients as $client) {
-            if ($now - $client->lastSeenAt >= self::LIVENESS_REAP_AFTER_SILENCE_SECONDS) {
-                $logger->warning('SyncPlay liveness: reaping silent client', [
+            try {
+                if ($now - $client->lastSeenAt >= self::LIVENESS_REAP_AFTER_SILENCE_SECONDS) {
+                    $logger->warning('SyncPlay liveness: reaping silent client', [
+                        'server_id' => $client->serverId,
+                        'client_id' => $client->clientId,
+                        'user_id' => $client->userId,
+                        'room' => $client->room,
+                        'silent_seconds' => $now - $client->lastSeenAt,
+                    ]);
+                    // Closing fires onClose() → member removal + host election.
+                    WebSocketCloseFrame::reject($client->connection, self::CLOSE_LIVENESS_TIMEOUT);
+
+                    continue;
+                }
+
+                // Raw write: the ping is a protocol control frame, not app data —
+                // `$raw = true` hands the bytes to the socket without the JSON text
+                // framing the vendor encoder would otherwise apply.
+                $client->connection->send(self::PING_FRAME, true);
+            } catch (Throwable $e) {
+                $logger->warning('SyncPlay liveness: client sweep failed', [
                     'server_id' => $client->serverId,
                     'client_id' => $client->clientId,
-                    'user_id' => $client->userId,
-                    'room' => $client->room,
-                    'silent_seconds' => $now - $client->lastSeenAt,
+                    'error' => $e->getMessage(),
+                    'exception' => $e::class,
                 ]);
-                // Closing fires onClose() → member removal + host election.
-                WebSocketCloseFrame::reject($client->connection, self::CLOSE_LIVENESS_TIMEOUT);
-
-                continue;
             }
-
-            // Raw write: the ping is a protocol control frame, not app data —
-            // `$raw = true` hands the bytes to the socket without the JSON text
-            // framing the vendor encoder would otherwise apply.
-            $client->connection->send(self::PING_FRAME, true);
         }
     }
 
