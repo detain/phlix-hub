@@ -53,6 +53,13 @@ use RuntimeException;
  * scheme. No amount of test-writing can conjure that fixture, and a
  * hand-rolled substitute would prove nothing.
  *
+ * The dated refresh-duty row (RE-VERIFY-BY 2027-06-24) and the explicit
+ * out-of-reach record for the positive live-chain arm live beside the
+ * fixture itself, in `tests/fixtures/alexa/README.md`. The meta-assert in
+ * {@see testTheRecordedAmazonChainIsWhatThisSuiteClaimsItIs()} is what makes
+ * drift between the two loud rather than silent — it stays in force either
+ * way.
+ *
  * **2. A generated PKI** — {@see AlexaCertificateFixture}, which can produce a
  * signable request and, crucially, can break each precondition in isolation. It
  * validates the ALGORITHM, not Amazon's actual chain; see that class for the

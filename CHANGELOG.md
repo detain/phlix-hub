@@ -12,6 +12,31 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Test [S-identity-033] — Alexa fixture trust story: dated refresh duty, out-of-reach record — 2026-12-24
+
+- Finding hub-identity-036: the only real-world Alexa certificate fixture
+  (`tests/fixtures/alexa/amazon-echo-api-cert-12.pem`, leaf expired
+  2023-12-23) carried no re-download/re-verify-by duty row in the repo's
+  own fixture-PIN idiom, and nothing recorded whether positive live-chain
+  acceptance was ever in reach.
+- `tests/fixtures/alexa/README.md` now ships beside the fixture: the
+  provenance table (URL, download date, pinned sha256, chain shape, SAN,
+  validity window), a **RE-VERIFY-BY 2027-06-24** refresh-duty row, and
+  the honest acceptance note. The 2026-12-24 re-verify ran live: the
+  pinned URL still serves the byte-identical expired chain, `cert-13` …
+  `cert-17` return 403 NoSuchKey, and the unnumbered `echo-api-cert.pem`
+  is a 2015-era relic — so no in-date leaf exists at the pinned path, and
+  a signed positive case would additionally need Amazon's private key.
+  The explicit out-of-reach record ships: the fixture serves the
+  structure + expiry arms only; the generated PKI in
+  `tests/Support/Alexa/AlexaCertificateFixture.php` covers algorithm-level
+  acceptance.
+- `AlexaSignatureMiddlewareTest`'s "two fixtures" docblock gains the
+  cross-reference to the duty row; the `:402` meta-assert (fixture hash,
+  four-block shape, still-expired) is untouched and stays truthful — it
+  is the drift tripwire that makes the README's pins reddening, not
+  prose.
+
 ### Fixed [S-identity-028] — Authorization-code exchange re-checks user liveness — 2026-12-24
 
 - Finding hub-identity-031: S-hub-identity-03b put a user-liveness probe on
