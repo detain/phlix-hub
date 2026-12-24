@@ -18,7 +18,6 @@ use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Hub\Hub\RelaySessionManager;
 use Phlix\Hub\Jwt\JwtHeader;
 use Phlix\Hub\Common\Logger\StructuredLogger;
-use Phlix\Hub\Relay\FrameDecoder;
 use Phlix\Shared\Relay\RelayFrame;
 use Phlix\Shared\Relay\RelayFrameType;
 use Phlix\Shared\Relay\RelayHttpRequestCodec;

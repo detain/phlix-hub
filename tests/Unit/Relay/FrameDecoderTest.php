@@ -7,6 +7,7 @@ namespace Phlix\Hub\Tests\Unit\Relay;
 use InvalidArgumentException;
 use Phlix\Hub\Relay\FrameBufferOverflowException;
 use Phlix\Hub\Relay\FrameDecoder;
+use Phlix\Hub\Relay\FrameEncoder;
 use Phlix\Hub\Relay\InvalidFrameTypeException;
 use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
 use Phlix\Shared\Relay\RelayFrame;
@@ -363,15 +364,75 @@ class FrameDecoderTest extends TestCase
     {
         // L-3: a peer packing more complete frames into ONE message than
         // MAX_FRAMES_PER_MESSAGE violates the encoder's one-frame-per-message
-        // invariant — fail loud through the same exception family the tunnel
-        // close paths already handle.
+        // invariant — fail loud.
+        //
+        // hub-tunnel-060: the breach is a decoder RESOURCE cap crossed, so it
+        // now surfaces as FrameBufferOverflowException instead of an
+        // InvalidFrameTypeException carrying a fake type 0 (which made
+        // close-reason triage read a resource breach as peer framing
+        // confusion). Caller policy is preserved: the overflow type extends
+        // InvalidFrameTypeException, so every tunnel/connection catch that
+        // closed on the old type closes identically on the new one.
         $emptyFrame = pack('N', 1) . chr(RelayFrameType::DATA->value) . pack('n', 0);
         $batch = str_repeat($emptyFrame, FrameDecoder::MAX_FRAMES_PER_MESSAGE + 1);
 
-        $this->expectException(InvalidFrameTypeException::class);
+        $this->expectException(FrameBufferOverflowException::class);
         $this->expectExceptionMessageMatches('/batched/i');
 
         $this->decoder->decodeAll($batch);
+    }
+
+    public function testDecodeAllWithRawThrowsTypedExceptionOnBatchCapBreach(): void
+    {
+        // Same typed law as decodeAll(): the pass-through drain path must not
+        // keep the old fake-type-0 shape.
+        $emptyFrame = pack('N', 1) . chr(RelayFrameType::DATA->value) . pack('n', 0);
+        $batch = str_repeat($emptyFrame, FrameDecoder::MAX_FRAMES_PER_MESSAGE + 1);
+
+        $caught = null;
+        try {
+            $this->decoder->decodeAllWithRaw($batch);
+        } catch (FrameBufferOverflowException $e) {
+            $caught = $e;
+        }
+
+        $this->assertInstanceOf(
+            FrameBufferOverflowException::class,
+            $caught,
+            'decodeAllWithRaw must raise the typed overflow on a batch-cap breach',
+        );
+        $cap = FrameDecoder::MAX_FRAMES_PER_MESSAGE;
+        $this->assertMatchesRegularExpression("/batched more than {$cap} frames/i", $caught->getMessage());
+        $this->assertSame(1011, $caught->getCode(), 'close semantics unchanged for existing catchers');
+    }
+
+    public function testBatchCapFakeTypeThrowIsExtinct(): void
+    {
+        // hub-tunnel-060 grep extinction pin: the batch-cap breach used to be
+        // thrown as `new InvalidFrameTypeException(0, 'peer batched more than
+        // %d frames ...')` from BOTH drain loops. The fake-type-0 throw site is
+        // gone from the decoder source — the message now has exactly one home,
+        // the FrameBufferOverflowException::forBatchedFrames() factory, and
+        // both loops call it.
+        $file = (new ReflectionClass(FrameDecoder::class))->getFileName();
+        if ($file === false) {
+            self::fail('the FrameDecoder source path must resolve');
+        }
+        $source = file_get_contents($file);
+        if ($source === false) {
+            self::fail('the FrameDecoder source must be readable');
+        }
+
+        $this->assertSame(
+            0,
+            substr_count($source, 'peer batched more than'),
+            'the batch-cap message literal must not be constructed in the decoder anymore',
+        );
+        $this->assertSame(
+            2,
+            substr_count($source, 'FrameBufferOverflowException::forBatchedFrames('),
+            'exactly the two drain loops (decodeAll, decodeAllWithRaw) may raise the batch-cap breach',
+        );
     }
 
     public function testDecodeAllAllowsExactlyTheFrameCap(): void
@@ -505,5 +566,61 @@ class FrameDecoderTest extends TestCase
         $replay = $this->decoder->decode($wire);
         $this->assertInstanceOf(RelayFrame::class, $replay);
         $this->assertSame('reset-me', $replay->payload);
+    }
+
+    // ---------------------------------------------------------------
+    // S-tunnel-037 (hub-tunnel-056): the one-shot static decode
+    // convenience now lives here, on the decoder that owns the wire
+    // format (it used to sit on FrameEncoder).
+    // ---------------------------------------------------------------
+
+    public function testStaticDecodeHelperRoundtrip(): void
+    {
+        $payload = 'test payload';
+        $seq = 42;
+
+        $encoded = FrameEncoder::data($seq, $payload);
+        $decoded = FrameDecoder::decodeStatic($encoded);
+
+        $this->assertInstanceOf(RelayFrame::class, $decoded);
+        $this->assertSame($payload, $decoded->payload);
+        $this->assertSame($seq, $decoded->seq);
+    }
+
+    public function testStaticDecodeReturnsNullForIncomplete(): void
+    {
+        // Only 3 bytes — not enough for 7-byte header (4 seq + 1 type + 2 len minimum)
+        $this->assertNull(FrameDecoder::decodeStatic('abc'));
+    }
+
+    public function testRedundantSameNamespaceImportsAreExtinct(): void
+    {
+        // hub-tunnel-061 grep extinction pin: FrameDecoder and Tunnel each
+        // carried `use Phlix\Hub\Relay\...` statements for classes inside
+        // their OWN namespace — imports that resolve identically without them
+        // and only add PSR-12 lint noise. Zero may remain in either file.
+        $targets = [
+            'FrameDecoder' => [FrameDecoder::class, ['InvalidFrameTypeException']],
+            'Tunnel' => [\Phlix\Hub\Relay\Tunnel::class, ['FrameDecoder']],
+        ];
+
+        foreach ($targets as $name => [$class, $ownNamespaceClasses]) {
+            $file = (new ReflectionClass($class))->getFileName();
+            if ($file === false) {
+                self::fail($name . ': source path must resolve');
+            }
+            $source = file_get_contents($file);
+            if ($source === false) {
+                self::fail($name . ': source must be readable');
+            }
+
+            foreach ($ownNamespaceClasses as $fqcn) {
+                $this->assertSame(
+                    0,
+                    preg_match('/^use\s+Phlix\\\\Hub\\\\Relay\\\\' . preg_quote($fqcn, '/') . '\s*;/m', $source),
+                    $name . ' must not import ' . $fqcn . ' from its own namespace',
+                );
+            }
+        }
     }
 }

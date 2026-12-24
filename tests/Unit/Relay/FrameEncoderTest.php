@@ -167,28 +167,34 @@ class FrameEncoderTest extends TestCase
         $this->assertSame($payload, $decoded->payload);
     }
 
-    public function testStaticDecodeHelper(): void
+    public function testEncoderExposesNoDecodeSurface(): void
     {
-        $payload = 'test payload';
-        $seq = 42;
+        // hub-tunnel-056: the static decode convenience used to live HERE — an
+        // encoder method that built a throwaway decoder per call and blurred
+        // codec responsibilities. It now lives on FrameDecoder
+        // (::decodeStatic, pinned in FrameDecoderTest); this pin is the grep
+        // extinction check that it never migrates back.
+        $encoderClass = new ReflectionClass(FrameEncoder::class);
 
-        // Encode using static method
-        $encoded = FrameEncoder::data($seq, $payload);
+        $this->assertFalse(
+            $encoderClass->hasMethod('decode'),
+            'FrameEncoder must not carry a decode() entry point — decoding belongs to FrameDecoder',
+        );
 
-        // Decode using static helper
-        $decoded = FrameEncoder::decode($encoded);
+        $file = $encoderClass->getFileName();
+        if ($file === false) {
+            self::fail('the FrameEncoder source path must resolve');
+        }
+        $source = file_get_contents($file);
+        if ($source === false) {
+            self::fail('the FrameEncoder source must be readable');
+        }
 
-        $this->assertInstanceOf(RelayFrame::class, $decoded);
-        $this->assertSame($payload, $decoded->payload);
-        $this->assertSame($seq, $decoded->seq);
-    }
-
-    public function testStaticDecodeReturnsNullForIncomplete(): void
-    {
-        // Only 5 bytes — not enough for 7-byte header (4 seq + 1 type + 2 len minimum)
-        $result = FrameEncoder::decode('abc');
-
-        $this->assertNull($result);
+        $this->assertSame(
+            0,
+            substr_count($source, 'function decode'),
+            'no decode-shaped method may reappear on FrameEncoder',
+        );
     }
 
     public function testEncoderAcceptsCustomCodec(): void

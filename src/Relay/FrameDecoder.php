@@ -12,7 +12,6 @@ declare(strict_types=1);
 namespace Phlix\Hub\Relay;
 
 use InvalidArgumentException;
-use Phlix\Hub\Relay\InvalidFrameTypeException;
 use Phlix\Shared\Relay\RelayFrame;
 use Phlix\Shared\Relay\RelayFrameType;
 use Phlix\Shared\Relay\RelayWireCodecInterface;
@@ -193,6 +192,31 @@ final class FrameDecoder implements RelayWireCodecInterface
     }
 
     /**
+     * Decode a single frame from a complete byte string.
+     *
+     * hub-tunnel-056: this one-shot convenience lives with the decoder that
+     * owns the wire format — it used to sit on {@see FrameEncoder}, where it
+     * blurred codec responsibilities and allocated a throwaway decoder on every
+     * call. A fresh instance is still built per call here because the decoder is
+     * STATEFUL ({@see decode()} buffers a partial frame until its tail lands);
+     * a caller that decodes a stream must hold one instance itself, as
+     * {@see Tunnel} does, rather than reach for this helper.
+     *
+     * @param string $bytes Raw encoded bytes.
+     *
+     * @return RelayFrame|null Decoded frame, or null if incomplete.
+     *
+     * @throws FrameBufferOverflowException See {@see decode()}.
+     * @throws InvalidFrameTypeException    See {@see decode()}.
+     */
+    public static function decodeStatic(string $bytes): ?RelayFrame
+    {
+        $decoder = new self();
+
+        return $decoder->decode($bytes);
+    }
+
+    /**
      * Consume one complete frame from the cursor position, advancing the
      * offset instead of re-slicing the buffer (tunnel-038). A full drain
      * resets buffer and offset for free; partial tails stay buffered until
@@ -311,10 +335,11 @@ final class FrameDecoder implements RelayWireCodecInterface
      * @return list<RelayFrame> Decoded frames in wire order; possibly empty
      *         (incomplete data still buffering).
      *
-     * @throws FrameBufferOverflowException Propagated from {@see decode()}.
-     * @throws InvalidFrameTypeException If a frame type is unrecognized, or if
-     *         the message batches more than {@see MAX_FRAMES_PER_MESSAGE}
-     *         frames (protocol violation — consumers close cleanly).
+     * @throws FrameBufferOverflowException Propagated from consumption, or raised
+     *         when the message batches more than {@see MAX_FRAMES_PER_MESSAGE}
+     *         frames (hub-tunnel-060: a decoder resource cap crossed, so it is
+     *         typed as an overflow — consumers close cleanly either way).
+     * @throws InvalidFrameTypeException If a frame type is unrecognized.
      *
      * @since 0.12.0
      */
@@ -338,9 +363,15 @@ final class FrameDecoder implements RelayWireCodecInterface
                 // Probe once more: if another complete frame is already
                 // buffered, the peer batched past the sanity cap.
                 if ($this->consumeFrame() !== null) {
-                    throw new InvalidFrameTypeException(
-                        0,
-                        sprintf('peer batched more than %d frames into one message', self::MAX_FRAMES_PER_MESSAGE),
+                    // hub-tunnel-060: a batch-cap breach is a decoder RESOURCE
+                    // cap crossed, not an unrecognized frame type, so it raises
+                    // the overflow type rather than an InvalidFrameTypeException
+                    // carrying a fake type 0. Caller policy is unchanged:
+                    // FrameBufferOverflowException extends InvalidFrameTypeException,
+                    // so every existing catch still closes exactly as before.
+                    throw FrameBufferOverflowException::forBatchedFrames(
+                        count($frames) + 1,
+                        self::MAX_FRAMES_PER_MESSAGE,
                     );
                 }
                 $this->compactTail();
@@ -365,8 +396,9 @@ final class FrameDecoder implements RelayWireCodecInterface
      *         each paired with its byte-identical raw slice; possibly empty
      *         (incomplete data still buffering).
      *
-     * @throws FrameBufferOverflowException Propagated from consumption.
-     * @throws InvalidFrameTypeException As with {@see decodeAll()}.
+     * @throws FrameBufferOverflowException Propagated from consumption, and
+     *         raised on the batch-cap breach as with {@see decodeAll()}.
+     * @throws InvalidFrameTypeException If a frame type is unrecognized.
      *
      * @since 0.12.0
      */
@@ -408,9 +440,11 @@ final class FrameDecoder implements RelayWireCodecInterface
                 // returned frames are moot once the protocol violation closes
                 // the tunnel, so the probe frame is consumed and discarded.
                 if ($this->consumeFrame() !== null) {
-                    throw new InvalidFrameTypeException(
-                        0,
-                        sprintf('peer batched more than %d frames into one message', self::MAX_FRAMES_PER_MESSAGE),
+                    // hub-tunnel-060: same typed overflow as decodeAll() — a
+                    // resource cap crossed, not a bogus frame type.
+                    throw FrameBufferOverflowException::forBatchedFrames(
+                        count($frames) + 1,
+                        self::MAX_FRAMES_PER_MESSAGE,
                     );
                 }
                 $this->compactTail();

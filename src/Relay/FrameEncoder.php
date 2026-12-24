@@ -12,7 +12,6 @@ declare(strict_types=1);
 namespace Phlix\Hub\Relay;
 
 use InvalidArgumentException;
-use Phlix\Shared\Relay\RelayFrame;
 use Phlix\Shared\Relay\RelayFrameType;
 use Phlix\Shared\Relay\RelayWireCodecInterface;
 
@@ -282,18 +281,5 @@ final class FrameEncoder
         ], JSON_THROW_ON_ERROR);
 
         return self::sharedInstance()->encode(RelayFrameType::ERROR, $seq, $payload);
-    }
-
-    /**
-     * Create a RelayFrame from encoded bytes.
-     *
-     * @param string $bytes Raw encoded bytes.
-     *
-     * @return RelayFrame|null Decoded frame, or null if incomplete.
-     */
-    public static function decode(string $bytes): ?RelayFrame
-    {
-        $decoder = new FrameDecoder();
-        return $decoder->decode($bytes);
     }
 }
