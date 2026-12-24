@@ -30,6 +30,7 @@ use Phlix\Hub\Relay\RelayProxyProtocol;
 use Phlix\Hub\Relay\RelayWorker;
 use Phlix\Hub\Runtime\BootPosture;
 use Phlix\Hub\Runtime\CoroutineHooks;
+use Phlix\Hub\Runtime\TrustedProxyBootAudit;
 use Phlix\Hub\SyncPlay\ChannelPendingCommandPusher;
 use Phlix\Hub\SyncPlay\PendingCommandPusherInterface;
 use Phlix\Hub\SyncPlay\SyncPlayRelayWorker;
@@ -2681,6 +2682,22 @@ final class Application
         $postureWarning = BootPosture::warning($this->config, $authConfig);
         if ($postureWarning !== null) {
             fwrite(STDERR, $postureWarning . PHP_EOL);
+        }
+
+        // S-tunnel-045 (hub-tunnel-035): one WARN line when TRUSTED_PROXIES
+        // covers non-loopback space AND a listener still binds a wildcard
+        // address — that stack silently makes every IP-keyed rate-limit
+        // bucket spoofable by a directly connected client, because the
+        // client's own peer address is itself a "trusted proxy" and its
+        // forged X-Forwarded-For chain is believed. Purely advisory and
+        // emitted once in the master process beside the BOOT-POSTURE
+        // precedent; the resolver law itself is untouched.
+        $proxyWarning = TrustedProxyBootAudit::warning(
+            TrustedProxyResolver::configuredProxies(),
+            $this->config,
+        );
+        if ($proxyWarning !== null) {
+            fwrite(STDERR, $proxyWarning . PHP_EOL);
         }
 
         /** @var mixed $dbConfigPath */
