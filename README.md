@@ -2129,9 +2129,10 @@ front-load, don't fight the throttle.
 ### Passwords: members and admin lockout
 
 There IS a self-service token flow (`POST /api/v1/auth/password/forgot` +
-`/reset`), but with **no mail transport** the raw token surfaces only on the
-**auth log channel** — so during rollout the practical door is still an
-admin: **Admin → Users → reset-password**
+`/reset`), but with **no mail transport** the raw token has **no outlet at
+all** — the auth log line carries only its SHA-256 fingerprint (finding
+phlix-hub-once-009), so there is nothing to copy out of the logs — and during
+rollout the practical door is still an admin: **Admin → Users → reset-password**
 (`POST /api/v1/admin/users/{id}/reset-password`), which GENERATES a fresh
 random password and returns it once in the response body (`new_password`) —
 there is nothing to "set" and nothing to email; the admin relays the value

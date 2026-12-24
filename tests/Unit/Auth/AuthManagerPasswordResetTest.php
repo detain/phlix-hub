@@ -105,9 +105,9 @@ final class AuthManagerPasswordResetTest extends TestCase
         [$manager, $repo, , $logger, $limiter] = $this->manager($resets);
         $repo->method('findByEmail')->with('member@example.test')->willReturn(['id' => 'u-1']);
         $logger->expects(self::once())->method('warning')->with(
-            'Password reset token issued for operator hand-off (no mail transport)',
+            'Password reset token issued (no mail transport; see admin reset door)',
             self::callback(static function (array $context): bool {
-                // phlix-hub-once-009 (HUB-OBS-003): the hand-off line carries
+                // phlix-hub-once-009 (HUB-OBS-003): the warning line carries
                 // the sha256 PREFIX of the minted secret and never the secret
                 // itself — a log shipper, backup or reader must not end up
                 // holding a spendable credential. The strict equality below

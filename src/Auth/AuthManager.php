@@ -856,13 +856,15 @@ class AuthManager
      * recovery for an email address.
      *
      * There is no mail transport on the hub, so there is no email link to
-     * send: the raw token rides the auth log channel
-     * ({@see StructuredLogger::warning()}) for operator hand-off during
-     * rollout, and the README FAQ keeps the admin reset as the everyday
-     * fallback. The CALLER learns nothing either way — the controller emits
-     * the identical ack regardless of which arm ran, and this method never
-     * throws for an unknown address (throwing on one arm would be the
-     * enumeration oracle this whole surface exists to avoid).
+     * send — and since finding phlix-hub-once-009 the raw secret has NO
+     * outlet at all: the auth log line ({@see StructuredLogger::warning()})
+     * carries only its SHA-256 fingerprint. An operator recovering a member
+     * during rollout uses the admin door (AdminUserController::resetPassword,
+     * which returns a freshly generated password once — the README FAQ),
+     * never a copied log line. The CALLER learns nothing either way — the
+     * controller emits the identical ack regardless of which arm ran, and
+     * this method never throws for an unknown address (throwing on one arm
+     * would be the enumeration oracle this whole surface exists to avoid).
      *
      * Enumeration collapse, including the limiter: BOTH arms consume exactly
      * one unit of the shared login budget — what a failed login costs — so
@@ -925,7 +927,7 @@ class AuthManager
         // generated password once in its response), not a copied log line.
         // Correlation survives because token_fp is the prefix of the very hash
         // the store persists as token_hash (see the helper).
-        $this->logger->warning('Password reset token issued for operator hand-off (no mail transport)', [
+        $this->logger->warning('Password reset token issued (no mail transport; see admin reset door)', [
             'user_id' => $userId,
             'token_fp' => self::resetTokenFingerprint($rawToken),
             'ttl_seconds' => PasswordResetService::RESET_TTL_SECONDS,
@@ -964,7 +966,9 @@ class AuthManager
      *  7. audit 'user.reset_password' marked self_service/reset_token, then
      *     the logger line (changePassword's idiom).
      *
-     * @param string $token       Raw reset secret from the hand-off channel.
+     * @param string $token       Raw reset secret as submitted (no delivery
+     *                            outlet since phlix-hub-once-009 — see the
+     *                            law on requestPasswordReset()).
      * @param string $newPassword Plain replacement secret (8..4096 chars).
      * @param string $clientIp    Real client IP — the IP leg of the login budget.
      *

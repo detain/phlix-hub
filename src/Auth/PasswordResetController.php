@@ -26,10 +26,11 @@ use Phlix\Hub\Http\Response;
  *    token for the account when one exists. The response is the SAME
  *    byte-identical `{message}` ack whether or not the address matches a
  *    user — no enumeration oracle (the same posture login collapses to one
- *    message). Phase 1 has no mail transport: the raw token surfaces only
- *    on the auth log channel for operator hand-off, and the admin path
- *    (`POST /api/v1/admin/users/{id}/reset-password`) remains the everyday
- *    fallback documented in the README FAQ.
+ *    message). Phase 1 has no mail transport, and since finding
+ *    phlix-hub-once-009 the raw token has NO outlet at all — the auth log
+ *    line carries only its SHA-256 fingerprint — so the admin path
+ *    (`POST /api/v1/admin/users/{id}/reset-password`) is the everyday
+ *    recovery door documented in the README FAQ.
  *  - `POST /api/v1/auth/password/reset` — body `{token, password}`. Spends
  *    the token (single-use, TTL) and rotates the secret, then retires the
  *    account's remaining tokens and device sessions.
@@ -100,8 +101,9 @@ final class PasswordResetController
         }
 
         // Returned whatever the account situation was: a live token was
-        // minted and surfaced for hand-off, or the unknown address collapsed
-        // into the identical ack after burning one login-budget unit.
+        // minted (raw secret never surfaced — only its fingerprint rides the
+        // log line), or the unknown address collapsed into the identical ack
+        // after burning one login-budget unit.
         return (new Response())->json([
             'message' => self::FORGOT_ACK,
         ]);

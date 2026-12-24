@@ -1462,9 +1462,10 @@ paths:
       description: |-
         Phase 1 of user-facing account recovery (finding phlix-hub-once-064): when an account matches
         the address, a single-use reset token (one-hour TTL, stored only as a SHA-256 hash) is minted
-        for it. The hub has no mail transport, so the raw token surfaces ONLY on the auth log channel
-        for operator hand-off during rollout; the admin path
-        `POST /api/v1/admin/users/{id}/reset-password` remains the everyday fallback (README FAQ).
+        for it. The hub has no mail transport, and the raw token has NO outlet at all: the auth log
+        line carries only its SHA-256 fingerprint (finding phlix-hub-once-009). The admin path
+        `POST /api/v1/admin/users/{id}/reset-password` is therefore the everyday recovery door
+        (README FAQ).
         The RESPONSE is the same byte-identical `{message}` ack whether or not the address matches a
         user — no enumeration oracle. BOTH arms consume exactly one unit of the shared per-IP login
         budget (what a failed login costs; an asymmetric charge would itself be a 429-timing oracle),
@@ -1522,7 +1523,9 @@ paths:
       security: []
       requestBody:
         required: true
-        description: The `token` from the hand-off channel plus the new `password`.
+        description: The reset `token` minted by the forgot leg plus the new `password`. The raw
+          token has no delivery channel, so account recovery today runs through the admin reset
+          door (README FAQ).
         content:
           application/json:
             schema:

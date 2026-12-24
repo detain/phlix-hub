@@ -50,9 +50,11 @@ use Workerman\MySQL\Connection;
 class PasswordResetService
 {
     /**
-     * Validity window of a minted token. One hour: long enough for the
-     * Phase-1 operator hand-off, short enough that a leaked log line is a
-     * decaying secret.
+     * Validity window of a minted token. One hour: long enough for a member
+     * to complete a self-service reset once a delivery transport exists,
+     * short enough that an unspent row in the store is a decaying
+     * credential (the raw secret itself has no outlet — see the class
+     * docblock and finding phlix-hub-once-009).
      */
     public const int RESET_TTL_SECONDS = 3600;
 
@@ -72,7 +74,8 @@ class PasswordResetService
 
     /**
      * Mint a reset token for the account: the raw secret is RETURNED for the
-     * caller to surface (log hand-off only) and ONLY its hash is stored.
+     * caller's transient use (never stored, never logged — the auth log line
+     * carries only its fingerprint) and ONLY its hash is stored.
      *
      * Housekeeping runs before the write inside a swallow — a prune failure
      * must never 500 a credential write (the TokenSessionRepository grant-mint
