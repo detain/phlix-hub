@@ -12123,7 +12123,7 @@ untouched.
   **Correction (0.5.0):** as shipped this endpoint could never succeed — the configured pid_file path was not the path `start.php` wrote — and it sent the non-graceful SIGUSR1. Both are fixed in 0.5.0.
 - **`HubRestartControllerTest`** added (5 test cases covering missing/empty/invalid pid_file, signal failure, signal success). These passed only because they injected a temp pid path, so they did not catch the misconfigured default.
 
-## [Unreleased]
+## [Pre-0.5.0 Snapshot — Phase 6 / Web UI]
 
 > **Disambiguation (docs hygiene, 2026-11-10).** This mid-history heading is a stale
 > duplicate of the live `## [Unreleased]` at the top of the file — the Phase 6 / Web UI
