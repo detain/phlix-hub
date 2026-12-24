@@ -4,10 +4,17 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Auth;
 
+use FilesystemIterator;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Phlix\Hub\Auth\PasswordResetService;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Tests\Support\TempLoggerCapture;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 use RuntimeException;
+use SplFileInfo;
 use Workerman\MySQL\Connection;
 
 /**
@@ -24,6 +31,8 @@ use Workerman\MySQL\Connection;
  */
 final class PasswordResetServiceTest extends TestCase
 {
+    use TempLoggerCapture;
+
     /** @var list<array{sql: string, params: array<string, mixed>}> */
     private array $calls = [];
 
@@ -214,6 +223,12 @@ final class PasswordResetServiceTest extends TestCase
     {
         // The prune arm throwing must NEVER 500 the credential write (janitor
         // law mirrored from TokenSessionRepository::recordGrant).
+        // identity-010: the announcement rides the AUTH channel through
+        // LoggerFactory (a WARNING, mirror shape of the revoke() catch in
+        // RefreshTokenRevocationService) — captured below through the house
+        // TempLoggerCapture idiom. The raw error log must stay EMPTY: the
+        // builtin escaped HUB_LOG_LEVEL and HUB_LOG_DIR routing, which is
+        // exactly what the cure closed.
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
             function (string $sql, array $params = []): mixed {
@@ -227,25 +242,87 @@ final class PasswordResetServiceTest extends TestCase
         );
         $service = new PasswordResetService($db);
 
-        // Capture the janitor line via ini_set(error_log) — the sibling
-        // TokenSessionFamilyTest idiom — so the run stays output-clean under
-        // failOnRisky + beStrictAboutOutputDuringTests, AND the line itself
-        // is asserted (the catch arm must actually speak, not just stay silent).
+        $this->startLoggerCapture();
+        // Build the AUTH channel logger NOW: autoload chatter from the very
+        // first get() must not land in the raw-error-log witness file.
+        LoggerFactory::get(LogChannels::AUTH);
+
         $previousLog = ini_get('error_log');
-        $logFile = (string) tempnam(sys_get_temp_dir(), 'phlix-hub-reset-');
-        ini_set('error_log', $logFile);
+        $rawFile = (string) tempnam(sys_get_temp_dir(), 'phlix-hub-010-');
+        ini_set('error_log', $rawFile);
 
         try {
             $raw = $service->issue('user-1');
-            $written = (string) file_get_contents($logFile);
+            $capture = $this->capturedLoggerOutput();
+            $rawWritten = (string) file_get_contents($rawFile);
         } finally {
             ini_set('error_log', (string) $previousLog);
-            unlink($logFile);
+            $this->stopLoggerCapture();
+            if (is_file($rawFile)) {
+                unlink($rawFile);
+            }
         }
 
         self::assertSame(64, strlen($raw), 'the mint still landed despite the failed sweep');
         $this->firstCallContaining('INSERT INTO auth_password_resets');
-        self::assertStringContainsString('expiry prune failed during token mint', $written);
-        self::assertStringContainsString('prune exploded', $written);
+
+        self::assertStringContainsString(
+            'auth.WARNING',
+            $capture,
+            'identity-010: a sweep hiccup is a WARNING on the AUTH channel',
+        );
+        self::assertStringContainsString('expiry prune failed during token mint', $capture);
+        self::assertStringContainsString(
+            'prune exploded',
+            $capture,
+            'PsrLogMessageProcessor interpolates {error} into the line',
+        );
+        self::assertStringNotContainsString(
+            '[phlix-hub]',
+            $capture,
+            'the channel names the source; no hand-rolled prefix survives the cure',
+        );
+        self::assertSame('', $rawWritten, 'identity-010: nothing reaches the raw error log any more');
+    }
+
+    /**
+     * identity-010 census law, pinned at the post-cure state: every catch-arm
+     * announcement under src/Auth/ rides a LoggerFactory channel — no file in
+     * the Auth surface may carry a bare error_log( call site. The cure
+     * swapped PasswordResetService::issue()'s prune swallow and
+     * UserRepository::mutateRemovingAdmin()'s rollback secondary; a planted
+     * error_log( anywhere under src/Auth/ reddens this test.
+     * The needle carries the opening paren, so prose that merely names the
+     * builtin (as these files' comments do) stays honest.
+     */
+    public function testAuthSurfaceCarriesNoBareErrorLogCallSites(): void
+    {
+        $authDir = dirname(__DIR__, 3) . '/src/Auth';
+        self::assertDirectoryExists($authDir, 'the census must scan the real Auth surface');
+
+        $offenders = [];
+        $scanned = 0;
+        $iterator = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($authDir, FilesystemIterator::SKIP_DOTS)
+        );
+        /** @var SplFileInfo $file */
+        foreach ($iterator as $file) {
+            if (!$file->isFile() || $file->getExtension() !== 'php') {
+                continue;
+            }
+
+            $scanned++;
+            if (str_contains((string) file_get_contents($file->getPathname()), 'error_log(')) {
+                $offenders[] = $file->getFilename();
+            }
+        }
+
+        self::assertGreaterThan(0, $scanned, 'an empty scan convicts no one; the walk must have run');
+        self::assertSame(
+            [],
+            $offenders,
+            'identity-010: request-path announcements under src/Auth/ ride LoggerFactory '
+                . 'channels, never the bare error_log builtin',
+        );
     }
 }

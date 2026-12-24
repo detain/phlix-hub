@@ -12,6 +12,25 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-identity-010] — Reset-table prune failure routes through the AUTH channel like its siblings — 2026-12-24
+
+- `PasswordResetService::issue()` swallowed a failing expiry prune with the
+  bare `error_log()` builtin, so the announcement escaped the HUB_LOG_LEVEL /
+  HUB_LOG_DIR seams every other operator surface respects (finding
+  phlix-hub-identity-010). The catch arm now mirrors
+  `RefreshTokenRevocationService::revoke()`: `LoggerFactory::get(
+  LogChannels::AUTH)->warning()` with a `{error}` placeholder the
+  PsrLogMessageProcessor interpolates, own try/catch shape unchanged, the
+  mint still survives the sweep failure. The same cure covers the only other
+  bare builtin call site under `src/Auth/` —
+  `UserRepository::mutateRemovingAdmin()`'s rollback secondary now announces
+  through the AUTH channel at ERROR — so the lane's census test
+  (`PasswordResetServiceTest::testAuthSurfaceCarriesNoBareErrorLogCallSites`)
+  pins zero `error_log(` call sites across the whole Auth surface and
+  reddens on a planted one. `testMintSurvivesAJanitorFailure` was rewritten
+  to the identity-014 capture idiom (TempLoggerCapture + a raw-error-log
+  witness file asserted empty).
+
 ### Fixed [S-edge-027] — Header-phase deadline measured with hrtime, not wall clock — 2026-12-24
 
 - `HeaderPhaseGuard::arm()` stamped `armedAt` with `microtime(true)` and the

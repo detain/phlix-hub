@@ -12,6 +12,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Auth;
 
 use Phlix\Hub\Common\Database\KeySweeper;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Support\Ids;
 use Phlix\Shared\Auth\GrantConsume;
 use Throwable;
@@ -81,15 +83,22 @@ class PasswordResetService
      * must never 500 a credential write (the TokenSessionRepository grant-mint
      * law, restated here because the failure the log line records is always
      * a transient condition).
+     *
+     * identity-010: the announcement rides the AUTH channel through
+     * LoggerFactory, never the bare error_log builtin — the exact shape of
+     * {@see RefreshTokenRevocationService::revoke()}'s prune catch. Channel
+     * routing keeps the line inside the HUB_LOG_LEVEL / HUB_LOG_DIR seams
+     * every other operator surface respects (AGENTS.md logging law); the
+     * builtin wrote wherever PHP's ini pointed and escaped them.
      */
     public function issue(string $userId): string
     {
         try {
             $this->pruneExpired();
-        } catch (Throwable $f) {
-            error_log(
-                '[phlix-hub][PasswordResetService] expiry prune failed during token mint; minting anyway:'
-                . ' ' . $f->getMessage(),
+        } catch (Throwable $pruneFailure) {
+            LoggerFactory::get(LogChannels::AUTH)->warning(
+                'expiry prune failed during token mint; minting anyway: {error}',
+                ['error' => $pruneFailure->getMessage()],
             );
         }
 

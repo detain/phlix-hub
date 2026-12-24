@@ -12,6 +12,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Auth;
 
 use InvalidArgumentException;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Mcp\McpTokenService;
 use Phlix\Hub\OAuth\OAuthTokenService;
@@ -461,17 +463,18 @@ class UserRepository
             // The rollback is best-effort: when the connection is sick enough
             // that ROLLBACK itself throws, that secondary failure must not
             // mask the original persist error (hub-identity-024). Guard the
-            // rollback in its own try/catch, log the secondary through the
-            // repo's un-logged-class idiom (no logger is injected here), and
-            // rethrow $e so the caller still sees why the mutation failed.
+            // rollback in its own try/catch, announce the secondary through
+            // the AUTH channel (identity-010: no bare error_log builtin call
+            // site survives under src/Auth/ — the builtin escaped the
+            // HUB_LOG_LEVEL / HUB_LOG_DIR seams), and rethrow $e so the
+            // caller still sees why the mutation failed.
             // Mirrors AuthManager::register()'s rollback shape.
             try {
                 $this->db->rollBackTrans();
             } catch (Throwable $rollbackError) {
-                error_log(
-                    '[phlix-hub][UserRepository::mutateRemovingAdmin] roll back of a failed'
-                    . ' last-admin mutation threw; original failure rethrown: '
-                    . $rollbackError->getMessage(),
+                LoggerFactory::get(LogChannels::AUTH)->error(
+                    'roll back of a failed last-admin mutation threw; original failure rethrown: {error}',
+                    ['error' => $rollbackError->getMessage()],
                 );
             }
 

@@ -6,10 +6,13 @@ namespace Phlix\Hub\Tests\Unit\Auth;
 
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Console\Commands\UserDeleteCommand;
 use Phlix\Hub\Console\Commands\UserPromoteCommand;
 use Phlix\Hub\Http\Controllers\AdminUserController;
 use Phlix\Hub\Http\Request;
+use Phlix\Hub\Tests\Support\TempLoggerCapture;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Symfony\Component\Console\Application;
@@ -48,6 +51,8 @@ use Workerman\MySQL\Connection;
  */
 final class LastAdminAtomicGuardTest extends TestCase
 {
+    use TempLoggerCapture;
+
     // Must match src/Auth/UserRepository.php verbatim; exact matching IS the
     // FOR-UPDATE mutation kill (a stripped lock lands in the throw branch).
     private const SQL_LOCK = 'SELECT id FROM users WHERE is_admin = 1 FOR UPDATE';
@@ -312,10 +317,18 @@ final class LastAdminAtomicGuardTest extends TestCase
         $this->failNextWrite = true;
         $this->failNextRollback = true;
 
-        // UserRepository has no injected logger, so the repo idiom for a
-        // class that cannot reach LoggerFactory is error_log() (see
-        // PasswordResetService). Point the ini target at a temp file and
-        // assert the secondary lands there.
+        // identity-010: the secondary announcement rides the AUTH channel
+        // through LoggerFactory — the bare error_log builtin escaped the
+        // HUB_LOG_LEVEL / HUB_LOG_DIR seams, which is what the cure closed
+        // (it also retired the "un-logged class" idiom this test used to
+        // capture via ini_set(error_log)). Captured below through the house
+        // TempLoggerCapture idiom; the raw error-log witness file must stay
+        // EMPTY.
+        $this->startLoggerCapture();
+        // Build the AUTH channel logger NOW: autoload chatter from the very
+        // first get() must not land in the raw-error-log witness file.
+        LoggerFactory::get(LogChannels::AUTH);
+
         $logFile = tempnam(sys_get_temp_dir(), 'px-identity-021-');
         self::assertIsString($logFile);
         $previousLog = ini_get('error_log');
@@ -333,14 +346,24 @@ final class LastAdminAtomicGuardTest extends TestCase
             }
 
             self::assertSame(['BEGIN', 'LOCK', 'WRITE', 'ROLLBACK'], $this->events);
-            $logged = file_get_contents($logFile);
-            self::assertIsString($logged);
-            self::assertStringContainsString('roll back of a failed', $logged);
-            self::assertStringContainsString('rollback connection dead', $logged);
+            $capture = $this->capturedLoggerOutput();
+            $rawWritten = (string) file_get_contents($logFile);
         } finally {
             ini_set('error_log', (string) $previousLog);
-            unlink($logFile);
+            $this->stopLoggerCapture();
+            if (is_file($logFile)) {
+                unlink($logFile);
+            }
         }
+
+        self::assertStringContainsString(
+            'auth.ERROR',
+            $capture,
+            'identity-010: the rollback secondary is an ERROR on the AUTH channel',
+        );
+        self::assertStringContainsString('roll back of a failed', $capture);
+        self::assertStringContainsString('rollback connection dead', $capture);
+        self::assertSame('', $rawWritten, 'identity-010: nothing reaches the raw error log any more');
 
         // The rollback still discarded the staged write: the demote never
         // lands, whatever the failed ROLLBACK did to the connection.
