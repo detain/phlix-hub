@@ -34,6 +34,14 @@ use Workerman\MySQL\Connection;
  * snapshotted and restored (random executionOrder: a leaked mutation would
  * hand later suites a wrong pool — same contract as the control trait).
  *
+ * Fixture note (phlix-hub-edge-020): the `withUninitialisedPool()` seam and
+ * the write-a-config-file helper here are the guard-side shape of the same
+ * seam {@see ConnectionPoolDispatchTest} uses to drive the dispatch switch.
+ * This file owns the guards AROUND the branch (init, pool name, credential
+ * block); the sibling file owns the branch itself (enabled/disabled arm,
+ * pool_size clamp, memoisation). Keep the two seams' snapshot/restore
+ * contract in step when either changes.
+ *
  * @package Phlix\Hub\Tests\Unit\Common\Database
  */
 final class ConnectionPoolGuardTest extends TestCase
