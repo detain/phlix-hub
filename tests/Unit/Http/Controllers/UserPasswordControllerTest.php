@@ -8,6 +8,7 @@ use InvalidArgumentException;
 use Phlix\Hub\Auth\AuthManager;
 use Phlix\Hub\Auth\CurrentPasswordInvalidException;
 use Phlix\Hub\Auth\RateLimitException;
+use Phlix\Hub\Common\Http\TrustedProxyResolver;
 use Phlix\Hub\Http\Controllers\UserPasswordController;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
@@ -141,22 +142,66 @@ final class UserPasswordControllerTest extends TestCase
 
     public function testSuccessReturnsMessageEnvelopeForTheScopedUser(): void
     {
-        $auth = $this->authMgr();
-        // The proof/policy arguments are forwarded positionally; the id is
-        // the caller's own — never a body-supplied id (no horizontal path).
-        $auth->expects(self::once())->method('changePassword')
-            ->with('u-1', 'current-secret', 'brand-new-secret', self::anything());
+        // S-edge-020 (findings phlix-hub-edge-021/061): the fourth argument is
+        // the limiter key AuthManager::changePassword() buckets the shared
+        // login budget on — pinning it to `anything()` let any regression to
+        // the raw socket peer slide through. Present the shipped deployment
+        // shape instead (HAProxy over loopback, client-forged left-most XFF
+        // hop, real client appended right-most): the key must be the TRUSTED
+        // client IP. Raw remoteIp here lands on '127.0.0.1' (every proxied
+        // client in one bucket) and left-most-XFF on '198.51.100.7' (buckets
+        // the attacker rotates for free) — both redden this pin.
+        $saved = getenv('TRUSTED_PROXIES');
+        putenv('TRUSTED_PROXIES=127.0.0.1');
+        TrustedProxyResolver::resetShared();
 
-        $response = $this->controller($auth)->changePassword(
-            $this->request([
+        try {
+            /** @var string|null $limiterKey recorded by the parameter constraint below */
+            $limiterKey = null;
+            $auth = $this->authMgr();
+            // The proof/policy arguments are forwarded positionally; the id is
+            // the caller's own — never a body-supplied id (no horizontal path).
+            $auth->expects(self::once())->method('changePassword')
+                ->with(
+                    'u-1',
+                    'current-secret',
+                    'brand-new-secret',
+                    self::callback(static function (mixed $key) use (&$limiterKey): bool {
+                        if (!is_string($key)) {
+                            return false;
+                        }
+                        $limiterKey = $key;
+
+                        return true;
+                    }),
+                );
+
+            $request = $this->request([
                 'current_password' => 'current-secret',
                 'new_password' => 'brand-new-secret',
                 'user_id' => 'u-VICTIM',
-            ]),
-        );
+            ]);
+            $request->remoteIp = '127.0.0.1';
+            $request->headers['X-FORWARDED-FOR'] = '198.51.100.7, 203.0.113.9';
 
-        self::assertSame(200, $response->statusCode);
-        $payload = self::arrayNode(json_decode($response->body, true));
-        self::assertSame(['message' => 'Password updated successfully'], $payload);
+            $response = $this->controller($auth)->changePassword($request);
+
+            self::assertSame(200, $response->statusCode);
+            $payload = self::arrayNode(json_decode($response->body, true));
+            self::assertSame(['message' => 'Password updated successfully'], $payload);
+            self::assertSame(
+                '203.0.113.9',
+                $limiterKey,
+                'the change-password limiter key is not the trusted client IP the controller '
+                . 'documents: the fourth argument is the bucket the shared login budget lives in.',
+            );
+        } finally {
+            if ($saved === false) {
+                putenv('TRUSTED_PROXIES');
+            } else {
+                putenv('TRUSTED_PROXIES=' . $saved);
+            }
+            TrustedProxyResolver::resetShared();
+        }
     }
 }

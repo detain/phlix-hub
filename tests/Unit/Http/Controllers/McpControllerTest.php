@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Http\Controllers;
 
 use Phlix\Hub\Auth\RateLimitException;
+use Phlix\Hub\Common\Http\TrustedProxyResolver;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\RateLimiter;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
@@ -42,12 +43,14 @@ use Workerman\MySQL\Connection;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 use function array_keys;
+use function getenv;
 use function hash;
 use function implode;
 use function is_array;
 use function is_int;
 use function json_decode;
 use function json_encode;
+use function putenv;
 use function sort;
 use function str_contains;
 use function str_repeat;
@@ -110,6 +113,50 @@ final class McpControllerTest extends TestCase
 
         self::assertSame(401, $response->statusCode);
         self::assertSame('auth.invalid_token', self::body($response)['code'] ?? null);
+    }
+
+    /**
+     * S-edge-020 (finding phlix-hub-edge-061): the bucket key is the TRUSTED
+     * client IP, never the raw TCP peer. On the shipped topology the peer IS
+     * HAProxy over loopback, so a key minted from the raw peer would collapse
+     * every PAT guesser into one shared `mcp:auth:127.0.0.1` bucket (turning
+     * the limiter into a hub-wide denial of service), while a key minted from
+     * the left-most XFF entry is whatever the attacker typed — free bucket
+     * rotation. Behind the trusted front end the resolved client (the
+     * right-most untrusted XFF hop HAProxy appended) must be what both `peek`
+     * and `hit` see; regressing `getTrustedClientIp()` to raw `remoteIp`
+     * reddens the `with()` constraints below.
+     */
+    public function testTheAuthBucketKeyIsTheTrustedClientIpNotTheRawPeer(): void
+    {
+        $saved = getenv('TRUSTED_PROXIES');
+        putenv('TRUSTED_PROXIES=127.0.0.1');
+        TrustedProxyResolver::resetShared();
+
+        try {
+            $limiter = $this->createMock(RateLimiterInterface::class);
+            $limiter->expects(self::once())->method('peek')
+                ->with('mcp:auth:203.0.113.9')
+                ->willReturn(new RateLimitState(0, 10, 0, false, 10));
+            $limiter->expects(self::once())->method('hit')
+                ->with('mcp:auth:203.0.113.9')
+                ->willReturn(new RateLimitState(1, 9, 0, false, 10));
+
+            $request = $this->request('{}', self::GOOD_TOKEN);
+            $request->remoteIp = '127.0.0.1';
+            $request->headers['X-FORWARDED-FOR'] = '198.51.100.7, 203.0.113.9';
+
+            $response = $this->controller(limiter: $limiter, validToken: null)->handle($request);
+
+            self::assertSame(401, $response->statusCode);
+        } finally {
+            if ($saved === false) {
+                putenv('TRUSTED_PROXIES');
+            } else {
+                putenv('TRUSTED_PROXIES=' . $saved);
+            }
+            TrustedProxyResolver::resetShared();
+        }
     }
 
     /**
