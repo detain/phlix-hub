@@ -115,6 +115,24 @@ final class ServerController
             ]);
         }
 
+        // hub-tunnel-036 (S-tunnel-021): the scalar length caps the claim path
+        // enforces (version 32, hostname candidate 253) were missing here, so
+        // an over-long field reached MySQL and answered 1406 → 500 per beat.
+        // Refuse the beat at this boundary with the SAME registered 400
+        // invalid_payload frame — no new wire vocabulary, no DB write and no
+        // rate-limit bucket spent on a doomed beat.
+        $fieldViolation = HeartbeatHandler::heartbeatFieldViolation(
+            $heartbeat->version,
+            $heartbeat->hostnameCandidates,
+        );
+        if ($fieldViolation !== null) {
+            return (new Response())->status(400)->json([
+                'error' => 'Bad Request',
+                'code' => 'invalid_payload',
+                'message' => $fieldViolation,
+            ]);
+        }
+
         $token = $request->bearerToken ?? '';
 
         try {

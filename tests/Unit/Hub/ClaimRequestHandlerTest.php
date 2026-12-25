@@ -278,6 +278,8 @@ final class ClaimRequestHandlerTest extends TestCase
                 }
                 if (str_contains($sql, 'UPDATE server_claims')) {
                     $updates[] = $params;
+
+                    return 1; // hub-tunnel-037: the guarded rotation matches its live row
                 }
                 if (str_contains($sql, 'INSERT INTO server_claims')) {
                     $inserts++;
@@ -315,6 +317,181 @@ final class ClaimRequestHandlerTest extends TestCase
             $response->expiresIn,
             'rotation carries the REMAINING ttl — it never extends the pairing window',
         );
+    }
+
+    /**
+     * hub-tunnel-037 (S-tunnel-021): the rotation UPDATE is GUARDED — it
+     * re-asserts the two liveness predicates the dedupe read tested, so a
+     * pairing that completed (or aged out) between the read and the write
+     * cannot be churned into a dead code. SQL-shape pin: the guard clause
+     * and its bound cutoff must be visible in the statement, mirroring
+     * findExistingPendingClaim's pair (and 070's index shape).
+     */
+    public function testRotationUpdateCarriesTheLivenessGuardClause(): void
+    {
+        $existingClaimId = 'claim-guard-1';
+        $sharedJwk = $this->validEd25519Jwk();
+
+        $rotationSql = null;
+        $rotationParams = null;
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            static function (
+                string $sql,
+                array $params
+            ) use (
+                $existingClaimId,
+                $sharedJwk,
+                &$rotationSql,
+                &$rotationParams
+            ) {
+                if (str_contains($sql, 'UPDATE server_claims')) {
+                    $rotationSql = $sql;
+                    $rotationParams = $params;
+
+                    return 1; // the driver's rowCount contract for a matched UPDATE
+                }
+                if (str_contains($sql, 'SELECT') && str_contains($sql, 'claimed_by IS NULL')) {
+                    return [[
+                        'id' => $existingClaimId,
+                        'expires_at' => time() + 300,
+                        'public_key_jwk' => json_encode($sharedJwk),
+                    ]];
+                }
+
+                return [];
+            },
+        );
+
+        $handler = $this->makeHandler($db);
+        $handler->handleNewClaim(new ClaimRequest(
+            serverName: 'Guard Probe',
+            version: '0.11.0',
+            publicKeysJwk: $sharedJwk,
+            hostnameCandidates: [],
+            protocolVersion: 'v1',
+        ));
+
+        self::assertIsString($rotationSql, 'the duplicate arm must issue the rotation UPDATE');
+        self::assertStringContainsString(
+            'WHERE id = :id AND claimed_by IS NULL AND expires_at > :now',
+            $rotationSql,
+            'the guard must re-assert the dedupe read\'s liveness pair — an unguarded '
+            . 'UPDATE (the hub-tunnel-037 defect) reddens here',
+        );
+        self::assertIsArray($rotationParams);
+        self::assertArrayHasKey('now', $rotationParams, 'the expiry cutoff rides a bound time()');
+        self::assertSame($existingClaimId, $rotationParams['id'] ?? null);
+    }
+
+    /**
+     * hub-tunnel-037: lost race, already-claimed arm — the dedupe read saw a
+     * live pending row, the guarded UPDATE matched zero rows (a user paired
+     * the claim in the window), the unlocked re-read finds claimed_by set,
+     * and the refusal is the existing registered marker (mapError → 409).
+     * No INSERT, no delivered code.
+     */
+    public function testRotationRaceLostToClaimRefusesAlreadyClaimed(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('CLAIM_CODE_ALREADY_CLAIMED');
+
+        $existingClaimId = 'claim-race-1';
+        $sharedJwk = $this->validEd25519Jwk();
+
+        $inserted = false;
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            static function (string $sql) use ($existingClaimId, $sharedJwk, &$inserted) {
+                if (str_contains($sql, 'UPDATE server_claims')) {
+                    return 0; // the guard matched nothing: pairing closed mid-request
+                }
+                if (str_contains($sql, 'SELECT claimed_by, expires_at FROM server_claims WHERE id = :id')) {
+                    return [['claimed_by' => 'user-x', 'expires_at' => time() + 300]];
+                }
+                if (str_contains($sql, 'INSERT INTO server_claims')) {
+                    $inserted = true;
+
+                    return [];
+                }
+                if (str_contains($sql, 'SELECT') && str_contains($sql, 'claimed_by IS NULL')) {
+                    return [[
+                        'id' => $existingClaimId,
+                        'expires_at' => time() + 300,
+                        'public_key_jwk' => json_encode($sharedJwk),
+                    ]];
+                }
+
+                return [];
+            },
+        );
+
+        $handler = $this->makeHandler($db);
+        try {
+            $handler->handleNewClaim(new ClaimRequest(
+                serverName: 'Race Server',
+                version: '0.11.0',
+                publicKeysJwk: $sharedJwk,
+                hostnameCandidates: [],
+                protocolVersion: 'v1',
+            ));
+        } finally {
+            self::assertFalse($inserted, 'a lost rotation race must not grow the table');
+        }
+    }
+
+    /**
+     * hub-tunnel-037: lost race, expiry-class arm — the row vanished (the
+     * DELETE-first poll consumed it) or is still unclaimed-but-aged; either
+     * way the re-read finds no claimed_by, and the refusal is
+     * CLAIM_CODE_EXPIRED (mapError → 410), the same story the poll itself
+     * tells for a missing id.
+     */
+    public function testRotationRaceLostToExpiryOrVanishedRowRefusesExpired(): void
+    {
+        $sharedJwk = $this->validEd25519Jwk();
+
+        foreach (
+            [
+            'vanished' => [],
+            'aged out' => [['claimed_by' => null, 'expires_at' => time() - 1]],
+            ] as $label => $rereadRow
+        ) {
+            $db = $this->createMock(Connection::class);
+            $db->method('query')->willReturnCallback(
+                static function (string $sql) use ($sharedJwk, $rereadRow) {
+                    if (str_contains($sql, 'UPDATE server_claims')) {
+                        return 0;
+                    }
+                    if (str_contains($sql, 'SELECT claimed_by, expires_at FROM server_claims WHERE id = :id')) {
+                        return $rereadRow;
+                    }
+                    if (str_contains($sql, 'SELECT') && str_contains($sql, 'claimed_by IS NULL')) {
+                        return [[
+                            'id' => 'claim-race-2',
+                            'expires_at' => time() + 300,
+                            'public_key_jwk' => json_encode($sharedJwk),
+                        ]];
+                    }
+
+                    return [];
+                },
+            );
+
+            $handler = $this->makeHandler($db);
+            try {
+                $handler->handleNewClaim(new ClaimRequest(
+                    serverName: 'Race Server',
+                    version: '0.11.0',
+                    publicKeysJwk: $sharedJwk,
+                    hostnameCandidates: [],
+                    protocolVersion: 'v1',
+                ));
+                self::fail("Expected CLAIM_CODE_EXPIRED refusal for the '$label' arm.");
+            } catch (\InvalidArgumentException $e) {
+                self::assertSame('CLAIM_CODE_EXPIRED', $e->getMessage(), $label . ' arm');
+            }
+        }
     }
 
     public function testGetClaimStatusReturnsPendingForUnclaimedRow(): void
@@ -674,6 +851,9 @@ final class ClaimRequestHandlerTest extends TestCase
                 }
                 if (str_contains($sql, 'INSERT INTO server_claims')) {
                     $inserts++;
+                }
+                if (str_contains($sql, 'UPDATE server_claims')) {
+                    return 1; // hub-tunnel-037: the guarded rotation matches its live row
                 }
                 return [];
             });

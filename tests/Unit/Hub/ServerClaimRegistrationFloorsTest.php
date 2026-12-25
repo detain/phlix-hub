@@ -249,10 +249,13 @@ final class ServerClaimRegistrationFloorsTest extends TestCase
         $inserted = false;
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
-            function (string $sql, array $params) use ($rows, &$inserted): array {
+            function (string $sql, array $params) use ($rows, &$inserted) {
                 if (str_contains($sql, 'INSERT')) {
                     $inserted = true;
                     return [];
+                }
+                if (str_contains($sql, 'UPDATE server_claims')) {
+                    return 1; // hub-tunnel-037: the guarded rotation matches its live row
                 }
                 if (str_contains($sql, 'claimed_by IS NULL')) {
                     // Honor the SQL's LIMIT — this is what the real server does.

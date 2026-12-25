@@ -343,6 +343,46 @@ final class ErrorPromotionFramesTest extends TestCase
         self::assertStringContainsString('500 entries', $capFrame['message']);
     }
 
+    /**
+     * hub-tunnel-036 (S-tunnel-021): the third heartbeat 400 arm — the scalar
+     * length caps the claim path enforces but the heartbeat lacked, so an
+     * over-long version used to reach MySQL and answer 1406 → 500 per beat.
+     * Now refused at the boundary with the SAME registered invalid_payload
+     * frame; the violation prose (which names the leg and its limit) is
+     * client-facing per the size-cap-arm precedent. A 33-char version parses
+     * cleanly in the shared DTO (it requires only a non-empty string), so the
+     * frame below can only come from the new guard.
+     */
+    public function testHeartbeatOverLongVersionCarriesInvalidPayloadCode(): void
+    {
+        $controller = $this->makeServerController();
+        $request = new Request();
+        $request->method = 'POST';
+        $request->path = '/api/v1/servers/srv-1/heartbeat';
+        $request->headers['ACCEPT-PHLIX-PROTOCOL'] = 'v1';
+        $request->serverId = 'srv-1';
+        $request->bearerToken = 'enrollment-jwt';
+        $request->body = [
+            'serverId' => 'srv-1',
+            'version' => str_repeat('v', HeartbeatHandler::MAX_VERSION_CHARS + 1),
+            'timestamp' => time(),
+            'uptimeSeconds' => 100,
+            'activeSessions' => 0,
+            'activeTranscodes' => 0,
+        ];
+
+        $response = $controller->heartbeat($request, ['id' => 'srv-1']);
+
+        self::assertSame(400, $response->statusCode);
+        $frame = json_decode((string) $response->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($frame);
+        self::assertSame(['error', 'code', 'message'], array_keys($frame));
+        self::assertSame('Bad Request', $frame['error']);
+        self::assertSame('invalid_payload', $frame['code']);
+        self::assertIsString($frame['message']);
+        self::assertStringContainsString('32 characters', $frame['message']);
+    }
+
     private function makeServerController(): ServerController
     {
         return new ServerController(

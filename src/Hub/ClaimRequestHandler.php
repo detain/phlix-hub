@@ -258,13 +258,36 @@ class ClaimRequestHandler
             // and the REMAINING TTL carried forward — re-issuing never extends
             // the 600 s pairing window.
             $claimCode = $this->generateClaimCode();
-            $this->db->query(
-                'UPDATE server_claims SET claim_code_hash = :claim_code_hash WHERE id = :id',
+            // hub-tunnel-037 (S-tunnel-021): race recheck on the rotation. The
+            // dedupe read above is NOT a lock — handleNewClaim runs outside any
+            // transaction — so between that read and this UPDATE a user can
+            // complete the pairing (claimed_by set, or the row consumed by the
+            // DELETE-first poll) or the row can age out. The unguarded UPDATE
+            // churned the hash on that dead row and handed the console a fresh
+            // code matching nothing (race-window code loss). Re-assert here
+            // the two liveness predicates the dedupe read tested —
+            // `claimed_by IS NULL AND expires_at > :now`, the exact pair
+            // migration 070's dedupe index leads on (expires_at is INT
+            // UNSIGNED since migration 030, so the cutoff rides a bound
+            // time(), not NOW() — the findExistingPendingClaim precedent) —
+            // and let the affected-rows answer arbitrate: exactly one row
+            // rotated, or the pairing window closed under us and this request
+            // is refused with the truthful existing CLAIM_CODE_* marker
+            // instead of delivering a dead code.
+            /** @var mixed $rotated */
+            $rotated = $this->db->query(
+                'UPDATE server_claims
+                    SET claim_code_hash = :claim_code_hash
+                  WHERE id = :id AND claimed_by IS NULL AND expires_at > :now',
                 [
                     'claim_code_hash' => self::claimCodeHash(self::normalizeClaimCode($claimCode)),
                     'id' => $claimId,
+                    'now' => time(),
                 ],
             );
+            if (WriteResult::affectedRows($rotated) !== 1) {
+                throw new InvalidArgumentException($this->rotationRaceRefusal($claimId));
+            }
             $this->logger->info('Re-issued claim code for duplicate pairing request', [
                 // R20-04: the claim code is a 10-minute pairing bearer secret —
                 // it never goes to logs or the audit trail in plaintext. The
@@ -326,6 +349,45 @@ class ClaimRequestHandler
             claimId: $claimId,
             hubBaseUrl: $this->hubBaseUrl,
         );
+    }
+
+    /**
+     * Truthful refusal marker for a lost rotation race (hub-tunnel-037).
+     *
+     * The guarded UPDATE matched zero rows, so between the dedupe read and
+     * this write the claim either got paired (claimed_by set) or aged out —
+     * re-read the two predicates WITHOUT a lock to pick which, and answer the
+     * existing registered marker (CLAIM_CODE_ALREADY_CLAIMED → 409 /
+     * CLAIM_CODE_EXPIRED → 410 via mapError; zero new wire codes). A row that
+     * vanished entirely (the DELETE-first poll consumed it) is also an
+     * expiry-class loss: there is no pending pairing left to rotate, and
+     * `expired` is what the poll itself reports for a missing id
+     * (getClaimStatus), so the console sees one consistent story.
+     *
+     * This runs ONLY on the rare race arm — the happy path pays nothing.
+     */
+    private function rotationRaceRefusal(string $claimId): string
+    {
+        /** @var list<array<string, mixed>> $rows */
+        $rows = $this->db->query(
+            'SELECT claimed_by, expires_at FROM server_claims WHERE id = :id',
+            ['id' => $claimId],
+        );
+        /** @var array<string, mixed> $row */
+        $row = $rows[0] ?? [];
+        /** @var string|null $claimedBy */
+        $claimedBy = $row['claimed_by'] ?? null;
+
+        $reason = is_string($claimedBy) && $claimedBy !== ''
+            ? 'CLAIM_CODE_ALREADY_CLAIMED'
+            : 'CLAIM_CODE_EXPIRED';
+
+        $this->logger->warning('Claim rotation refused: pairing window closed mid-request', [
+            'claim_id' => $claimId,
+            'reason'   => $reason,
+        ]);
+
+        return $reason;
     }
 
     /**

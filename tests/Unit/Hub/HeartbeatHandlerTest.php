@@ -1036,6 +1036,44 @@ final class HeartbeatHandlerTest extends TestCase
     }
 
     // ------------------------------------------------------------------
+    // hub-tunnel-036 (S-tunnel-021) — the heartbeat scalar length caps
+    // mirroring the claim path (version 32 / hostname candidate 253),
+    // refused at the boundary so an over-long beat can never reach MySQL
+    // and answer 1406 → 500.
+    // ------------------------------------------------------------------
+
+    public function testHeartbeatFieldViolationAcceptsFieldsAtEveryCap(): void
+    {
+        self::assertNull(HeartbeatHandler::heartbeatFieldViolation('1.0.0', []));
+        // Exactly at both caps.
+        self::assertNull(HeartbeatHandler::heartbeatFieldViolation(str_repeat('v', 32), [str_repeat('h', 253)]));
+        // 32 CJK chars = 96 bytes but 32 utf8mb4 characters → legal: the
+        // guard counts characters like the column does, never bytes.
+        self::assertNull(HeartbeatHandler::heartbeatFieldViolation(str_repeat('あ', 32), []));
+    }
+
+    public function testHeartbeatFieldViolationRefusesOverLongVersionByCharacterCount(): void
+    {
+        $violation = HeartbeatHandler::heartbeatFieldViolation(str_repeat('あ', 33), []);
+
+        self::assertIsString($violation);
+        self::assertStringContainsString('version', $violation);
+        self::assertStringContainsString('32', $violation);
+        self::assertStringContainsString('33', $violation);
+    }
+
+    public function testHeartbeatFieldViolationRefusesOverLongHostnameCandidate(): void
+    {
+        $violation = HeartbeatHandler::heartbeatFieldViolation('1.0.0', ['ok.example', str_repeat('あ', 254)]);
+
+        self::assertIsString($violation);
+        self::assertStringContainsString('hostnameCandidates', $violation);
+        self::assertStringContainsString('index 1', $violation);
+        self::assertStringContainsString('253', $violation);
+        self::assertStringContainsString('254', $violation);
+    }
+
+    // ------------------------------------------------------------------
     // M-HUB-19 — the server-detail payload's one-law timestamp contract:
     // received_at is converted SQL-side (the hub's established idiom for
     // DATETIME columns: ServerInfoHandler's UNIX_TIMESTAMP(s.last_seen_at),

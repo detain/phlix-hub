@@ -66,6 +66,16 @@ class HeartbeatHandler
     public const int MAX_LIBRARY_NAME_CHARS = 255;
 
     /**
+     * hub-tunnel-036: maximum CHARACTER count of a reported version, pinned to
+     * the servers.version / server_heartbeats.version column width VARCHAR(32)
+     * (migration 002) — the same 32-char cap the claim path enforces in
+     * {@see ClaimRequestHandler::validateClaimRequest()}. utf8mb4 columns
+     * measure in characters, so the guard counts characters (mb_strlen), not
+     * bytes — the {@see self::libraryListViolation()} precedent.
+     */
+    public const int MAX_VERSION_CHARS = 32;
+
+    /**
      * @param Connection           $db         MySQL connection.
      * @param EnrollmentJwtService $jwtService JWT validation service.
      * @param StructuredLogger     $logger     Application logger.
@@ -122,6 +132,58 @@ class HeartbeatHandler
                     $index,
                     self::MAX_LIBRARY_NAME_CHARS,
                     $nameChars,
+                );
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Boundary check for the heartbeat scalar fields (hub-tunnel-036).
+     *
+     * The claim path bounds `version` at 32 chars and every hostname candidate
+     * at {@see ClaimRequestHandler::MAX_HOSTNAME_LENGTH} before its INSERT;
+     * the heartbeat rewrites the SAME columns straight from the
+     * JWT-authenticated payload, and until now carried no length guard at all,
+     * so an over-long version or candidate reached MySQL and answered 1406 →
+     * 500 — a self-DoS per beat from a misbehaving server. This mirrors the
+     * claim-path 32/253 caps with the {@see self::libraryListViolation()}
+     * shape (mb_strlen character counts, descriptive message, null when the
+     * beat is within every limit) so the HTTP boundary can refuse the beat
+     * with the registered 400 invalid_payload frame instead of eating a 500.
+     *
+     * The CANDIDATE-COUNT cap stays where S-tunnel-23 put it (the truncating
+     * leg inside {@see self::handle()} — over-advertisement must not silence
+     * a beat); this guard covers the two LENGTH caps that cannot be truncated
+     * honestly: a clipped version string or clipped hostname is a lie about
+     * the server, so the beat is refused outright.
+     *
+     * @param string       $version            Reported server version.
+     * @param list<string> $hostnameCandidates Reported hostname candidates.
+     *
+     * @return string|null A descriptive violation message, or null when every
+     *                     field is within its cap.
+     */
+    public static function heartbeatFieldViolation(string $version, array $hostnameCandidates): ?string
+    {
+        $versionChars = mb_strlen($version, 'UTF-8');
+        if ($versionChars > self::MAX_VERSION_CHARS) {
+            return sprintf(
+                'Heartbeat "version" exceeds the maximum length of %d characters (got %d).',
+                self::MAX_VERSION_CHARS,
+                $versionChars,
+            );
+        }
+
+        foreach ($hostnameCandidates as $index => $candidate) {
+            $candidateChars = mb_strlen($candidate, 'UTF-8');
+            if ($candidateChars > ClaimRequestHandler::MAX_HOSTNAME_LENGTH) {
+                return sprintf(
+                    'Heartbeat "hostnameCandidates" at index %d exceeds the maximum length of %d characters (got %d).',
+                    $index,
+                    ClaimRequestHandler::MAX_HOSTNAME_LENGTH,
+                    $candidateChars,
                 );
             }
         }

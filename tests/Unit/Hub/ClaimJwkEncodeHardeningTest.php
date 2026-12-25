@@ -236,9 +236,12 @@ final class ClaimJwkEncodeHardeningTest extends TestCase
         $secondInserts = 0;
         $db2 = $this->createMock(Connection::class);
         $db2->method('query')->willReturnCallback(
-            static function (string $sql) use ($stored, $first, &$secondInserts): array {
+            static function (string $sql) use ($stored, $first, &$secondInserts) {
                 if (str_contains($sql, 'FROM server_claims') && str_contains($sql, 'ORDER BY')) {
                     return [['id' => $first->claimId, 'expires_at' => time() + 300, 'public_key_jwk' => $stored]];
+                }
+                if (str_contains($sql, 'UPDATE server_claims')) {
+                    return 1; // hub-tunnel-037: the guarded rotation matches its live row
                 }
                 if (str_contains($sql, 'INSERT')) {
                     $secondInserts++;
@@ -267,7 +270,7 @@ final class ClaimJwkEncodeHardeningTest extends TestCase
         $inserts = 0;
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
-            static function (string $sql) use (&$inserts): array {
+            static function (string $sql) use (&$inserts) {
                 if (str_contains($sql, 'FROM server_claims') && str_contains($sql, 'ORDER BY')) {
                     // Verbatim legacy bytes: extras present at rest.
                     return [[
@@ -278,6 +281,9 @@ final class ClaimJwkEncodeHardeningTest extends TestCase
                     ]];
                 }
                 $inserts += str_contains($sql, 'INSERT') ? 1 : 0;
+                if (str_contains($sql, 'UPDATE server_claims')) {
+                    return 1; // hub-tunnel-037: the guarded rotation matches its live row
+                }
                 return [];
             },
         );
