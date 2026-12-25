@@ -12,6 +12,35 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-tunnel-030] — Pairing dedupe scan rides a (claimed_by, expires_at) composite — 2026-12-24
+
+- Finding hub-tunnel-047: `ClaimRequestHandler::findExistingPendingClaim()`
+  runs on every pairing request asking `WHERE claimed_by IS NULL AND
+  expires_at > :now ORDER BY created_at DESC LIMIT 50`, and `server_claims`
+  had no key that leads that pair — 002's
+  `ix_server_claims_status_expires (status, expires_at)` hides `expires_at`
+  behind a status equality the scan does not carry (its liveness test is
+  `claimed_by IS NULL`), so each request full-scanned the table and
+  filesorted the survivors. The 1000-row aggregate floor bounds the blast
+  radius — the finding is Low — but the scan is per-request while the floor
+  legs only fire under pressure.
+- Migration `070_server_claims_dedupe_index` adds
+  `idx_server_claims_claimed_expires (claimed_by, expires_at)` — the NULL
+  equality lands the read in the unclaimed region (InnoDB stores NULL keys
+  together) and the cutoff ranges inside it. The floor legs stay correct
+  unchanged: the pressure DELETE carries no claimed_by condition and the
+  floor COUNT is a whole-table aggregate. The 057/061/069 replay-safe shape
+  guard makes the apply a no-op when the shape is already present; 002's key
+  stays exactly where it was.
+- Tests: `ServerClaimsDedupeIndexMigrationTest` pins the index columns, the
+  guard's shape string, the least-privilege online-DDL envelope, that the
+  002 key does not satisfy the probe, and that the dedupe and floor SQL keep
+  the shapes the index and the finding name; `ServerClaimsDedupeIndexRealDbTest`
+  applies the chain against a real InnoDB, lists the composite in
+  `possible_keys` for the dedupe scan, proves the floor DELETE/COUNT
+  behaviour over claimed/expired/live rows, and walks both arms of the
+  replay guard. `MigrationFileTest`'s enumerated roster gains 070.
+
 ### Fixed [S-tunnel-017] — Federation session reap rides an (alive, last_heartbeat_at) composite — 2026-12-24
 
 - Finding hub-tunnel-017: `FederationSessionManager::reapDeadSessions()` ticks

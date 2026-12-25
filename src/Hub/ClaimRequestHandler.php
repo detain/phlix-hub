@@ -876,6 +876,23 @@ class ClaimRequestHandler
      * window (justification at CLAIM_LOOKUP_WINDOW) and reuses the freshest
      * fingerprint match inside it.
      *
+     * ⚠ hub-tunnel-047: this runs on EVERY pairing request, and until
+     * migration `070_server_claims_dedupe_index` it had no key to ride —
+     * 002's `ix_server_claims_status_expires (status, expires_at)` hides
+     * `expires_at` behind a status equality this scan does not carry (its
+     * liveness test is `claimed_by IS NULL`, not `status = 'pending'`), so
+     * each request full-scanned the table and filesorted the survivors for
+     * the 50-row window. The composite `(claimed_by, expires_at)` lands the
+     * read in the unclaimed region first, then ranges the expiry cutoff
+     * inside it; the 1000-row floor bounds the blast radius but the floor
+     * legs (assertRoomForNewClaim) only fire under pressure, while this scan
+     * is per-request. The shape is pinned by
+     * {@see \Phlix\Hub\Tests\Unit\Migrations\ServerClaimsDedupeIndexMigrationTest}
+     * and exercised against a real InnoDB by
+     * {@see \Phlix\Hub\Tests\Integration\Hub\ServerClaimsDedupeIndexRealDbTest};
+     * keep the `claimed_by IS NULL AND expires_at > :now` pair if this WHERE
+     * clause is ever edited, or the index stops being usable.
+     *
      * @param array<string, mixed> $publicKeyJwk
      *
      * @return array<string, mixed>|null Existing row or null.
