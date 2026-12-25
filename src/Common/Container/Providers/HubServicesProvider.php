@@ -583,11 +583,24 @@ final class HubServicesProvider implements ServiceProviderInterface
                 Connection $db,
                 EnrollmentJwtService $jwtService,
                 RelaySessionManager $sessions,
+                AuditLogger $audit,
             ): DeregisterHandler {
-                return new DeregisterHandler($db, $jwtService, LoggerFactory::get(LogChannels::HUB), $sessions);
+                // hub-tunnel-069 (S-tunnel-049): the deregister success path
+                // writes its durable audit row through this AuditLogger —
+                // passed explicitly because the closure form bypasses PHP-DI
+                // autowiring (the S269 lesson in the AuditLogger docblock).
+                return new DeregisterHandler(
+                    $db,
+                    $jwtService,
+                    LoggerFactory::get(LogChannels::HUB),
+                    $sessions,
+                    null,
+                    $audit,
+                );
             })->parameter('db', get(Connection::class))
                 ->parameter('jwtService', get(EnrollmentJwtService::class))
-                ->parameter('sessions', get(RelaySessionManager::class)),
+                ->parameter('sessions', get(RelaySessionManager::class))
+                ->parameter('audit', get(AuditLogger::class)),
 
             RenewHandler::class => factory(static function (
                 Connection $db,
@@ -1044,6 +1057,7 @@ final class HubServicesProvider implements ServiceProviderInterface
 
             LibrarySharingHandler::class => factory(static function (
                 UserRepository $users,
+                AuditLogger $audit,
             ) use ($maxUsersBoot): LibrarySharingHandler {
                 return new LibrarySharingHandler(
                     // Dedicated 'txn' connection (SH-052, mirroring the
@@ -1059,8 +1073,12 @@ final class HubServicesProvider implements ServiceProviderInterface
                     LoggerFactory::get(LogChannels::HUB),
                     // LIVE server.max_users_per_server (0 = unlimited).
                     HubSettingsResolvers::int('server.max_users_per_server', $maxUsersBoot, 0, 10000),
+                    // hub-tunnel-069 (S-tunnel-049): durable grant/revoke rows.
+                    // Passed explicitly — the closure form bypasses autowiring.
+                    $audit,
                 );
-            })->parameter('users', get(UserRepository::class)),
+            })->parameter('users', get(UserRepository::class))
+                ->parameter('audit', get(AuditLogger::class)),
 
             LibraryShareController::class => factory(static function (
                 LibrarySharingHandler $handler,

@@ -15,6 +15,7 @@ use Phlix\Shared\Database\MysqlError;
 use Phlix\Hub\Common\Support\Ids;
 use InvalidArgumentException;
 use Phlix\Hub\Auth\UserRepository;
+use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use PDOException;
 use RuntimeException;
@@ -50,12 +51,18 @@ class LibrarySharingHandler
      *        HubSettingsResolvers::int, clamped 0..10000, fail-safe to boot
      *        default). Null (tests, unbooted pool wiring) disables the cap —
      *        the pre-setting behavior.
+     * @param AuditLogger|null  $audit      Durable audit trail for the
+     *        grant/revoke mutations (hub-tunnel-069, S-tunnel-049). Null is
+     *        the test/unwired posture — file-log only, no `audit_logs` rows;
+     *        the container always passes the bound instance (see
+     *        HubServicesProvider).
      */
     public function __construct(
         private readonly Connection $db,
         private readonly UserRepository $users,
         private readonly StructuredLogger $logger,
         private readonly mixed $maxUsersResolver = null,
+        private readonly ?AuditLogger $audit = null,
     ) {
     }
 
@@ -289,6 +296,22 @@ class LibrarySharingHandler
             throw $e;
         }
 
+        // hub-tunnel-069 (S-tunnel-049): the durable grant row rides AFTER the
+        // commit, never inside the transaction — the audit_logs INSERT runs on
+        // the repository's own pooled connection, so a row written mid-window
+        // would survive a rollback of the grant it certifies. One row covers
+        // both grant shapes (fresh INSERT and reactivate); every refusal arm
+        // threw above, so refusals leave no row (events, not attempts — the
+        // logServerClaim law).
+        $this->audit?->logLibraryShareGrant(
+            ownerId: $granted->ownerUserId,
+            shareId: $granted->id,
+            collaboratorId: $granted->collaboratorUserId,
+            serverId: $granted->serverId,
+            libraryId: $granted->libraryId,
+            permission: $granted->permissionLevel,
+        );
+
         // No belt null-check here: the branch above is EXHAUSTIVE by
         // construction — every path that reaches commit assigns $granted
         // (reactivate or fresh), every failure throws before it, and phpstan
@@ -454,6 +477,12 @@ class LibrarySharingHandler
             'share_id' => $shareId,
             'owner_id' => $ownerId,
         ]);
+
+        // hub-tunnel-069 (S-tunnel-049): durable counterpart of the file line
+        // above, written only after the UPDATE's affected-row verdict proved
+        // the revocation landed — the idempotent already-revoked return and
+        // the 404/403/409 arms above all skip this line.
+        $this->audit?->logLibraryShareRevoke($ownerId, $shareId);
     }
 
     /**

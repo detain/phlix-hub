@@ -303,4 +303,80 @@ final class AuditLoggerTest extends TestCase
         // …and present-but-empty (controllers hand '' when the socket has no peer).
         (new AuditLogger($logger, $repo))->logSignup('u-4', 'dave', 'd@example.com', '', '');
     }
+
+    /**
+     * hub-tunnel-069 (S-tunnel-049): the grant event's durable row shape —
+     * event slug, actor, resource, action tag, and the full correlation
+     * context. This is what makes `GET /api/v1/me/audit-logs?event=…` able to
+     * answer "who got access to what" after the fact.
+     */
+    public function testLibraryShareGrantPersistsDurableRow(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $repo = $this->createMock(AuditLogRepository::class);
+
+        $repo->expects(self::once())
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
+                self::assertSame('library_share_grant', $row['event']);
+                self::assertSame('owner-1', $row['userId']);
+                self::assertSame('share-9', $row['resource']);
+                self::assertSame('grant', $row['action']);
+                self::assertTrue($row['success']);
+                self::assertSame([
+                    'collaborator_id' => 'collab-1',
+                    'server_id' => 'server-1',
+                    'library_id' => 'lib-1',
+                    'permission' => 'read',
+                ], $row['context']);
+            }));
+
+        (new AuditLogger($logger, $repo))->logLibraryShareGrant(
+            'owner-1',
+            'share-9',
+            'collab-1',
+            'server-1',
+            'lib-1',
+            'read',
+        );
+    }
+
+    public function testLibraryShareRevokePersistsDurableRow(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $repo = $this->createMock(AuditLogRepository::class);
+
+        $repo->expects(self::once())
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
+                self::assertSame('library_share_revoke', $row['event']);
+                self::assertSame('owner-1', $row['userId']);
+                self::assertSame('share-9', $row['resource']);
+                self::assertSame('revoke', $row['action']);
+            }));
+
+        (new AuditLogger($logger, $repo))->logLibraryShareRevoke('owner-1', 'share-9');
+    }
+
+    /**
+     * The deregister actor is the server (enrollment JWT), not a hub user, so
+     * the row names the server as the resource and leaves user_id NULL — the
+     * same no-FK system-event posture `logCliAction()` documents.
+     */
+    public function testServerDeregisterPersistsDurableRow(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $repo = $this->createMock(AuditLogRepository::class);
+
+        $repo->expects(self::once())
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
+                self::assertSame('server_deregister', $row['event']);
+                self::assertNull($row['userId']);
+                self::assertSame('server-1', $row['resource']);
+                self::assertSame('deregister', $row['action']);
+            }));
+
+        (new AuditLogger($logger, $repo))->logServerDeregister('server-1');
+    }
 }

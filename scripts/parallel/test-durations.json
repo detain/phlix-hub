@@ -274,6 +274,7 @@
         "tests/Unit/Hub/ServerClaimRegistrationFloorsTest.php": 0.011,
         "tests/Unit/Hub/ServerInfoHandlerTest.php": 0.007,
         "tests/Unit/Hub/ServerReaperTest.php": 0.375,
+        "tests/Unit/Hub/ShareAndDeregisterAuditTrailTest.php": 0.025,
         "tests/Unit/Hub/ShareServerLivenessTest.php": 0.004,
         "tests/Unit/Hub/SharedLibraryDtoTest.php": 0.002,
         "tests/Unit/Hub/TlsCertificateManagerTest.php": 0.004,

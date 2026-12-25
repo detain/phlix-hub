@@ -334,6 +334,109 @@ class AuditLogger
     }
 
     /**
+     * Record a library-share grant landing (hub-tunnel-069 / S-tunnel-049).
+     *
+     * Persisted on the SUCCESS of the mutation only — a refused grant (absent
+     * user, non-owner, cap, duplicate tuple) throws before the caller reaches
+     * this method and must leave no row, the same events-not-attempts law
+     * {@see logServerClaim()} states for the claim surface. One row covers
+     * both grant shapes (fresh INSERT and reactivate of a revoked row): the
+     * security-relevant fact is that collaborator X can now read library L on
+     * server S, whichever write form produced it.
+     *
+     * @param string $ownerId        Granting owner's user UUID (the actor).
+     * @param string $shareId        Share row id (resource the grant created).
+     * @param string $collaboratorId Granted collaborator's user UUID.
+     * @param string $serverId       Server the library lives on.
+     * @param string $libraryId      Library UUID ('' = all-libraries sentinel).
+     * @param string $permission     Granted permission level.
+     */
+    public function logLibraryShareGrant(
+        string $ownerId,
+        string $shareId,
+        string $collaboratorId,
+        string $serverId,
+        string $libraryId,
+        string $permission,
+    ): void {
+        $this->logger->info('Library share granted', [
+            'event' => 'library_share_grant',
+            'user_id' => $ownerId,
+            'share_id' => $shareId,
+            'collaborator_id' => $collaboratorId,
+            'server_id' => $serverId,
+            'library_id' => $libraryId,
+            'permission' => $permission,
+        ]);
+
+        $this->auditRepo?->log(
+            event: 'library_share_grant',
+            userId: $ownerId,
+            resource: $shareId,
+            action: 'grant',
+            context: [
+                'collaborator_id' => $collaboratorId,
+                'server_id' => $serverId,
+                'library_id' => $libraryId,
+                'permission' => $permission,
+            ],
+        );
+    }
+
+    /**
+     * Record a library-share revocation landing (hub-tunnel-069 / S-tunnel-049).
+     *
+     * Only a write that actually flipped `revoked_at` reaches this method:
+     * the handler's idempotent already-revoked return and every refusal arm
+     * (404/403/409) leave no row — the trail records the state change, not
+     * the intent (tunnel-017 log law, applied durably).
+     *
+     * @param string $ownerId Owner who revoked the grant (the actor).
+     * @param string $shareId Share row id revoked.
+     */
+    public function logLibraryShareRevoke(string $ownerId, string $shareId): void
+    {
+        $this->logger->info('Library share revoked', [
+            'event' => 'library_share_revoke',
+            'user_id' => $ownerId,
+            'share_id' => $shareId,
+        ]);
+
+        $this->auditRepo?->log(
+            event: 'library_share_revoke',
+            userId: $ownerId,
+            resource: $shareId,
+            action: 'revoke',
+        );
+    }
+
+    /**
+     * Record a voluntary server deregistration landing (hub-tunnel-069 /
+     * S-tunnel-049).
+     *
+     * The actor here is the server (authenticated by its enrollment JWT), not
+     * a logged-in user, so `user_id` stays NULL and the server id is the
+     * resource — an enrollment carries no user session to name. A refused
+     * deregistration (bad/expired JWT, row already gone) throws before the
+     * caller reaches this method and leaves no row.
+     *
+     * @param string $serverId Deregistered server UUID.
+     */
+    public function logServerDeregister(string $serverId): void
+    {
+        $this->logger->info('Server deregistered', [
+            'event' => 'server_deregister',
+            'server_id' => $serverId,
+        ]);
+
+        $this->auditRepo?->log(
+            event: 'server_deregister',
+            resource: $serverId,
+            action: 'deregister',
+        );
+    }
+
+    /**
      * Record an admin-initiated action on a target resource (HUB-A09-2).
      *
      * @param string               $userId   Admin user id performing the action.

@@ -14,6 +14,7 @@ namespace Phlix\Hub\Hub;
 use Channel\Client as ChannelClient;
 use Closure;
 use InvalidArgumentException;
+use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Jwt\JwtHeader;
 use Phlix\Hub\Relay\RelayProxyProtocol;
@@ -61,6 +62,14 @@ class DeregisterHandler
      *                                               only when this process
      *                                               holds a broker connection
      *                                               (see class docblock).
+     * @param AuditLogger|null       $audit          Durable audit trail for the
+     *                                               deregister mutation
+     *                                               (hub-tunnel-069,
+     *                                               S-tunnel-049). Null is the
+     *                                               test/unwired posture —
+     *                                               file-log only; the
+     *                                               container always passes
+     *                                               the bound instance.
      */
     public function __construct(
         private readonly Connection $db,
@@ -68,6 +77,7 @@ class DeregisterHandler
         private readonly StructuredLogger $logger,
         private readonly ?RelaySessionManager $sessionManager = null,
         ?callable $tunnelSeverer = null,
+        private readonly ?AuditLogger $audit = null,
     ) {
         $this->tunnelSeverer = Closure::fromCallable($tunnelSeverer ?? function (string $serverId) use ($logger): void {
             if (!RelayProxyProtocol::brokerConnected()) {
@@ -166,6 +176,12 @@ class DeregisterHandler
         $this->logger->info('Server deregistered', [
             'server_id' => $serverId,
         ]);
+
+        // hub-tunnel-069 (S-tunnel-049): durable counterpart of the file line
+        // above, written only after the DELETE's affected-row verdict proved
+        // the row is gone — the JWT-refusal and SERVER_NOT_FOUND arms threw
+        // above, so refusals leave no audit_logs row (events, not attempts).
+        $this->audit?->logServerDeregister($serverId);
     }
 
     /**
