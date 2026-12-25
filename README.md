@@ -5,7 +5,7 @@ Sign in once, reach any of your servers from anywhere — no port forwarding, no
 
 [![CI](https://github.com/detain/phlix-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/detain/phlix-hub/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/detain/phlix-hub/graph/badge.svg)](https://codecov.io/gh/detain/phlix-hub)
-[![PHP](https://img.shields.io/badge/PHP-8.3%2B-777bb4?logo=php&logoColor=white)](https://www.php.net/)
+[![PHP](https://img.shields.io/badge/PHP-8.3-777bb4?logo=php&logoColor=white)](https://www.php.net/)
 [![PHPStan](https://img.shields.io/badge/PHPStan-level%209-brightgreen)](https://phpstan.org/)
 [![Psalm](https://img.shields.io/badge/Psalm-level%201-brightgreen)](https://psalm.dev/)
 [![Code style](https://img.shields.io/badge/code%20style-PSR--12-blueviolet)](https://www.php-fig.org/psr/psr-12/)
@@ -287,7 +287,10 @@ Supporting pieces:
 
 ## Requirements
 
-- **PHP 8.3+**. Nine extensions are hard gates — `openssl`, `curl`, `sodium`,
+- **PHP 8.3** — the composer constraint caps at `^8.3 <8.4`: CI tests 8.3
+  only and the PHP 8.5 / Swoole 6.2.1 io_uring stack carries a known SIGSEGV
+  (see `start.php`), so 8.4 and 8.5 refuse install until the matrix proves
+  them. Nine extensions are hard gates — `openssl`, `curl`, `sodium`,
   `mbstring`, `json`, `hash`, `filter`, `ctype`, `posix` — asserted by
   `scripts/assert-required-extensions.php` (each entry citing the exact symbol the
   code calls). Be precise about WHERE the gate bites: it runs as a CI step in every
@@ -772,7 +775,7 @@ sudo apt install -y \
   php-xml php-bcmath php-gd php-zip \
   git unzip mysql-server
 
-php -v   # confirm PHP 8.3 or newer
+php -v   # confirm PHP 8.3 — 8.4+ is refused until CI tests it
 
 # Composer
 curl -sS https://getcomposer.org/installer | php

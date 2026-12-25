@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "35f08dd2ae142dab253441e82106b4a9",
+    "content-hash": "b844d174e7ff66ee996d51fa4086fca5",
     "packages": [
         {
             "name": "crell/attributeutils",
@@ -6511,7 +6511,7 @@
     "prefer-stable": false,
     "prefer-lowest": false,
     "platform": {
-        "php": "^8.3",
+        "php": "^8.3 <8.4",
         "ext-ctype": "*",
         "ext-curl": "*",
         "ext-filter": "*",
