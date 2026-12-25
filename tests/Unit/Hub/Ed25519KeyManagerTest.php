@@ -637,4 +637,214 @@ final class Ed25519KeyManagerTest extends TestCase
             @unlink($sidecar);
         }
     }
+
+    /**
+     * phlix-hub-tunnel-041 — strict is the DEFAULT now: a loose key this uid
+     * cannot secure (foreign owner) must refuse adoption with NO env set at
+     * all. The historical opt-in env keeps its name; its absence no longer
+     * means warn-and-continue.
+     */
+    public function testStrictDefaultRefusesAdoptionWhenRepairImpossible(): void
+    {
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0) {
+            self::markTestSkipped('staging a non-owned key file needs root');
+        }
+
+        putenv('HUB_STRICT_KEY_FILE_MODE');
+        (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+        chmod($this->keyPath, 0644);
+        self::assertTrue(@chown($this->keyPath, 1), 'test needs to hand the file to uid 1');
+
+        try {
+            $thrown = null;
+            try {
+                (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+            } catch (RuntimeException $error) {
+                $thrown = $error;
+            }
+
+            self::assertNotNull($thrown, 'strict-by-default must refuse a loose key it cannot secure with no env set');
+            self::assertStringContainsString('HUB_STRICT_KEY_FILE_MODE=0', $thrown->getMessage());
+            self::assertSame(
+                0644,
+                fileperms($this->keyPath) & 0777,
+                'refusal must not mutate a foreign-owned file'
+            );
+        } finally {
+            @chmod($this->keyPath, 0600);
+            @chown($this->keyPath, posix_geteuid());
+        }
+    }
+
+    /**
+     * phlix-hub-tunnel-041 — the opt-out is explicit: HUB_STRICT_KEY_FILE_MODE=0
+     * resumes the historical warn-and-continue recovery path, announced by
+     * one loud DATED line (never silent).
+     */
+    public function testOptOutResumesWarnAndContinueWithLoudDatedLine(): void
+    {
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0) {
+            self::markTestSkipped('staging a non-owned key file needs root');
+        }
+
+        putenv('HUB_STRICT_KEY_FILE_MODE=0');
+        (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+        chmod($this->keyPath, 0644);
+        self::assertTrue(@chown($this->keyPath, 1), 'test needs to hand the file to uid 1');
+
+        $logFile = $this->tmpDir . '/error_log.capture';
+        $previous = ini_set('error_log', $logFile);
+        try {
+            $pair = (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+            self::assertSame(64, strlen($pair['private']), 'opt-out adoption continues');
+
+            $logged = (string) file_get_contents($logFile);
+            self::assertStringContainsString('SECURITY: Ed25519 signing key', $logged);
+            self::assertStringContainsString('opt-out is in effect', $logged);
+            self::assertMatchesRegularExpression(
+                '/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/',
+                $logged,
+                'the loud line carries its own date (the seat requires a DATED line)'
+            );
+        } finally {
+            ini_set('error_log', (string) $previous);
+            putenv('HUB_STRICT_KEY_FILE_MODE');
+            @chmod($this->keyPath, 0600);
+            @chown($this->keyPath, posix_geteuid());
+        }
+    }
+
+    /**
+     * phlix-hub-tunnel-041 — strict-by-default must not downgrade the repair
+     * path: a loose key this uid owns is still secured in place and adopted
+     * (refusing a repairable key would brick the recovery path for no gain).
+     */
+    public function testStrictDefaultStillRepairsOwnedLooseKey(): void
+    {
+        putenv('HUB_STRICT_KEY_FILE_MODE');
+        (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+        chmod($this->keyPath, 0644);
+
+        $logFile = $this->tmpDir . '/error_log.capture';
+        $previous = ini_set('error_log', $logFile);
+        try {
+            (new Ed25519KeyManager($this->keyPath))->getOrCreateKeyPair();
+        } finally {
+            ini_set('error_log', (string) $previous);
+        }
+
+        self::assertSame(
+            0600,
+            fileperms($this->keyPath) & 0777,
+            'the strict default must still repair a key this uid owns'
+        );
+    }
+
+    /**
+     * phlix-hub-tunnel-041 — the polarity flip itself, provable without root:
+     * an UNSET env is now strict (refuse), and only an explicit 0/false/no/off
+     * opts out. Anything else (including junk) keeps the safe posture.
+     */
+    public function testStrictKeyFileModeIsDefaultOnWithExplicitOptOutOnly(): void
+    {
+        $refuses = new \ReflectionMethod(Ed25519KeyManager::class, 'strictKeyFileModeRefusesAdoption');
+        $refuses->setAccessible(true);
+
+        $previous = getenv('HUB_STRICT_KEY_FILE_MODE');
+        try {
+            putenv('HUB_STRICT_KEY_FILE_MODE');
+            self::assertTrue((bool) $refuses->invoke(null), 'unset env must be strict (refuse adoption)');
+
+            putenv('HUB_STRICT_KEY_FILE_MODE=');
+            self::assertTrue(
+                (bool) $refuses->invoke(null),
+                'an empty env value must not silently downgrade to lenient'
+            );
+
+            foreach (['0', 'false', 'NO', ' off '] as $optOut) {
+                putenv('HUB_STRICT_KEY_FILE_MODE=' . $optOut);
+                self::assertFalse(
+                    (bool) $refuses->invoke(null),
+                    "HUB_STRICT_KEY_FILE_MODE={$optOut} must opt out to warn-and-continue"
+                );
+            }
+
+            foreach (['1', 'true', 'yes', 'on', 'banana'] as $strict) {
+                putenv('HUB_STRICT_KEY_FILE_MODE=' . $strict);
+                self::assertTrue(
+                    (bool) $refuses->invoke(null),
+                    "HUB_STRICT_KEY_FILE_MODE={$strict} must stay strict"
+                );
+            }
+        } finally {
+            if ($previous === false) {
+                putenv('HUB_STRICT_KEY_FILE_MODE');
+            } else {
+                putenv('HUB_STRICT_KEY_FILE_MODE=' . $previous);
+            }
+        }
+    }
+
+    /**
+     * phlix-hub-tunnel-058 — a previous-key sidecar that exists but cannot be
+     * read must warn (rate-limited), not drop the retained old key silently:
+     * pre-rotation enrollment JWTs stop verifying with zero signal otherwise.
+     */
+    public function testUnreadablePreviousKeySidecarWarnsRateLimited(): void
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            self::markTestSkipped('root reads a 0000 file, so the unreadable fixture needs a non-root uid');
+        }
+
+        $now = 6_000_000;
+        $manager = new Ed25519KeyManager($this->keyPath, static function () use (&$now): int {
+            return $now;
+        });
+        $manager->getOrCreateKeyPair();
+        $manager->rotate();
+
+        $sidecar = $this->keyPath . '.previous.json';
+        self::assertTrue(is_file($sidecar), 'rotate() must leave a sidecar to make unreadable');
+        chmod($sidecar, 0000);
+
+        $logFile = $this->tmpDir . '/error_log.capture';
+        $previous = ini_set('error_log', $logFile);
+        try {
+            // First direct read of the unreadable sidecar warns.
+            $manager->purgeExpiredPreviousKey();
+            self::assertSame(
+                1,
+                substr_count((string) file_get_contents($logFile), 'previous-key sidecar'),
+                'the unreadable sidecar must announce itself once'
+            );
+
+            // Immediate re-read inside the window stays silent (rate-limited).
+            $manager->purgeExpiredPreviousKey();
+            $manager->purgeExpiredPreviousKey();
+            self::assertSame(
+                1,
+                substr_count((string) file_get_contents($logFile), 'previous-key sidecar'),
+                'warnings must be rate-limited, not per-call'
+            );
+
+            // Past the window the signal may fire again.
+            $now += Ed25519KeyManager::PREVIOUS_KEY_WARN_INTERVAL_SECONDS + 1;
+            $manager->purgeExpiredPreviousKey();
+            self::assertSame(
+                2,
+                substr_count((string) file_get_contents($logFile), 'previous-key sidecar'),
+                'the rate limit must lapse after the window'
+            );
+
+            // Fail-soft: a fresh boot against the unreadable sidecar serves the
+            // current key (never a hard failure) — the old key is simply
+            // unverifiable, which the warning above now says out loud.
+            $reloaded = new Ed25519KeyManager($this->keyPath, static fn (): int => $now);
+            self::assertCount(1, $reloaded->getActivePublicKeys());
+            self::assertNotNull($reloaded->getPublicKeyForKid($reloaded->getKid()));
+        } finally {
+            ini_set('error_log', (string) $previous);
+            chmod($sidecar, 0600);
+        }
+    }
 }

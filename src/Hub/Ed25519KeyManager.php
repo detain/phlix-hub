@@ -62,6 +62,13 @@ final class Ed25519KeyManager
      */
     public const int OVERLAP_TTL_SECONDS = 86400;
 
+    /**
+     * Minimum spacing between unreadable-sidecar warnings
+     * (phlix-hub-tunnel-058): the signal must exist but must not spam the
+     * log from the maintenance/purge path.
+     */
+    public const int PREVIOUS_KEY_WARN_INTERVAL_SECONDS = 300;
+
     private ?string $privateKey = null;
 
     private ?string $publicKey = null;
@@ -84,6 +91,12 @@ final class Ed25519KeyManager
      * a stale answer for the worker's lifetime (phlix-hub-tunnel-026).
      */
     private ?int $previousSidecarMtime = null;
+
+    /**
+     * Unix time of the last unreadable-sidecar warning — the rate-limit
+     * token for the phlix-hub-tunnel-058 signal. Null until the first warn.
+     */
+    private ?int $previousKeyWarnAt = null;
 
     /** @var Closure(): int Unix-time source; injectable for deterministic tests. */
     private readonly Closure $clock;
@@ -167,15 +180,16 @@ final class Ed25519KeyManager
             return false;
         }
 
-        // Adoption of a restored/rotated-in PEM is deliberately permissive —
-        // refusing a world-readable key would brick the documented recovery
-        // path — but never SILENT and never PASSIVE: the write path creates
-        // 0600-from-birth (see generateKeyPairLocked), so any looser mode on
-        // disk arrived via a restore/copy outside this class, and the private
-        // half sitting group/world-readable means any local reader can forge
-        // enrollment JWTs and federation proofs. We REPAIR the mode when this
-        // uid owns the file, and an operator who wants zero tolerance can set
-        // HUB_STRICT_KEY_FILE_MODE to refuse adoption we cannot make safe.
+        // Adoption of a restored/rotated-in PEM is STRICT BY DEFAULT
+        // (phlix-hub-tunnel-041): the write path creates 0600-from-birth (see
+        // generateKeyPairLocked), so any looser mode on disk arrived via a
+        // restore/copy outside this class, and the private half sitting
+        // group/world-readable means any local reader can forge enrollment
+        // JWTs and federation proofs. We REPAIR the mode when this uid owns
+        // the file; when we cannot make the key safe we REFUSE adoption, and
+        // only an explicit HUB_STRICT_KEY_FILE_MODE opt-out (0/false/no/off)
+        // resumes the historical warn-and-continue recovery path — with one
+        // loud dated line.
         if ($existed) {
             $this->enforceKeyFileMode($this->keyPath);
         }
@@ -196,10 +210,12 @@ final class Ed25519KeyManager
      * reason to fail the boot. When the file is group/world-accessible:
      *  1. owner-uid match -> @chmod 0600 and log the repair (loud, but the
      *     recovery path continues with the key secured);
-     *  2. not repairable here + HUB_STRICT_KEY_FILE_MODE -> refuse adoption
-     *     (fail-loud RuntimeException; the operator must restore 0600 or
-     *     clear the env to resume the historical warn-and-continue path);
-     *  3. not repairable here + lenient -> the original warning, unchanged.
+     *  2. not repairable here + strict (THE DEFAULT, phlix-hub-tunnel-041) ->
+     *     refuse adoption (fail-loud RuntimeException; the operator must
+     *     restore 0600 or set HUB_STRICT_KEY_FILE_MODE=0 to resume the
+     *     historical warn-and-continue path);
+     *  3. not repairable here + explicit opt-out -> one loud DATED warning,
+     *     adoption continues.
      */
     private function enforceKeyFileMode(string $path): void
     {
@@ -226,7 +242,7 @@ final class Ed25519KeyManager
             throw new RuntimeException(sprintf(
                 'Refusing to adopt Ed25519 signing key %s at mode %03o: group/world-'
                 . 'accessible and not repairable by this uid (owner %s); restore 0600 or '
-                . 'clear HUB_STRICT_KEY_FILE_MODE to resume the warn-and-continue recovery path.',
+                . 'set HUB_STRICT_KEY_FILE_MODE=0 to resume the warn-and-continue recovery path.',
                 $path,
                 $observed,
                 $owner === false ? 'unknown' : (string) $owner
@@ -234,10 +250,12 @@ final class Ed25519KeyManager
         }
 
         error_log(sprintf(
-            '[phlix-hub] SECURITY: Ed25519 signing key %s is mode %03o — group/world-'
+            '[phlix-hub] %s SECURITY: Ed25519 signing key %s is mode %03o — group/world-'
             . 'accessible and not owned by this process, so it cannot be repaired here. '
-            . 'Continuing, but restore 0600 (chmod 600 %s) immediately: '
-            . 'any local reader of this file can forge every credential this key signs.',
+            . 'The HUB_STRICT_KEY_FILE_MODE opt-out is in effect, so adoption continues, '
+            . 'but restore 0600 (chmod 600 %s) immediately: any local reader of this '
+            . 'file can forge every credential this key signs.',
+            date('Y-m-d H:i:s P'),
             $path,
             $observed,
             $path
@@ -245,18 +263,22 @@ final class Ed25519KeyManager
     }
 
     /**
-     * Opt-in zero-tolerance switch for {@see enforceKeyFileMode()}: set
-     * HUB_STRICT_KEY_FILE_MODE to 1/true/yes/on to refuse adopting a private
-     * key this process cannot secure, instead of warning and continuing.
+     * Zero-tolerance switch for {@see enforceKeyFileMode()} — STRICT BY
+     * DEFAULT (phlix-hub-tunnel-041): adopting a group/world-readable private
+     * key this process cannot secure is refused unless the operator opts out
+     * explicitly by setting HUB_STRICT_KEY_FILE_MODE to 0/false/no/off, which
+     * resumes the historical warn-and-continue recovery path. Any other
+     * value (including an unset/empty one) keeps the strict posture — the
+     * safe default must not be reachable by a typo in the env.
      */
     private static function strictKeyFileModeRefusesAdoption(): bool
     {
         $raw = getenv('HUB_STRICT_KEY_FILE_MODE');
         if ($raw === false) {
-            return false;
+            return true;
         }
 
-        return in_array(strtolower(trim($raw)), ['1', 'true', 'yes', 'on'], true);
+        return !in_array(strtolower(trim($raw)), ['0', 'false', 'no', 'off'], true);
     }
 
     /**
@@ -558,8 +580,14 @@ final class Ed25519KeyManager
             return null;
         }
 
-        $raw = file_get_contents($path);
+        $raw = @file_get_contents($path);
         if ($raw === false) {
+            // phlix-hub-tunnel-058: a sidecar that EXISTS but cannot be read
+            // silently drops the retained old key — every enrollment JWT
+            // minted before the rotation stops verifying with zero signal.
+            // Fail-soft stays (never brick the current key over a sidecar),
+            // but never silent: warn, rate-limited.
+            $this->warnUnreadablePreviousKeyFile($path);
             return null;
         }
 
@@ -588,6 +616,31 @@ final class Ed25519KeyManager
         }
 
         return ['kid' => $kid, 'public' => $public, 'expiresAt' => $expiresAt];
+    }
+
+    /**
+     * Announce an existing-but-unreadable previous-key sidecar at most once
+     * per {@see self::PREVIOUS_KEY_WARN_INTERVAL_SECONDS} (phlix-hub-tunnel-058).
+     * The verdict (no previous key) is unchanged — this is signal only.
+     */
+    private function warnUnreadablePreviousKeyFile(string $path): void
+    {
+        $now = $this->now();
+        if (
+            $this->previousKeyWarnAt !== null
+            && $now < $this->previousKeyWarnAt + self::PREVIOUS_KEY_WARN_INTERVAL_SECONDS
+        ) {
+            return;
+        }
+
+        $this->previousKeyWarnAt = $now;
+        error_log(sprintf(
+            '[phlix-hub] SECURITY: previous-key sidecar %s exists but cannot be read — '
+            . 'rotated-out enrollment JWTs cannot be verified until it is made readable '
+            . '(further warnings rate-limited to one per %d s).',
+            $path,
+            self::PREVIOUS_KEY_WARN_INTERVAL_SECONDS
+        ));
     }
 
     /**
