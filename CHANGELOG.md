@@ -12,6 +12,41 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-tunnel-034] — Forward migration drops the dead shared_libraries table — 2026-12-24
+
+- Finding hub-tunnel-052: `shared_libraries` (003) was the hub's first attempt
+  at a sharing grant, while `library_shares` (009) plus `server_libraries`
+  (031) is the surface `src/` actually serves — `src/` carries zero references
+  to the 003 table, yet every fresh install created it and 065 kept carrying a
+  repair arm normalising its `library_id` column.
+- Migration `071_drop_shared_libraries.sql` retires the table as the chain's
+  end state under the 054/058 replay-safe guard family, with an
+  `information_schema.TABLES` probe standing in for the STATISTICS one: table
+  present → `DROP TABLE`, already gone → `SELECT 0`, so every boot and every
+  checksum re-apply after the first is a no-op. 003 itself stays byte-exact —
+  applied migrations are immutable under the 041 checksum law — so the chain
+  still replays the history and 071 removes the table as it lands. No other
+  migration declares a foreign key referencing it, so nothing on a surviving
+  table changes.
+- 065's `shared_libraries` arm gains a RETIRED-PURPOSE note in its section
+  header (whole-line comments are invisible to the 041 checksum, so the file's
+  bytes hash unchanged); the arm stays for the one replay window before 071 and
+  lands on its no-op after.
+- This is the first migration in the chain that removes a TABLE, and a table
+  drop rides the `DROP` privilege — index drops do not (measured on MySQL
+  8.0.46; see the rewritten README least-privilege note). The README grant
+  recipe, the README backup-restore recipe and `scripts/install.sh` gained
+  `DROP` in the same commit; a hub user still holding the pre-071 set fails at
+  071 with a 1142 naming the privilege, one GRANT away from repair.
+- Tests: `DropSharedLibrariesMigrationTest` pins the guard's probe and both
+  arms, the plain-DDL ban (no MariaDB `IF EXISTS`), zero `src/` references,
+  003's immutability, the 065 annotation, and `DROP` in every grant recipe.
+  `DropSharedLibrariesRealDbTest` proves against a real InnoDB that the chain's
+  end state carries no such table and walks both guard arms (skipped locally
+  without `HUB_TEST_DB_*`; CI has the service).
+  `MigrationRunnerIntegrationTest`'s empty-db apply now asserts the table is
+  GONE and its three FKs retired; `MigrationFileTest`'s roster gains 071.
+
 ### Fixed [S-tunnel-030] — Pairing dedupe scan rides a (claimed_by, expires_at) composite — 2026-12-24
 
 - Finding hub-tunnel-047: `ClaimRequestHandler::findExistingPendingClaim()`

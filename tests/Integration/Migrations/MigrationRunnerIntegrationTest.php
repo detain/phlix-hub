@@ -94,13 +94,20 @@ final class MigrationRunnerIntegrationTest extends RealDatabaseTestCase
                 'servers',
                 'server_claims',
                 'server_heartbeats',
-                'shared_libraries',
                 'relay_sessions',
                 'webhooks',
             ] as $table
         ) {
             self::assertTrue($this->tableExists($table), "Table '{$table}' must exist after migration");
         }
+
+        // hub-tunnel-052: 003 still CREATES shared_libraries — applied
+        // migrations are immutable under the 041 checksum law — and 071 drops
+        // it, so the END state of a fresh chain carries no dead grant table.
+        self::assertFalse(
+            $this->tableExists('shared_libraries'),
+            "Table 'shared_libraries' must NOT survive the chain (migration 071 retires it)",
+        );
     }
 
     public function testRerunningIsIdempotent(): void
@@ -183,14 +190,25 @@ final class MigrationRunnerIntegrationTest extends RealDatabaseTestCase
             [
                 'fk_servers_user',
                 'fk_server_heartbeats_server',
-                'fk_shared_libraries_owner',
-                'fk_shared_libraries_grantee',
-                'fk_shared_libraries_server',
                 'fk_relay_sessions_server',
                 'fk_webhooks_user',
             ] as $expected
         ) {
             self::assertContains($expected, $names, "Missing FK: {$expected}");
+        }
+
+        // hub-tunnel-052: 071 retires shared_libraries, and its three
+        // child-side FKs leave with the table. Their absence is asserted so a
+        // future re-introduction of the dead grant table cannot quietly
+        // re-arm this inventory through the same names.
+        foreach (
+            [
+                'fk_shared_libraries_owner',
+                'fk_shared_libraries_grantee',
+                'fk_shared_libraries_server',
+            ] as $retired
+        ) {
+            self::assertNotContains($retired, $names, "Retired FK resurrected: {$retired}");
         }
     }
 

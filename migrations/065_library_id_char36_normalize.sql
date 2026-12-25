@@ -153,6 +153,18 @@ DEALLOCATE PREPARE stmt;
 
 -- ---------------------------------------------------------------------------
 -- shared_libraries.library_id — CHAR(36) NOT NULL by birth; repair arm only
+--
+-- RETIRED PURPOSE (hub-tunnel-052, migration 071): `shared_libraries` is the
+-- grant table the hub outgrew — 009/031 carry the sharing surface src/
+-- actually serves, and src/ holds zero references to this one. 071 retires the
+-- table at the end of the chain, so this arm's job shrinks to one replay
+-- window: it still has work on any database whose 071 leg has not run yet, and
+-- on every healthy chain after that it reads a missing-table probe and lands
+-- on its no-op. The arm stays in place rather than being edited out: 041 froze
+-- this file's checksum, a full-line comment is invisible to that hash, and a
+-- table the probe cannot find makes the shape test COUNT(*) return 0 — which
+-- the width scan then short-circuits past, because scanning rows of a table
+-- that is not there is exactly the failure this guard family exists to avoid.
 -- ---------------------------------------------------------------------------
 
 SET @phlix_sl_id36 = (

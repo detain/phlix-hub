@@ -513,7 +513,7 @@ Restore, in the order that keeps every boot gate happy:
    sudo mysql <<SQL
    CREATE DATABASE IF NOT EXISTS \`${HUB_DB_NAME:-phlix_hub}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
    CREATE USER IF NOT EXISTS '${HUB_DB_USER:-phlix_hub}'@'127.0.0.1' IDENTIFIED BY '$HUB_DB_PASSWORD';
-   GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON \`${HUB_DB_NAME:-phlix_hub}\`.* TO '${HUB_DB_USER:-phlix_hub}'@'127.0.0.1';
+   GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES ON \`${HUB_DB_NAME:-phlix_hub}\`.* TO '${HUB_DB_USER:-phlix_hub}'@'127.0.0.1';
    FLUSH PRIVILEGES;
    SQL
    ```
@@ -708,7 +708,7 @@ export HUB_JWT_SECRET="$(openssl rand -hex 32)"
 
 # Create the schema + dev user first — run-migrations.php only builds tables,
 # it never creates the database (same grants as step 2 of the production install).
-sudo mysql -e "CREATE DATABASE IF NOT EXISTS phlix_hub CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER IF NOT EXISTS 'phlix_hub'@'127.0.0.1' IDENTIFIED BY 'phlix_hub'; GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON phlix_hub.* TO 'phlix_hub'@'127.0.0.1'; FLUSH PRIVILEGES"
+sudo mysql -e "CREATE DATABASE IF NOT EXISTS phlix_hub CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER IF NOT EXISTS 'phlix_hub'@'127.0.0.1' IDENTIFIED BY 'phlix_hub'; GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES ON phlix_hub.* TO 'phlix_hub'@'127.0.0.1'; FLUSH PRIVILEGES"
 
 php scripts/run-migrations.php     # create the tables (idempotent)
 php start.php start                # start the Hub (Ctrl-C to stop)
@@ -812,8 +812,9 @@ CREATE DATABASE phlix_hub
 -- user host must match. Use a strong, unique password.
 CREATE USER 'phlix_hub'@'127.0.0.1' IDENTIFIED BY 'CHANGE-ME-strong-password';
 
--- Least privilege: only the rights the app needs on its own schema.
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES
+-- Least privilege: only the rights the app needs on its own schema. DROP is
+-- here for migration 071's table removal and nothing else (see the note below).
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES
   ON phlix_hub.* TO 'phlix_hub'@'127.0.0.1';
 
 FLUSH PRIVILEGES;
@@ -825,15 +826,21 @@ Notes:
   are required in addition to the CRUD grants.
 - `REFERENCES` is required because several migrations declare `FOREIGN KEY` constraints
   (e.g. 055's `auth_refresh_grants` → `auth_token_sessions`); it is not a CRUD grant.
-- `DROP` is NOT required — an earlier version of this note claimed `049_invite_token_hash_unique.sql`
-  needed it for its `ALTER TABLE … DROP INDEX` rebuild path. That claim was falsified by
-  execution on MySQL 8.0.46 (the version the CI service and the `mysql:8.0` deploy family
-  run): a user holding exactly the grants above — `SHOW GRANTS` captured, no `DROP` anywhere —
-  completed both a standalone `ALTER TABLE … DROP INDEX` (rc 0) and the full fresh-install
-  chain (executed on 2026-11-11 when the chain was 37 migrations, 001–051 with gaps; later
-  migrations 052–068 postdate that proof) including 049's composite `MODIFY` + `ADD UNIQUE` + drop of
-  010's `idx_token_hash`; `SHOW INDEX` confirmed the plain index gone and
-  `uk_invite_links_token_hash` in its place. Index drops ride the `ALTER` privilege.
+- `DROP` IS required, since migration `071_drop_shared_libraries.sql` removes a table.
+  It is the only privilege the chain needs that is not a DML or a `CREATE`/`ALTER` shape:
+  index drops do **not** need it. That distinction is measured, not assumed — an earlier
+  version of this note claimed `049_invite_token_hash_unique.sql` needed `DROP` for its
+  `ALTER TABLE … DROP INDEX` rebuild path, and the claim was falsified by execution on
+  MySQL 8.0.46 (the version the CI service and the `mysql:8.0` deploy family run): a user
+  holding exactly the grants above **minus `DROP`** — `SHOW GRANTS` captured, no `DROP`
+  anywhere — completed both a standalone `ALTER TABLE … DROP INDEX` (rc 0) and the full
+  fresh-install chain (executed on 2026-11-11 when the chain was 37 migrations, 001–051
+  with gaps; later migrations 052–068 postdate that proof) including 049's composite
+  `MODIFY` + `ADD UNIQUE` + drop of 010's `idx_token_hash`; `SHOW INDEX` confirmed the
+  plain index gone and `uk_invite_links_token_hash` in its place. Index drops ride the
+  `ALTER` privilege; table drops ride `DROP`, which is why 071 is the file that moved this
+  line. A hub user still holding the pre-071 set fails there with a 1142 naming the
+  privilege, the user and the table — repair with the `GRANT` above plus `FLUSH PRIVILEGES`.
 - If the Hub runs on a **different host** than MySQL, create the user for that host (or `'%'`)
   and set `HUB_DB_HOST` accordingly. Make sure MySQL's `bind-address` allows remote connections.
 - MySQL distinguishes `'localhost'` (unix socket) from `'127.0.0.1'` (TCP). The Hub uses TCP, so
@@ -1594,7 +1601,7 @@ A deployment running a non-default sql_mode must re-verify both paths.
 | `server_heartbeats` | Recent heartbeats for liveness and clock-skew detection |
 | `server_libraries` | Libraries reported by servers via heartbeat |
 | `server_library_hashes` | SHA-256 over each server's canonical library list, so heartbeats skip redundant library re-upserts when the list is unchanged |
-| `shared_libraries` | Library grants from a server owner to another user |
+| `shared_libraries` | 003's first-attempt grant table — created by the chain's history and **retired by migration `071_drop_shared_libraries.sql`**, so the end state of a fresh install carries no such table; `library_shares` + `server_libraries` is the sharing surface |
 | `library_shares` | Per-library shares with read-only / read-write levels |
 | `dns_challenges` | DNS-01 challenge records for subdomain TLS |
 | **Relay** | |
