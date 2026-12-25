@@ -168,6 +168,7 @@ class MigrationRunner
         $this->ensureTrackingTable();
         $ledger = $this->loadLedger();
         $files = $this->discoverFiles();
+        $this->warnOrphanedLedgerRows($ledger, $files);
         $ranNow = [];
         /** @var array<string, string> $deferredChecksums filename => checksum */
         $deferredChecksums = [];
@@ -549,6 +550,41 @@ class MigrationRunner
             // (still without re-executing) by run()'s post-loop flush or, failing
             // that, on the next run.
             return false;
+        }
+    }
+
+    /**
+     * Emit a WARNING for every ledger row whose migration file has vanished
+     * from disk (an orphaned row). Such a row means the tracking table claims
+     * a schema state nothing on disk can reproduce: a fresh deploy would
+     * silently skip a migration it has no file for, and the row can never be
+     * re-verified or re-applied. The run does NOT fail over this — the
+     * database is already in the recorded state and hard-stopping a boot on a
+     * bookkeeping gap is worse than naming it — but a skip must never be
+     * silent, so each orphan is logged on the same channel as the divergence
+     * WARNING below. A ledger whose every row has its file on disk emits
+     * nothing.
+     *
+     * @param array<string, string|null> $ledger filename => checksum map loaded from the tracking table.
+     * @param list<string>               $files  Absolute paths of the migration files discovered on disk.
+     */
+    private function warnOrphanedLedgerRows(array $ledger, array $files): void
+    {
+        $onDisk = [];
+        foreach ($files as $file) {
+            $onDisk[basename($file)] = true;
+        }
+
+        foreach (array_keys($ledger) as $filename) {
+            if (isset($onDisk[$filename])) {
+                continue;
+            }
+            error_log(sprintf(
+                '[phlix-hub][MigrationRunner] WARNING: migration %s is recorded as applied but its file is '
+                . 'missing from %s (orphaned ledger row); the recorded schema state cannot be re-applied.',
+                $filename,
+                $this->migrationsDir,
+            ));
         }
     }
 

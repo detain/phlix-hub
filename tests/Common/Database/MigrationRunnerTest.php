@@ -381,6 +381,91 @@ final class MigrationRunnerTest extends TestCase
         self::assertStringContainsString('001_a.sql', $log);
     }
 
+    /**
+     * S-edge-029 (phlix-hub-edge-036): a ledger row whose migration file has
+     * vanished from disk is an orphan — the tracking table claims a schema
+     * state nothing on disk can reproduce. The runner must NAME the orphan on
+     * the warning channel, and must still succeed: the database is already in
+     * the recorded state, so hard-failing the boot over a bookkeeping gap is
+     * worse than surfacing it.
+     */
+    public function testRunWarnsOnOrphanedLedgerRowWithoutFailing(): void
+    {
+        $content = 'CREATE TABLE foo (id INT);';
+        file_put_contents($this->migrationsDir . '/001_a.sql', $content);
+        // 002_gone.sql is deliberately NOT written: recorded, but vanished.
+
+        $db = $this->createMock(Connection::class);
+        $executed = [];
+        $db->method('query')
+            ->willReturnCallback(function ($sql, $params = null) use (&$executed, $content) {
+                if (is_string($sql) && str_contains($sql, 'SELECT filename')) {
+                    return [
+                        ['filename' => '001_a.sql', 'checksum' => MigrationRunner::checksum($content)],
+                        ['filename' => '002_gone.sql', 'checksum' => str_repeat('a', 32)],
+                    ];
+                }
+                $executed[] = is_string($sql) ? $sql : '';
+                return null;
+            });
+
+        $logFile = (string) tempnam(sys_get_temp_dir(), 'phlix-hub-mig-log-');
+        $previous = ini_set('error_log', $logFile);
+
+        $runner = new MigrationRunner($db, $this->migrationsDir);
+        $applied = $runner->run();
+
+        ini_set('error_log', $previous === false ? '' : $previous);
+        $log = (string) @file_get_contents($logFile);
+        @unlink($logFile);
+
+        self::assertSame([], $applied, 'An orphaned ledger row must not fail the run or execute anything.');
+        self::assertCount(
+            0,
+            array_filter($executed, static fn (string $s): bool => str_contains($s, 'CREATE TABLE foo')),
+            'The orphan warning must not re-apply any migration.',
+        );
+        self::assertStringContainsString('WARNING', $log, 'The orphan must be warned about.');
+        self::assertStringContainsString('002_gone.sql', $log, 'The WARNING must name the orphan.');
+        self::assertStringNotContainsString(
+            '001_a.sql',
+            $log,
+            'A recorded file whose .sql is on disk must stay silent.',
+        );
+    }
+
+    /**
+     * S-edge-029: the empty-diff case — every ledger row has its file on disk
+     * — emits nothing. The warning channel stays reserved for real drift.
+     */
+    public function testRunEmitsNoOrphanWarningWhenEveryLedgerRowHasItsFile(): void
+    {
+        $content = 'CREATE TABLE foo (id INT);';
+        file_put_contents($this->migrationsDir . '/001_a.sql', $content);
+
+        $db = $this->createMock(Connection::class);
+        $db->method('query')
+            ->willReturnCallback(function ($sql, $params = null) use ($content) {
+                if (is_string($sql) && str_contains($sql, 'SELECT filename')) {
+                    return [['filename' => '001_a.sql', 'checksum' => MigrationRunner::checksum($content)]];
+                }
+                return null;
+            });
+
+        $logFile = (string) tempnam(sys_get_temp_dir(), 'phlix-hub-mig-log-');
+        $previous = ini_set('error_log', $logFile);
+
+        $runner = new MigrationRunner($db, $this->migrationsDir);
+        $applied = $runner->run();
+
+        ini_set('error_log', $previous === false ? '' : $previous);
+        $log = (string) @file_get_contents($logFile);
+        @unlink($logFile);
+
+        self::assertSame([], $applied);
+        self::assertSame('', trim($log), 'A complete ledger must emit no warnings. Emitted: ' . $log);
+    }
+
     public function testRunBackfillsNullChecksumWithoutReapplying(): void
     {
         // THE backfill-safety scenario: a row recorded before HB-4.11 added the
