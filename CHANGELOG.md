@@ -12,6 +12,22 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-once-014] — Hub settings config include failure/non-array return now logs at error level — 2026-12-24
+
+- Finding phlix-hub-once-036: a `config/<file>.php` that exists but whose
+  include fails, or that returns a non-array, degraded exactly like an
+  absent file — a silent null default — so a broken deploy read as "no
+  default configured" with no trace. `HubSettingsRepository::loadConfig()`
+  now announces both arms at error level on the hub channel, naming the
+  file path, the failure shape (include failed vs the returned type) and
+  the null-default fallback in effect.
+- A genuinely missing file stays silent: that is the normal "unknown
+  config file" answer, not a broken deploy. The per-file cache collapses
+  each announce to one line per file per repository instance.
+- Tests: `HubSettingsRepositoryTest` gains three cases driving the two
+  loud arms and the silent arm through `TempLoggerCapture`, asserting the
+  captured ERROR line names the injected path and the fallback.
+
 ### Security [S-once-008] — README secret-example hygiene: JSON-escaped login body, dedicated test DB user — 2026-12-24
 
 - Findings phlix-hub-once-056/057: two README examples taught bad password

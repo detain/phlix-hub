@@ -12,6 +12,8 @@ declare(strict_types=1);
 namespace Phlix\Hub\Hub;
 
 use Phlix\Shared\Database\UpsertSyntax;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Support\Ids;
 use Phlix\Shared\Settings\SettingsCodec;
 use Workerman\MySQL\Connection;
@@ -671,7 +673,11 @@ class HubSettingsRepository
      * @param string $file Config file segment (no extension), e.g. `server`.
      *
      * @return array<array-key, mixed>|null Decoded config, or null when
-     *         missing / not an array.
+     *         missing / not an array. A file that EXISTS but whose include
+     *         fails, or that returns a non-array, is announced at error
+     *         level before the null fallback (finding phlix-hub-once-036);
+     *         a genuinely missing file stays silent — it is the normal
+     *         "unknown config file" answer, not a broken deploy.
      */
     private function loadConfig(string $file): ?array
     {
@@ -697,6 +703,45 @@ class HubSettingsRepository
          */
         $loaded = @include $path;
 
-        return $this->configCache[$file] = is_array($loaded) ? $loaded : null;
+        // Finding phlix-hub-once-036 (S-once-014): a config file that is
+        // present but broken previously degraded exactly like an absent
+        // one — a silent null default. That is the worst shape of the
+        // degrade: the operator's override machinery reads as "no default
+        // configured" while the file sits right there, unreadable or
+        // mis-shaped. Announce it at error level, naming the file and the
+        // fallback in effect. PHP cannot distinguish an include that
+        // failed from one that returned false, so the false arm reports
+        // both shapes. The per-file cache above keeps this to one line
+        // per file per repository instead of one per getDefault() call.
+        if ($loaded === false) {
+            LoggerFactory::get(LogChannels::HUB)->error(
+                sprintf(
+                    'hub-settings config include failed for %s (unreadable or it returned false);'
+                    . ' falling back to a null default for the "%s" config file',
+                    $path,
+                    $file,
+                ),
+                ['path' => $path, 'file' => $file, 'reason' => 'include-failed'],
+            );
+
+            return $this->configCache[$file] = null;
+        }
+
+        if (!is_array($loaded)) {
+            LoggerFactory::get(LogChannels::HUB)->error(
+                sprintf(
+                    'hub-settings config %s returned %s instead of an array;'
+                    . ' falling back to a null default for the "%s" config file',
+                    $path,
+                    gettype($loaded),
+                    $file,
+                ),
+                ['path' => $path, 'file' => $file, 'reason' => 'non-array-return'],
+            );
+
+            return $this->configCache[$file] = null;
+        }
+
+        return $this->configCache[$file] = $loaded;
     }
 }

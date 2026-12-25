@@ -8,6 +8,7 @@ use InvalidArgumentException;
 use JsonException;
 use Phlix\Hub\Hub\HubSettingsRepository;
 use Phlix\Hub\Tests\Support\InMemoryHubSettingsConnection;
+use Phlix\Hub\Tests\Support\TempLoggerCapture;
 use Phlix\Shared\Database\UpsertSyntax;
 use Phlix\Shared\Settings\SettingsCodec;
 use PHPUnit\Framework\TestCase;
@@ -35,6 +36,8 @@ use Workerman\MySQL\Connection;
  */
 final class HubSettingsRepositoryTest extends TestCase
 {
+    use TempLoggerCapture;
+
     private function repo(Connection $db, ?string $configDir = null): HubSettingsRepository
     {
         return new HubSettingsRepository($db, $configDir);
@@ -323,6 +326,96 @@ final class HubSettingsRepositoryTest extends TestCase
 
         self::assertSame([], $result['overridden']);
         self::assertArrayHasKey('auth.access_ttl', $result['values']);
+    }
+
+    // -------------------- config include failure logging (finding phlix-hub-once-036)
+
+    /**
+     * Acceptance (S-once-014): a config file that exists but whose include
+     * fails (yields false — PHP cannot distinguish a read failure from a
+     * literal `return false`) must announce itself at error level, naming
+     * the file path and the null-default fallback, instead of degrading
+     * silently like an absent file. The per-file cache leg pins that the
+     * announcement is once per file per repository, not once per read.
+     */
+    public function testAFailingConfigIncludeLogsAnErrorNamingTheFileAndFallback(): void
+    {
+        $dir = sys_get_temp_dir() . '/phlix-hub-once014-' . bin2hex(random_bytes(6));
+        self::assertTrue(mkdir($dir, 0700, true), 'scratch config dir must be creatable');
+        $path = $dir . '/broken.php';
+        self::assertIsInt(file_put_contents($path, '<?php return false;'));
+
+        $this->startLoggerCapture();
+        try {
+            $repo = $this->repo($this->noRowsDb(), $dir);
+            self::assertNull($repo->getDefault('broken.any_key'));
+            self::assertNull($repo->getDefault('broken.again_key'), 'second read rides the cache');
+
+            $log = $this->capturedLoggerOutput();
+            self::assertStringContainsString('ERROR', $log, 'the announce must be error-level');
+            self::assertStringContainsString($path, $log, 'the line must name the failing file');
+            self::assertStringContainsString('include failed', $log);
+            self::assertStringContainsString('falling back to a null default', $log, 'the line must name the fallback');
+            self::assertSame(
+                1,
+                substr_count($log, 'include failed'),
+                'the cache must collapse repeat reads to one line per file'
+            );
+        } finally {
+            $this->stopLoggerCapture();
+            @unlink($path);
+            @rmdir($dir);
+        }
+    }
+
+    /**
+     * The sibling arm: the file includes fine but returns a non-array —
+     * same error-level announce, naming the returned type so an operator
+     * can tell "broken" from "mis-shaped".
+     */
+    public function testANonArrayConfigReturnLogsAnErrorNamingTheFileAndFallback(): void
+    {
+        $dir = sys_get_temp_dir() . '/phlix-hub-once014-' . bin2hex(random_bytes(6));
+        self::assertTrue(mkdir($dir, 0700, true), 'scratch config dir must be creatable');
+        $path = $dir . '/scalar.php';
+        self::assertIsInt(file_put_contents($path, '<?php return "not an array";'));
+
+        $this->startLoggerCapture();
+        try {
+            $repo = $this->repo($this->noRowsDb(), $dir);
+            self::assertNull($repo->getDefault('scalar.any_key'));
+
+            $log = $this->capturedLoggerOutput();
+            self::assertStringContainsString('ERROR', $log, 'the announce must be error-level');
+            self::assertStringContainsString($path, $log, 'the line must name the mis-shaped file');
+            self::assertStringContainsString('returned string instead of an array', $log);
+            self::assertStringContainsString('falling back to a null default', $log, 'the line must name the fallback');
+        } finally {
+            $this->stopLoggerCapture();
+            @unlink($path);
+            @rmdir($dir);
+        }
+    }
+
+    /**
+     * The negative leg: a genuinely absent config file is the normal
+     * "unknown file" answer, not a broken deploy — it must stay silent,
+     * or every typo'd allow-list probe would shout.
+     */
+    public function testAMissingConfigFileStillDegradesSilently(): void
+    {
+        $dir = sys_get_temp_dir() . '/phlix-hub-once014-' . bin2hex(random_bytes(6));
+        self::assertTrue(mkdir($dir, 0700, true), 'scratch config dir must be creatable');
+
+        $this->startLoggerCapture();
+        try {
+            self::assertNull($this->repo($this->noRowsDb(), $dir)->getDefault('nosuchfile.key'));
+
+            self::assertSame('', $this->capturedLoggerOutput(), 'an absent file must not log');
+        } finally {
+            $this->stopLoggerCapture();
+            @rmdir($dir);
+        }
     }
 
     // -------------------------------------------------------- ALLOWED_KEYS
