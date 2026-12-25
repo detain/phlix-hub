@@ -12,6 +12,22 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-once-022] — Browser-facing HTML 404 gains a route back to the portal — 2026-12-24
+
+- Finding phlix-hub-once-092: the HTML-negotiated 404 page was text-bare —
+  correct headers and no path interpolation, but no link home, unlike
+  every other hub HTML surface. A visitor who mistyped a page URL hit a
+  dead-end paragraph telling them to "open the portal from the hub root"
+  with nothing to click.
+- The page body now carries one static link,
+  `<a href="/app/servers">return to the portal</a>`, replacing the
+  hub-root sentence. The link is a compile-time literal: the requested
+  path is still never interpolated into the body, and the response
+  headers are unchanged.
+- Tests: `RouterTest::testHtml404PageLinksToThePortalAndNeverInterpolatesThePath`
+  pins the link, and asserts a `<script>` probe in the path stays out of
+  the reply raw, escaped and in fragments.
+
 ### Fixed [S-once-014] — Hub settings config include failure/non-array return now logs at error level — 2026-12-24
 
 - Finding phlix-hub-once-036: a `config/<file>.php` that exists but whose

@@ -727,6 +727,13 @@ final class Router
      * under `Accept: text/html`. Zero new wire codes: the HTML arm carries
      * no code at all (it is not an API surface) and the JSON arm is the
      * untouched registered `not_found` frame.
+     *
+     * S-once-022 (hub-once-092) gives that human page a route home: one
+     * static link to `/app/servers`, the portal's server list. The link is
+     * a compile-time literal — the requested path is never interpolated
+     * into the body — so the page cannot carry attacker-controlled bytes
+     * (pinned by RouterTest: a `<script>` probe in the path stays out of
+     * the reply raw and escaped alike). Headers are untouched by this.
      */
     private function notFound(Request $request): Response
     {
@@ -743,7 +750,7 @@ final class Router
                     . '<body>'
                     . '<h1>404 — Page not found</h1>'
                     . '<p>This hub has no page at that address. Check the URL, '
-                    . 'or open the portal from the hub root.</p>'
+                    . 'or <a href="/app/servers">return to the portal</a>.</p>'
                     . '</body>'
                     . '</html>'
                 );

@@ -278,6 +278,35 @@ final class RouterTest extends TestCase
         self::assertStringNotContainsString('not_found', $body, 'the machine code never rides the human page');
     }
 
+    /**
+     * S-once-022 (hub-once-092): the human 404 page carries a route home —
+     * a static link to the portal's server list — and nothing else. The
+     * link is a compile-time literal, so the requested path never rides the
+     * body: a script-shaped probe stays out raw AND escaped, and the
+     * response headers are exactly the ones the pre-link page sent.
+     */
+    public function testHtml404PageLinksToThePortalAndNeverInterpolatesThePath(): void
+    {
+        $router = new Router();
+        $router->get('/path', static fn (Request $r, array $p): Response => (new Response())->status(200));
+
+        $probe = '/never-registered/<script>alert(1)</script>';
+        $miss = $router->dispatch($this->requestWithAccept('GET', $probe, 'text/html'));
+
+        self::assertSame(404, $miss->statusCode);
+        self::assertSame('text/html; charset=utf-8', $miss->headers['Content-Type'] ?? null);
+
+        $body = (string) $miss->body;
+        self::assertStringContainsString('<a href="/app/servers">return to the portal</a>', $body);
+        self::assertStringNotContainsString('<script>', $body, 'no path bytes ride the 404 page raw');
+        self::assertStringNotContainsString('alert(1)', $body, 'nor any fragment of them');
+        self::assertStringNotContainsString(
+            htmlspecialchars($probe, ENT_QUOTES),
+            $body,
+            'nor an escaped form of them — the body is a fixed literal'
+        );
+    }
+
     public function testHtmlAcceptOnApiPathKeepsTheJsonEnvelope(): void
     {
         $router = new Router();
