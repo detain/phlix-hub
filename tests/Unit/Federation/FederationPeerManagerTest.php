@@ -698,6 +698,79 @@ final class FederationPeerManagerTest extends TestCase
     }
 
     /**
+     * S-tunnel-012 (hub-tunnel-012): a VALIDLY SIGNED ack that names no
+     * master identity (`master_hub_id` empty) is a ceremony failure, not a
+     * silent skip of the bind. It used to complete with channelVerified=true
+     * over a permanently unbound peer row — the invisible split posture in
+     * which DATA offers were tolerated while admin_delegation refused.
+     */
+    public function testHelloAckWithEmptyMasterIdentityIsRefused(): void
+    {
+        $this->setMasterPeerId('peer-master-1');
+        $this->hubRepo->method('getHubConfig')->willReturn(['id' => 'own-leaf-id']);
+        $this->hubRepo->method('getPeerById')->with('peer-master-1')->willReturn($this->masterPeerRow(
+            base64_encode(sodium_crypto_sign_publickey($this->masterKp)),
+            null,
+        ));
+        $this->hubRepo->expects(self::never())->method('setPeerLeafHubId');
+        $this->sessions->expects(self::never())->method('registerSession');
+        $this->audit->expects(self::once())
+            ->method('logHubConnect')
+            ->with(self::anything(), self::anything(), self::anything(), false, 'hello_ack_missing_master_identity');
+
+        $this->invokeHandleHelloAck($this->signedAck(
+            sodium_crypto_sign_secretkey($this->masterKp),
+            's1',
+            '',
+        ));
+
+        self::assertNull($this->readProperty('sessionId'), 'Empty-identity ack must not adopt the session');
+        self::assertFalse(
+            (bool) $this->readProperty('channelVerified'),
+            'Empty-identity ack must not verify the channel',
+        );
+    }
+
+    /**
+     * S-tunnel-012: the acceptance pin — DATA tolerance and
+     * admin_delegation refusal can no longer diverge. An empty-identity ack
+     * (signed by the REAL master key, so the old code completed the ceremony)
+     * must leave the channel unverified, which drops the DATA frame at the
+     * H-4 gate outright: no share offer is tolerated and no delegation is
+     * refused-on-unbound either — both arms share one posture.
+     */
+    public function testEmptyIdentityAckCannotSplitDataToleranceFromDelegationRefusal(): void
+    {
+        $this->setMasterPeerId('peer-master-1');
+        $this->hubRepo->method('getHubConfig')->willReturn(['id' => 'own-leaf-id']);
+        $this->hubRepo->method('getPeerById')->with('peer-master-1')->willReturn($this->masterPeerRow(
+            base64_encode(sodium_crypto_sign_publickey($this->masterKp)),
+            null,
+        ));
+
+        $this->invokeHandleHelloAck($this->signedAck(
+            sodium_crypto_sign_secretkey($this->masterKp),
+            's1',
+            '',
+        ));
+        self::assertFalse((bool) $this->readProperty('channelVerified'));
+
+        $this->libraryShares->expects(self::never())->method('handleIncomingOffer');
+        $this->adminDel->expects(self::never())->method('grant');
+        $this->adminDel->expects(self::never())->method('revoke');
+        $this->audit->expects(self::once())
+            ->method('logFailedAuth')
+            ->with('federation_data_frame_before_verification', self::anything());
+
+        $this->invokeHandleDataFrame(json_encode([
+            'shares' => [['peer_id' => 'master-hub-uuid', 'share_id' => 'sh-1']],
+            'user_id' => 'u-1',
+            'peer_id' => 'master-hub-uuid',
+            'action' => 'grant',
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    /**
      * M-8 + H-4: a VALID signed ack binds the reported master identity and
      * the leaf registers its local mirror session under the DIALED peer id —
      * not via the old getConnectedPeers()[0] probe that found nothing while

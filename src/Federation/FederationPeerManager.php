@@ -2224,6 +2224,15 @@ class FederationPeerManager
      * foreignly-signed acks are refused before any of the ack's claims
      * (identity binding included) touch state — close + audit-fail + backoff.
      *
+     * S-tunnel-012 (finding hub-tunnel-012): a validly signed ack that names
+     * NO master identity (`master_hub_id` empty or absent) is itself a
+     * ceremony failure. Completing on it left `channelVerified` true over a
+     * permanently unbound peer row — the split posture where DATA offers
+     * were tolerated (M-5 rebase skips the cross-check while unbound) while
+     * admin_delegation refused (`admin_delegation_no_bound_peer`). A verified
+     * channel now always carries a binding: the refusal is checked AFTER the
+     * signature, like every other claim in the frame.
+     *
      * @param array<string, mixed> $msg Decoded JSON payload.
      *
      * @return void
@@ -2323,12 +2332,27 @@ class FederationPeerManager
             return;
         }
 
-        if ($boundHubId !== '' && $ackHubId !== '' && $boundHubId !== $ackHubId) {
+        // S-tunnel-012 (hub-tunnel-012): a signed ack that names NO master
+        // identity cannot complete the ceremony. Completing on it used to
+        // leave channelVerified=true over a permanently unbound peer row —
+        // the split posture where DATA offers were tolerated (M-5 rebase
+        // skips its cross-check while unbound) while admin_delegation
+        // refused. Proof-before-claims still holds: this sits AFTER the
+        // signature check, so an unsigned or foreignly-signed empty-id ack
+        // keeps refusing as a proof failure, never as this claim refusal.
+        // Beyond this gate $ackHubId is a non-empty string, so the M-8 arms
+        // below no longer re-test it.
+        if ($ackHubId === '') {
+            $this->refuseHelloAck($hubId, $peerName, $ackHubId, 'hello_ack_missing_master_identity');
+            return;
+        }
+
+        if ($boundHubId !== '' && $boundHubId !== $ackHubId) {
             $this->refuseHelloAck($hubId, $peerName, $ackHubId, 'hello_ack_identity_mismatch');
             return;
         }
 
-        if ($boundHubId === '' && $ackHubId !== '') {
+        if ($boundHubId === '') {
             $this->hubRepo->setPeerLeafHubId($this->masterPeerId, $ackHubId);
         }
 
