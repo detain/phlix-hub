@@ -12,7 +12,31 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
-### Fixed [S-once-022] — Browser-facing HTML 404 gains a route back to the portal — 2026-12-24
+### Fixed [S-tunnel-017] — Federation session reap rides an (alive, last_heartbeat_at) composite — 2026-12-24
+
+- Finding hub-tunnel-017: `FederationSessionManager::reapDeadSessions()` ticks
+  every 60 seconds asking `WHERE alive = 1 AND last_heartbeat_at < ...`, and
+  `028_federation` gave `federation_sessions` no key that leads that pair —
+  `idx_peer_alive (peer_id, alive)` hides `alive` behind a peer equality the
+  sweep does not carry, and `idx_last_heartbeat` ranges the timestamp across
+  every row regardless of liveness. The dead backlog is structural, not
+  incidental: the reap only MARKS rows `alive = 0` and
+  `ServerReaper::sweepDeadFederationSessions()` deletes beyond a DAY, so
+  between the two legs a week of flapping peers leaves a week of rows already
+  past the reap cutoff, and each tick re-read all of them.
+- Migration `069_federation_session_reap_index` adds
+  `idx_federation_sessions_alive_heartbeat (alive, last_heartbeat_at)` — the
+  equality opens one of two small B-tree regions and the cutoff ranges inside
+  it, so the sweep reads the stale-live rows and nothing else. The same key
+  serves the retention leg's `alive = 0` pair with no filesort. The 057/061
+  replay-safe shape guard makes the apply a no-op when the shape is already
+  present; 028's two keys stay exactly where they were.
+- Tests: `FederationSessionReapIndexMigrationTest` pins the index columns, the
+  guard's shape string, the least-privilege online-DDL envelope, and that
+  neither 028 key satisfies the probe; `FederationSessionReapIndexRealDbTest`
+  applies the chain against a real InnoDB, lists the composite in
+  `possible_keys` for both timer predicates, and walks both arms of the replay
+  guard. `MigrationFileTest`'s enumerated roster gains 069.
 
 - Finding phlix-hub-once-092: the HTML-negotiated 404 page was text-bare —
   correct headers and no path interpolation, but no link home, unlike

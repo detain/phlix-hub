@@ -522,6 +522,23 @@ class FederationSessionManager
      * second DELETE here would race that owner for the same rows — one
      * sweep per table is the law.
      *
+     * ⚠ hub-tunnel-017: the two-phase split above is what makes this query
+     * cheap rather than expensive. It selects `alive = 1` rows only, but every
+     * dead row it leaves behind still carries a `last_heartbeat_at` past this
+     * cutoff — the marking reaper never rewrites it, and the retention sweep
+     * only deletes beyond a DAY — so on a hub with a week of flapping peers the
+     * backlog is real, and an index that ranges the timestamp without first
+     * confining `alive` re-reads all of it on every 60-second tick. That is why
+     * migration `069_federation_session_reap_index` adds the composite
+     * `(alive, last_heartbeat_at)`: the equality opens the region, the cutoff
+     * ranges inside it, and the dead backlog sits in the other region untouched.
+     * The shape is pinned by
+     * {@see \Phlix\Hub\Tests\Unit\Migrations\FederationSessionReapIndexMigrationTest}
+     * and exercised against a real InnoDB by
+     * {@see \Phlix\Hub\Tests\Integration\Hub\FederationSessionReapIndexRealDbTest};
+     * keep the predicate's alive-equality form if this WHERE clause is ever
+     * edited, or the index stops being usable.
+     *
      * @param int $thresholdSeconds Sessions alive longer than this without heartbeat are reaped.
      *
      * @return int Number of sessions reaped.

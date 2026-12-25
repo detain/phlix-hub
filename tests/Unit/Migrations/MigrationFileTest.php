@@ -126,6 +126,7 @@ final class MigrationFileTest extends TestCase
             '066_invite_links_revoked_at.sql',
             '067_requests_arr_dedup.sql',
             '068_auth_token_sessions_cleanup.sql',
+            '069_federation_session_reap_index.sql',
         ];
 
         $files = array_map('basename', glob(self::MIGRATIONS_DIR . '/*.sql') ?: []);
