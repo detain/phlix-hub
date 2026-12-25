@@ -28,7 +28,9 @@ use Workerman\MySQL\Connection;
 class FederationLibraryShareRepository
 {
     /**
-     * Wire-facing shape law for every id in an incoming offer (M-HUB-29).
+     * Wire-facing shape law for every id the peer hubs hand this class —
+     * the incoming-offer fields and the revocation ids alike (M-HUB-29,
+     * hub-tunnel-026).
      *
      * `id`, `peer_id` and `library_id` land in CHAR(36) columns whose values
      * are minted as UUID v4 by the ORIGIN hub; anything else is a malformed
@@ -354,6 +356,16 @@ class FederationLibraryShareRepository
      * revoked share is no longer an offer awaiting a decision — so the row is
      * deleted rather than re-labelled.
      *
+     * hub-tunnel-026: the revocation carries a WIRE share id (the offering
+     * hub's own minted UUID, relayed verbatim by {@see
+     * FederationFrameHandler::handleDataFrame()} and {@see
+     * \Phlix\Hub\Federation\FederationPeerManager}), so it enforces the SAME
+     * parse-or-refuse valve as {@see handleIncomingOffer()} — the sibling
+     * sink's law that the boundary parses and the SQL never re-validates.
+     * Pre-fix, only emptiness was checked: a malformed id reached the DELETE
+     * as an opaque string (PK miss, silent no-op) — an inconsistency with the
+     * offer path that let hostile input pick WHICH refusal arm ran.
+     *
      * Scoped by the LOCAL peer FK, not just the wire offer id: share ids are
      * minted by each origin hub's row space, so two peers could theoretically
      * collide on an id — a revocation from B must never delete A's offer.
@@ -365,7 +377,11 @@ class FederationLibraryShareRepository
      */
     public function deleteIncomingOffer(string $id, string $peerId): void
     {
-        if ($id === '' || $peerId === '') {
+        if (
+            !preg_match(self::UUID_PATTERN, $id)
+            || !preg_match(self::UUID_PATTERN, $peerId)
+        ) {
+            $this->refuseOffer('malformed revocation id (id/peer_id must be UUIDs)', $id, $peerId, '');
             return;
         }
 

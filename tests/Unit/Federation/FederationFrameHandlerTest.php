@@ -1025,7 +1025,7 @@ final class FederationFrameHandlerTest extends TestCase
             ['shares' => [['id' => 'offer-1', 'peer_id' => 'leaf-hub-1', 'library_id' => 'l']]],
             JSON_THROW_ON_ERROR,
         );
-        $handler->handleBinaryFrame('leaf-hub-1', $payload, 5); // DATA, channel NOT verified
+        $handler->handleBinaryFrame('leaf-hub-1', $payload, 5, $conn); // DATA, channel NOT verified
 
         // Same payload IS processed once the channel is verified — the gate is
         // the only difference between drop and process.
@@ -1034,7 +1034,7 @@ final class FederationFrameHandlerTest extends TestCase
         $hubRepo2->method('getPeerById')->willReturn($this->peerRow('connected'));
         $shares2 = $this->createMock(FederationLibraryShareRepository::class);
         $shares2->expects(self::once())->method('handleIncomingOffer');
-        $this->handler($hubRepo2, libraryShares: $shares2)->handleBinaryFrame('leaf-hub-1', $payload, 5);
+        $this->handler($hubRepo2, libraryShares: $shares2)->handleBinaryFrame('leaf-hub-1', $payload, 5, $conn);
     }
 
     /**
@@ -1162,6 +1162,7 @@ final class FederationFrameHandlerTest extends TestCase
             'leaf-hub-1',
             '{"shares":[{"id":"o","peer_id":"leaf-hub-1","library_id":"l"}]}',
             5,
+            $current,
         );
 
         // Control: the CURRENT socket completes its own ceremony and verifies.
@@ -1192,6 +1193,181 @@ final class FederationFrameHandlerTest extends TestCase
         );
     }
 
+    // ------------------------------------------------- binary lane (S-tunnel-051)
+
+    /**
+     * hub-tunnel-029: the identity-of-carrier law the text lane states
+     * (capture the object, compare by identity, a stale carrier is inert)
+     * now binds the binary lane too — handleBinaryFrame threads the
+     * ConnectionInterface the bytes arrived on. A DISCONNECTED/DATA frame
+     * delivered over a SUPERSEDED socket must act on NOTHING: neither the
+     * successor's session (the old arms resolved their target by hub id, so
+     * stale bytes tore down the live link) nor the offer sink behind the
+     * successor's verification stamp. The control leg proves the live
+     * carrier still reaches the sink — the gate, not the payload, is the
+     * difference.
+     */
+    public function testBinaryFrameOverStaleCarrierIsInert(): void
+    {
+        $stale = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $stale);
+
+        // Unverified incumbent: the successor may register (S-tunnel-06).
+        $current = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $current);
+        $this->realConnMgr->markVerified('leaf-hub-1', $current);
+
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->expects(self::never())->method('getPeerById');
+
+        $shares = $this->createMock(FederationLibraryShareRepository::class);
+        $shares->expects(self::never())->method('handleIncomingOffer');
+        $shares->expects(self::never())->method('deleteIncomingOffer');
+
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->expects(self::never())->method('logFailedAuth');
+        $audit->expects(self::never())->method('logHubDisconnect');
+
+        $handler = $this->handler($hubRepo, libraryShares: $shares, audit: $audit);
+
+        // DATA over the dead socket: inert — no state read at all.
+        $handler->handleBinaryFrame(
+            'leaf-hub-1',
+            '{"shares":[{"id":"o","peer_id":"leaf-hub-1","library_id":"l"}]}',
+            5,
+            $stale,
+        );
+        // DISCONNECTED over the dead socket: must neither unmap nor close
+        // the live successor link.
+        $handler->handleBinaryFrame('leaf-hub-1', '{"reason":"bye"}', 7, $stale);
+
+        self::assertTrue($this->realConnMgr->isConnected('leaf-hub-1'), 'Live link must survive stale bytes');
+        self::assertTrue($this->realConnMgr->isVerified('leaf-hub-1'), 'Stamp must survive stale bytes');
+        self::assertSame(0, $this->closeCountOf($current), 'The successor socket must not be closed');
+
+        $log = $this->capturedFrameLog();
+        self::assertStringContainsString('superseded carrier connection', $log, 'the drop is loud in the file log');
+        self::assertStringContainsString('suppressed-stale-carrier', $log, 'and states its audit suppression');
+
+        // Control: the SAME DATA payload over the live carrier reaches the sink.
+        $shares2 = $this->createMock(FederationLibraryShareRepository::class);
+        $shares2->expects(self::once())->method('handleIncomingOffer');
+        $hubRepo2 = $this->createMock(FederationHubRepository::class);
+        $hubRepo2->method('getPeerById')->willReturn($this->peerRow('connected'));
+        $this->handler($hubRepo2, libraryShares: $shares2)->handleBinaryFrame(
+            'leaf-hub-1',
+            '{"shares":[{"id":"o","peer_id":"leaf-hub-1","library_id":"l"}]}',
+            5,
+            $current,
+        );
+    }
+
+    /**
+     * hub-tunnel-029: the stale-carrier drop counter follows the sibling
+     * hot-path law — first + every 20th, never one line per frame.
+     */
+    public function testStaleCarrierDropIsAnnouncedAndRateLimited(): void
+    {
+        $stale = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $stale);
+        $current = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $current);
+
+        $handler = $this->handler();
+        for ($attempt = 0; $attempt < 25; $attempt++) {
+            $handler->handleBinaryFrame('leaf-hub-1', '{"shares":[]}', 5, $stale);
+        }
+
+        $log = $this->capturedFrameLog();
+        self::assertSame(
+            2,
+            substr_count($log, 'superseded carrier connection'),
+            '25 stale drops must announce exactly twice (first + twentieth)',
+        );
+    }
+
+    /**
+     * hub-tunnel-025: a DECLARED peer_id that is not a string used to slip
+     * past the provenance cross-check untouched (the is_string() guard made
+     * the check silently optional). Present-but-not-string is now refused;
+     * ABSENT stays tolerated — the local FK is stamped from the transport
+     * identity either way.
+     */
+    public function testDataFrameRefusesNonStringDeclaredPeerId(): void
+    {
+        $conn = $this->createMock(ConnectionInterface::class);
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+        $this->realConnMgr->markVerified('leaf-hub-1', $conn);
+
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturn($this->peerRow('connected', 'leaf-hub-1'));
+
+        $shares = $this->createMock(FederationLibraryShareRepository::class);
+        $shares->expects(self::never())->method('handleIncomingOffer');
+
+        $payload = json_encode(
+            ['shares' => [['id' => 'offer-x', 'peer_id' => 123, 'library_id' => 'lib-1']]],
+            JSON_THROW_ON_ERROR,
+        );
+        $this->handler($hubRepo, libraryShares: $shares)->handleBinaryFrame('leaf-hub-1', $payload, 5, $conn);
+
+        $log = $this->capturedFrameLog();
+        self::assertStringContainsString('peer_id discriminator is not a string', $log);
+
+        // Control: the same frame WITHOUT the discriminator still lands.
+        $shares2 = $this->createMock(FederationLibraryShareRepository::class);
+        $shares2->expects(self::once())->method('handleIncomingOffer');
+        $absent = json_encode(['shares' => [['id' => 'offer-y', 'library_id' => 'lib-1']]], JSON_THROW_ON_ERROR);
+        $this->handler($hubRepo, libraryShares: $shares2)->handleBinaryFrame('leaf-hub-1', $absent, 5, $conn);
+    }
+
+    /**
+     * hub-tunnel-024 at the seam: a `hub_hello_auth` whose wire-supplied
+     * session_id carries CR/LF trips the canonical builder's shape valve.
+     * The refusal must land on the SAME pre-proof path as a bad signature —
+     * loud in the file log, zero audit-DB rows — never escape as a throw
+     * into the worker barrier just to cost a socket teardown.
+     */
+    public function testHelloAuthWithCrLfComponentIsRefusedPreProof(): void
+    {
+        $leafKp = sodium_crypto_sign_keypair();
+        $peer = $this->ceremonyPeer(sodium_crypto_sign_publickey($leafKp));
+
+        /** @var array<string, array{peer_id:string,nonce:string}> $pending */
+        $pending = [];
+
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->expects(self::never())->method('logHubConnect');
+        $audit->expects(self::never())->method('logFailedAuth');
+
+        $conn = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+
+        $handler = $this->handlerForPeer($peer, $pending, audit: $audit);
+
+        $poisonedSession = "sess\n1";
+        // Seed the ceremony directly: the forged id must survive the
+        // consumeHandshake peer-match so the frame reaches the builder.
+        $pending[$poisonedSession] = ['peer_id' => 'peer-1', 'nonce' => 'nonce-1'];
+
+        $result = $handler->handleTextFrame('leaf-hub-1', json_encode([
+            'type' => 'hub_hello_auth',
+            'leaf_hub_id' => 'leaf-hub-1',
+            'session_id' => $poisonedSession,
+            'signature' => FederationHandshake::sign('anything', sodium_crypto_sign_secretkey($leafKp)),
+        ], JSON_THROW_ON_ERROR), $conn);
+
+        self::assertIsString($result);
+        self::assertStringContainsString('canonical component carries CR/LF', (string) $result);
+        self::assertFalse($this->realConnMgr->isVerified('leaf-hub-1'));
+        self::assertStringContainsString(
+            'handshake_malformed_component',
+            $this->capturedFrameLog(),
+            'the refusal is attributed in the file log as a pre-proof event',
+        );
+        self::assertStringContainsString('suppressed-pre-proof', $this->capturedFrameLog());
+    }
+
     // ---------------------------------------------------- heartbeat / reaping
 
     /**
@@ -1214,7 +1390,7 @@ final class FederationFrameHandlerTest extends TestCase
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
 
         $handler = $this->handler($hubRepo, $sessions);
-        $handler->handleBinaryFrame('leaf-hub-1', '', 6); // HEARTBEAT = 0x06
+        $handler->handleBinaryFrame('leaf-hub-1', '', 6, $conn); // HEARTBEAT = 0x06
         self::addToAssertionCount(1);
     }
 
@@ -1240,7 +1416,7 @@ final class FederationFrameHandlerTest extends TestCase
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
 
         $handler = $this->handler($hubRepo, $sessions);
-        $handler->handleBinaryFrame('leaf-hub-1', '', 6); // HEARTBEAT = 0x06
+        $handler->handleBinaryFrame('leaf-hub-1', '', 6, $conn); // HEARTBEAT = 0x06
 
         self::assertTrue($this->realConnMgr->isConnected('leaf-hub-1'), 'Mid-ceremony link must stay mapped');
         self::assertSame(0, $this->closeCountOf($conn), 'A fresh ceremony must never be reaped as a zombie');
@@ -1266,7 +1442,7 @@ final class FederationFrameHandlerTest extends TestCase
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
 
         $handler = $this->handler($hubRepo, $sessions);
-        $handler->handleBinaryFrame('leaf-hub-1', '', 6);
+        $handler->handleBinaryFrame('leaf-hub-1', '', 6, $conn);
 
         self::assertFalse($this->realConnMgr->isConnected('leaf-hub-1'), 'Zombie link must be unmapped');
     }
@@ -1378,7 +1554,7 @@ final class FederationFrameHandlerTest extends TestCase
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
 
         $handler = $this->handler($hubRepo, $sessions);
-        $handler->handleBinaryFrame('leaf-hub-1', '', 6); // HEARTBEAT = 0x06
+        $handler->handleBinaryFrame('leaf-hub-1', '', 6, $conn); // HEARTBEAT = 0x06
 
         self::assertFalse($this->realConnMgr->isConnected('leaf-hub-1'), 'Half-open link must be unmapped');
         self::assertSame(1, $this->closeCountOf($conn), 'the half-open socket must be closed exactly once');
@@ -1468,7 +1644,7 @@ final class FederationFrameHandlerTest extends TestCase
         $audit = $this->createMock(AuditLogger::class);
 
         $handler = $this->handler($hubRepo, $sessions, audit: $audit);
-        $handler->handleBinaryFrame('leaf-via-hubid', '{"reason":"bye"}', 7); // DISCONNECTED = 0x07
+        $handler->handleBinaryFrame('leaf-via-hubid', '{"reason":"bye"}', 7, $conn); // DISCONNECTED = 0x07
 
         self::assertFalse($this->realConnMgr->isConnected('leaf-via-hubid'));
     }
@@ -1507,7 +1683,7 @@ final class FederationFrameHandlerTest extends TestCase
         ], JSON_THROW_ON_ERROR);
 
         $handler = $this->handler($hubRepo, libraryShares: $shares);
-        $handler->handleBinaryFrame('leaf-hub-1', $payload, 5); // DATA = 0x05
+        $handler->handleBinaryFrame('leaf-hub-1', $payload, 5, $conn); // DATA = 0x05
     }
 
     /**
@@ -1531,7 +1707,7 @@ final class FederationFrameHandlerTest extends TestCase
         ], JSON_THROW_ON_ERROR);
 
         $handler = $this->handler($hubRepo, libraryShares: $shares);
-        $handler->handleBinaryFrame('leaf-hub-1', $payload, 5);
+        $handler->handleBinaryFrame('leaf-hub-1', $payload, 5, $conn);
     }
 
     public function testHandleTextFrameHubHelloAckIsNoOpOnMaster(): void
@@ -1556,7 +1732,7 @@ final class FederationFrameHandlerTest extends TestCase
     {
         $handler = $this->handler();
         // Invalid frame type 9999 should be ignored
-        $handler->handleBinaryFrame('hub-1', 'payload', 9999);
+        $handler->handleBinaryFrame('hub-1', 'payload', 9999, $this->createMock(ConnectionInterface::class));
         // No exception means success - we're just verifying it doesn't crash
         self::addToAssertionCount(1);
     }
@@ -1575,7 +1751,12 @@ final class FederationFrameHandlerTest extends TestCase
             $this->masterKeyManager,
         );
         // Should not throw - no connection to close
-        $handler->handleBinaryFrame('hub-1', '', 7); // DISCONNECTED frame type value
+        $handler->handleBinaryFrame(
+            'hub-1',
+            '',
+            7, // DISCONNECTED frame type value
+            $this->createMock(ConnectionInterface::class),
+        );
         self::addToAssertionCount(1);
     }
 
@@ -1614,8 +1795,9 @@ final class FederationFrameHandlerTest extends TestCase
     public function testUnknownBinaryFrameDropIsAnnouncedAndRateLimited(): void
     {
         $handler = $this->handler();
+        $carrier = $this->createMock(ConnectionInterface::class);
         for ($attempt = 0; $attempt < 25; $attempt++) {
-            $handler->handleBinaryFrame('hub-1', 'xyz', 9999);
+            $handler->handleBinaryFrame('hub-1', 'xyz', 9999, $carrier);
         }
 
         $log = $this->capturedFrameLog();
@@ -1644,7 +1826,7 @@ final class FederationFrameHandlerTest extends TestCase
         $this->realConnMgr->markVerified('leaf-hub-1', $conn);
 
         // Syntax error → decodeInbound returns null → non-object arm.
-        $this->handler()->handleBinaryFrame('leaf-hub-1', 'not-json{', 5);
+        $this->handler()->handleBinaryFrame('leaf-hub-1', 'not-json{', 5, $conn);
 
         $log = $this->capturedFrameLog();
         self::assertSame(
@@ -1657,7 +1839,7 @@ final class FederationFrameHandlerTest extends TestCase
         // Depth exhaustion (6 bracket levels vs the depth-4 ceiling) → the
         // catch arm, announced with the same law.
         $deep = str_repeat('[', 6) . str_repeat(']', 6);
-        $this->handler()->handleBinaryFrame('leaf-hub-1', $deep, 5);
+        $this->handler()->handleBinaryFrame('leaf-hub-1', $deep, 5, $conn);
 
         $log = $this->capturedFrameLog();
         self::assertSame(
@@ -1677,7 +1859,7 @@ final class FederationFrameHandlerTest extends TestCase
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
         $this->realConnMgr->markVerified('leaf-hub-1', $conn);
 
-        $this->handler()->handleBinaryFrame('leaf-hub-1', '"5"', 5);
+        $this->handler()->handleBinaryFrame('leaf-hub-1', '"5"', 5, $conn);
 
         $log = $this->capturedFrameLog();
         self::assertSame(
@@ -1719,7 +1901,7 @@ final class FederationFrameHandlerTest extends TestCase
         $this->realConnMgr->addConnection('leaf-hub-1', $conn);
 
         $handler = $this->handler($hubRepo, $sessions);
-        $handler->handleBinaryFrame('leaf-hub-1', '', 6); // HEARTBEAT = 0x06
+        $handler->handleBinaryFrame('leaf-hub-1', '', 6, $conn); // HEARTBEAT = 0x06
 
         $frames = $this->binaryFramesOf($conn);
         self::assertCount(1, $frames, 'Exactly one binary DISCONNECTED frame expected');

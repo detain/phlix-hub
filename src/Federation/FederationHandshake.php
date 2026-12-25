@@ -23,6 +23,7 @@ use function random_bytes;
 use function sodium_crypto_sign_detached;
 use function sodium_crypto_sign_verify_detached;
 use function str_repeat;
+use function strpbrk;
 use function strtr;
 use function strlen;
 use function strtolower;
@@ -143,9 +144,18 @@ final class FederationHandshake
      * @param string $nonce      Fresh per-session nonce carried in the same ACK.
      *
      * @return string Exact byte string fed to the Ed25519 signer.
+     *
+     * @throws InvalidArgumentException when any component carries CR/LF
+     *         (hub-tunnel-024 — see {@see containsCrLf()}).
      */
     public static function helloAckCanonical(string $sessionId, string $masterHubId, string $nonce): string
     {
+        self::assertShapeCleanComponents([
+            'session_id' => $sessionId,
+            'master_hub_id' => $masterHubId,
+            'nonce' => $nonce,
+        ]);
+
         return self::HELLO_ACK_DOMAIN . "\n" . $sessionId . "\n" . $masterHubId . "\n" . $nonce;
     }
 
@@ -157,10 +167,58 @@ final class FederationHandshake
      * @param string $leafHubId  This leaf's own federation_hubs.id.
      *
      * @return string Exact byte string fed to the Ed25519 signer.
+     *
+     * @throws InvalidArgumentException when any component carries CR/LF
+     *         (hub-tunnel-024 — see {@see containsCrLf()}).
      */
     public static function helloAuthCanonical(string $sessionId, string $nonce, string $leafHubId): string
     {
+        self::assertShapeCleanComponents([
+            'session_id' => $sessionId,
+            'nonce' => $nonce,
+            'leaf_hub_id' => $leafHubId,
+        ]);
+
         return self::HELLO_AUTH_DOMAIN . "\n" . $sessionId . "\n" . $nonce . "\n" . $leafHubId;
+    }
+
+    /**
+     * Whether a string carries CR or LF (hub-tunnel-024, shape valve).
+     *
+     * The canonical byte strings join their fields with "\n", so a component
+     * that itself contains a newline (or a lone CR) could shift the field
+     * boundaries of the signed material — the signature pins both sides, so
+     * exploitability is minimal, but the boundary must be a LAW of the
+     * builder rather than an assumption about callers. Every id/nonce that
+     * legitimately appears in a canonical is UUID/base64url shaped and
+     * never carries control bytes; anything that does is refused.
+     *
+     * @param string $value Canonical component (wire-supplied or minted).
+     *
+     * @return bool True when the component carries CR or LF and must never
+     *              reach a canonical join.
+     */
+    public static function containsCrLf(string $value): bool
+    {
+        return strpbrk($value, "\r\n") !== false;
+    }
+
+    /**
+     * Refuse every CR/LF-bearing component of a canonical before joining.
+     *
+     * @param array<string, string> $components Canonical field name => raw value.
+     *
+     * @throws InvalidArgumentException naming the first offending field.
+     */
+    private static function assertShapeCleanComponents(array $components): void
+    {
+        foreach ($components as $field => $value) {
+            if (self::containsCrLf($value)) {
+                throw new InvalidArgumentException(
+                    'FederationHandshake: canonical component ' . $field . ' carries CR/LF and is refused.',
+                );
+            }
+        }
     }
 
     /**

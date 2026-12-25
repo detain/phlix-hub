@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Federation;
 
+use InvalidArgumentException;
 use Phlix\Hub\Federation\FederationHandshake;
 use PHPUnit\Framework\TestCase;
 
@@ -43,6 +44,80 @@ final class FederationHandshakeTest extends TestCase
         $ack = FederationHandshake::helloAckCanonical('x', 'y', 'z');
         $auth = FederationHandshake::helloAuthCanonical('x', 'z', 'y');
         self::assertNotSame($ack, $auth);
+    }
+
+    /**
+     * hub-tunnel-024: the canonicals join their fields with "\n", so a
+     * component that itself carries CR/LF could shift the signed field
+     * boundaries. The builders refuse such components outright — the
+     * boundary is a law of the builder, not an assumption about callers.
+     */
+    public function testHelloAckCanonicalRefusesCrLfBearingComponents(): void
+    {
+        $refused = 0;
+        foreach (
+            [
+                ['sess' . "\n" . '1', 'master-hub-1', 'nonce-1'],
+                ['sess-1', 'master' . "\r" . 'hub', 'nonce-1'],
+                ['sess-1', 'master-hub-1', 'abc' . "\r\n" . 'def'],
+            ] as [$a, $b, $c]
+        ) {
+            try {
+                FederationHandshake::helloAckCanonical($a, $b, $c);
+                self::fail('CR/LF-bearing component must be refused');
+            } catch (InvalidArgumentException) {
+                $refused++;
+            }
+        }
+        self::assertSame(3, $refused, 'every component position must be guarded');
+    }
+
+    /** @see testHelloAckCanonicalRefusesCrLfBearingComponents — AUTH leg twin. */
+    public function testHelloAuthCanonicalRefusesCrLfBearingComponents(): void
+    {
+        $refused = 0;
+        foreach (
+            [
+                ['sess' . "\n" . '1', 'nonce-1', 'leaf-hub-1'],
+                ['sess-1', 'n' . "\r" . '1', 'leaf-hub-1'],
+                ['sess-1', 'nonce-1', 'leaf' . "\n" . 'hub'],
+            ] as [$a, $b, $c]
+        ) {
+            try {
+                FederationHandshake::helloAuthCanonical($a, $b, $c);
+                self::fail('CR/LF-bearing component must be refused');
+            } catch (InvalidArgumentException) {
+                $refused++;
+            }
+        }
+        self::assertSame(3, $refused, 'every component position must be guarded');
+    }
+
+    /**
+     * The valve must not touch the wire shape of legitimate canonicals:
+     * UUID/base64url components — the only shapes that ever ride the
+     * handshake — join exactly as the pinned bytes above.
+     */
+    public function testCleanComponentsStillBuildThePinnedBytes(): void
+    {
+        $uuid = 'aaaaaaaa-1111-4222-8333-444444444444';
+        $nonce = FederationHandshake::newNonce();
+
+        self::assertSame(
+            "phlix-federation/hello-auth/v1\n" . $uuid . "\n" . $nonce . "\n" . $uuid,
+            FederationHandshake::helloAuthCanonical($uuid, $nonce, $uuid),
+        );
+    }
+
+    /** containsCrLf() is the shared shape check the builders use. */
+    public function testContainsCrLfMatrix(): void
+    {
+        self::assertTrue(FederationHandshake::containsCrLf("a\nb"), 'bare LF');
+        self::assertTrue(FederationHandshake::containsCrLf("a\rb"), 'bare CR');
+        self::assertTrue(FederationHandshake::containsCrLf("a\r\nb"), 'CRLF');
+        self::assertFalse(FederationHandshake::containsCrLf('aaaaaaaa-1111-4222-8333-444444444444'), 'UUID');
+        self::assertFalse(FederationHandshake::containsCrLf(FederationHandshake::newNonce()), 'base64url nonce');
+        self::assertFalse(FederationHandshake::containsCrLf(''), 'empty string (the unconfigured-id leg)');
     }
 
     public function testNewNonceIsUrlSafeUniqueAndWellSized(): void

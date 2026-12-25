@@ -186,7 +186,10 @@ final class FederationRelayController
             return;
         }
 
-        $this->frameHandler->handleBinaryFrame($hubId, $frame->payload, $frame->type->value);
+        // hub-tunnel-029: the arriving connection rides along — the binary
+        // lane applies the same identity-of-carrier law as the text lane, so
+        // the handler can refuse bytes delivered over a superseded socket.
+        $this->frameHandler->handleBinaryFrame($hubId, $frame->payload, $frame->type->value, $connection);
     }
 
     /**

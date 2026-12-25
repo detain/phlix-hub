@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Federation;
 
+use InvalidArgumentException;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
@@ -68,6 +69,16 @@ final class FederationFrameHandler
 
     /** @see self::$unknownFrameDrops */
     private int $malformedDataDrops = 0;
+
+    /**
+     * Drop counter for binary frames carried by a SUPERSEDED connection
+     * (finding hub-tunnel-029): the binary twin of the text lane's
+     * `handshake_stale_connection` refusal, throttled on the same first +
+     * every-20th law as the sibling drop counters.
+     *
+     * @see self::noteStaleCarrierDrop()
+     */
+    private int $staleCarrierDrops = 0;
 
     /**
      * Aggregate counter for the FEDERATION_DISABLED kill-switch text-frame
@@ -228,14 +239,24 @@ final class FederationFrameHandler
     /**
      * Handle an incoming binary frame.
      *
-     * @param string $hubId     Peer hub UUID (from route param).
-     * @param string $payload   Decoded binary payload.
-     * @param int    $frameType RelayFrameType value.
+     * hub-tunnel-029: the ARRIVING connection object rides along, exactly as
+     * the text lane does — every arm below acts on the connection RESOLVED by
+     * hub id, so without the carrier the handler could not tell a frame
+     * delivered by the live socket from one delivered by a superseded one.
+     *
+     * @param string              $hubId      Peer hub UUID (from route param).
+     * @param string              $payload    Decoded binary payload.
+     * @param int                 $frameType  RelayFrameType value.
+     * @param ConnectionInterface $connection The Workerman WS connection the frame arrived on.
      *
      * @return void
      */
-    public function handleBinaryFrame(string $hubId, string $payload, int $frameType): void
-    {
+    public function handleBinaryFrame(
+        string $hubId,
+        string $payload,
+        int $frameType,
+        ConnectionInterface $connection,
+    ): void {
         // W5: disabled subsystem drops every inbound binary frame
         // (HEARTBEAT / DISCONNECTED / DATA) without touching session state.
         if (!$this->federationEnabled()) {
@@ -261,6 +282,22 @@ final class FederationFrameHandler
             return;
         }
 
+        // Identity-of-carrier law (hub-tunnel-029), binary twin of the text
+        // lane's `handshake_stale_connection` guard in handleHelloAuth():
+        // capture the object, compare by identity, a stale carrier is inert.
+        // The arms below resolve their target by hub id, so a frame delivered
+        // over a SUPERSEDED socket used to act on the SUCCESSOR — a stale
+        // DISCONNECTED tore down the live link's session and unmap'd its
+        // socket, and stale DATA rode a verification stamp its carrier never
+        // earned. Refusal posture mirrors the pre-proof text arm: throttled
+        // file log, no audit row — a socket this process no longer registers
+        // carries no authenticated identity (M-HUB-11 amplification law).
+        if ($this->connMgr->getConnection($hubId) !== $connection) {
+            $this->noteStaleCarrierDrop($hubId, $frameType);
+
+            return;
+        }
+
         match ($type) {
             RelayFrameType::HEARTBEAT => $this->handleHeartbeat($hubId),
             RelayFrameType::DISCONNECTED => $this->handleDisconnected($hubId, $payload),
@@ -270,6 +307,27 @@ final class FederationFrameHandler
             RelayFrameType::DATA => $this->handleDataFrame($hubId, $payload),
             default => null,
         };
+    }
+
+    /**
+     * Count one stale-carrier binary-frame drop and attribute it in the file
+     * log (finding hub-tunnel-029). Throttled to first + every 20th like the
+     * sibling hot-path counters: a peer driving bytes over a dead socket must
+     * not amplify this arm into a log flood, and the venue stays the file log
+     * alone because the carrier has no identity to audit.
+     */
+    private function noteStaleCarrierDrop(string $hubId, int $frameType): void
+    {
+        ++$this->staleCarrierDrops;
+
+        if ($this->staleCarrierDrops === 1 || $this->staleCarrierDrops % 20 === 0) {
+            $this->log()->warning('Federation inbound binary frame dropped: superseded carrier connection', [
+                'route_hub_id' => $hubId,
+                'frame_type' => $frameType,
+                'drop_count' => $this->staleCarrierDrops,
+                'audit' => 'suppressed-stale-carrier',
+            ]);
+        }
     }
 
     /**
@@ -502,7 +560,21 @@ final class FederationFrameHandler
         // identity — reconciliation and binding only ever run over proven
         // bytes. A forged or mis-signed proof is refused pre-proof: loud in
         // the file log, silent on the audit database.
-        $canonical = FederationHandshake::helloAuthCanonical($rawSessionId, $pending['nonce'], $rawLeafHubId);
+        //
+        // hub-tunnel-024: the canonical builders now refuse a CR/LF-bearing
+        // component (the join character must stay a law of the builder, not
+        // an assumption about callers), and `session_id`/`leaf_hub_id` here
+        // are wire-supplied. The throw is caught at the seam and lands on the
+        // SAME pre-proof refusal path as a bad signature — a hostile frame
+        // must never reach the S312 barrier just to cost a socket teardown.
+        try {
+            $canonical = FederationHandshake::helloAuthCanonical($rawSessionId, $pending['nonce'], $rawLeafHubId);
+        } catch (InvalidArgumentException) {
+            $this->refuseHelloAuthPreProof($peerId, 'handshake_malformed_component');
+
+            return 'HELLO_AUTH refused: canonical component carries CR/LF';
+        }
+
         if (!FederationHandshake::verify($canonical, $rawSignature, $peerPublicKey)) {
             $this->refuseHelloAuthPreProof($peerId, 'handshake_proof_failed');
             return 'HELLO_AUTH verification failed';
@@ -993,6 +1065,22 @@ final class FederationFrameHandler
 
                 /** @var mixed $wirePeerId */
                 $wirePeerId = $share['peer_id'] ?? null;
+
+                // hub-tunnel-025: the discriminator valve. A DECLARED
+                // peer_id that is not a string used to fall through the
+                // is_string() guard untouched — the provenance cross-check
+                // was silently skipped for precisely the frames that most
+                // deserved it. Present-but-not-string is now refused;
+                // ABSENT stays tolerated (the local FK below is stamped
+                // from the transport identity either way).
+                if (array_key_exists('peer_id', $share) && !is_string($wirePeerId)) {
+                    $this->log()->warning('Federation share offer skipped: peer_id discriminator is not a string', [
+                        'peer_id' => $peerId,
+                        'bound_hub_id' => $boundHubId,
+                    ]);
+                    continue;
+                }
+
                 if (is_string($wirePeerId) && $boundHubId !== '' && $wirePeerId !== $boundHubId) {
                     $this->log()->warning('Federation share offer skipped: peer_id mismatch', [
                         'peer_id' => $peerId,

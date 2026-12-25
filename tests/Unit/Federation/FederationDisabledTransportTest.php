@@ -226,25 +226,29 @@ final class FederationDisabledTransportTest extends TestCase
         // Register a live connection so the ENABLED heartbeat path WOULD
         // reach the repository — the differential proves the gate, not an
         // empty connection table, is what drops the frame.
-        $this->connMgr->addConnection('hub-9', $this->createMock(ConnectionInterface::class));
+        $conn = $this->createMock(ConnectionInterface::class);
+        $this->connMgr->addConnection('hub-9', $conn);
         $this->hubRepo->expects(self::never())->method('getPeerById');
 
         $handler = $this->frameHandler(static fn (): bool => false);
 
         // DATA(0x05)/HEARTBEAT(0x06)/DISCONNECTED(0x07) — all must no-op.
-        $handler->handleBinaryFrame('hub-9', '{"shares":[]}', 0x05);
-        $handler->handleBinaryFrame('hub-9', '', 0x06);
-        $handler->handleBinaryFrame('hub-9', '', 0x07);
+        $handler->handleBinaryFrame('hub-9', '{"shares":[]}', 0x05, $conn);
+        $handler->handleBinaryFrame('hub-9', '', 0x06, $conn);
+        $handler->handleBinaryFrame('hub-9', '', 0x07, $conn);
     }
 
     public function testControlEnabledHeartbeatDoesReachTheRepository(): void
     {
-        $this->connMgr->addConnection('hub-9', $this->createMock(ConnectionInterface::class));
+        $conn = $this->createMock(ConnectionInterface::class);
+        $this->connMgr->addConnection('hub-9', $conn);
         $this->hubRepo->method('getPeerById')->willReturn(null);
         $this->hubRepo->expects(self::once())->method('getPeerById')->with('hub-9');
 
         // No resolver: always-on (pre-W5) — HEARTBEAT walks into the lookup.
-        $this->frameHandler(null)->handleBinaryFrame('hub-9', '', 0x06);
+        // The carrier object is the registered one, so the identity-of-carrier
+        // law (S-tunnel-051/hub-tunnel-029) lets the frame through.
+        $this->frameHandler(null)->handleBinaryFrame('hub-9', '', 0x06, $conn);
     }
 
     public function testNullResolverKeepsPreW5Answers(): void
@@ -255,7 +259,7 @@ final class FederationDisabledTransportTest extends TestCase
 
         self::assertSame('Invalid JSON payload', $malformed);
         // Binary with unknown frame type also no-ops exactly as before (no throw).
-        $handler->handleBinaryFrame('hub-9', '', 0xFF);
+        $handler->handleBinaryFrame('hub-9', '', 0xFF, $this->createMock(ConnectionInterface::class));
     }
 
     public function testEnabledAnswerIsLivePerFrame(): void
