@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Support\Updates;
 
-use Phlix\Hub\Hub\Updates\VersionMarkerFetcherInterface;
+use Phlix\Shared\Updates\VersionMarkerFetcherInterface;
 
 /**
  * Fetcher double recording every fetch() and completing synchronously with the

@@ -44,7 +44,7 @@ use Phlix\Hub\Hub\RelaySessionManager;
 use Phlix\Hub\Hub\ServerInfoHandler;
 use Phlix\Hub\Hub\TlsCertificateManager;
 use Phlix\Hub\Hub\Updates\CoreUpdateCheckService;
-use Phlix\Hub\Hub\Updates\VersionMarkerFetcherInterface;
+use Phlix\Shared\Updates\VersionMarkerFetcherInterface;
 use Phlix\Hub\Mcp\McpTokenService;
 use Phlix\Hub\Relay\RelayProxyBridge;
 use Phlix\Hub\Requests\RequestManager;

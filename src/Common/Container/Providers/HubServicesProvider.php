@@ -75,7 +75,7 @@ use Phlix\Hub\Hub\Updates\AsyncVersionMarkerFetcher;
 use Phlix\Hub\Hub\StatsRepository;
 use Phlix\Hub\Hub\Updates\CoreUpdateCheckService;
 use Phlix\Hub\Hub\Updates\CoreUpdateCheckWorker;
-use Phlix\Hub\Hub\Updates\VersionMarkerFetcherInterface;
+use Phlix\Shared\Updates\VersionMarkerFetcherInterface;
 use Phlix\Hub\Http\Controllers\AdminUpdatesController;
 use Phlix\Hub\Version;
 use Phlix\Hub\Common\Container\ServiceProviderInterface;

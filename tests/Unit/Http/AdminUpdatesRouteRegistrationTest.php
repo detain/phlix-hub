@@ -15,7 +15,7 @@ use Phlix\Hub\Http\Middleware\AuthMiddleware;
 use Phlix\Hub\Hub\HubSettingsRepository;
 use Phlix\Hub\Hub\Updates\CoreUpdateCheckService;
 use Phlix\Hub\Hub\Updates\CoreUpdateCheckWorker;
-use Phlix\Hub\Hub\Updates\VersionMarkerFetcherInterface;
+use Phlix\Shared\Updates\VersionMarkerFetcherInterface;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Router;
 use Phlix\Hub\Tests\Support\InMemoryHubSettingsConnection;

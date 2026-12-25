@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Hub\Updates;
 
+use Phlix\Shared\Updates\VersionMarkerFetcherInterface;
 use Throwable;
 use Workerman\Http\Client;
 

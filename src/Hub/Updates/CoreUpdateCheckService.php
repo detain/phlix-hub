@@ -14,6 +14,8 @@ namespace Phlix\Hub\Hub\Updates;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Hub\HubSettingsRepository;
 use Phlix\Hub\Version;
+use Phlix\Shared\Updates\CoreUpdateStatus;
+use Phlix\Shared\Updates\VersionMarkerFetcherInterface;
 use Throwable;
 use Workerman\Timer;
 
