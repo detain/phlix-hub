@@ -265,6 +265,12 @@ final class HubServicesProvider implements ServiceProviderInterface
                 return new Ed25519KeyManager($keyPath);
             }),
 
+            // The ONE construction path for EnrollmentJwtService (finding
+            // hub-tunnel-071): the minter is a container singleton and is
+            // constructor-injected into every consumer, including
+            // ClaimRequestHandler below — no handler may `new` its own, or
+            // the key material / settings seam wired here is bypassed.
+            //
             // The HubSettingsRepository is injected so createEnrollmentJwt()
             // resolves the EFFECTIVE `server.enrollment_ttl` per mint (admin
             // override → config default) instead of a hardcoded 7 days. That
@@ -278,7 +284,7 @@ final class HubServicesProvider implements ServiceProviderInterface
                 ->parameter('settings', get(HubSettingsRepository::class)),
 
             ClaimRequestHandler::class => factory(static function (
-                Ed25519KeyManager $keyManager,
+                EnrollmentJwtService $jwtService,
                 AuditLogger $audit,
             ) use (
                 $hubBaseUrl,
@@ -290,14 +296,14 @@ final class HubServicesProvider implements ServiceProviderInterface
                     // otherwise trip 2014 / "already active transaction" (see
                     // config/database.php).
                     ConnectionPool::getConnection('txn'),
-                    $keyManager,
+                    $jwtService,
                     LoggerFactory::get(LogChannels::HUB),
                     $audit,
                     $hubBaseUrl,
                     // LIVE server.max_servers_per_user (0 = unlimited).
                     HubSettingsResolvers::int('server.max_servers_per_user', $maxServersBoot, 0, 1000),
                 );
-            })->parameter('keyManager', get(Ed25519KeyManager::class))
+            })->parameter('jwtService', get(EnrollmentJwtService::class))
                 ->parameter('audit', get(AuditLogger::class)),
 
             HeartbeatHandler::class => factory(static function (

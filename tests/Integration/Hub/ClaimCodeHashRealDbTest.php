@@ -10,6 +10,7 @@ use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Hub\AuditLogRepository;
 use Phlix\Hub\Hub\ClaimRequestHandler;
 use Phlix\Hub\Hub\Ed25519KeyManager;
+use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Hub\Tests\Support\RealDatabaseTestCase;
 use Phlix\Shared\Hub\ClaimRequest;
 use PDO;
@@ -310,7 +311,10 @@ final class ClaimCodeHashRealDbTest extends RealDatabaseTestCase
     {
         return new ClaimRequestHandler(
             $this->db,
-            new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+            new EnrollmentJwtService(
+                new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+                'https://hub.example.com',
+            ),
             new StructuredLogger('test', [
                 'handlers' => ['stream' => ['type' => 'stream', 'path' => 'php://memory', 'level' => 'debug']],
                 'processors' => [],

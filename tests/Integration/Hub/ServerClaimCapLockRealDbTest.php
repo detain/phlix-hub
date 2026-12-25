@@ -16,6 +16,7 @@ use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Hub\ClaimRequestHandler;
 use Phlix\Hub\Hub\Ed25519KeyManager;
+use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Hub\Tests\Support\RealDatabaseTestCase;
 use PDO;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -199,7 +200,10 @@ final class ServerClaimCapLockRealDbTest extends RealDatabaseTestCase
     {
         return new ClaimRequestHandler(
             $this->db,
-            new Ed25519KeyManager($this->tmpDir . '/key-' . substr($userId, 0, 8) . $cap . '.pem'),
+            new EnrollmentJwtService(
+                new Ed25519KeyManager($this->tmpDir . '/key-' . substr($userId, 0, 8) . $cap . '.pem'),
+                'https://hub.example.com',
+            ),
             new StructuredLogger('test', [
                 'handlers' => ['stream' => ['type' => 'stream', 'path' => 'php://memory', 'level' => 'debug']],
                 'processors' => [],

@@ -163,7 +163,10 @@ final class RollbackPreservesOriginalExceptionTest extends TestCase
         $logger = $this->createMock(StructuredLogger::class);
         $handler = new ClaimRequestHandler(
             $db,
-            new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+            new EnrollmentJwtService(
+                new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+                'https://hub.example.com',
+            ),
             $logger,
             $this->createMock(AuditLogger::class),
             'https://hub.example.com',

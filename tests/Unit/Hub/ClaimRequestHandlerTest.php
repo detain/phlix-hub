@@ -8,6 +8,7 @@ use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Hub\ClaimRequestHandler;
 use Phlix\Hub\Hub\Ed25519KeyManager;
+use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Shared\Hub\ClaimRequest;
 use Phlix\Shared\Database\WriteResult;
 use PHPUnit\Framework\TestCase;
@@ -61,7 +62,13 @@ final class ClaimRequestHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $logger = $this->createMock(StructuredLogger::class);
         $audit = $this->createMock(AuditLogger::class);
-        $handler = new ClaimRequestHandler($db, $keyManager, $logger, $audit, 'https://hub.example.com');
+        $handler = new ClaimRequestHandler(
+            $db,
+            new EnrollmentJwtService($keyManager, 'https://hub.example.com'),
+            $logger,
+            $audit,
+            'https://hub.example.com',
+        );
 
         $code = $handler->generateClaimCode();
 
@@ -80,7 +87,13 @@ final class ClaimRequestHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $logger = $this->createMock(StructuredLogger::class);
         $audit = $this->createMock(AuditLogger::class);
-        $handler = new ClaimRequestHandler($db, $keyManager, $logger, $audit, 'https://hub.example.com');
+        $handler = new ClaimRequestHandler(
+            $db,
+            new EnrollmentJwtService($keyManager, 'https://hub.example.com'),
+            $logger,
+            $audit,
+            'https://hub.example.com',
+        );
 
         for ($i = 0; $i < 50; $i++) {
             $code = $handler->generateClaimCode();
@@ -100,7 +113,13 @@ final class ClaimRequestHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $logger = $this->createMock(StructuredLogger::class);
         $audit = $this->createMock(AuditLogger::class);
-        $handler = new ClaimRequestHandler($db, $keyManager, $logger, $audit, 'https://hub.example.com');
+        $handler = new ClaimRequestHandler(
+            $db,
+            new EnrollmentJwtService($keyManager, 'https://hub.example.com'),
+            $logger,
+            $audit,
+            'https://hub.example.com',
+        );
 
         $request = new ClaimRequest(
             serverName: 'Test Server',
@@ -120,7 +139,13 @@ final class ClaimRequestHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $logger = $this->createMock(StructuredLogger::class);
         $audit = $this->createMock(AuditLogger::class);
-        $handler = new ClaimRequestHandler($db, $keyManager, $logger, $audit, 'https://hub.example.com');
+        $handler = new ClaimRequestHandler(
+            $db,
+            new EnrollmentJwtService($keyManager, 'https://hub.example.com'),
+            $logger,
+            $audit,
+            'https://hub.example.com',
+        );
 
         $request = new ClaimRequest(
             serverName: 'Test Server',
@@ -149,7 +174,13 @@ final class ClaimRequestHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $logger = $this->createMock(StructuredLogger::class);
         $audit = $this->createMock(AuditLogger::class);
-        $handler = new ClaimRequestHandler($db, $keyManager, $logger, $audit, 'https://hub.example.com');
+        $handler = new ClaimRequestHandler(
+            $db,
+            new EnrollmentJwtService($keyManager, 'https://hub.example.com'),
+            $logger,
+            $audit,
+            'https://hub.example.com',
+        );
 
         $request = new ClaimRequest(
             serverName: 'My NAS',
@@ -212,7 +243,13 @@ final class ClaimRequestHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $logger = $this->createMock(StructuredLogger::class);
         $audit = $this->createMock(AuditLogger::class);
-        $handler = new ClaimRequestHandler($db, $keyManager, $logger, $audit, 'https://hub.example.com');
+        $handler = new ClaimRequestHandler(
+            $db,
+            new EnrollmentJwtService($keyManager, 'https://hub.example.com'),
+            $logger,
+            $audit,
+            'https://hub.example.com',
+        );
 
         $draws = 500;
         for ($i = 0; $i < $draws; $i++) {
@@ -290,7 +327,13 @@ final class ClaimRequestHandlerTest extends TestCase
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $logger = $this->createMock(StructuredLogger::class);
         $audit = $this->createMock(AuditLogger::class);
-        $handler = new ClaimRequestHandler($db, $keyManager, $logger, $audit, 'https://hub.example.com');
+        $handler = new ClaimRequestHandler(
+            $db,
+            new EnrollmentJwtService($keyManager, 'https://hub.example.com'),
+            $logger,
+            $audit,
+            'https://hub.example.com',
+        );
 
         $request = new ClaimRequest(
             serverName: 'Duplicate Server',
@@ -697,7 +740,10 @@ final class ClaimRequestHandlerTest extends TestCase
 
         $handler = new ClaimRequestHandler(
             $db,
-            new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+            new EnrollmentJwtService(
+                new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+                'https://hub.example.com',
+            ),
             $logger,
             $audit,
             'https://hub.example.com',
@@ -907,7 +953,13 @@ final class ClaimRequestHandlerTest extends TestCase
         $logger = $this->createMock(StructuredLogger::class);
         $audit = $this->createMock(AuditLogger::class);
 
-        return new ClaimRequestHandler($db, $keyManager, $logger, $audit, 'https://hub.example.com');
+        return new ClaimRequestHandler(
+            $db,
+            new EnrollmentJwtService($keyManager, 'https://hub.example.com'),
+            $logger,
+            $audit,
+            'https://hub.example.com',
+        );
     }
 
     /**

@@ -81,7 +81,10 @@ final class ClaimServerCapTest extends TestCase
     {
         return new ClaimRequestHandler(
             $this->db,
-            new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+            new EnrollmentJwtService(
+                new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+                'https://hub.example.com',
+            ),
             $this->createMock(StructuredLogger::class),
             $this->createMock(AuditLogger::class),
             'https://hub.example.com',

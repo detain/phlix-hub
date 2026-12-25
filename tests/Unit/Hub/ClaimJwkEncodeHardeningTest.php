@@ -15,6 +15,7 @@ use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Hub\ClaimRequestHandler;
 use Phlix\Hub\Hub\Ed25519KeyManager;
+use Phlix\Hub\Hub\EnrollmentJwtService;
 use Phlix\Shared\Hub\ClaimRequest;
 use PHPUnit\Framework\TestCase;
 use Workerman\MySQL\Connection;
@@ -59,7 +60,10 @@ final class ClaimJwkEncodeHardeningTest extends TestCase
     {
         return new ClaimRequestHandler(
             $db,
-            new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+            new EnrollmentJwtService(
+                new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+                'https://hub.example.com',
+            ),
             $this->createMock(StructuredLogger::class),
             $this->createMock(AuditLogger::class),
             'https://hub.example.com',
@@ -326,7 +330,10 @@ final class ClaimJwkEncodeHardeningTest extends TestCase
         );
         $handler = new ClaimRequestHandler(
             $db,
-            new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+            new EnrollmentJwtService(
+                new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+                'https://hub.example.com',
+            ),
             $this->createMock(StructuredLogger::class),
             $this->createMock(AuditLogger::class),
             'https://hub.example.com',
@@ -380,7 +387,10 @@ final class ClaimJwkEncodeHardeningTest extends TestCase
         );
         $handler = new ClaimRequestHandler(
             $db,
-            new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+            new EnrollmentJwtService(
+                new Ed25519KeyManager($this->tmpDir . '/key.pem'),
+                'https://hub.example.com',
+            ),
             $this->createMock(StructuredLogger::class),
             $this->createMock(AuditLogger::class),
             'https://hub.example.com',

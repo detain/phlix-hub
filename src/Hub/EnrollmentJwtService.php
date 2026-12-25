@@ -75,8 +75,11 @@ class EnrollmentJwtService
      *
      * Resolution order: the `server.enrollment_ttl` hub-settings override →
      * `config/server.php`'s `enrollment_ttl` → {@see DEFAULT_TTL}. Fail-safe:
-     * an unreachable store or a non-positive value degrades to the default
-     * rather than minting a token that is already expired.
+     * a non-positive value degrades to the default rather than minting a
+     * token that is already expired. Fail-short (finding hub-tunnel-038): an
+     * unreachable store degrades to {@see self::outageTtl()} —
+     * min(configured, default) — so a transient DB blip can shorten the
+     * minted horizon but never lengthen it toward the max default.
      *
      * @return int Effective TTL in seconds; always > 0.
      */
@@ -90,17 +93,18 @@ class EnrollmentJwtService
             /** @var mixed $value */
             $value = $this->settings->getEffective('server.enrollment_ttl');
         } catch (\Throwable $e) {
-            // Store outage degrades to the default — announce it once per
-            // instance rather than silently (finding hub-once-033).
+            // Store outage degrades FAIL-SHORT (finding hub-tunnel-038) —
+            // announce it once per instance rather than silently (finding
+            // hub-once-033), then mint at min(configured, DEFAULT_TTL).
             if (!$this->ttlFallbackAnnounced) {
                 $this->ttlFallbackAnnounced = true;
                 LoggerFactory::get(LogChannels::AUTH)->notice(
-                    'enrollment-TTL settings read failed; DEFAULT_TTL in effect',
+                    'enrollment-TTL settings read failed; fail-short TTL in effect',
                     ['key' => 'server.enrollment_ttl', 'error' => $e->getMessage()],
                 );
             }
 
-            return self::DEFAULT_TTL;
+            return self::outageTtl($this->settings);
         }
 
         if (!is_numeric($value)) {
@@ -110,6 +114,49 @@ class EnrollmentJwtService
         $ttl = (int) $value;
 
         return $ttl > 0 ? $ttl : self::DEFAULT_TTL;
+    }
+
+    /**
+     * Fail-short TTL for a settings-store outage (finding hub-tunnel-038).
+     *
+     * The DB-backed override is unreadable during an outage, but the
+     * boot-configured horizon in `config/server.php` (`enrollment_ttl`,
+     * i.e. `HUB_ENROLLMENT_TTL`) is a plain file read and survives the blip.
+     * Minting at {@see DEFAULT_TTL} regardless — the retired behaviour —
+     * meant a transient DB failure could LENGTHEN every enrollment horizon
+     * toward the 7-day maximum, silently overriding an operator's shorter
+     * configured value at exactly the moment the hub is least healthy.
+     * Degradation is therefore one-directional: the outage TTL is
+     * min(configured, {@see DEFAULT_TTL}), so an outage can only ever shorten
+     * a token's life, never extend it. When the configured value is itself
+     * unreadable or not a positive number, the default applies (a token that
+     * is already expired is the worse failure — the same fail-safe the
+     * non-positive-override arm above keeps).
+     *
+     * @param HubSettingsRepository $settings Store whose override arm threw;
+     *                                        only its file-backed
+     *                                        {@see HubSettingsRepository::getDefault()}
+     *                                        is consulted here.
+     *
+     * @return int Outage TTL in seconds; always > 0 and never above
+     *             {@see DEFAULT_TTL}.
+     */
+    private static function outageTtl(HubSettingsRepository $settings): int
+    {
+        try {
+            /** @var mixed $configured */
+            $configured = $settings->getDefault('server.enrollment_ttl');
+        } catch (\Throwable) {
+            return self::DEFAULT_TTL;
+        }
+
+        if (!is_numeric($configured)) {
+            return self::DEFAULT_TTL;
+        }
+
+        $ttl = (int) $configured;
+
+        return $ttl > 0 ? min($ttl, self::DEFAULT_TTL) : self::DEFAULT_TTL;
     }
 
     /**

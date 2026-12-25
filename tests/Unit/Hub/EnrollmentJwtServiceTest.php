@@ -411,10 +411,12 @@ final class EnrollmentJwtServiceTest extends TestCase
     }
 
     /**
-     * hub-once-033: a hub-settings outage during TTL resolution degrades to
-     * DEFAULT_TTL (unchanged law) but now ANNOUNCES the degrade exactly once
-     * per service instance — resident workers construct the service per fork,
-     * so one notice per process covers the outage without log-flooding.
+     * hub-once-033: a hub-settings outage during TTL resolution degrades
+     * FAIL-SHORT (finding hub-tunnel-038) — and now ANNOUNCES the degrade
+     * exactly once per service instance — resident workers construct the
+     * service per fork, so one notice per process covers the outage without
+     * log-flooding. This mock answers the file-backed getDefault() with null
+     * (no config default readable), so the fail-short floor is DEFAULT_TTL.
      */
     public function testTtlStoreOutageIsAnnouncedOnce(): void
     {
@@ -447,5 +449,51 @@ final class EnrollmentJwtServiceTest extends TestCase
             'the TTL degrade must be announced exactly once per instance',
         );
         self::assertStringContainsString('"error":"store down"', $log);
+    }
+
+    /**
+     * hub-tunnel-038: a settings outage must NEVER lengthen the minted
+     * horizon. When the DB override arm throws but the file-backed
+     * `config/server.php` default is readable and SHORTER than the 7-day
+     * ceiling, the outage mints at the configured value — min(configured,
+     * default) — not at DEFAULT_TTL.
+     */
+    public function testTtlStoreOutageFailsShortToConfiguredValue(): void
+    {
+        $settings = $this->createMock(HubSettingsRepository::class);
+        $settings->method('getEffective')->willThrowException(new RuntimeException('store down'));
+        $settings->method('getDefault')->willReturn(3600);
+        $service = new EnrollmentJwtService($this->keyManager, 'https://hub.example.com', $settings);
+
+        self::assertSame(3600, $service->effectiveTtl());
+    }
+
+    /**
+     * hub-tunnel-038, other direction: a configured value ABOVE the ceiling
+     * (or a non-positive / non-numeric one) still degrades to DEFAULT_TTL —
+     * the outage arm can only shorten against the configured floor, and the
+     * fail-safe against minting an already-expired token is preserved.
+     */
+    public function testTtlStoreOutageNeverExceedsDefaultTtl(): void
+    {
+        $overCeiling = $this->createMock(HubSettingsRepository::class);
+        $overCeiling->method('getEffective')->willThrowException(new RuntimeException('store down'));
+        $overCeiling->method('getDefault')->willReturn(999999999);
+        $overService = new EnrollmentJwtService($this->keyManager, 'https://hub.example.com', $overCeiling);
+        self::assertSame(EnrollmentJwtService::DEFAULT_TTL, $overService->effectiveTtl());
+
+        $garbage = $this->createMock(HubSettingsRepository::class);
+        $garbage->method('getEffective')->willThrowException(new RuntimeException('store down'));
+        $garbage->method('getDefault')->willReturn(-5);
+        $garbageService = new EnrollmentJwtService($this->keyManager, 'https://hub.example.com', $garbage);
+        self::assertSame(EnrollmentJwtService::DEFAULT_TTL, $garbageService->effectiveTtl());
+
+        // Even a getDefault() that itself throws degrades to the default —
+        // the outage path must never propagate.
+        $bothDead = $this->createMock(HubSettingsRepository::class);
+        $bothDead->method('getEffective')->willThrowException(new RuntimeException('store down'));
+        $bothDead->method('getDefault')->willThrowException(new RuntimeException('config unreadable'));
+        $bothDeadService = new EnrollmentJwtService($this->keyManager, 'https://hub.example.com', $bothDead);
+        self::assertSame(EnrollmentJwtService::DEFAULT_TTL, $bothDeadService->effectiveTtl());
     }
 }

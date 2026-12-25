@@ -126,7 +126,16 @@ class ClaimRequestHandler
 
     /**
      * @param Connection          $db         MySQL connection.
-     * @param Ed25519KeyManager   $keyManager Key manager (used indirectly via EnrollmentJwtService).
+     * @param EnrollmentJwtService $jwtService The hub's enrollment-JWT minter.
+     *        Constructor-injected as the container singleton (finding
+     *        hub-tunnel-071): the provider is the ONLY mint-service
+     *        construction in the production tree (extinction-pinned by
+     *        EnrollmentJwtServiceConstructionTest), so the key material,
+     *        base URL and settings seam configured there cannot be
+     *        bypassed by a handler-local instance. The instance is
+     *        stateless per mint (TTL is re-resolved on every call via
+     *        {@see EnrollmentJwtService::effectiveTtl()}) apart from its
+     *        warn-once outage latch, which is deliberately process-wide.
      * @param StructuredLogger     $logger     Application logger.
      * @param AuditLogger          $audit     Audit logger for security events.
      * @param string               $hubBaseUrl Hub's public base URL.
@@ -137,31 +146,12 @@ class ClaimRequestHandler
      */
     public function __construct(
         private readonly Connection $db,
-        private readonly Ed25519KeyManager $keyManager,
+        private readonly EnrollmentJwtService $jwtService,
         private readonly StructuredLogger $logger,
         private readonly AuditLogger $audit,
         private readonly string $hubBaseUrl,
         private readonly mixed $maxServersResolver = null,
     ) {
-    }
-
-    /**
-     * Build the enrollment-JWT minter used by the claim paths.
-     *
-     * Wires the {@see HubSettingsRepository} so the mint reads the EFFECTIVE
-     * `server.enrollment_ttl` (admin override → `config/server.php` default)
-     * rather than a hardcoded 7 days — see
-     * {@see EnrollmentJwtService::effectiveTtl()}. Built per call (it is a
-     * stateless wrapper) so no per-request state is retained on this
-     * long-lived, resident-memory handler.
-     */
-    private function makeEnrollmentJwtService(): EnrollmentJwtService
-    {
-        return new EnrollmentJwtService(
-            $this->keyManager,
-            $this->hubBaseUrl,
-            new HubSettingsRepository($this->db),
-        );
     }
 
     /**
@@ -623,8 +613,7 @@ class ClaimRequestHandler
         // JWT minting is read-only/CPU work — do it after committing so the
         // transaction (and the per-connection coroutine mutex it holds) is
         // released as soon as the row writes land.
-        $jwtService = $this->makeEnrollmentJwtService();
-        $enrollmentJwt = $jwtService->createEnrollmentJwt($serverId);
+        $enrollmentJwt = $this->jwtService->createEnrollmentJwt($serverId);
 
         $this->logger->info('Server claimed successfully', [
             'server_id' => $serverId,
@@ -641,7 +630,7 @@ class ClaimRequestHandler
 
         return [
             'enrollment_jwt' => $enrollmentJwt,
-            'hub_jwks_url' => $jwtService->getHubJwksUrl(),
+            'hub_jwks_url' => $this->jwtService->getHubJwksUrl(),
             'server_id' => $serverId,
         ];
     }
@@ -697,13 +686,12 @@ class ClaimRequestHandler
                 return ['status' => 'expired'];
             }
 
-            $jwtService = $this->makeEnrollmentJwtService();
-            $enrollmentJwt = $jwtService->createEnrollmentJwt($serverId);
+            $enrollmentJwt = $this->jwtService->createEnrollmentJwt($serverId);
 
             return [
                 'status' => 'claimed',
                 'enrollment_jwt' => $enrollmentJwt,
-                'hub_jwks_url' => $jwtService->getHubJwksUrl(),
+                'hub_jwks_url' => $this->jwtService->getHubJwksUrl(),
                 'server_id' => $serverId,
             ];
         }
