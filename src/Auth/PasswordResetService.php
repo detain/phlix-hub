@@ -35,9 +35,12 @@ use Workerman\MySQL\Connection;
  *
  * Expiry and single-use are SQL-side facts, not caller-trusted state:
  * {@see findByToken()} only ever matches rows unspent AND unexpired at the
- * MySQL clock, and {@see consume()} wins-or-loses the atomic
- * `consumed_at IS NULL` flip exactly like the refresh-grant ledger — two
- * concurrent confirms of the same token cannot both rotate the secret.
+ * MySQL clock, and {@see consume()} is the SOLE arbiter of the spend — its
+ * claiming UPDATE carries the atomic `consumed_at IS NULL` flip AND the
+ * `expires_at > NOW()` arm exactly like the refresh-grant ledger, so two
+ * concurrent confirms of the same token cannot both rotate the secret, and
+ * neither can one confirm that raced the row past its expiry between the
+ * read and the write.
  *
  * Live-read law (house rule for credential stores): no in-memory cache.
  * Every read hits the database so a revoked/spent token is invisible the
@@ -151,17 +154,22 @@ class PasswordResetService
     }
 
     /**
-     * Spend the matched row: the atomic `consumed_at IS NULL` flip, same
-     * verdict law as the refresh-grant ledger — a true return means THIS
-     * caller holds the exclusive right to rotate the secret; false means a
-     * concurrent confirm already spent it (or it vanished between read and
-     * write, which is equally final).
+     * Spend the matched row: the atomic `consumed_at IS NULL` flip AND the
+     * `expires_at > NOW()` arm, same verdict law as the refresh-grant ledger —
+     * a true return means THIS caller holds the exclusive right to rotate the
+     * secret; false means a concurrent confirm already spent it, the row
+     * vanished between read and write, or it aged past its expiry in that same
+     * gap (which is equally final). The read in {@see findByToken()} is a
+     * lookup, never an authorisation: this UPDATE is the SOLE validity
+     * arbiter — the parity posture {@see AuthorizationCodeService::consume()}
+     * and {@see OAuthTokenService::consumeRefresh()} ship.
      */
     public function consume(string $id): bool
     {
         /** @var mixed $result */
         $result = $this->db->query(
-            'UPDATE auth_password_resets SET consumed_at = NOW() WHERE id = :id AND consumed_at IS NULL',
+            'UPDATE auth_password_resets SET consumed_at = NOW()'
+                . ' WHERE id = :id AND consumed_at IS NULL AND expires_at > NOW()',
             ['id' => $id],
         );
 

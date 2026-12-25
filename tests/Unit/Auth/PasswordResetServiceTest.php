@@ -10,6 +10,7 @@ use PHPUnit\Framework\TestCase;
 use Phlix\Hub\Auth\PasswordResetService;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Tests\Support\PasswordResetStoreConnection;
 use Phlix\Hub\Tests\Support\TempLoggerCapture;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -178,9 +179,135 @@ final class PasswordResetServiceTest extends TestCase
         $serviceLost = new PasswordResetService($this->connection([], 0));
         self::assertFalse($serviceLost->consume('row-1'));
 
+        // identity-004: the claiming UPDATE is the SOLE validity arbiter, so
+        // it must carry BOTH guards. Dropping either one reddens the
+        // read-then-expire-then-spend case below, which is the behavioural
+        // conviction; this pins the shape for the same reason the house pins
+        // both on the read arm.
         $update = $this->firstCallContaining('UPDATE auth_password_resets SET consumed_at = NOW()');
         self::assertStringContainsString('WHERE id = :id AND consumed_at IS NULL', $update['sql']);
+        self::assertStringContainsString('AND expires_at > NOW()', $update['sql']);
         self::assertSame(['id' => 'row-1'], $update['params']);
+    }
+
+    /**
+     * identity-004 acceptance — the TOCTOU window between the live read and
+     * the spend, closed inside the spend.
+     *
+     * The row is live when findByToken() reads it and expires on the DB clock
+     * before consume() runs. With the expiry arm in the claiming UPDATE the
+     * spend answers false and stamps nothing, which is the exact verdict
+     * AuthManagerPasswordResetTest pins as the refusal arm (a lost consume
+     * throws PasswordResetInvalidException and audits
+     * 'password_reset_token_spent'), so the reset is refused.
+     *
+     * Delete `AND expires_at > NOW()` from consume() and this reddens: the
+     * double reads the guards out of the captured statement rather than
+     * hard-coding them, so an UPDATE that stopped asking about expiry stops
+     * being blocked by it. See PasswordResetStoreConnection.
+     */
+    public function testConsumeRefusesARowThatExpiredAfterTheLiveRead(): void
+    {
+        $raw = 'raw-token';
+        $store = new PasswordResetStoreConnection(tokenHash: hash('sha256', $raw));
+        $service = new PasswordResetService($store);
+
+        $row = $service->findByToken($raw);
+        self::assertIsArray($row, 'the row is live at read time — the read is not what this test cures');
+
+        $store->expireOnDbClock();
+
+        self::assertFalse(
+            $service->consume((string) $row['id']),
+            'identity-004: expiry between the read and the spend loses the spend',
+        );
+        self::assertNull($store->consumedAt(), 'the refused spend stamped nothing');
+
+        // Control: the same double, a row still inside its window, still
+        // spends — so the refusal above is the expiry arm firing and not a
+        // store that has stopped accepting anything.
+        $live = new PasswordResetStoreConnection(tokenHash: hash('sha256', $raw));
+        $liveRow = (new PasswordResetService($live))->findByToken($raw);
+        self::assertIsArray($liveRow);
+        self::assertTrue((new PasswordResetService($live))->consume((string) $liveRow['id']));
+        self::assertIsInt($live->consumedAt(), 'the live row took its stamp');
+    }
+
+    /**
+     * identity-004 parity census: the single-use credential stores that spend
+     * inside one conditional UPDATE carry the expiry arm in that statement,
+     * not only in their read. Pinned from source text so a future edit that
+     * strips one of them is a deliberate act, not silent drift.
+     *
+     * The scan is anchored on `UPDATE <table>` specifically because the READ
+     * arm already tests expiry — a test that merely asked "does this file
+     * guard expiry somewhere" would be satisfied by the SELECT and convict
+     * nothing.
+     */
+    public function testEverySingleUseSpendStatementCarriesTheExpiryArm(): void
+    {
+        $sources = [
+            'password reset' => [
+                dirname(__DIR__, 3) . '/src/Auth/PasswordResetService.php',
+                'auth_password_resets',
+            ],
+            'authorization code' => [
+                dirname(__DIR__, 3) . '/src/OAuth/AuthorizationCodeService.php',
+                'oauth_authorization_codes',
+            ],
+            'refresh grant' => [
+                dirname(__DIR__, 3) . '/src/OAuth/OAuthTokenService.php',
+                'oauth_tokens',
+            ],
+        ];
+
+        foreach ($sources as $label => [$path, $table]) {
+            self::assertFileExists($path, "the census must read the real {$label} source");
+
+            $spends = self::singleUseSpendStatements((string) file_get_contents($path), $table);
+            self::assertNotEmpty($spends, "{$label} carries no single-use spend statement to census");
+
+            $withExpiry = array_values(array_filter(
+                $spends,
+                static fn (string $sql): bool => str_contains($sql, 'expires_at > NOW()'),
+            ));
+            self::assertNotEmpty(
+                $withExpiry,
+                "{$label}: no spend statement in this file also tests expiry on the DB clock — "
+                    . 'the spend, not the read, is the validity arbiter',
+            );
+        }
+    }
+
+    /**
+     * Every `UPDATE <table>` statement in the source whose WHERE carries a
+     * single-use guard, with the PHP string glue normalised away so each
+     * entry reads as one SQL statement.
+     *
+     * The span runs from the UPDATE to the bind array that follows it, capped
+     * so a statement that takes no bind array cannot swallow its neighbours
+     * into one false verdict.
+     *
+     * @return list<string>
+     */
+    private static function singleUseSpendStatements(string $src, string $table): array
+    {
+        $found = [];
+        $offset = 0;
+        while (($start = strpos($src, 'UPDATE ' . $table, $offset)) !== false) {
+            $offset = $start + 1;
+            $bindAt = strpos($src, '[', $start);
+            $end = $bindAt === false
+                ? min($start + 400, strlen($src))
+                : min($bindAt, $start + 400);
+
+            $sql = (string) preg_replace("/['\".\\s]+/", ' ', substr($src, $start, $end - $start));
+            if (str_contains($sql, 'consumed_at IS NULL') || str_contains($sql, 'revoked_at IS NULL')) {
+                $found[] = trim($sql);
+            }
+        }
+
+        return $found;
     }
 
     public function testRevokeOutstandingRetiresEveryLiveTokenOfTheAccount(): void
