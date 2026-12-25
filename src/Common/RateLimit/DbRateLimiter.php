@@ -12,6 +12,9 @@ declare(strict_types=1);
 namespace Phlix\Hub\Common\RateLimit;
 
 use Closure;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
+use Throwable;
 use Workerman\MySQL\Connection;
 
 /**
@@ -124,9 +127,37 @@ final class DbRateLimiter implements RateLimiterInterface
 
     /**
      * @inheritDoc
+     *
+     * MUST-NOT-THROW (hub-tunnel-032): the whole probe is contained. The
+     * ordinary production throw source is a dead DB pool mid-query (the
+     * F-R3-1 shape FederationPeerManager documented before this contract
+     * existed); either way one named error line records the degraded
+     * posture and the caller receives the fail-open empty state —
+     * unthrottled, per the interface contract. The body lives in
+     * {@see self::hitBucket()} so the adjudicated KEEP upsert statement
+     * keeps its pinned bytes (UpsertSyntaxStatementLawTest) untouched by
+     * the wrap.
      */
     #[\Override]
     public function hit(string $key): RateLimitState
+    {
+        try {
+            return $this->hitBucket($key);
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::DATABASE)->error(
+                'DbRateLimiter: hit() threw — failing open (unlimited)',
+                ['key' => $key, 'error' => $e->getMessage()],
+            );
+
+            return $this->emptyState();
+        }
+    }
+
+    /**
+     * Record the attempt and read the resulting state back — the throwing
+     * core {@see self::hit()} contains.
+     */
+    private function hitBucket(string $key): RateLimitState
     {
         $now = ($this->clock)();
         $reset = $now + $this->windowSeconds;

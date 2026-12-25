@@ -653,27 +653,23 @@ final class FederationWorker
         // once per minute, so CGNAT neighbours pair freely while the loop is
         // starved. Over budget: one warning + close 1013, NO dispatch, NO DB
         // read. Limiter failure fails OPEN (unlimited) by sibling law — R2
-        // makes that claim TRUE for both failure arms: a resolver throw is
-        // named by resolveClientIp() (S-tunnel-07 hoisted the resolve so the
-        // SAME value keys the connect bucket AND the pre-verification frame
-        // bucket below), and a SUPPLIED limiter whose hit() throws is
-        // contained right here, named on the log, and the connect falls
-        // through to validation.
+        // made that claim TRUE for both failure arms, and S-tunnel-042
+        // (hub-tunnel-032) moved the containment of the second arm from
+        // here into the limiter itself: a resolver throw is named by
+        // resolveClientIp() (S-tunnel-07 hoisted the resolve so the SAME
+        // value keys the connect bucket AND the pre-verification frame
+        // bucket below), and a supplied limiter whose BACKEND throws never
+        // escapes hit() at all — the RateLimiterInterface MUST-NOT-THROW
+        // contract degrades it internally to the fail-open empty (unlimited)
+        // state, named on the limiter's own log, so the gate is invoked
+        // BARE and the connect falls through to validation.
         $clientIp = $this->resolveClientIp($connection, $request, $hubId);
 
         $limiter = $this->connectLimiter();
         if ($limiter !== null && $clientIp !== null) {
-            try {
-                $state = $limiter->hit('federation_connect:' . $clientIp);
-            } catch (Throwable $e) {
-                $logger->error('Federation: connect limiter threw — failing open (unlimited)', [
-                    'hub_id' => $hubId,
-                    'error'  => $e->getMessage(),
-                ]);
-                $state = null;
-            }
+            $state = $limiter->hit('federation_connect:' . $clientIp);
 
-            if ($state !== null && $state->limited) {
+            if ($state->limited) {
                 $logger->warning('Federation: inbound connect rate-limited', [
                     'remote_ip' => $clientIp,
                     'reset_at'  => $state->resetAt,
@@ -768,9 +764,13 @@ final class FederationWorker
         // over budget: one warning + close 1013 (logged against the CLAIMED
         // id — the observable identity), the leaf's ladder re-dials. Fails
         // OPEN (unlimited) when unresolvable — and, R2-symmetric with the
-        // connect gate above, when the supplied limiter's hit() THROWS:
-        // contained with one named error line, the frame still dispatches,
-        // the resident worker stays alive.
+        // connect gate above, when the supplied limiter's BACKEND throws:
+        // S-tunnel-042 (hub-tunnel-032) moved that containment from here
+        // into the limiter itself — the RateLimiterInterface MUST-NOT-THROW
+        // contract degrades a throwing hit() internally to the fail-open
+        // empty (unlimited) state, named on the limiter's own log, so the
+        // gate is invoked BARE, the frame still dispatches, and the
+        // resident worker stays alive.
         $hubId = self::$connHubIds[spl_object_id($connection)] ?? null;
         if ($hubId !== null) {
             // S-tunnel-27: byte accounting at the master-side funnel, before
@@ -786,20 +786,9 @@ final class FederationWorker
                 // no resolved IP) dispatches UNCHARGED.
                 $bucketKey = $this->frameBucketKey($connection, $hubId);
                 if ($bucketKey !== null) {
-                    try {
-                        $state = $limiter->hit($bucketKey);
-                    } catch (Throwable $e) {
-                        LoggerFactory::get(LogChannels::RELAY)->error(
-                            'Federation: frame limiter threw — failing open (unlimited)',
-                            [
-                                'hub_id' => $hubId,
-                                'error'  => $e->getMessage(),
-                            ],
-                        );
-                        $state = null;
-                    }
+                    $state = $limiter->hit($bucketKey);
 
-                    if ($state !== null && $state->limited) {
+                    if ($state->limited) {
                         LoggerFactory::get(LogChannels::RELAY)->warning(
                             'Federation: inbound frame budget exceeded for peer',
                             [

@@ -12,6 +12,9 @@ declare(strict_types=1);
 namespace Phlix\Hub\Common\RateLimit;
 
 use Closure;
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
+use Throwable;
 
 /**
  * Worker-local, TTL-windowed rate limiter backed by a BOUNDED array with
@@ -138,36 +141,51 @@ final class RateLimiter implements RateLimiterInterface
 
     /**
      * @inheritDoc
+     *
+     * MUST-NOT-THROW (hub-tunnel-032): the whole body is contained. The
+     * only throw sources here are the injected clock and an unforeseen
+     * array failure; either way one named error line records the degraded
+     * posture and the caller receives the fail-open empty state —
+     * unthrottled, per the interface contract.
      */
     #[\Override]
     public function hit(string $key): RateLimitState
     {
-        $now = ($this->clock)();
+        try {
+            $now = ($this->clock)();
 
-        $bucket = $this->buckets[$key] ?? null;
-        if ($bucket === null || $bucket['reset_at'] <= $now) {
-            // Fresh window. Make room before inserting a brand-new key.
-            if ($bucket === null) {
-                $this->evictIfNeeded($now);
+            $bucket = $this->buckets[$key] ?? null;
+            if ($bucket === null || $bucket['reset_at'] <= $now) {
+                // Fresh window. Make room before inserting a brand-new key.
+                if ($bucket === null) {
+                    $this->evictIfNeeded($now);
+                } else {
+                    // Rolling an expired bucket: drop the stale slot first so
+                    // the re-write lands at the tail and the map keeps its
+                    // reset_at ordering. The key already holds its slot, so no
+                    // eviction is needed.
+                    unset($this->buckets[$key]);
+                }
+                $bucket = ['count' => 1, 'reset_at' => $now + $this->windowSeconds];
             } else {
-                // Rolling an expired bucket: drop the stale slot first so
-                // the re-write lands at the tail and the map keeps its
-                // reset_at ordering. The key already holds its slot, so no
-                // eviction is needed.
-                unset($this->buckets[$key]);
+                $bucket['count']++;
             }
-            $bucket = ['count' => 1, 'reset_at' => $now + $this->windowSeconds];
-        } else {
-            $bucket['count']++;
+
+            $this->buckets[$key] = $bucket;
+
+            // Recency bump: re-append keeps the LRU index in last-hit order.
+            unset($this->lruIndex[$key]);
+            $this->lruIndex[$key] = true;
+
+            return $this->stateFor($bucket);
+        } catch (Throwable $e) {
+            LoggerFactory::get(LogChannels::APPLICATION)->error(
+                'RateLimiter: hit() threw — failing open (unlimited)',
+                ['key' => $key, 'error' => $e->getMessage()],
+            );
+
+            return $this->emptyState();
         }
-
-        $this->buckets[$key] = $bucket;
-
-        // Recency bump: re-append keeps the LRU index in last-hit order.
-        unset($this->lruIndex[$key]);
-        $this->lruIndex[$key] = true;
-
-        return $this->stateFor($bucket);
     }
 
     /**
@@ -189,13 +207,7 @@ final class RateLimiter implements RateLimiterInterface
         $bucket = $this->buckets[$key] ?? null;
 
         if ($bucket === null || $bucket['reset_at'] <= $now) {
-            return new RateLimitState(
-                count: 0,
-                remaining: $this->maxAttempts,
-                resetAt: 0,
-                limited: false,
-                limit: $this->maxAttempts,
-            );
+            return $this->emptyState();
         }
 
         return $this->stateFor($bucket);
@@ -236,6 +248,23 @@ final class RateLimiter implements RateLimiterInterface
             remaining: $remaining > 0 ? $remaining : 0,
             resetAt: $bucket['reset_at'],
             limited: $count >= $this->maxAttempts,
+            limit: $this->maxAttempts,
+        );
+    }
+
+    /**
+     * The empty (unlimited, full-remaining) state: what {@see peek()}
+     * reports for an absent/expired window, and what {@see hit()} returns
+     * when its own backend threw — the fail-open degradation arm of the
+     * MUST-NOT-THROW contract (hub-tunnel-032, S-tunnel-042).
+     */
+    private function emptyState(): RateLimitState
+    {
+        return new RateLimitState(
+            count: 0,
+            remaining: $this->maxAttempts,
+            resetAt: 0,
+            limited: false,
             limit: $this->maxAttempts,
         );
     }

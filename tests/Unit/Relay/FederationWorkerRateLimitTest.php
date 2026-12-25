@@ -257,12 +257,16 @@ final class FederationWorkerRateLimitTest extends TestCase
     }
 
     /**
-     * Fail-open law, R2: the docblock's claim held for RESOLUTION only — a
-     * supplied limiter whose hit() THROWS (external cache backend exploding
-     * mid-probe) escaped through the connect path into Workerman's callback
-     * funnel and killed the resident count=1 worker. The gate must contain
-     * it with a named error line, fall through to normal DB validation, and
-     * arm nothing — the connect proceeds unlimited, degraded but alive.
+     * Fail-open law, R2 as relocated by S-tunnel-042 (hub-tunnel-032): the
+     * arm whose containment USED to live in the gate — a supplied limiter
+     * whose backend throws mid-probe — is now contained INSIDE the limiter
+     * itself by the RateLimiterInterface MUST-NOT-THROW contract: hit()
+     * returns the fail-open unlimited state, so the bare gate falls through
+     * to normal DB validation and arms nothing. The connect proceeds
+     * unlimited, degraded but alive — and the RELAY channel sees no error
+     * line here anymore, because the worker no longer catches anything at
+     * this site (the limiter names its own degradation on its own channel;
+     * pinned by the RateLimiter contract unit test).
      */
     public function testConnectLimiterThrowingOnHitFailsOpenToValidation(): void
     {
@@ -278,32 +282,26 @@ final class FederationWorkerRateLimitTest extends TestCase
 
         $worker = $this->worker([
             FederationHubRepository::class => $hubRepo,
-            RateLimitProfiles::FEDERATION_CONNECT => $this->explodingLimiter(),
+            RateLimitProfiles::FEDERATION_CONNECT => $this->throwingBackendLimiter(),
         ]);
 
         $logger = $this->injectRelayLogger();
-        $logger->expects(self::once())
-            ->method('error')
-            ->with(
-                self::stringContains('connect limiter threw'),
-                self::anything(),
-            );
+        $logger->expects(self::never())->method('error');
 
         $connection = $this->connection('198.51.100.7');
         $worker->onWebSocketConnect($connection, $this->upgradeRequest());
 
-        self::assertSame(1, $dbReads, 'a throwing hit() must not starve the connect of DB validation');
+        self::assertSame(1, $dbReads, 'a throwing backend must not starve the connect of DB validation');
         self::assertNull($connection->onWebSocketConnected ?? null, 'no rejection may be armed on the fail-open path');
     }
 
     /**
-     * The frame leg's twin of the connect-gate law (R2, third :8805 survivor-
-     * sweep site): the per-peer budget sat OUTSIDE the S312 dispatch barrier,
-     * so an exploding limiter backend threw through the bare gate region of
-     * the count=1 worker — same stopAll class, same containment cure. Fail
-     * open here means the frame still dispatches: the controller's own
-     * 'Missing frame type' refusal is the reached marker (a 1013 frame would
-     * prove the limiter swallowed the leg).
+     * The frame leg's twin (R2, third :8805 survivor-sweep site), under the
+     * same relocation: the limiter backend throws, hit() degrades to the
+     * unlimited state internally, the bare gate dispatches as if no limiter
+     * were configured — the controller's own 'Missing frame type' refusal
+     * is the reached marker (a 1013 frame would prove the limiter swallowed
+     * the leg) — and the worker logs nothing on RELAY for this arm.
      */
     public function testFrameLimiterThrowingOnHitFailsOpenToDispatch(): void
     {
@@ -314,16 +312,11 @@ final class FederationWorkerRateLimitTest extends TestCase
 
         $worker = $this->worker([
             FederationHubRepository::class => $hubRepo,
-            RateLimitProfiles::FEDERATION_FRAME => $this->explodingLimiter(),
+            RateLimitProfiles::FEDERATION_FRAME => $this->throwingBackendLimiter(),
         ]);
 
         $logger = $this->injectRelayLogger();
-        $logger->expects(self::once())
-            ->method('error')
-            ->with(
-                self::stringContains('frame limiter threw'),
-                self::anything(),
-            );
+        $logger->expects(self::never())->method('error');
 
         $connection = $this->connection('198.51.100.9');
         $worker->onWebSocketConnect($connection, $this->upgradeRequest());
@@ -333,7 +326,7 @@ final class FederationWorkerRateLimitTest extends TestCase
         self::assertSame(
             ['Missing frame type'],
             $this->closePayloads($connection),
-            'a throwing frame hit() must not starve dispatch — controller refusal is the reached marker',
+            'a throwing frame backend must not starve dispatch — controller refusal is the reached marker',
         );
     }
 
@@ -801,17 +794,32 @@ final class FederationWorkerRateLimitTest extends TestCase
     // ---------------------------------------------------------------- helpers
 
     /**
-     * A limiter whose hit() throws mid-probe — the external-backend
-     * explosion shape both fail-open gates must contain (connect leg and
-     * frame leg share the fixture).
+     * A CONTRACTUAL limiter whose BACKEND explodes mid-probe — the
+     * external-cache / dead-pool shape. S-tunnel-042 (hub-tunnel-032)
+     * relocated the containment from the worker gates into the limiter:
+     * hit() catches its own backend throw and returns the fail-open
+     * unlimited state (the RateLimiterInterface MUST-NOT-THROW contract),
+     * exactly what DbRateLimiter does against a dead pool. The worker
+     * gates are bare now, so a fixture that let the throw escape would
+     * violate the contract, not exercise it.
      */
-    private function explodingLimiter(): RateLimiterInterface
+    private function throwingBackendLimiter(): RateLimiterInterface
     {
         return new class implements RateLimiterInterface {
             #[\Override]
             public function hit(string $key): RateLimitState
             {
-                throw new RuntimeException('limiter backend exploded mid-probe');
+                try {
+                    throw new RuntimeException('limiter backend exploded mid-probe');
+                } catch (RuntimeException) {
+                    return new RateLimitState(
+                        count: 0,
+                        remaining: PHP_INT_MAX,
+                        resetAt: 0,
+                        limited: false,
+                        limit: PHP_INT_MAX,
+                    );
+                }
             }
 
             #[\Override]

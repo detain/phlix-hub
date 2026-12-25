@@ -4,8 +4,15 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Common\RateLimit;
 
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\DbRateLimiter;
+use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
+use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
+use RuntimeException;
 use Workerman\MySQL\Connection;
 
 /**
@@ -23,6 +30,8 @@ use Workerman\MySQL\Connection;
  */
 final class DbRateLimiterTest extends TestCase
 {
+    use LoggerFactoryIsolation;
+
     /**
      * @var list<array{sql: string, params: array<string, mixed>}> Captured queries.
      */
@@ -417,5 +426,55 @@ final class DbRateLimiterTest extends TestCase
         $value = $params[$key] ?? 0;
 
         return is_numeric($value) ? (int) $value : 0;
+    }
+
+    /**
+     * MUST-NOT-THROW contract (hub-tunnel-032, S-tunnel-042), on the
+     * backend the contract was written for: a DEAD DB POOL mid-query —
+     * the ordinary production shape the F-R3-1 sweep chased through three
+     * worker-level try/catches. hit() must contain it: one named error
+     * line on the DATABASE channel, and the caller receives the fail-open
+     * empty (unlimited) state, never an exception.
+     */
+    public function testHitWithDeadPoolFailsOpenNeverThrows(): void
+    {
+        $logger = $this->injectDatabaseLogger();
+        $logger->expects(self::once())
+            ->method('error')
+            ->with(
+                self::stringContains('hit() threw — failing open (unlimited)'),
+                self::callback(
+                    static fn (array $ctx): bool => ($ctx['key'] ?? null) === 'auth:login:1.2.3.4'
+                        && str_contains((string) ($ctx['error'] ?? ''), 'dead pool')
+                ),
+            );
+
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willThrowException(new RuntimeException('dead pool'));
+
+        $limiter = new DbRateLimiter($db, 900, 5, static fn (): int => 1_000);
+
+        $state = $limiter->hit('auth:login:1.2.3.4');
+
+        self::assertFalse($state->limited, 'a dead pool must degrade to UNLIMITED, never to a login denial');
+        self::assertSame(0, $state->count);
+        self::assertSame(5, $state->remaining);
+        self::assertSame(0, $state->resetAt);
+        self::assertSame(5, $state->limit);
+    }
+
+    /**
+     * Memoise a mock into the DATABASE channel — the one hit() degrades
+     * on (house idiom, FederationWorkerRateLimitTest::injectRelayLogger).
+     */
+    private function injectDatabaseLogger(): MockObject&StructuredLogger
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        LoggerFactory::reset();
+
+        $property = new ReflectionProperty(LoggerFactory::class, 'loggers');
+        $property->setValue(null, [LogChannels::DATABASE => $logger]);
+
+        return $logger;
     }
 }

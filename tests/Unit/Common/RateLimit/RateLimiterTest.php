@@ -4,9 +4,16 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Common\RateLimit;
 
+use Phlix\Hub\Common\Logger\LogChannels;
+use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\RateLimiter;
 use Phlix\Hub\Common\RateLimit\RateLimitState;
+use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
+use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
+use RuntimeException;
 
 /**
  * Unit tests for {@see RateLimiter}.
@@ -22,6 +29,8 @@ use PHPUnit\Framework\TestCase;
  */
 final class RateLimiterTest extends TestCase
 {
+    use LoggerFactoryIsolation;
+
     public function testHitIncrementsAndTripsLimitWithinWindow(): void
     {
         $now = 1_000;
@@ -325,5 +334,99 @@ final class RateLimiterTest extends TestCase
         self::assertSame(0, $limiter->peek('c')->count);
         self::assertSame(1, $limiter->peek('d')->count);
         self::assertSame(3, $limiter->evictionBucketsInspected());
+    }
+
+    // ------------------------------------------- MUST-NOT-THROW contract (S-tunnel-042)
+
+    /**
+     * hub-tunnel-032, decision RECORDED: the fail-open posture is PINNED,
+     * not refused. These buckets are cost caps, not authz, and a limiter
+     * outage that denies the surface is the self-DoS the :8802-:8805 gates
+     * already refuse for an UNRESOLVABLE limiter — the contract makes the
+     * same law true for a limiter whose BACKEND throws. A throwing clock
+     * (the reachable in-process throw source for this backend) must not
+     * escape hit(): the caller gets the unlimited empty state and the
+     * degraded posture is named on the log with one error line.
+     */
+    public function testHitWithThrowingClockFailsOpenNeverThrows(): void
+    {
+        $logger = $this->injectApplicationLogger();
+        $logger->expects(self::once())
+            ->method('error')
+            ->with(
+                self::stringContains('hit() threw — failing open (unlimited)'),
+                self::callback(
+                    static fn (array $ctx): bool => ($ctx['key'] ?? null) === 'ip-1'
+                        && str_contains((string) ($ctx['error'] ?? ''), 'clock backend exploded')
+                ),
+            );
+
+        $limiter = new RateLimiter(
+            windowSeconds: 100,
+            maxAttempts: 5,
+            clock: static function (): int {
+                throw new RuntimeException('clock backend exploded mid-probe');
+            },
+        );
+
+        $state = $limiter->hit('ip-1');
+
+        self::assertFalse($state->limited, 'a throwing backend must degrade to UNLIMITED, never to a refusal');
+        self::assertSame(0, $state->count);
+        self::assertSame(5, $state->remaining);
+        self::assertSame(0, $state->resetAt);
+        self::assertSame(5, $state->limit);
+        self::assertSame(0, $limiter->size(), 'the failed hit must not record a bucket');
+    }
+
+    /**
+     * The contract arm a limiter MUST keep honest: an ordinary hit before
+     * and after a failed one. The failed probe must leave the bucket map
+     * exactly as it found it — the next good hit starts a fresh window at
+     * count 1, not a corrupted half-mutated entry — so one backend
+     * explosion cannot poison later decisions.
+     */
+    public function testFailedHitLeavesBucketStateUncorrupted(): void
+    {
+        $this->injectApplicationLogger();
+
+        $now = 1_000;
+        $limiter = new RateLimiter(
+            windowSeconds: 100,
+            maxAttempts: 5,
+            clock: static function () use (&$now): int {
+                /** @var int $now */
+                if ($now === 1_000) {
+                    throw new RuntimeException('transient backend blip');
+                }
+
+                return $now;
+            },
+        );
+
+        $degraded = $limiter->hit('ip-1');
+        self::assertFalse($degraded->limited);
+
+        $now = 1_001;
+        $good = $limiter->hit('ip-1');
+        self::assertSame(1, $good->count, 'the post-blip hit restarts clean: a failed probe records nothing.');
+        self::assertSame(1_101, $good->resetAt);
+        self::assertSame(1, $limiter->size());
+    }
+
+    /**
+     * Memoise a mock into the APPLICATION channel — the one hit() degrades
+     * on. The factory memoises by channel, so seeding it before the call
+     * under test is enough (house idiom, FederationWorkerRateLimitTest).
+     */
+    private function injectApplicationLogger(): MockObject&StructuredLogger
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        LoggerFactory::reset();
+
+        $property = new ReflectionProperty(LoggerFactory::class, 'loggers');
+        $property->setValue(null, [LogChannels::APPLICATION => $logger]);
+
+        return $logger;
     }
 }
