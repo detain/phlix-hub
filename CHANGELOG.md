@@ -30,8 +30,14 @@ date. Deviations already in the history below are recorded, not rewritten, in th
   table changes.
 - 065's `shared_libraries` arm gains a RETIRED-PURPOSE note in its section
   header (whole-line comments are invisible to the 041 checksum, so the file's
-  bytes hash unchanged); the arm stays for the one replay window before 071 and
-  lands on its no-op after.
+  bytes hash unchanged). The note states the arm's real safety property: a
+  healthy chain never re-executes 065 because its recorded checksum matches
+  and the runner skips unchanged files without executing — the arm is NOT
+  itself replay-safe after 071, because its width scan names the table in a
+  static subquery MySQL resolves at prepare time, so a post-071 re-apply
+  would die at 1146; any genuine future edit to 065 must first give the arm
+  the same TABLES probe 071 uses, so a missing table lands every SET on its
+  no-op.
 - This is the first migration in the chain that removes a TABLE, and a table
   drop rides the `DROP` privilege — index drops do not (measured on MySQL
   8.0.46; see the rewritten README least-privilege note). The README grant

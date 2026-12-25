@@ -156,15 +156,34 @@ DEALLOCATE PREPARE stmt;
 --
 -- RETIRED PURPOSE (hub-tunnel-052, migration 071): `shared_libraries` is the
 -- grant table the hub outgrew — 009/031 carry the sharing surface src/
--- actually serves, and src/ holds zero references to this one. 071 retires the
--- table at the end of the chain, so this arm's job shrinks to one replay
--- window: it still has work on any database whose 071 leg has not run yet, and
--- on every healthy chain after that it reads a missing-table probe and lands
--- on its no-op. The arm stays in place rather than being edited out: 041 froze
--- this file's checksum, a full-line comment is invisible to that hash, and a
--- table the probe cannot find makes the shape test COUNT(*) return 0 — which
--- the width scan then short-circuits past, because scanning rows of a table
--- that is not there is exactly the failure this guard family exists to avoid.
+-- actually serves, and src/ holds zero references to this one. 071 retires
+-- the table at the end of the chain, so this arm's job shrinks to one replay
+-- window: it still has work on any database whose 071 leg has not run yet.
+-- The arm stays in place rather than being edited out because 041 froze this
+-- file's checksum and a full-line comment is invisible to that hash.
+--
+-- WHY IT IS SAFE — AND WHAT THAT SAFETY DEPENDS ON: on a healthy chain this
+-- arm never executes again after 071, not because it could survive the drop
+-- but because the runner compares the file's recorded checksum, sees a
+-- match, and skips it without executing. The arm is NOT replay-safe on a
+-- post-071 database: the width scan below names the table in a STATIC
+-- subquery, and MySQL resolves table names when it prepares a statement —
+-- IF() picks a branch at run time but cannot defer that resolution — so a
+-- genuine edit that diverges the checksum and triggers the documented
+-- re-apply would die at the scan with 1146, on either branch — eager
+-- prepare-time resolution is longstanding MySQL behavior, proven on a live
+-- server on 9.7.4 and unchanged on the 8.0.x deploy family. The shape probe
+-- above is the only part that reads through the missing table cleanly:
+-- information_schema answers a COUNT(*) of zero, and there is no name to
+-- resolve. The repair statement below defers resolution to PREPARE time
+-- through the prepared family, but that only moves the failure — with the
+-- table gone the probe is 0, so the ALTER string is the arm chosen and its
+-- PREPARE would 1146 too. Nothing in this arm survives a post-071 replay.
+-- Therefore: if this file ever needs a genuine edit after 071, first give
+-- the arm the TABLES probe 071 uses, so a missing table lands every SET on
+-- its no-op, and route the width scan through the prepared family like the
+-- ALTER already is; until then, keep the file checksum-stable and the dead
+-- arm stays what it is now — text the chain never runs.
 -- ---------------------------------------------------------------------------
 
 SET @phlix_sl_id36 = (
