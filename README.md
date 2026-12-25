@@ -305,12 +305,17 @@ Supporting pieces:
   `openssl` is additionally what makes any TLS dial (federation `wss://`/`https://` masters,
   relay TLS) possible at runtime — without it those paths fail loud, not silent.
 - **`pcntl`** — not boot-gated (Workerman requires it for process management rather than the
-  hub source calling it directly; it ships with Ubuntu's `php-cli` package).
+  hub source calling it directly; it ships with Ubuntu's `php-cli` package). It is named in
+  composer.json's `suggest` block, and the boot-time hard-gate script
+  [`scripts/ci-mcp-e2e-prereqs.php`](scripts/ci-mcp-e2e-prereqs.php) fails the live-session CI
+  job when it (or swoole/uv/posix) is not loaded.
 - **Swoole + php-uv are recommended, not required.** They enable Workerman's coroutine runtime;
   the hub runs without them but logs an explicit `Swoole extension not detected — coroutine
   runtime will not be active` warning at boot. `scripts/install.sh` compiles both from source;
   the manual package list below deliberately omits them (apt has no php-swoole on the supported
   releases) — build them or use `ghcr.io/detain/phlix-base`, which carries PHP 8.3 + Swoole + php-uv.
+  Both carry `suggest` entries in composer.json pointing at the same boot-time hard-gate script,
+  `scripts/ci-mcp-e2e-prereqs.php`.
 - **MySQL 8.0+** (or MariaDB 10.6+ — upsert SQL is flavor-adapted at connect via `UpsertSyntax`; CI exercises MySQL)
 - **Composer 2**
 - A POSIX host (Linux recommended; Workerman uses `pcntl`/`posix` for process management)

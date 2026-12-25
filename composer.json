@@ -37,6 +37,11 @@
         "squizlabs/php_codesniffer": "^4.0",
         "vimeo/psalm": "^6.5"
     },
+    "suggest": {
+        "ext-pcntl": "Workerman's process management and timer scheduler arm on pcntl_signal/pcntl_alarm; scripts/ci-mcp-e2e-prereqs.php hard-gates it as a boot extension.",
+        "ext-swoole": "Enables Workerman's coroutine runtime — without it the hub boots degraded with an explicit start.php warning; scripts/ci-mcp-e2e-prereqs.php hard-gates it as a boot extension.",
+        "ext-uv": "php-uv (compiled by scripts/install.sh) backs the event loop with libuv; scripts/ci-mcp-e2e-prereqs.php hard-gates it as a boot extension."
+    },
     "autoload": {
         "psr-4": {
             "Phlix\\Hub\\": "src/"
