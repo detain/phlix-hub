@@ -64,10 +64,24 @@ use function time;
  *  - HTML routes redirect to `/app/login` (the Vue SPA login) so the
  *    browser experience is "click → bounce to login".
  *
- * All per-request state travels on the {@see Request} itself — the
- * middleware holds no cross-request state, per the no-static-state rule
- * in `phlix-docs/docs/dev/coroutine-runtime.md` (Workerman 5 + Swoole
- * eventLoop runtime, step 0.2).
+ * All per-request state travels on the {@see Request} itself, with ONE
+ * named, bounded exception: {@see self::$userExistsCache}, the in-worker
+ * user-existence probe cache. The bounds are the numbers, not a mood — an
+ * entry goes stale after {@see self::USER_EXISTS_CACHE_TTL} (5 seconds) and
+ * the map holds at most {@see self::USER_EXISTS_CACHE_MAX} (10000) distinct
+ * user-ids per worker, cleared wholesale at that cap and emptied by
+ * {@see self::resetCache()} under tests. It stores a BOOLEAN probe result
+ * and nothing else — no identity, no token, no privilege — and a user that
+ * probes as non-existent keeps probing as non-existent, so a stale hit can
+ * neither authenticate nor escalate; the widest window the cache opens is a
+ * just-created user being refused for up to 5s.
+ *
+ * Everything else holds no cross-request state, per the no-static-state
+ * rule in `phlix-docs/docs/dev/coroutine-runtime.md` (Workerman 5 + Swoole
+ * eventLoop runtime, step 0.2). The exception sets no precedent: a second
+ * static needs its own bounds argued here, and deleting THIS one as a
+ * "correction" re-imposes a `UserRepository::findById()` row read on every
+ * authenticated request.
  *
  * @package Phlix\Hub\Http\Middleware
  */

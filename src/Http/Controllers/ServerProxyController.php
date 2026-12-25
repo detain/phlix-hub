@@ -1037,7 +1037,8 @@ final class ServerProxyController
      * @param RelayProxyBridge     $bridge        Cross-process bridge to the relay worker.
      * @param StructuredLogger     $logger        Relay logger.
      * @param RelaySessionManager  $sessionManager Tracks per-user bandwidth quotas.
-     * @param RateLimiterInterface $rateLimiter   Bounded, TTL-windowed rate limiter keyed by client IP.
+     * @param RateLimiterInterface $rateLimiter   Bounded, TTL-windowed rate limiter keyed
+     *        'proxy:'+userId (auth-gated — never by client IP; see proxy()).
      * @param int                  $timeoutSeconds Default seconds to await the server
      *        response for small/quick reads (JSON browse, transcode-job status,
      *        the transcode-START POST). GET/HEAD under a playback-read prefix

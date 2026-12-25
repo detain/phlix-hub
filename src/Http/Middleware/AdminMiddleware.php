@@ -28,6 +28,15 @@ use Phlix\Hub\Http\Response;
  * Every 403 the middleware emits is also written to the audit logger so
  * privilege-escalation attempts leave a trail in `.logs/audit.log`.
  *
+ * Freshness posture: the admin bit is re-read from the database on EVERY
+ * admin request (`findAdminById` below) — no cache, by design. The
+ * immediacy of revocation IS the security property: flipping a user's
+ * admin flag (or deleting the user) takes effect on their very next
+ * request. Caching this lookup is prohibited without a revoke-observability
+ * plan that preserves that contract. The bounded 5s existence cache in
+ * {@see AuthMiddleware} is NOT precedent for caching here: it memoises a
+ * boolean existence probe, never a privilege.
+ *
  * @package Phlix\Hub\Http\Middleware
  */
 final class AdminMiddleware

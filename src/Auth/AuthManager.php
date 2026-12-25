@@ -654,8 +654,8 @@ class AuthManager
      *
      * @param string $usernameOrEmail Either the username or the email — looked up against both indexes.
      * @param string $password        Plain password.
-     * @param string $clientIp        Real client IP (from `Request::$remoteIp`); the IP leg the
-     *                                login limiter buckets on. Distinct from `$deviceId`.
+     * @param string $clientIp        Real client IP (from `Request::getTrustedClientIp()`); the IP
+     *                                leg the login limiter buckets on. Distinct from `$deviceId`.
      * @param string $deviceId        Opaque device/session identifier (no formal session rows yet).
      *
      * @return array{access_token:string,refresh_token:string,token_type:string,expires_in:int,user:array<string,mixed>,claims:array<string,mixed>}

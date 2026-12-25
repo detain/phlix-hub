@@ -404,6 +404,12 @@ return [
     // Sonarr/Radarr endpoints used by the request UI.
     // See \Phlix\Shared\Arr\ArrClientFactory for the expected shape.
     //
+    // Operator note (phlix-hub-edge-040): admin-editable arr URLs may point
+    // at loopback, link-local and RFC1918 hosts BY DESIGN — the scheme +
+    // structural admission law deliberately has no host allowlist, and the
+    // full rationale for why the blocking arm did not land is recorded on
+    // \Phlix\Hub\Hub\HubSettingsRepository::arrUrlAdmissionError().
+    //
     // S-hub-edge-37: root_folder / quality_profile_id are the EXPLICIT
     // add-target config (phlix-shared >= 0.55 takes the root folder as a path
     // string, never an index). Null means "not configured" and RequestManager
