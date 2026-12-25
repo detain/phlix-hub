@@ -71,17 +71,25 @@ final class HeartbeatHandlerTest extends TestCase
     {
         $serverId = 'server-update-test';
 
+        // S-tunnel-019: the mock is now a pure SPY — it only records the
+        // UPDATE servers statement and its bind params. Every assertion lives
+        // after the call, so a heartbeat that never issues the liveness UPDATE
+        // reddens this test (assertIsArray below) instead of passing vacuously
+        // behind addToAssertionCount().
+        /** @var array{sql: string, params: array<string, mixed>}|null $update */
+        $update = null;
         $db = $this->createMock(Connection::class);
-        $db->method('query')->willReturnCallback(function (string $sql) use ($serverId) {
-            if (str_contains($sql, 'FOR UPDATE')) {
-                return [['id' => $serverId]];
-            }
-            if (str_contains($sql, 'UPDATE servers')) {
-                self::assertStringContainsString("status = 'online'", $sql);
-                self::assertStringContainsString('last_seen_at', $sql);
-            }
-            return [];
-        });
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use ($serverId, &$update): array {
+                if (str_contains($sql, 'FOR UPDATE')) {
+                    return [['id' => $serverId]];
+                }
+                if (str_contains($sql, 'UPDATE servers')) {
+                    $update = ['sql' => $sql, 'params' => is_array($params) ? $params : []];
+                }
+                return [];
+            },
+        );
 
         $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
         $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
@@ -100,7 +108,22 @@ final class HeartbeatHandlerTest extends TestCase
         );
 
         $handler->handle($serverId, $token, $heartbeat);
-        self::addToAssertionCount(1);
+
+        // Invocation first: without this the value asserts below would still
+        // pass vacuously if $update were never populated.
+        self::assertIsArray($update, 'A heartbeat must issue the UPDATE servers liveness write.');
+        self::assertStringContainsString("status = 'online'", $update['sql']);
+        self::assertStringContainsString('last_seen_at', $update['sql']);
+        // Values: the row keyed, the reported version, and the capped
+        // hostname candidates JSON all ride the bind params.
+        self::assertSame($serverId, $update['params']['id']);
+        self::assertSame('0.11.0', $update['params']['version']);
+        $candidatesJson = $update['params']['hostname_candidates_json'];
+        self::assertIsString($candidatesJson, 'hostname_candidates_json must ride the bind params as a string.');
+        self::assertSame(
+            ['https://192.168.1.100:32400'],
+            json_decode($candidatesJson, true, 512, JSON_THROW_ON_ERROR),
+        );
     }
 
     /**
