@@ -13,8 +13,11 @@ use Phlix\Hub\Federation\FederationLibraryShareRepository;
 use Phlix\Hub\Federation\FederationPeerManager;
 use Phlix\Hub\Federation\FederationSessionManager;
 use Phlix\Hub\Hub\Ed25519KeyManager;
+use Phlix\Hub\Relay\FrameDecoder;
+use Phlix\Hub\Relay\FrameEncoder;
 use Phlix\Hub\Tests\Support\FederationFrameAssertions;
 use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
+use Phlix\Shared\Relay\RelayFrameType;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -1300,6 +1303,43 @@ final class FederationPeerManagerTest extends TestCase
     }
 
     // ------------------------------------------- text/binary frame routing (E2E-found)
+
+    /**
+     * hub-tunnel-028 (S-tunnel-052): the leaf binary arm drains EVERY
+     * complete frame batched into one WS message, the twin of the relay-side
+     * L-3 law (ClientConnection/Tunnel) and of the master-side federation
+     * arm. Pre-fix the leaf ran a single decode() per message, so the second
+     * frame of a batch stranded in the decoder buffer until the next message
+     * arrived — invisible only while senders kept the undocumented
+     * one-frame-per-message invariant.
+     *
+     * The observable is the H-4 pre-verification DATA refusal: an UNVERIFIED
+     * channel audits every DATA frame it reaches, so a two-frame batch must
+     * produce exactly two refusals. Pre-fix: one refusal, one stranded frame.
+     */
+    public function testBatchedBinaryFramesDrainFully(): void
+    {
+        $this->setMasterPeerId('peer-master-1');
+        $this->audit->expects(self::exactly(2))
+            ->method('logFailedAuth')
+            ->with('federation_data_frame_before_verification', self::anything());
+
+        $encoder = new FrameEncoder();
+        $batch = $encoder->encodeFederation(RelayFrameType::DATA, 0, '{"n":1}')
+            . $encoder->encodeFederation(RelayFrameType::DATA, 0, '{"n":2}');
+
+        $binary = new ReflectionMethod($this->manager, 'handleBinaryFrame');
+        $binary->setAccessible(true);
+        $binary->invoke($this->manager, $batch);
+
+        $decoder = (new ReflectionProperty($this->manager, 'decoder'))->getValue($this->manager);
+        self::assertInstanceOf(FrameDecoder::class, $decoder);
+        self::assertSame(
+            0,
+            $decoder->getBufferSize(),
+            'the whole batch must be consumed — residue in the buffer is the stall this finding names',
+        );
+    }
 
     /**
      * Regression pin from the real-TLS E2E: the leaf's ONLY text-frame entry

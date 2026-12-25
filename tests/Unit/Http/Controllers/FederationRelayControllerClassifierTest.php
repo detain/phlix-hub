@@ -25,6 +25,7 @@ use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
 use Phlix\Shared\Relay\RelayFrameType;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use ReflectionProperty;
 use Workerman\Connection\TcpConnection;
 
@@ -212,6 +213,79 @@ final class FederationRelayControllerClassifierTest extends TestCase
         $controller->onMessage($connection, '');
 
         self::assertSame([], $this->closePayloads($connection));
+    }
+
+    /**
+     * T7 (hub-tunnel-027, S-tunnel-052): a payload nested past depth 4 is
+     * rejected AT THE SEAM. The pre-fix classifier parsed at the DEFAULT
+     * depth (512) to answer the text yes/no, so a 100-deep document
+     * classified as text here, rode the expensive parse all the way into
+     * the handshake, and only died at the handler's depth-4 re-parse with
+     * 'Invalid JSON payload' — the seam's own budget defeated the depth-4
+     * hardening downstream. Now the classifier IS the single depth-4 ingress
+     * parse: the too-deep payload is not text here and falls to the binary
+     * decoder's honest close. The 600-deep arm (beyond even the old 512
+     * parse) keeps the same refusal shape.
+     */
+    public function testOverDeepJsonIsRejectedAtTheIngressSeam(): void
+    {
+        [$controller, $connection] = $this->connectedController();
+
+        // Era-discriminating arm: valid at the OLD default depth (512),
+        // refused by the NEW seam depth (4). Parent shape: text misroute +
+        // close 'Invalid JSON payload' (the handler's re-parse).
+        $controller->onMessage(
+            $connection,
+            '{"type":"hub_hello_ack","p":' . str_repeat('[', 100) . str_repeat(']', 100) . '}',
+        );
+
+        self::assertSame(
+            ['invalid_frame'],
+            $this->closePayloads($connection),
+            'a past-depth-4 document must die at the seam (binary-decoder close), never ride a '
+            . 'default-depth parse into the handshake path',
+        );
+
+        // Beyond every era's parse: same honest refusal. A SECOND connection
+        // on the same controller (the tmp key dir is per-test; a second
+        // connectedController() call would mkdir over itself).
+        $connectionB = $this->connection();
+        $controller->onConnect($connectionB, self::HUB_ID . '-b');
+        $controller->onMessage($connectionB, str_repeat('[', 600) . str_repeat(']', 600));
+
+        self::assertSame(['invalid_frame'], $this->closePayloads($connectionB));
+    }
+
+    /**
+     * T8 (hub-tunnel-027 source law, the S-tunnel-07 idiom): the ingress
+     * performs EXACTLY one Json::decodeInbound call and it is depth-4
+     * bounded — no default-depth parse may survive in the controller — and
+     * the parsed envelope rides into the handler as the fourth argument so
+     * the bytes are never decoded twice.
+     */
+    public function testIngressSourceLawOneBoundedParseEnvelopePassedThrough(): void
+    {
+        $file = (string) file_get_contents(
+            (string) (new ReflectionMethod(FederationRelayController::class, 'isTextFrame'))->getFileName()
+        );
+        self::assertNotFalse($file);
+
+        self::assertSame(
+            0,
+            substr_count($file, 'Json::decodeInbound($data)'),
+            'no default-depth (512) ingress parse may remain in FederationRelayController',
+        );
+        self::assertSame(
+            1,
+            substr_count($file, 'Json::decodeInbound($data, 4)'),
+            'the classifier must be the single depth-4 parse of the seam',
+        );
+        self::assertSame(
+            1,
+            substr_count($file, 'handleTextFrame($hubId, $data, $connection, $decodedEnvelope)'),
+            'the parsed envelope must ride into the handler (leaf out-param idiom) — the point of '
+            . 'parsing once is that nobody re-parses',
+        );
     }
 
     // ------------------------------------------------------------------ helpers

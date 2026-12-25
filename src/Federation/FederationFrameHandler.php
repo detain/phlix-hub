@@ -187,11 +187,20 @@ final class FederationFrameHandler
      * @param string              $hubId       Peer hub UUID (from route param).
      * @param string              $jsonPayload Raw JSON text frame payload.
      * @param ConnectionInterface $connection  The Workerman WS connection the frame arrived on.
+     * @param array<array-key, mixed>|null $decodedEnvelope Pre-parsed envelope handed over by the
+     *        ingress seam (hub-tunnel-027, the leaf out-param idiom): the master-side twin of
+     *        {@see \Phlix\Hub\Federation\FederationPeerManager::handleMessage()}. When non-null the
+     *        bytes are ALREADY depth-4-parsed and are never decoded a second time; null (direct
+     *        callers, the documented 3-arg contract) keeps the historical self-parsing posture.
      *
      * @return string|null Error message if the connection should be rejected, null otherwise.
      */
-    public function handleTextFrame(string $hubId, string $jsonPayload, ConnectionInterface $connection): ?string
-    {
+    public function handleTextFrame(
+        string $hubId,
+        string $jsonPayload,
+        ConnectionInterface $connection,
+        ?array $decodedEnvelope = null,
+    ): ?string {
         // W5: whole-subsystem kill switch, checked before any state read.
         // hub-tunnel-014: this arm is fully unauthenticated, so it must NOT
         // write an audit DB row per frame — file log + aggregate counter only;
@@ -202,21 +211,28 @@ final class FederationFrameHandler
             return 'federation_disabled';
         }
 
-        try {
-            /** @var mixed $decoded */
-            $decoded = Json::decodeInbound($jsonPayload, 4);
-        } catch (Throwable) {
-            return 'Invalid JSON payload';
-        }
+        if ($decodedEnvelope !== null) {
+            // hub-tunnel-027: the seam already parsed at this same depth-4
+            // ceiling and proved the envelope is an array — dispatch it
+            // without touching json_decode again.
+            $decoded = $decodedEnvelope;
+        } else {
+            try {
+                /** @var mixed $decoded */
+                $decoded = Json::decodeInbound($jsonPayload, 4);
+            } catch (Throwable) {
+                return 'Invalid JSON payload';
+            }
 
-        if ($decoded === null) {
-            // Malformed bytes: the seam's documented null arm. The wire close
-            // reason stays byte-identical to the historical throw arm.
-            return 'Invalid JSON payload';
-        }
+            if ($decoded === null) {
+                // Malformed bytes: the seam's documented null arm. The wire close
+                // reason stays byte-identical to the historical throw arm.
+                return 'Invalid JSON payload';
+            }
 
-        if (!is_array($decoded)) {
-            return 'Invalid frame payload';
+            if (!is_array($decoded)) {
+                return 'Invalid frame payload';
+            }
         }
 
         /** @var mixed $type */

@@ -2484,7 +2484,15 @@ class FederationPeerManager
     }
 
     /**
-     * Handle an incoming binary relay frame.
+     * Handle incoming binary relay frames.
+     *
+     * hub-tunnel-028: the leaf arm drains EVERY complete frame batched into
+     * one WS message via {@see FrameDecoder::decodeAll()}, the twin of the
+     * relay-side L-3 drain. The pre-fix single {@see FrameDecoder::decode()}
+     * per call left every frame after the first stranded in the decoder
+     * buffer until the next message arrived — a reassembly-stall residue
+     * that was invisible only while senders kept the undocumented one-frame
+     * invariant (FederationMasterPusher emits one frame per message today).
      *
      * @param string $data Raw binary frame data.
      *
@@ -2493,7 +2501,7 @@ class FederationPeerManager
     private function handleBinaryFrame(string $data): void
     {
         try {
-            $frame = $this->decoder->decode($data);
+            $frames = $this->decoder->decodeAll($data);
         } catch (InvalidFrameTypeException $e) {
             // Undecodable frame or a decode-buffer overflow (H-R7) from the
             // master hub. Escaping here would fatal out of the Workerman message
@@ -2509,22 +2517,21 @@ class FederationPeerManager
             $this->closeLinkAndReschedule();
             return;
         }
-        if ($frame === null) {
-            return;
-        }
 
-        try {
-            $type = RelayFrameType::fromValue($frame->type->value);
-        } catch (Throwable) {
-            return;
-        }
+        foreach ($frames as $frame) {
+            try {
+                $type = RelayFrameType::fromValue($frame->type->value);
+            } catch (Throwable) {
+                continue;
+            }
 
-        match ($type) {
-            RelayFrameType::HEARTBEAT => $this->handleHeartbeat(),
-            RelayFrameType::DISCONNECTED => $this->handleDisconnected($frame->payload),
-            RelayFrameType::DATA => $this->handleDataFrame($frame->payload),
-            default => null,
-        };
+            match ($type) {
+                RelayFrameType::HEARTBEAT => $this->handleHeartbeat(),
+                RelayFrameType::DISCONNECTED => $this->handleDisconnected($frame->payload),
+                RelayFrameType::DATA => $this->handleDataFrame($frame->payload),
+                default => null,
+            };
+        }
     }
 
     /**

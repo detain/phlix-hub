@@ -137,11 +137,19 @@ final class FederationRelayController
         // Text JSON frames: first byte is not \x00
         // Binary relay frames: first byte is \x00 (the encoded seq number starts with 0x00 often)
         // More precisely: check if the payload is valid UTF-8 JSON starting with '{'
-        if ($this->isTextFrame($data)) {
+        // hub-tunnel-027: the ingress parses ONCE, here, at the handler's
+        // own depth-4 ceiling — the leaf seam's out-param idiom
+        // (FederationPeerManager::isProtocolShapedFrame). The parsed envelope
+        // rides into the handler so the bytes are never re-decoded, and a
+        // payload nested past depth 4 dies AT this seam instead of paying a
+        // default-depth (512) classification parse that defeated the
+        // depth-4 hardening downstream.
+        $decodedEnvelope = null;
+        if ($this->isTextFrame($data, $decodedEnvelope)) {
             // The arriving connection object rides along: the H-4 `hub_hello_auth`
             // proof is bound to its carrier socket, so the handler can refuse
             // a proof delivered over a superseded connection.
-            $error = $this->frameHandler->handleTextFrame($hubId, $data, $connection);
+            $error = $this->frameHandler->handleTextFrame($hubId, $data, $connection, $decodedEnvelope);
             if ($error !== null) {
                 $connection->close($error);
             }
@@ -173,7 +181,13 @@ final class FederationRelayController
         }
 
         try {
-            $frame = $decoder->decode($data);
+            // hub-tunnel-028 (S-tunnel-052): drain EVERY complete frame
+            // batched into one WS message — the L-3 law of the relay lanes
+            // (ClientConnection/Tunnel), now on the federation master arm and
+            // mirrored by its leaf twin (FederationPeerManager::handleBinaryFrame).
+            // A single decode() per message left residue stranded in the
+            // per-connection buffer until the next message arrived.
+            $frames = $decoder->decodeAll($data);
         } catch (InvalidFrameTypeException) {
             // Undecodable frame or a decode-buffer overflow (H-R7) from a leaf
             // hub. Escaping here would fatal out of the Workerman callback; close
@@ -181,15 +195,13 @@ final class FederationRelayController
             $connection->close('invalid_frame');
             return;
         }
-        if ($frame === null) {
-            // Incomplete frame — wait for more data
-            return;
-        }
 
-        // hub-tunnel-029: the arriving connection rides along — the binary
-        // lane applies the same identity-of-carrier law as the text lane, so
-        // the handler can refuse bytes delivered over a superseded socket.
-        $this->frameHandler->handleBinaryFrame($hubId, $frame->payload, $frame->type->value, $connection);
+        foreach ($frames as $frame) {
+            // hub-tunnel-029: the arriving connection rides along — the binary
+            // lane applies the same identity-of-carrier law as the text lane, so
+            // the handler can refuse bytes delivered over a superseded socket.
+            $this->frameHandler->handleBinaryFrame($hubId, $frame->payload, $frame->type->value, $connection);
+        }
     }
 
     /**
@@ -206,11 +218,25 @@ final class FederationRelayController
      * text and fall to the binary decoder, whose refusal is the honest path
      * (the pre-fix `is_scalar` arm invited them into the handshake instead).
      *
-     * @param string $data Raw frame payload.
+     * hub-tunnel-027: the classifier IS the ingress parse — it decodes at
+     * the payload sink's own depth-4 ceiling and hands the envelope out by
+     * reference (the leaf seam's out-param idiom,
+     * {@see \Phlix\Hub\Federation\FederationPeerManager::isProtocolShapedFrame()}).
+     * The pre-fix form parsed at the DEFAULT depth (512), so a hostile
+     * 512-deep document classified as text here and only died at the
+     * handler's depth-4 re-parse: the seam's own budget silently defeated
+     * the hardening downstream, and every honest frame paid two parses.
+     * Now the depth-4 refusal happens AT this seam (the too-deep payload
+     * falls to the binary decoder, whose refusal closes the link) and the
+     * envelope is never decoded twice.
+     *
+     * @param string                    $data     Raw frame payload.
+     * @param array<array-key, mixed>|null $decodedEnvelope Out: the parsed
+     *        envelope when (and only when) the payload is text-shaped.
      *
      * @return bool True for text/JSON frames, false for binary.
      */
-    private function isTextFrame(string $data): bool
+    private function isTextFrame(string $data, ?array &$decodedEnvelope = null): bool
     {
         if ($data === '') {
             return false;
@@ -228,14 +254,26 @@ final class FederationRelayController
             return false;
         }
 
-        // Otherwise it must parse as a JSON object/array to be handshake text.
+        // Otherwise it must parse as a JSON object/array to be handshake text —
+        // at the sink's depth-4 ceiling. Depth exhaustion throws (the seam's
+        // documented structural class); a past-depth payload is refused HERE
+        // and falls to the binary decoder's honest close, never into the
+        // handshake.
         try {
             /** @var mixed $decoded */
-            $decoded = Json::decodeInbound($data);
-            return is_array($decoded);
+            $decoded = Json::decodeInbound($data, 4);
         } catch (Throwable) {
             return false;
         }
+
+        if (!is_array($decoded)) {
+            return false;
+        }
+
+        /** @var array<array-key, mixed> $decoded JSON-decoded assoc keys. */
+        $decodedEnvelope = $decoded;
+
+        return true;
     }
 
     /**

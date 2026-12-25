@@ -1784,6 +1784,51 @@ final class FederationFrameHandlerTest extends TestCase
         self::assertSame('Invalid JSON payload', $result);
     }
 
+    /**
+     * hub-tunnel-027 (S-tunnel-052): the ingress seam hands the handler its
+     * single depth-4 parse as a pre-parsed envelope (the leaf
+     * isProtocolShapedFrame out-param idiom). A non-null envelope IS the
+     * input of record — the raw string is never re-decoded, so a raw payload
+     * the handler could never parse itself dispatches cleanly off the
+     * envelope. Red without the pass-through: the raw garbage parse refuses
+     * with 'Invalid JSON payload' before the envelope is ever consulted.
+     */
+    public function testPreParsedEnvelopeShortCircuitsTheHandlerParse(): void
+    {
+        $result = $this->handler()->handleTextFrame(
+            'hub-1',
+            'not valid json {{{',
+            $this->recordingConnection(),
+            ['type' => 'unknown_type'],
+        );
+
+        self::assertNull($result, 'the envelope dispatches (match default = ignore) without any re-parse');
+    }
+
+    /**
+     * The same law's negative arm: the envelope, not the raw string, is what
+     * dispatches. The envelope carries a fully-shaped hub_hello_auth (past
+     * the payload guard) and the default peer mock answers null — 'Unknown
+     * peer' is the observable ONLY the envelope arm can produce. Had the raw
+     * garbage been re-parsed instead, the refusal would be 'Invalid JSON
+     * payload' before any dispatch.
+     */
+    public function testDispatchFollowsTheEnvelopeNotTheRawPayload(): void
+    {
+        $result = $this->handler()->handleTextFrame(
+            'hub-1',
+            '{not json at all',
+            $this->recordingConnection(),
+            ['type' => 'hub_hello_auth', 'session_id' => 'sess-x', 'signature' => 'sig-x', 'leaf_hub_id' => 'leaf-x'],
+        );
+
+        self::assertSame(
+            'Unknown peer',
+            $result,
+            'the auth envelope dispatched to the peer lookup (mock null); the raw garbage was never parsed',
+        );
+    }
+
     // ------------------------------------------------- hub-once-069 drop audio
 
     /**
