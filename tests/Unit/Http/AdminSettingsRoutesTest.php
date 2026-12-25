@@ -116,7 +116,7 @@ final class AdminSettingsRoutesTest extends TestCase
     private function buildRouter(Connection $db): Router
     {
         $repo = new HubSettingsRepository($db, $this->configDir);
-        $controller = new HubSettingsController($repo);
+        $controller = new HubSettingsController($repo, $this->createMock(AuditLogger::class));
 
         $auth = $this->auth;
         $admin = $this->admin;

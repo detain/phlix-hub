@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Http\Controllers;
 
 use Phlix\Shared\Schema\SchemaPaths;
+use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Hub\HubSettingsRepository;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
@@ -45,9 +46,14 @@ final class HubSettingsController
 
     /**
      * @param HubSettingsRepository $settings Hub settings store.
+     * @param AuditLogger           $audit    Audit sink; records each
+     *                                        successful mutation (injection
+     *                                        follows the AdminUserController
+     *                                        ctor pattern).
      */
     public function __construct(
         private readonly HubSettingsRepository $settings,
+        private readonly AuditLogger $audit,
     ) {
     }
 
@@ -393,6 +399,18 @@ final class HubSettingsController
         foreach ($validated as $key => $entry) {
             $this->settings->set($key, $entry['value'], $entry['type']);
         }
+
+        // Audit trail (finding phlix-hub-edge-007): one `hub.settings_updated`
+        // row per SUCCESSFUL PUT, naming the keys that changed. A rejected PUT
+        // (invalid payload or validation failure) returned above and leaves no
+        // row — the trail records the state change, not the attempt (the
+        // events-not-attempts law AuditLogger::logServerClaim() states).
+        $this->audit->logAdminAction(
+            $request->userId ?? '',
+            'hub.settings_updated',
+            'hub-settings',
+            ['keys' => array_keys($validated)],
+        );
 
         // Re-resolve the full effective set so the response can echo the new
         // values + overridden list (the shared admin Settings page refreshes

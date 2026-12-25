@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Hub;
 
+use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Hub\HubSettingsRepository;
 use Phlix\Hub\Http\Controllers\HubSettingsController;
 use Phlix\Hub\Http\Request;
@@ -47,7 +48,10 @@ final class HubSettingsBoundsAndMetaTest extends TestCase
         $prop->setValue(null, null);
 
         $this->db         = new InMemoryHubSettingsConnection();
-        $this->controller = new HubSettingsController(new HubSettingsRepository($this->db));
+        $this->controller = new HubSettingsController(
+            new HubSettingsRepository($this->db),
+            $this->createMock(AuditLogger::class),
+        );
     }
 
     #[\Override]

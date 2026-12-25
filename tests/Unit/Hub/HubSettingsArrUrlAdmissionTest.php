@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Hub;
 
+use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Hub\HubSettingsRepository;
 use Phlix\Hub\Http\Controllers\HubSettingsController;
 use Phlix\Hub\Http\Request;
@@ -221,7 +222,7 @@ final class HubSettingsArrUrlAdmissionTest extends TestCase
     /** @param array<string, mixed> $settings Raw PUT payload map (junk allowed on purpose). */
     private function put(array $settings): \Phlix\Hub\Http\Response
     {
-        $controller    = new HubSettingsController($this->repo);
+        $controller    = new HubSettingsController($this->repo, $this->createMock(AuditLogger::class));
         $request       = new Request();
         $request->method = 'PUT';
         $request->path   = '/api/v1/admin/settings';

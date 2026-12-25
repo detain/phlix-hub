@@ -1312,9 +1312,11 @@ final class HubServicesProvider implements ServiceProviderInterface
 
             HubSettingsController::class => factory(static function (
                 HubSettingsRepository $settings,
+                AuditLogger $audit,
             ): HubSettingsController {
-                return new HubSettingsController($settings);
-            })->parameter('settings', get(HubSettingsRepository::class)),
+                return new HubSettingsController($settings, $audit);
+            })->parameter('settings', get(HubSettingsRepository::class))
+                ->parameter('audit', get(AuditLogger::class)),
 
             // --- Core update check (S75 / phlix-docs docs/old/updates.md #48) -------------------
             // The fetcher is bound to its INTERFACE so the service can never

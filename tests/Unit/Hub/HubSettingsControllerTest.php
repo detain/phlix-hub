@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Hub;
 
+use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Hub\HubSettingsRepository;
 use Phlix\Hub\Http\Controllers\HubSettingsController;
 use Phlix\Hub\Http\Request;
@@ -21,6 +22,15 @@ final class HubSettingsControllerTest extends TestCase
     private HubSettingsController $controller;
     private HubSettingsRepository $repository;
     private string $tmpDir;
+
+    /**
+     * Every {@see AuditLogger::logAdminAction()} call the controller made,
+     * recorded as [userId, action, resource, context] tuples (the recording
+     * double the S-edge-006 acceptance names).
+     *
+     * @var list<array{0: string, 1: string, 2: string, 3: array<string, mixed>}>
+     */
+    private array $audits = [];
 
     #[\Override]
     protected function setUp(): void
@@ -51,7 +61,39 @@ final class HubSettingsControllerTest extends TestCase
         $db->method('query')->willReturn([]);
 
         $this->repository = new HubSettingsRepository($db, $configDir);
-        $this->controller = new HubSettingsController($this->repository);
+        $this->controller = new HubSettingsController($this->repository, $this->recordingAudit());
+    }
+
+    /**
+     * An {@see AuditLogger} double that records instead of persisting: each
+     * `logAdminAction()` call appends its arguments to {@see $audits}, so a
+     * test can count the rows the controller wrote and read what they name.
+     */
+    private function recordingAudit(): AuditLogger
+    {
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->method('logAdminAction')->willReturnCallback(
+            /** @param array<string, mixed> $context */
+            function (string $userId, string $action, string $resource, array $context = []): void {
+                $this->audits[] = [$userId, $action, $resource, $context];
+            },
+        );
+
+        return $audit;
+    }
+
+    /**
+     * @param array<string, mixed> $settings
+     */
+    private function putRequest(array $settings, string $userId = 'admin-uuid-1'): Request
+    {
+        $request = new Request();
+        $request->method = 'PUT';
+        $request->path = '/api/v1/me/hub-settings';
+        $request->userId = $userId;
+        $request->body = ['settings' => $settings];
+
+        return $request;
     }
 
     #[\Override]
@@ -67,6 +109,68 @@ final class HubSettingsControllerTest extends TestCase
         }
         @rmdir($this->tmpDir . '/config');
         @rmdir($this->tmpDir);
+    }
+
+    public function testSuccessfulPutRecordsOneAuditRowNamingTheChangedKeys(): void
+    {
+        $response = $this->controller->putSettings($this->putRequest([
+            'server.enrollment_ttl' => 7200,
+            'auth.access_ttl' => 1800,
+        ]));
+
+        self::assertSame(200, $response->statusCode);
+        self::assertCount(1, $this->audits, 'a successful PUT records exactly one audit row');
+
+        [$userId, $action, $resource, $context] = $this->audits[0];
+        self::assertSame('admin-uuid-1', $userId, 'the row names the acting admin');
+        self::assertSame('hub.settings_updated', $action);
+        self::assertSame('hub-settings', $resource);
+        self::assertSame(
+            ['server.enrollment_ttl', 'auth.access_ttl'],
+            $context['keys'] ?? null,
+            'the row names the keys that changed',
+        );
+    }
+
+    public function testPutWithUnknownKeyRecordsNoAuditRow(): void
+    {
+        $response = $this->controller->putSettings($this->putRequest([
+            'server.enrollment_ttl' => 7200,
+            'not.a.real.key' => 1,
+        ]));
+
+        self::assertSame(400, $response->statusCode);
+        self::assertSame([], $this->audits, 'a rejected PUT leaves no audit row');
+    }
+
+    public function testPutWithWrongValueTypeRecordsNoAuditRow(): void
+    {
+        $response = $this->controller->putSettings($this->putRequest([
+            'auth.access_ttl' => 'not-an-int',
+        ]));
+
+        self::assertSame(400, $response->statusCode);
+        self::assertSame([], $this->audits, 'a rejected PUT leaves no audit row');
+    }
+
+    public function testPutWithValueOutsideSchemaBoundsRecordsNoAuditRow(): void
+    {
+        // 299 < the auth.access_ttl minimum of 300 — the bounds law rejects it
+        // and the trail must stay silent: events, not attempts.
+        $response = $this->controller->putSettings($this->putRequest([
+            'auth.access_ttl' => 299,
+        ]));
+
+        self::assertSame(400, $response->statusCode);
+        self::assertSame([], $this->audits, 'a rejected PUT leaves no audit row');
+    }
+
+    public function testPutWithEmptyPayloadRecordsNoAuditRow(): void
+    {
+        $response = $this->controller->putSettings($this->putRequest([]));
+
+        self::assertSame(400, $response->statusCode);
+        self::assertSame([], $this->audits, 'a rejected PUT leaves no audit row');
     }
 
     public function testGetSettingsContainsMeta(): void
