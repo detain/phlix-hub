@@ -38,6 +38,8 @@ date. Deviations already in the history below are recorded, not rewritten, in th
   `possible_keys` for both timer predicates, and walks both arms of the replay
   guard. `MigrationFileTest`'s enumerated roster gains 069.
 
+### Fixed [S-once-022] — Browser-facing HTML 404 gains a route back to the portal — 2026-12-24
+
 - Finding phlix-hub-once-092: the HTML-negotiated 404 page was text-bare —
   correct headers and no path interpolation, but no link home, unlike
   every other hub HTML surface. A visitor who mistyped a page URL hit a
