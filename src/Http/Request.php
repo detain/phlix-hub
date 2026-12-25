@@ -267,6 +267,16 @@ final class Request
     /**
      * Coerce Workerman `header()` output into a `string`-keyed string map.
      *
+     * S-edge-021 (phlix-hub-edge-039): underscore spellings are normalized to
+     * dash form at ingress, mirroring {@see parseHeadersFromServer()}, so the
+     * bag is uniformly SCREAMING-KEBAB-CASE from BOTH ingresses. Without the
+     * dash normalization a raw wire header like `X_Forwarded_For` keyed the
+     * bag with its underscore and slipped past every dash-form name
+     * comparison — the proxy's forwarded-header strip
+     * ({@see \Phlix\Hub\Http\Controllers\ServerProxyController::buildForwardHeaders()}
+     * and its `x-forwarded-` prefix scan) and the {@see getHeader()} lookups
+     * alike — smuggling a client-supplied trust marker into the relay set.
+     *
      * @return array<string, string>
      */
     private static function collectHeadersFromWorkerman(WorkermanRequest $wr): array
@@ -281,7 +291,7 @@ final class Request
          */
         foreach ($rawHeaders as $key => $value) {
             if (is_string($key) && is_string($value)) {
-                $headers[strtoupper($key)] = $value;
+                $headers[strtoupper(str_replace('_', '-', $key))] = $value;
             }
         }
         return $headers;
@@ -357,7 +367,8 @@ final class Request
      *
      * The bag is keyed SCREAMING-KEBAB-CASE at ingress: both
      * {@see collectHeadersFromWorkerman()} and {@see parseHeadersFromServer()}
-     * uppercase every key, so uppercasing the query name and reading the
+     * uppercase every key and normalize underscores to dashes, so uppercasing
+     * the query name and reading the
      * hashmap directly is the whole of case-insensitivity (S-hub-edge-10 —
      * formerly a `strcasecmp` linear scan over the bag).
      *
@@ -453,12 +464,21 @@ final class Request
 
     /**
      * Extract the Bearer token from the Authorization header.
+     *
+     * S-edge-021 (phlix-hub-edge-023): the pattern is anchored to the START of
+     * the header value with a mandatory whitespace run after the scheme, so a
+     * token that merely ENDS in the letters `bearer` (or any case variant, per
+     * the `i` flag) — `NotBearer xyz`, `…bearer secret` — can no longer be
+     * mistaken for a bearer credential and have its tail extracted as a token.
+     * The capture is a single non-whitespace run (`\S+`) flanked only by
+     * optional surrounding whitespace, matching RFC 6750's grammar; a value
+     * with interior whitespace after the scheme is malformed and yields null.
      */
     private function extractBearerToken(): ?string
     {
         $auth = $this->getHeader('Authorization') ?? '';
-        if (preg_match('/Bearer\s+(.+)/i', $auth, $matches)) {
-            return trim($matches[1]);
+        if (preg_match('/^Bearer\s+(\S+)\s*$/i', $auth, $matches)) {
+            return $matches[1];
         }
         return null;
     }

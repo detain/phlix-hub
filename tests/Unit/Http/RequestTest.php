@@ -323,4 +323,78 @@ final class RequestTest extends TestCase
             }
         }
     }
+
+    /**
+     * S-edge-021 (phlix-hub-edge-023): the bearer regex is anchored to the
+     * START of the Authorization value, so a token that merely ENDS in the
+     * letters "bearer" can no longer have its tail lifted as a credential.
+     * The old `/Bearer\s+(.+)/i` was unanchored — `NotBearer xyz` matched and
+     * extracted `xyz`. A real `Bearer <token>` (any scheme case) still
+     * extracts its single non-whitespace run.
+     */
+    public function testBearerTokenRegexIsAnchoredAgainstTrailingBearerWords(): void
+    {
+        foreach (
+            [
+                'NotBearer xyz',
+                'notbearer xyz',
+                'NotBEARER xyz',
+                'x-bearer secret',
+                'mytoken bearer secret',
+                'Bearer',
+                'Bearer ',
+            ] as $noToken
+        ) {
+            $request = Request::fromWorkerman($this->workermanRequest('/x', [
+                'Authorization' => $noToken,
+            ]));
+            self::assertNull($request->bearerToken, $noToken);
+        }
+
+        $dashSpelling = Request::fromWorkerman($this->workermanRequest('/x', [
+            'Authorization' => 'bearer real.token',
+        ]));
+        self::assertSame('real.token', $dashSpelling->bearerToken, 'scheme match is case-insensitive');
+
+        $canon = Request::fromWorkerman($this->workermanRequest('/x', [
+            'Authorization' => 'Bearer real.token',
+        ]));
+        self::assertSame('real.token', $canon->bearerToken);
+    }
+
+    /**
+     * S-edge-021 (phlix-hub-edge-039): a raw-workerman header spelled with
+     * underscores (X_Forwarded_For) used to key the bag with its underscore,
+     * invisible to every dash-form name comparison — including the relay's
+     * forwarded-header strip — so a client-supplied copy could ride to the
+     * server beside the hub's own dash-form stamp. Ingress now normalizes
+     * underscores to dashes (mirroring the globals path), so the header lands
+     * under the dash key the strip and getHeader() read; removing that
+     * normalization reddens both the bag-shape pin and the trusted-IP leg.
+     */
+    public function testWorkermanIngressNormalizesUnderscoreForwardedHeadersToDashForm(): void
+    {
+        $request = Request::fromWorkerman($this->workermanRequest('/x', [
+            'X_Forwarded_For' => '203.0.113.9',
+        ]));
+
+        self::assertArrayHasKey('X-FORWARDED-FOR', $request->headers);
+        self::assertArrayNotHasKey('X_FORWARDED_FOR', $request->headers);
+        self::assertSame('203.0.113.9', $request->getHeader('X-Forwarded-For'));
+
+        // Load-bearing proof: the underscore spelling now reaches the dash-form
+        // trusted-proxy read. Before normalization getHeader('X-Forwarded-For')
+        // was null and this resolved to the peer, not the forwarded client.
+        $conn = $this->createMock(TcpConnection::class);
+        $conn->method('getRemoteIp')->willReturn('127.0.0.1');
+        $trusted = Request::fromWorkerman(
+            $this->workermanRequest('/api/v1/auth/login', ['X_Forwarded_For' => '203.0.113.9']),
+            $conn,
+        );
+        self::assertSame(
+            '203.0.113.9',
+            $trusted->getTrustedClientIp(new TrustedProxyResolver(['127.0.0.1'])),
+            'an underscore-forwarded header must resolve like its dash spelling',
+        );
+    }
 }
