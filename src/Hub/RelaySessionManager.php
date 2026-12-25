@@ -275,7 +275,20 @@ class RelaySessionManager
 
             $this->db->commitTrans();
         } catch (\Throwable $e) {
-            $this->db->rollBackTrans();
+            // hub-tunnel-006: when the pooled connection died first (MySQL
+            // 2006/2013) rollBackTrans() itself throws — that secondary
+            // failure must not mask the original, diagnosable error. Roll
+            // back best-effort, announce the rollback failure, and rethrow
+            // $e (mirrors AuthManager::register()'s rollback shape).
+            try {
+                $this->db->rollBackTrans();
+            } catch (\Throwable $rollbackError) {
+                $this->logger->error('Failed to roll back failed relay session registration', [
+                    'server_id'      => $serverId,
+                    'rollback_error' => $rollbackError->getMessage(),
+                ]);
+            }
+
             throw $e;
         }
 
