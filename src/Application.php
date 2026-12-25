@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub;
 
+use Phlix\Hub\Auth\PasswordResetController;
 use Phlix\Hub\Auth\RateLimitException;
 use Phlix\Hub\Common\Container\Providers\HubServicesProvider;
 use Phlix\Hub\Common\Env\EnvConfig;
@@ -844,6 +845,13 @@ final class Application
         $publicRoot = is_string($this->config['public_root'] ?? null)
             ? $this->config['public_root']
             : rtrim(dirname(__DIR__) . '/public', DIRECTORY_SEPARATOR);
+        // S-edge-028 EXEMPTION from the container guard pattern: this is the
+        // one registrar-built controller that stays a direct `new` — its only
+        // constructor argument is the scalar public-root path derived from
+        // THIS Application's config above, and PHP-DI autowiring cannot supply
+        // an untyped scalar (a provider registration would duplicate that
+        // fallback logic outside the site that owns it). The instance is
+        // built once at registration and captured by the two closures below.
         $sharedUi = new \Phlix\Hub\Http\Controllers\SharedUiController($publicRoot);
         $this->router->get('/app', static fn (Request $r) => $sharedUi->shell($r, []));
         $this->router->get('/app/{path:.*}', static function (Request $r, array $params) use ($sharedUi): Response {
@@ -865,12 +873,11 @@ final class Application
         // Self-service recovery (finding phlix-hub-once-064): both legs PUBLIC
         // by necessity — the caller has lost their credential; the per-IP
         // login budget is the abuse gate (AuthManager::requestPasswordReset).
-        $resetAuth = $this->container->get(\Phlix\Hub\Auth\AuthManager::class);
-        if (!$resetAuth instanceof \Phlix\Hub\Auth\AuthManager) {
-            throw new \RuntimeException('Container returned an unexpected AuthManager instance');
-        }
-
-        $reset = new \Phlix\Hub\Auth\PasswordResetController($resetAuth);
+        // S-edge-028: the controller now comes through the container guard
+        // pattern like every other registrar — PHP-DI autowires it with the
+        // container's AuthManager singleton, the same instance the removed
+        // explicit get(AuthManager) handed to the constructor.
+        $reset = $this->resolvePasswordResetController();
         $this->router->post('/api/v1/auth/password/forgot', static fn (Request $r): Response => $reset->forgot($r));
         $this->router->post('/api/v1/auth/password/reset', static fn (Request $r): Response => $reset->reset($r));
 
@@ -936,7 +943,7 @@ final class Application
         });
 
         $me = $this->resolveMeController();
-        $themes = new ThemesController();
+        $themes = $this->resolveThemesController();
         $serverList = $this->resolveServerListController();
         $serverManage = $this->resolveServerManageController();
         $serverDetail = $this->resolveServerDetailController();
@@ -1556,11 +1563,29 @@ final class Application
         return $controller;
     }
 
+    private function resolvePasswordResetController(): PasswordResetController
+    {
+        $controller = $this->container->get(PasswordResetController::class);
+        if (!$controller instanceof PasswordResetController) {
+            throw new \RuntimeException('Container returned an unexpected PasswordResetController instance');
+        }
+        return $controller;
+    }
+
     private function resolveMeController(): MeController
     {
         $controller = $this->container->get(MeController::class);
         if (!$controller instanceof MeController) {
             throw new \RuntimeException('Container returned an unexpected MeController instance');
+        }
+        return $controller;
+    }
+
+    private function resolveThemesController(): ThemesController
+    {
+        $controller = $this->container->get(ThemesController::class);
+        if (!$controller instanceof ThemesController) {
+            throw new \RuntimeException('Container returned an unexpected ThemesController instance');
         }
         return $controller;
     }
