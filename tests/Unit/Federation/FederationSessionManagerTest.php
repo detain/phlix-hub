@@ -7,6 +7,7 @@ namespace Phlix\Hub\Tests\Unit\Federation;
 use PHPUnit\Framework\TestCase;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Federation\FederationSessionManager;
+use RuntimeException;
 use Workerman\MySQL\Connection;
 
 /**
@@ -49,6 +50,13 @@ final class FederationSessionManagerTest extends TestCase
         $logger->expects(self::once())
             ->method('info');
 
+        // hub-tunnel-048 (S-tunnel-031): the three writes are one unit of work
+        // — BEGIN before the first statement, COMMIT after the last, exactly
+        // like the relay sibling RelaySessionManager::registerServer().
+        $db->expects(self::once())->method('beginTrans');
+        $db->expects(self::once())->method('commitTrans');
+        $db->expects(self::never())->method('rollBackTrans');
+
         $manager = new FederationSessionManager($db, $logger);
         $sessionId = $manager->registerSession('peer-123');
 
@@ -57,6 +65,86 @@ final class FederationSessionManagerTest extends TestCase
             $sessionId
         );
         self::assertStringContainsString('alive = 0', $sqls[0]);
+    }
+
+    /**
+     * hub-tunnel-048 (S-tunnel-031) mid-failure arm: when the INSERT throws
+     * after the supersede UPDATE has already run, the whole unit of work is
+     * rolled back — no skew between federation_sessions (old row dead, new row
+     * absent) and federation_peers (status never moved). The original error
+     * propagates unchanged.
+     */
+    public function testRegisterSessionRollsBackMidSequenceFailureLeavingNoSkew(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        $db->method('query')
+            ->willReturnCallback(function (string $sql): int {
+                if (str_contains($sql, 'INSERT INTO federation_sessions')) {
+                    throw new RuntimeException('socket died mid-insert');
+                }
+                return 1;
+            });
+
+        $db->expects(self::once())->method('beginTrans');
+        $db->expects(self::never())->method('commitTrans');
+        // The peers UPDATE (third statement) must never run: the throw
+        // happened inside the txn, so the BEGIN..COMMIT window closed at the
+        // rollback. 2 queries attempted: supersede UPDATE + INSERT.
+        $db->expects(self::exactly(2))->method('query');
+        $db->expects(self::once())->method('rollBackTrans');
+
+        $logger->expects(self::never())->method('info');
+
+        $manager = new FederationSessionManager($db, $logger);
+
+        $thrown = null;
+        try {
+            $manager->registerSession('peer-123');
+        } catch (RuntimeException $e) {
+            $thrown = $e;
+        }
+
+        self::assertNotNull($thrown, 'the original diagnosable error must propagate');
+        self::assertSame('socket died mid-insert', $thrown->getMessage());
+    }
+
+    /**
+     * hub-tunnel-006 lesson carried into the new txn (mirrors
+     * RelaySessionManager::registerServer): when the pooled connection died
+     * first, rollBackTrans() itself throws — that secondary failure must be
+     * announced, not allowed to mask the original error.
+     */
+    public function testRegisterSessionRethrowsOriginalWhenRollbackAlsoFails(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        $db->method('query')
+            ->willReturnCallback(function (string $sql): int {
+                if (str_contains($sql, 'INSERT INTO federation_sessions')) {
+                    throw new RuntimeException('original insert failure');
+                }
+                return 1;
+            });
+        $db->method('rollBackTrans')
+            ->willThrowException(new RuntimeException('connection already gone'));
+
+        $logger->expects(self::once())
+            ->method('error')
+            ->with(
+                'Failed to roll back failed federation session registration',
+                self::callback(function (array $context): bool {
+                    return $context['peer_id'] === 'peer-123'
+                        && $context['rollback_error'] === 'connection already gone';
+                }),
+            );
+
+        $manager = new FederationSessionManager($db, $logger);
+
+        $this->expectExceptionMessage('original insert failure');
+        $manager->registerSession('peer-123');
     }
 
     /**
@@ -173,21 +261,27 @@ final class FederationSessionManagerTest extends TestCase
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
 
+        $sqls = [];
         $db->expects(self::exactly(3))
             ->method('query')
-            ->willReturnCallback(function (string $sql, array $params) {
+            ->willReturnCallback(function (string $sql, array $params) use (&$sqls) {
+                $sqls[] = $sql;
                 if (str_contains($sql, 'SELECT peer_id')) {
                     return [['peer_id' => 'peer-xyz']];
                 }
                 if (str_contains($sql, 'UPDATE federation_sessions') && str_contains($sql, 'alive = 0')) {
-                    return [];
+                    // hub-tunnel-051: the close is a compare-and-set, and the
+                    // driver answers an UPDATE with its rowCount (int), not an
+                    // array — the honest contract WriteResult documents.
+                    self::assertStringContainsString('AND alive = 1', $sql);
+                    return 1;
                 }
                 if (str_contains($sql, 'UPDATE federation_peers')) {
                     self::assertSame('peer-xyz', $params['id']);
                     self::assertSame('disconnected', $params['status']);
-                    return [];
+                    return 1;
                 }
-                return [];
+                return 0;
             });
 
         $logger->expects(self::once())
@@ -204,34 +298,89 @@ final class FederationSessionManagerTest extends TestCase
         $manager->closeSession('session-close');
     }
 
-    public function testCloseSessionHandlesMissingPeer(): void
+    /**
+     * hub-tunnel-051 (S-tunnel-031): the second close of one session must
+     * write NOTHING downstream. The guarded UPDATE matches no live row, so
+     * MySQL answers rowCount 0 and the peer-status write is skipped — a
+     * stale close arm (late onClose, admin disconnect) can no longer
+     * re-stamp federation_peers.status behind a newer live link.
+     */
+    public function testCloseSessionTwiceIsANoOpForThePeerWrite(): void
+    {
+        $alive = 1;
+        $peerStatusWrites = 0;
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        $db->method('query')
+            ->willReturnCallback(function (string $sql, array $params) use (&$alive, &$peerStatusWrites): int|array {
+                if (str_contains($sql, 'SELECT peer_id')) {
+                    return $alive === 1 ? [['peer_id' => 'peer-xyz']] : [];
+                }
+                if (str_contains($sql, 'UPDATE federation_sessions')) {
+                    self::assertStringContainsString('AND alive = 1', $sql, 'close must be guarded on live state');
+                    if ($alive !== 1) {
+                        return 0; // rowCount of a changed-rows UPDATE: nothing flipped.
+                    }
+                    $alive = 0;
+                    return 1;
+                }
+                if (str_contains($sql, 'UPDATE federation_peers')) {
+                    $peerStatusWrites++;
+                    return 1;
+                }
+                return 0;
+            });
+
+        /** @var list<array{0: string, 1: array<string, mixed>}> $logLines */
+        $logLines = [];
+        $logger->expects(self::exactly(2))
+            ->method('info')
+            ->willReturnCallback(function (string $message, array $context) use (&$logLines): void {
+                $logLines[] = [$message, $context];
+            });
+
+        $manager = new FederationSessionManager($db, $logger);
+        $manager->closeSession('session-double');
+        $manager->closeSession('session-double');
+
+        self::assertSame(1, $peerStatusWrites, 'a double close must not replay the peer-status write');
+        self::assertSame('Federation session closed', $logLines[0][0]);
+        self::assertSame(
+            ['Federation session close skipped: row was not live', ['session_id' => 'session-double']],
+            $logLines[1],
+            'the losing close arm reports the no-op instead of pretending it closed'
+        );
+    }
+
+    /**
+     * A close whose row is already dead (reaped, or closed by another arm)
+     * leaves the peers table alone — the guard answers 0 rows even when the
+     * SELECT still resolves a peer id.
+     */
+    public function testCloseSessionSkipsPeerWriteWhenRowAlreadyDead(): void
     {
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
 
         $db->expects(self::exactly(2))
             ->method('query')
-            ->willReturnCallback(function (string $sql, array $params) {
+            ->willReturnCallback(function (string $sql): int|array {
                 if (str_contains($sql, 'SELECT peer_id')) {
-                    return []; // No peer found
+                    return [['peer_id' => 'peer-xyz']];
                 }
-                if (str_contains($sql, 'UPDATE federation_sessions')) {
-                    return [];
+                if (str_contains($sql, 'UPDATE federation_peers')) {
+                    self::fail('the peers write must not run when no live row was flipped');
                 }
-                return [];
+                return 0; // alive = 0 already: compare-and-set matched nothing.
             });
 
         $logger->expects(self::once())
             ->method('info')
-            ->with(
-                'Federation session closed',
-                self::callback(function (array $context) {
-                    return $context['peer_id'] === null;
-                })
-            );
+            ->with('Federation session close skipped: row was not live', ['session_id' => 'session-dead']);
 
         $manager = new FederationSessionManager($db, $logger);
-        $manager->closeSession('session-no-peer');
+        $manager->closeSession('session-dead');
     }
 
     public function testGetActiveSessionReturnsSessionWhenFound(): void
@@ -494,24 +643,37 @@ final class FederationSessionManagerTest extends TestCase
         self::assertNotNull($manager->consumeHandshake('sess-b'), 'other peers are untouched');
     }
 
-    public function testCloseSessionDropsPendingHandshakeForThatSession(): void
+    /**
+     * hub-tunnel-023 (S-tunnel-031): the dead `unset($pendingHandshakes[$sessionId])`
+     * line is retired, and this pins WHY it could never have worked in
+     * production: beginHandshake is keyed by the CEREMONY id (the in-memory
+     * handle FederationFrameHandler mints at HELLO), while closeSession is
+     * handed the DB session UUID — two different ids for the same link. A
+     * pending ceremony therefore survives closeSession and retires on the
+     * paths that hold its key: consume (proof leg), abandon (supersede /
+     * stale-heartbeat arm), or its own timeout.
+     */
+    public function testCloseSessionDoesNotPretendToBurnTheCeremonyKeyedHandshake(): void
     {
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
 
-        $db->method('query')->willReturnCallback(static function (string $sql): array {
+        $db->method('query')->willReturnCallback(static function (string $sql): int|array {
             if (str_contains($sql, 'SELECT peer_id FROM federation_sessions')) {
                 return [['peer_id' => 'peer-1']];
             }
-            return [];
+            return 1; // guarded close flips the live row
         });
 
         $manager = new FederationSessionManager($db, $logger);
-        $manager->beginHandshake('sess-1', 'peer-1', 'nonce-1');
+        // Production keying: ceremony id 'cer-1' is never the session row id.
+        $manager->beginHandshake('cer-1', 'peer-1', 'nonce-1');
 
-        $manager->closeSession('sess-1');
+        $manager->closeSession('sess-db-row-1');
 
-        self::assertNull($manager->consumeHandshake('sess-1'), 'closing a session must burn its handshake');
+        $pending = $manager->consumeHandshake('cer-1');
+        self::assertIsArray($pending, 'closeSession cannot reach a ceremony-keyed entry — the dead line is gone');
+        self::assertSame('nonce-1', $pending['nonce']);
     }
 
     /**

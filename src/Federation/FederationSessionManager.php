@@ -13,6 +13,7 @@ namespace Phlix\Hub\Federation;
 
 use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Shared\Database\WriteResult;
 use Workerman\MySQL\Connection;
 
 /**
@@ -94,28 +95,55 @@ class FederationSessionManager
         // been closed out yet).
         $this->abandonHandshakesForPeer($peerId);
 
-        $this->db->query(
-            'UPDATE federation_sessions SET alive = 0 WHERE peer_id = :peer_id AND alive = 1',
-            ['peer_id' => $peerId],
-        );
+        // hub-tunnel-048 (S-tunnel-031): the three statements below are ONE
+        // unit of work. Uncommitted, a mid-sequence failure skewed the rows —
+        // e.g. the UPDATE had already marked the peer's old session dead when
+        // the INSERT threw, leaving the peer with no live session at all and
+        // its status half-moved. Same transaction shape as the relay sibling
+        // RelaySessionManager::registerServer().
+        $this->db->beginTrans();
+        try {
+            $this->db->query(
+                'UPDATE federation_sessions SET alive = 0 WHERE peer_id = :peer_id AND alive = 1',
+                ['peer_id' => $peerId],
+            );
 
-        $this->db->query(
-            'INSERT INTO federation_sessions (id, peer_id)
-             VALUES (:id, :peer_id)',
-            [
-                'id' => $sessionId,
-                'peer_id' => $peerId,
-            ],
-        );
+            $this->db->query(
+                'INSERT INTO federation_sessions (id, peer_id)
+                 VALUES (:id, :peer_id)',
+                [
+                    'id' => $sessionId,
+                    'peer_id' => $peerId,
+                ],
+            );
 
-        $this->db->query(
-            'UPDATE federation_peers SET last_connected_at = NOW(), status = :status
-             WHERE id = :id',
-            [
-                'id' => $peerId,
-                'status' => 'connected',
-            ],
-        );
+            $this->db->query(
+                'UPDATE federation_peers SET last_connected_at = NOW(), status = :status
+                 WHERE id = :id',
+                [
+                    'id' => $peerId,
+                    'status' => 'connected',
+                ],
+            );
+
+            $this->db->commitTrans();
+        } catch (\Throwable $e) {
+            // Mirrors RelaySessionManager::registerServer (hub-tunnel-006
+            // lesson): when the pooled connection died first, rollBackTrans()
+            // itself throws — that secondary failure must not mask the
+            // original, diagnosable error. Roll back best-effort, announce
+            // the rollback failure, rethrow $e.
+            try {
+                $this->db->rollBackTrans();
+            } catch (\Throwable $rollbackError) {
+                $this->logger->error('Failed to roll back failed federation session registration', [
+                    'peer_id'        => $peerId,
+                    'rollback_error' => $rollbackError->getMessage(),
+                ]);
+            }
+
+            throw $e;
+        }
 
         $this->logger->info('Federation session registered', [
             'session_id' => $sessionId,
@@ -311,6 +339,11 @@ class FederationSessionManager
     /**
      * Close a federation session and update peer status.
      *
+     * The close is a compare-and-set on `alive = 1`: only the arm that
+     * actually flips the row touches `federation_peers.status`, so a double
+     * close (a WS onClose racing the reaper, or an admin disconnect after a
+     * link flap) is a proven no-op rather than a replayed write.
+     *
      * @param string $sessionId Session UUID.
      *
      * @return void
@@ -326,10 +359,26 @@ class FederationSessionManager
         /** @var mixed $peerId */
         $peerId = $rows[0]['peer_id'] ?? null;
 
-        $this->db->query(
-            'UPDATE federation_sessions SET alive = 0 WHERE id = :id',
+        // hub-tunnel-051 (S-tunnel-031): `alive = 1` makes the UPDATE a state
+        // guard, and MySQL's rowCount reports CHANGED rows — so the second
+        // close of one session matches nothing and returns 0. Acting on that
+        // count is what keeps the losing arm from re-stamping the peer's
+        // status while a NEWER link for the same peer is already live (the
+        // hazard the finding names: benign with today's two arms, a lost
+        // update the moment the close grows another write).
+        /** @var mixed $closed rowCount int for a guarded UPDATE (or null/false shapes WriteResult narrows) */
+        $closed = $this->db->query(
+            'UPDATE federation_sessions SET alive = 0 WHERE id = :id AND alive = 1',
             ['id' => $sessionId],
         );
+
+        if (WriteResult::affectedRows($closed) !== 1) {
+            $this->logger->info('Federation session close skipped: row was not live', [
+                'session_id' => $sessionId,
+            ]);
+
+            return;
+        }
 
         if ($peerId !== null) {
             $this->db->query(
@@ -341,8 +390,18 @@ class FederationSessionManager
             );
         }
 
-        // The session is gone — its single-use handshake nonce goes with it.
-        unset($this->pendingHandshakes[$sessionId]);
+        // hub-tunnel-023 (S-tunnel-031): the line retired here was
+        // `unset($this->pendingHandshakes[$sessionId])`, and it could never
+        // hit — beginHandshake() keys that map by the CEREMONY id minted in
+        // FederationFrameHandler::handleHubHello(), an in-memory handle that
+        // is never the DB session UUID this method is handed. Re-keying is not
+        // an option either: no caller can name the ceremony from a session
+        // row, and burning by peer would clobber a fresh in-flight ceremony
+        // belonging to a re-hello. Pending ceremonies retire on the paths that
+        // DO hold the key: consumeHandshake() burns it on the proof leg,
+        // abandonHandshakesForPeer() on supersede and on the heartbeat stale
+        // arm, and PENDING_HANDSHAKE_TIMEOUT_SECONDS bounds a ceremony whose
+        // proof never arrives.
 
         $this->logger->info('Federation session closed', [
             'session_id' => $sessionId,
