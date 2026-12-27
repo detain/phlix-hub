@@ -1462,8 +1462,10 @@ paths:
       description: |-
         Phase 1 of user-facing account recovery (finding phlix-hub-once-064): when an account matches
         the address, a single-use reset token (one-hour TTL, stored only as a SHA-256 hash) is minted
-        for it. The hub has no mail transport, and the raw token has NO outlet at all: the auth log
-        line carries only its SHA-256 fingerprint (finding phlix-hub-once-009). The admin path
+        for it. The hub has no mail transport, and the raw token never rides this response or the auth
+        log line — the log carries only the token's SHA-256 fingerprint (finding phlix-hub-once-009)
+        plus the path of a 0600 one-time hand-off file written under the server's data path (finding
+        phlix-hub-edge-052), which an operator reads from a root shell. The admin path
         `POST /api/v1/admin/users/{id}/reset-password` is therefore the everyday recovery door
         (README FAQ).
         The RESPONSE is the same byte-identical `{message}` ack whether or not the address matches a

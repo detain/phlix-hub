@@ -2145,10 +2145,14 @@ front-load, don't fight the throttle.
 ### Passwords: members and admin lockout
 
 There IS a self-service token flow (`POST /api/v1/auth/password/forgot` +
-`/reset`), but with **no mail transport** the raw token has **no outlet at
-all** — the auth log line carries only its SHA-256 fingerprint (finding
-phlix-hub-once-009), so there is nothing to copy out of the logs — and during
-rollout the practical door is still an admin: **Admin → Users → reset-password**
+`/reset`), but with **no mail transport** the raw token never reaches the wire:
+its one outlet is a **0600 one-time hand-off file** under the install's data
+path (`var/password-resets/`, override with `HUB_RESET_HANDOFF_DIR`) whose
+absolute path the auth log line names alongside the token's SHA-256
+fingerprint — the log itself carries no spendable secret (findings
+phlix-hub-once-009, phlix-hub-edge-052), so there is nothing to copy out of the
+logs, and a root shell reading that hand-off file is the member-facing door.
+During rollout the practical door is still an admin: **Admin → Users → reset-password**
 (`POST /api/v1/admin/users/{id}/reset-password`), which GENERATES a fresh
 random password and returns it once in the response body (`new_password`) —
 there is nothing to "set" and nothing to email; the admin relays the value

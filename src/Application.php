@@ -111,8 +111,9 @@ use Workerman\Worker;
  *    gated by the CP-012 Origin guard; no form-era POST /logout exists).
  *  - `POST /api/v1/auth/refresh`   — refresh access token.
  *  - `POST /api/v1/auth/password/forgot` — start self-service recovery (public;
- *    byte-identical ack either way; the raw token has no delivery outlet — the
- *    log line carries only its fingerprint — so recovery runs through the
+ *    byte-identical ack either way; the raw token has no delivery outlet on the
+ *    wire — it lands only in the 0600 hand-off file under the data path, and the
+ *    log line carries just its fingerprint — so recovery runs through the
  *    admin reset door until a mail transport exists).
  *  - `POST /api/v1/auth/password/reset`  — spend a reset token, set new secret.
  *  - `GET  /api/v1/me`             — current user JSON (protected).

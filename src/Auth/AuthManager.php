@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Auth;
 
 use InvalidArgumentException;
+use Phlix\Hub\Common\Env\EnvConfig;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
@@ -50,6 +51,21 @@ class AuthManager
 
     /** @var int Ceiling of the shared username contract ({@see usernameContractFailure()}). */
     public const int USERNAME_MAX_LENGTH = 50;
+
+    /**
+     * Env override naming the directory the password-reset hand-off files land
+     * in (finding phlix-hub-edge-052).
+     */
+    private const string RESET_HANDOFF_ENV = 'HUB_RESET_HANDOFF_DIR';
+
+    /** Default hand-off directory, relative to the install's `var/` data path. */
+    private const string RESET_HANDOFF_SUBDIR = 'password-resets';
+
+    /** Mode of a hand-off file: owner read/write only — it holds a live credential. */
+    private const int RESET_HANDOFF_FILE_MODE = 0600;
+
+    /** Mode of the directory holding them: owner-only, no group, no world. */
+    private const int RESET_HANDOFF_DIR_MODE = 0700;
 
     /**
      * Width of the refresh-replay grace window (seconds) — the server's CP-005
@@ -288,6 +304,98 @@ class AuthManager
     private static function resetTokenFingerprint(string $rawToken): string
     {
         return substr(hash('sha256', $rawToken), 0, 16);
+    }
+
+    /**
+     * Directory the password-reset hand-off files land in (finding
+     * phlix-hub-edge-052).
+     *
+     * `HUB_RESET_HANDOFF_DIR` overrides. The default is `var/password-resets`
+     * inside the install — the same data path that already carries the pid and
+     * status files (`config/server.php`) and the MCP e2e token dump, and
+     * outside the served document root (`public/`), so no HTTP reader reaches
+     * it. Read per call, never memoised: a long-lived worker must pick up an
+     * operator's env change the way every other dial read at this boundary
+     * does.
+     */
+    private function resetHandoffDir(): string
+    {
+        return EnvConfig::text(
+            self::RESET_HANDOFF_ENV,
+            dirname(__DIR__, 2) . '/var/' . self::RESET_HANDOFF_SUBDIR,
+        );
+    }
+
+    /**
+     * Write the spendable reset secret to a 0600 one-time hand-off file under
+     * the data path (finding phlix-hub-edge-052).
+     *
+     * This is the outlet the log channel used to be, minus the leak. Since
+     * phlix-hub-once-009 stripped the raw token from the log line the secret
+     * had NO outlet at all — which cured the durability problem this finding
+     * names (var/logs is tailable through the admin log surface and hoarded by
+     * every backup and shipper, so a logged secret is a persisted one) but
+     * removed the recovery door with it: with no mail transport an operator
+     * holding a forgot-request had nothing to hand the member except the admin
+     * reset. A 0600 file under the data path is the door that satisfies both
+     * laws — owner-readable from birth (`tempnam()` is 0600 whatever the umask,
+     * then an explicit chmod, the same idiom as
+     * {@see \Phlix\Hub\Hub\Ed25519KeyManager::writeSecretAtomically()}),
+     * renamed into place so a crash never leaves a half-written secret at the
+     * final path, and named with the token's own fingerprint so the file lines
+     * up with the log line that points at it.
+     *
+     * Failure is loud but never fatal: a filesystem refusal must not turn the
+     * known arm of {@see requestPasswordReset()} into a distinguishable
+     * outcome — that asymmetry is the enumeration oracle — so the caller gets
+     * `null` and the trail gets an error line instead.
+     *
+     * @param string $userId   Account the mint belongs to (written into the
+     *                         file for the operator; never into a filename).
+     * @param string $rawToken The spendable secret.
+     *
+     * @return string|null Absolute path of the hand-off file, or null when it
+     *                     could not be written.
+     */
+    private function writeResetHandoffFile(string $userId, string $rawToken): ?string
+    {
+        $dir = $this->resetHandoffDir();
+
+        try {
+            if (!is_dir($dir) && !@mkdir($dir, self::RESET_HANDOFF_DIR_MODE, true) && !is_dir($dir)) {
+                return null;
+            }
+
+            $tmp = @tempnam($dir, 'reset-');
+            if ($tmp === false) {
+                return null;
+            }
+
+            $body = "phlix-hub password reset hand-off — SINGLE USE, delete after reading\n"
+                . 'user_id: ' . $userId . "\n"
+                . 'token: ' . $rawToken . "\n"
+                . 'expires_in_seconds: ' . PasswordResetService::RESET_TTL_SECONDS . "\n"
+                . 'issued_at: ' . date('c') . "\n";
+
+            if (@file_put_contents($tmp, $body) === false) {
+                @unlink($tmp);
+                return null;
+            }
+
+            // tempnam() is already 0600; the chmod keeps the guarantee
+            // explicit if that ever changes.
+            @chmod($tmp, self::RESET_HANDOFF_FILE_MODE);
+
+            $final = $dir . '/' . basename($tmp) . '-' . self::resetTokenFingerprint($rawToken) . '.txt';
+            if (!@rename($tmp, $final)) {
+                @unlink($tmp);
+                return null;
+            }
+
+            return $final;
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     /**
@@ -856,12 +964,17 @@ class AuthManager
      * recovery for an email address.
      *
      * There is no mail transport on the hub, so there is no email link to
-     * send — and since finding phlix-hub-once-009 the raw secret has NO
-     * outlet at all: the auth log line ({@see StructuredLogger::warning()})
-     * carries only its SHA-256 fingerprint. An operator recovering a member
-     * during rollout uses the admin door (AdminUserController::resetPassword,
-     * which returns a freshly generated password once — the README FAQ),
-     * never a copied log line. The CALLER learns nothing either way — the
+     * send. The raw secret's ONE outlet is the 0600 one-time hand-off file
+     * under the data path ({@see writeResetHandoffFile()}, finding
+     * phlix-hub-edge-052); the auth log line ({@see StructuredLogger::warning()})
+     * carries only its SHA-256 fingerprint plus the path of that file, never
+     * the spendable value itself — var/logs is durable, tailable through the
+     * admin log surface and hoarded by every backup, which is exactly why the
+     * secret does not ride it (phlix-hub-once-009, phlix-hub-edge-052). An
+     * operator recovering a member either reads that file from a root shell or
+     * uses the admin door (AdminUserController::resetPassword, which returns a
+     * freshly generated password once — the README FAQ), never a copied log
+     * line. The CALLER learns nothing either way — the
      * controller emits the identical ack regardless of which arm ran, and
      * this method never throws for an unknown address (throwing on one arm
      * would be the enumeration oracle this whole surface exists to avoid).
@@ -917,21 +1030,38 @@ class AuthManager
 
         $rawToken = $this->resets()->issue($userId);
 
-        // Finding phlix-hub-once-009 (HUB-OBS-003): this line used to be the
-        // ONLY outlet for the raw secret, which made every log shipper, backup
-        // and reader a bearer-credential leak. It now carries the fingerprint
-        // only — the raw secret has NO outlet at all: never the response body,
-        // never the database, never the log channel. An operator who must
-        // recover a member's account without a mail transport uses the admin
-        // door (AdminUserController::resetPassword, which returns a freshly
-        // generated password once in its response), not a copied log line.
-        // Correlation survives because token_fp is the prefix of the very hash
-        // the store persists as token_hash (see the helper).
-        $this->logger->warning('Password reset token issued (no mail transport; see admin reset door)', [
+        // Findings phlix-hub-once-009 (HUB-OBS-003) + phlix-hub-edge-052. This
+        // line used to be the ONLY outlet for the raw secret, which made every
+        // log shipper, backup and reader a bearer-credential leak — var/logs is
+        // a durable store, tailable through the admin log surface. The secret
+        // never rides the log channel now (never the response body, never a
+        // database column either): what the operator gets is the fingerprint
+        // plus the path of the 0600 hand-off file written just below, and the
+        // spendable value lives only in that file. Correlation survives because
+        // token_fp is the prefix of the very hash the store persists as
+        // token_hash (see the helper) and the tail of the file's name.
+        $handoffFile = $this->writeResetHandoffFile($userId, $rawToken);
+
+        $this->logger->warning('Password reset token issued (no mail transport; hand-off file under the data path)', [
             'user_id' => $userId,
             'token_fp' => self::resetTokenFingerprint($rawToken),
+            'handoff_file' => $handoffFile ?? 'unavailable',
             'ttl_seconds' => PasswordResetService::RESET_TTL_SECONDS,
         ]);
+        if ($handoffFile === null) {
+            // The mint stands (the token is live in the store) but the door is
+            // shut: say so loudly, and name the operator's alternative. Never
+            // throw here — a failure visible on the wire is an oracle.
+            $this->logger->error(
+                'Password reset hand-off file could not be written;'
+                    . ' recovery must use the admin reset door',
+                [
+                    'user_id' => $userId,
+                    'token_fp' => self::resetTokenFingerprint($rawToken),
+                    'handoff_dir' => $this->resetHandoffDir(),
+                ],
+            );
+        }
         $this->logger->info('Password reset requested', ['user_id' => $userId]);
     }
 

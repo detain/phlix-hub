@@ -34,6 +34,11 @@ use Phlix\Hub\Common\RateLimit\RateLimitState;
  * sessions, stricter than the change/admin siblings on purpose) are pinned
  * alongside.
  *
+ * The raw-secret outlet laws (phlix-hub-once-009 + phlix-hub-edge-052) get
+ * their own cases at the bottom: no emitted log line may carry the spendable
+ * token, and the operator's hand-off must be a 0600 file under the data path
+ * whose name carries the fingerprint.
+ *
  * @package Phlix\Hub\Tests\Unit\Auth
  */
 final class AuthManagerPasswordResetTest extends TestCase
@@ -41,6 +46,38 @@ final class AuthManagerPasswordResetTest extends TestCase
     private const SECRET = 'an-extra-long-test-secret-with-32-bytes-min';
     private const IP = '203.0.113.7';
     private const BUCKET = 'auth:login:203.0.113.7';
+
+    /**
+     * Scratch hand-off directory every test in this suite is pinned to.
+     *
+     * AuthManager's default is the install's own `var/password-resets`, and a
+     * unit suite must never write into the checkout (finding
+     * phlix-hub-edge-052 introduces that path). The env knob is set per test
+     * and restored in tearDown, so no sibling suite inherits it.
+     */
+    private string $handoffDir = '';
+
+    #[\Override]
+    protected function setUp(): void
+    {
+        $dir = sys_get_temp_dir() . '/phlix-hub-resetcap-' . bin2hex(random_bytes(6));
+        self::assertTrue(mkdir($dir, 0700, true), 'the hand-off scratch dir must be creatable');
+        $this->handoffDir = $dir;
+        putenv('HUB_RESET_HANDOFF_DIR=' . $dir);
+    }
+
+    #[\Override]
+    protected function tearDown(): void
+    {
+        putenv('HUB_RESET_HANDOFF_DIR');
+        if ($this->handoffDir !== '') {
+            foreach (glob($this->handoffDir . '/*') ?: [] as $leftover) {
+                unlink($leftover);
+            }
+            @rmdir($this->handoffDir);
+            $this->handoffDir = '';
+        }
+    }
 
     /** @return array{AuthManager, UserRepository&MockObject, AuditLogger&MockObject, StructuredLogger&MockObject, RateLimiter} */
     private function manager(
@@ -105,24 +142,27 @@ final class AuthManagerPasswordResetTest extends TestCase
         [$manager, $repo, , $logger, $limiter] = $this->manager($resets);
         $repo->method('findByEmail')->with('member@example.test')->willReturn(['id' => 'u-1']);
         $logger->expects(self::once())->method('warning')->with(
-            'Password reset token issued (no mail transport; see admin reset door)',
-            self::callback(static function (array $context): bool {
-                // phlix-hub-once-009 (HUB-OBS-003): the warning line carries
-                // the sha256 PREFIX of the minted secret and never the secret
+            'Password reset token issued (no mail transport; hand-off file under the data path)',
+            self::callback(function (array $context): bool {
+                // phlix-hub-once-009 (HUB-OBS-003) + phlix-hub-edge-052: the
+                // warning line carries the sha256 PREFIX of the minted secret
+                // plus the PATH of the hand-off file, and never the secret
                 // itself — a log shipper, backup or reader must not end up
-                // holding a spendable credential. The strict equality below
-                // pins the EXACT shape (a 'token' leg would fail it), and the
-                // prefix is exact rather than arbitrary: PasswordResetService
-                // ::issue() persists token_hash = hash('sha256', raw), so
-                // token_fp is the leading 16 chars of the stored column and
-                // stays correlatable.
-                $expected = [
-                    'user_id' => 'u-1',
-                    'token_fp' => substr(hash('sha256', 'raw-token-x'), 0, 16),
-                    'ttl_seconds' => PasswordResetService::RESET_TTL_SECONDS,
-                ];
+                // holding a spendable credential. The strict shape below pins
+                // that (a 'token' leg would fail it); the prefix is exact
+                // rather than arbitrary because PasswordResetService::issue()
+                // persists token_hash = hash('sha256', raw), so token_fp is the
+                // leading 16 chars of the stored column and stays correlatable.
+                $fp = substr(hash('sha256', 'raw-token-x'), 0, 16);
+                $handoff = $context['handoff_file'] ?? null;
 
-                return $context === $expected
+                return array_keys($context) === ['user_id', 'token_fp', 'handoff_file', 'ttl_seconds']
+                    && $context['user_id'] === 'u-1'
+                    && $context['token_fp'] === $fp
+                    && $context['ttl_seconds'] === PasswordResetService::RESET_TTL_SECONDS
+                    && is_string($handoff)
+                    && str_starts_with($handoff, $this->handoffDir . '/')
+                    && str_ends_with($handoff, '-' . $fp . '.txt')
                     && !str_contains(json_encode($context) ?: '', 'raw-token-x');
             }),
         );
@@ -429,6 +469,144 @@ final class AuthManagerPasswordResetTest extends TestCase
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('transactional connection');
+        $manager->requestPasswordReset('member@example.test', self::IP);
+    }
+
+    /**
+     * Drive the known arm through a REAL logger writing to a scratch stream,
+     * so the assertion judges the lines the process emits rather than the
+     * argument list a mock received (the estate's artefact law: a log line is
+     * something you read back, not something you hope the code produced).
+     */
+    private function managerWithRealLogger(string $rawToken, string $captureFile): AuthManager
+    {
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('issue')->willReturn($rawToken);
+
+        $repo = $this->createMock(UserRepository::class);
+        $repo->method('findByEmail')->with('member@example.test')->willReturn(['id' => 'u-1']);
+
+        return new AuthManager(
+            $repo,
+            new JwtHandler(self::SECRET),
+            $this->createMock(AuditLogger::class),
+            new StructuredLogger('auth', [
+                'handlers' => ['stream' => ['type' => 'stream', 'path' => $captureFile, 'level' => 'debug']],
+                'processors' => [],
+            ]),
+            new RateLimiter(windowSeconds: 900, maxAttempts: 5, cap: 1000),
+            null,
+            null,
+            null,
+            true,
+            null,
+            null,
+            null,
+            $resets,
+        );
+    }
+
+    public function testEmittedLogLinesCarryNoRawResetToken(): void
+    {
+        $raw = 'live-reset-secret-' . bin2hex(random_bytes(16));
+        $capture = (string) tempnam(sys_get_temp_dir(), 'phlix-hub-edge052-');
+
+        try {
+            $this->managerWithRealLogger($raw, $capture)
+                ->requestPasswordReset('member@example.test', self::IP);
+
+            $log = (string) file_get_contents($capture);
+
+            // phlix-hub-edge-052: var/logs is a durable, tailable, backed-up
+            // store, so the raw secret must never enter it at ANY level — the
+            // fingerprint does, and it is what the hand-off file is named for.
+            self::assertNotSame('', $log, 'the capture must actually hold the emitted lines');
+            self::assertStringNotContainsString($raw, $log);
+            self::assertStringContainsString('Password reset token issued', $log);
+            self::assertStringContainsString(substr(hash('sha256', $raw), 0, 16), $log);
+        } finally {
+            unlink($capture);
+        }
+    }
+
+    public function testHandoffFileLandsUnderTheDataPathAt0600CarryingTheSecret(): void
+    {
+        $raw = 'live-reset-secret-' . bin2hex(random_bytes(16));
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('issue')->willReturn($raw);
+
+        [$manager, $repo, , $logger] = $this->manager($resets);
+        $repo->method('findByEmail')->willReturn(['id' => 'u-1']);
+
+        $path = '';
+        $logger->expects(self::once())->method('warning')->with(
+            self::anything(),
+            self::callback(function (array $context) use (&$path): bool {
+                $path = (string) ($context['handoff_file'] ?? '');
+
+                return $path !== '';
+            }),
+        );
+
+        $manager->requestPasswordReset('member@example.test', self::IP);
+
+        // Path pinned (acceptance): inside the configured data-path directory,
+        // named with the token's fingerprint so the operator's file and the log
+        // line pair up without either carrying the spendable value.
+        self::assertStringStartsWith($this->handoffDir . '/', $path);
+        self::assertStringEndsWith('-' . substr(hash('sha256', $raw), 0, 16) . '.txt', $path);
+        self::assertFileExists($path);
+
+        clearstatcache();
+        self::assertSame(
+            0600,
+            (int) (fileperms($path) & 0777),
+            'the hand-off holds a live credential: owner read/write only',
+        );
+
+        $body = (string) file_get_contents($path);
+        self::assertStringContainsString($raw, $body, 'the operator door must carry the spendable value');
+        self::assertStringContainsString('user_id: u-1', $body);
+        self::assertStringContainsString(
+            'expires_in_seconds: ' . PasswordResetService::RESET_TTL_SECONDS,
+            $body,
+        );
+
+        // One file per mint, and nothing else dropped beside it (the tempnam
+        // scratch must be renamed away, not left holding a second copy).
+        self::assertCount(1, glob($this->handoffDir . '/*') ?: []);
+    }
+
+    public function testAnUnwritableHandoffPathNeverChangesTheAck(): void
+    {
+        // Point the knob at a path that cannot become a directory (a regular
+        // file is in its way). The mint must still stand, the warning still
+        // fire, and the failure still be shouted — but nothing may throw: a
+        // distinguishable known-arm failure IS the enumeration oracle this
+        // whole surface exists to avoid.
+        $blocker = $this->handoffDir . '/blocker';
+        self::assertIsInt(file_put_contents($blocker, ''));
+        putenv('HUB_RESET_HANDOFF_DIR=' . $blocker . '/nested');
+
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('issue')->willReturn('raw-token-x');
+
+        [$manager, $repo, , $logger] = $this->manager($resets);
+        $repo->method('findByEmail')->willReturn(['id' => 'u-1']);
+
+        $logger->expects(self::once())->method('warning')->with(
+            self::anything(),
+            self::callback(static fn (array $context): bool => ($context['handoff_file'] ?? null) === 'unavailable'),
+        );
+        $logger->expects(self::once())->method('error')->with(
+            self::stringContains('could not be written'),
+            self::callback(static function (array $context): bool {
+                return ($context['token_fp'] ?? null) === substr(hash('sha256', 'raw-token-x'), 0, 16)
+                    && ($context['handoff_dir'] ?? null) !== ''
+                    && !str_contains(json_encode($context) ?: '', 'raw-token-x');
+            }),
+        );
+
         $manager->requestPasswordReset('member@example.test', self::IP);
     }
 }
