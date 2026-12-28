@@ -12,6 +12,47 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [php85-wave] — R5's finding: the README carry landed after every gate artifact; HEAD tree re-measured on both legs — 2026-12-28
+
+- Commit `7d9d1b4c` (docs: carry README through the constraint lift, committed
+  2026-12-28 00:37:17) postdates every gate artifact in the wave dir: the
+  newest files were `v6-changelogguard-83/85.log` 00:29:28 and `v6-suite-85.log`
+  00:29:08, and the last 8.3 full-suite leg (`v6-suite-83.log`, exit 0, 7823
+  tests) finished 00:27:12 — ten minutes before the README edit. README.md is
+  not inert prose in this repo: `ReadmeMigrationCountTripwireTest`,
+  `EnvVocabularyParityTest`, `DropSharedLibrariesMigrationTest`,
+  `JwtSecretBootGuardTest` and `AlexaSignatureMiddlewareTest` parse it, so a
+  broken grammar contract in the Requirements bullet reddens the Unit suite,
+  and no artifact proved it didn't. The rule `f2819f7f` recorded — gate legs
+  measured and filed BEFORE the commit — was broken by the very next commit.
+- Cured by measuring, not arguing. A fresh throwaway `mysql:8.0` on
+  `127.0.0.1:14406` (never the production tunnel on 3306) took the full
+  migration chain on an empty schema (`v7-run-migrations.log`,
+  "Migrations complete (57 applied)", `migrations_exit=0`), then both suite
+  legs re-ran on the HEAD tree in the wave's runner shape
+  (`XDEBUG_MODE=off`; `run-parallel-tests.php --unit-shards=63
+  --concurrency=64`, Unit+Integration, pcov merged): `v7-suite-83.log`
+  `suite83_exit=0` and `v7-suite-85.log` `suite85_exit=0` — both **7823 tests
+  / 95560 assertions / 5 skipped**, identical totals and an identical skip set
+  to every wave leg (Ed25519KeyManagerTest ×3, CoroutineHooksTest ×1,
+  ConnectionResponseSinkThrottleLoadTest::testApplyIsSilentNoopWithoutTheExtension
+  ×1); all 64 bucket banners per leg read `Runtime: PHP 8.3.38 with PCOV
+  1.0.12` / `Runtime: PHP 8.5.14 with PCOV 1.0.12` (scratch dirs
+  `buckets-83v7/`, `buckets-85v7/`; merged `v7-junit-83/85.xml` and
+  `v7-coverage-83/85.xml`). The v7 artifacts' mtimes (00:56–01:06) all
+  postdate `7d9d1b4c` — the ordering the finding demanded.
+- Deprecation residue on the HEAD tree, counted from the raw bucket logs: the
+  8.3 leg shows **0** triggers; the 8.5 leg shows only the 2 vendor-side
+  `PDO::MYSQL_ATTR_INIT_COMMAND` triggers from `workerman/mysql` v1.0.9 that
+  R3 recorded as an upstream cure — no `SplObjectStorage`, `ord()` or
+  buffered-query triggers.
+- This entry is the only diff from the measured HEAD tree. The CHANGELOG- and
+  README-parsing guards (`VersionTest`, `VersionLockstepGuardTest`,
+  `ReadmeMigrationCountTripwireTest`) are re-run on this final file on both
+  interpreters before the carrying commit exists, filed as
+  `v7-changelogguard-83.log` / `v7-changelogguard-85.log`, so the committed
+  tree is the measured tree.
+
 ### Fixed [php85-wave] — R2's gate claim was filed before its artifacts existed; record corrected with legs measured pre-commit — 2026-12-28
 
 - The R2 entry (and commit `7d686ca2`, committed 2026-12-27 23:21:20) claimed in
