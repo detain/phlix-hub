@@ -12,6 +12,56 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [php85-wave] — the deprecation residue the R2 entry parked as "a separate finding", cured in src — 2026-12-28
+
+- The R2 entry closed with the 8.5 leg still showing 5 deprecation triggers it
+  deliberately left uncured: 2× `PDO::MYSQL_ATTR_INIT_COMMAND` and 1×
+  `PDO::MYSQL_ATTR_USE_BUFFERED_QUERY` (plus 2× `ord($bin)` on 4-byte
+  `inet_pton()` results in `src/Runtime/TrustedProxyBootAudit.php`, visible in
+  the wave's own `buckets-85/log-41.txt` but not named there). The two
+  `PDO::MYSQL_ATTR_*` families were parked with the correct diagnosis — the
+  `Pdo\Mysql::*` replacements are 8.4+ constants, so a drop-in swap is not
+  8.3-safe — but a version guard is available and this wave's law is real fixes
+  in code, not parked findings.
+- `PhlixMySQLConnection::connect()` now picks the attribute via
+  `PHP_VERSION_ID >= 80400 ? \Pdo\Mysql::ATTR_USE_BUFFERED_QUERY : \PDO::MYSQL_ATTR_USE_BUFFERED_QUERY`
+  (the constants are identically valued — measured `int(1000)` on both arms —
+  so the swap is behaviour-preserving); `TrustedProxyBootAudit` reads
+  `ord($bin[0])`, the first octet it always meant. The remaining 2
+  `PDO::MYSQL_ATTR_INIT_COMMAND` triggers originate in
+  `vendor/workerman/mysql/src/Connection.php:1719` (v1.0.9, the LATEST upstream
+  release, released 2025-03-18 — `composer show -a` confirms no newer line to
+  move to), so they are an upstream cure, not a hub one.
+- Re-measured on all three legs in the wave's runner shape (throwaway
+  `mysql:8.0` on `127.0.0.1:14406`, never the production tunnel on 3306;
+  `XDEBUG_MODE=off`): Unit+Integration **7823 tests / 95560 assertions /
+  5 skipped, exit 0** on PHP 8.3.38, 8.4.29 and 8.5.14 — identical totals and
+  skip set across all three. `ord()` deprecation triggers on the 8.5 leg: **0**
+  (was 2); hub-src `PDO::MYSQL_ATTR_*` triggers: **0** (was 1); vendor-side
+  residue: 2.
+- Statics at baseline parity on all three legs: phpcs corpus 803 files /
+  0 errors; psalm src+scripts clean; phpstan's 2 errors (8.3/8.4) and 5 (8.5,
+  the 3 extra are the pre-existing `$argv` family) and psalm-tests' 4 errors are
+  the same findings as the wave's saved base logs — none in the files this cure
+  touched. The one apparent 8.5 psalm-tests extra (`glob()` `GLOB_BRACE`
+  `InvalidArgument`) proved to be a cross-version warm-cache artifact: cold
+  (`--no-cache`) runs on all three legs return the same 4 baseline errors, and
+  it exists because 8.5 renumbered the `GLOB_*` flags (`GLOB_BRACE` 1024 → 128).
+- Two environment findings recorded, report-only, deliberately untouched here:
+  (1) the S173 `assert-integration-tests-ran.php` gate exits 1 on this box
+  because 2 `Ed25519KeyManagerTest` cases skip for a non-root uid
+  (`posix_geteuid() !== 0` → "staging a non-owned key file needs root") —
+  identical on every leg and in the wave's own 8.4 log, a box-uid artifact, not
+  a PHP-version regression; (2) the parallel runner has a seed-dependent
+  cross-bucket race — `UnusedImportGuardTest.php:170` scans `tests/` while
+  `DurationCacheTracksSuiteTest` transiently writes/deletes
+  `tests/Unit/Support/ZZDurationCacheGuardProbeTest.php`, and if the scan lands
+  between create and delete the guard warns on a vanished file. It red-lucked
+  the 8.3 and 8.4 legs once each on this box (first `v2-suite-84`, then
+  `v3-suite-83`); both legs re-measured exit 0. Not a wave issue (both files
+  predate it — the probe dates to e01f8562, 2026-09-11) and out of this
+  wave's scope: fixing it means touching an anti-tamper guard.
+
 ### Fixed [php85-wave] — 8.5 cure completed: the deprecated SplObjectStorage legacy methods on the relay hot path — 2026-12-27
 
 - The two wave entries above claim "8.5 deprecations cured", but that cure

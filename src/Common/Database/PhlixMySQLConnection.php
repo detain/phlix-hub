@@ -206,7 +206,17 @@ final class PhlixMySQLConnection extends Connection
         parent::connect();
         if ($this->pdo instanceof \PDO) {
             $this->pdo->setAttribute(\PDO::ATTR_EMULATE_PREPARES, true);
-            $this->pdo->setAttribute(\PDO::MYSQL_ATTR_USE_BUFFERED_QUERY, true);
+            // PHP 8.5 deprecated the PDO::MYSQL_ATTR_* constants in favour of the
+            // identically valued Pdo\Mysql::ATTR_* class constants (added in 8.4).
+            // The version guard is load-bearing twice over: reading the old
+            // constant emits a deprecation on 8.5, and Pdo\Mysql does not exist
+            // before 8.4, so the arm must not evaluate there. Measured: phpstan
+            // level 9 and psalm errorLevel 1 stay clean on 8.3/8.4/8.5 with this
+            // shape (no suppression needed).
+            $bufferedQueryAttribute = PHP_VERSION_ID >= 80400
+                ? \Pdo\Mysql::ATTR_USE_BUFFERED_QUERY
+                : \PDO::MYSQL_ATTR_USE_BUFFERED_QUERY;
+            $this->pdo->setAttribute($bufferedQueryAttribute, true);
             // HUB-S14: detect MySQL vs MariaDB so UpsertSyntax::adapt() picks the
             // row-alias or VALUES() upsert form. Failure keeps the prior flavor
             // (default: row alias), which is WRONG on MariaDB — so it is logged.

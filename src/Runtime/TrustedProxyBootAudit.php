@@ -88,8 +88,11 @@ final class TrustedProxyBootAudit
                 return false;
             }
 
+            // ord($bin[0]), never ord($bin): passing a multi-byte string to
+            // ord() is deprecated in PHP 8.5 (the $bin here is the 4-byte
+            // inet_pton() result, so only its first octet is ever meant).
             return strlen($bin) === 4
-                ? ord($bin) !== 127
+                ? ord($bin[0]) !== 127
                 : $bin !== inet_pton('::1');
         }
 
@@ -111,7 +114,7 @@ final class TrustedProxyBootAudit
             }
             // Fully inside IPv4 loopback iff /8-or-narrower on 127.x —
             // anything wider (or on another first octet) reaches strangers.
-            return !($bits >= 8 && ord($bin) === 127);
+            return !($bits >= 8 && ord($bin[0]) === 127);
         }
 
         if ($bits > 128) {
