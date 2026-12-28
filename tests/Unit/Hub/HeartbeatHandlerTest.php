@@ -784,30 +784,71 @@ final class HeartbeatHandlerTest extends TestCase
         self::assertSame(0, $result);
     }
 
-    public function testPruneAllServerHeartbeatsIteratesAllServers(): void
+    public function testPruneAllServerHeartbeatsIssuesFixedStatementCountRegardlessOfServerCount(): void
     {
-        $prunedServers = [];
+        // hub-tunnel-016 query-count pin: the sweep is SET-BASED — one stale-id
+        // discovery SELECT plus one PK-keyed DELETE per tick, whatever the
+        // fleet. The old storm re-discovered every server (SELECT DISTINCT),
+        // probed it (COUNT) and ran a per-server anti-join DELETE: 1 + 2N
+        // statements per 60s tick. A one-server fleet and a ten-stale-row
+        // fleet must now produce the SAME two statements, and no statement
+        // may be a per-server probe.
+        /** @var list<string> $oneServerStatements */
+        $oneServerStatements = [];
+        /** @var list<string> $tenRowsStatements */
+        $tenRowsStatements = [];
+
+        $deleted = $this->runPruneAllSweepWithStaleBatch(1, $oneServerStatements);
+        self::assertSame(1, $deleted);
+        self::assertCount(2, $oneServerStatements, 'discovery SELECT + keyed DELETE, nothing else');
+
+        $deleted = $this->runPruneAllSweepWithStaleBatch(10, $tenRowsStatements);
+        self::assertSame(10, $deleted);
+        self::assertCount(2, $tenRowsStatements, 'ten stale rows are one keyed batch, not ten probes');
+
+        foreach ([$oneServerStatements, $tenRowsStatements] as $statements) {
+            foreach ($statements as $sql) {
+                self::assertStringNotContainsString(
+                    'DISTINCT server_id',
+                    $sql,
+                    'the sweep must never re-discover the server list per tick',
+                );
+                self::assertStringNotContainsString(
+                    'COUNT(*)',
+                    $sql,
+                    'the sweep must never run a per-server COUNT probe',
+                );
+            }
+        }
+    }
+
+    /**
+     * Run one {@see HeartbeatHandler::pruneAllServerHeartbeats()} tick against
+     * a mocked driver whose discovery SELECT answers with $staleCount PK rows.
+     *
+     * @param int         $staleCount   Rows the discovery SELECT reports stale.
+     * @param list<string> $statements  Out-param: every SQL the sweep issued.
+     */
+    private function runPruneAllSweepWithStaleBatch(int $staleCount, array &$statements): int
+    {
+        $statements = [];
 
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
-            function (string $sql, ?array $params = null) use (&$prunedServers): mixed {
-                // DISTINCT server_id query (no params).
-                if (str_contains($sql, 'DISTINCT server_id')) {
-                    return [
-                        ['server_id' => 'server-1'],
-                        ['server_id' => 'server-2'],
-                        ['server_id' => 'server-3'],
-                    ];
+            /** @param array<string, mixed>|null $params */
+            function (string $sql, ?array $params = null) use (&$statements, $staleCount): mixed {
+                $statements[] = $sql;
+                // Phase 1 (KeySweeper): the set-based stale-id discovery.
+                if (str_contains($sql, 'ROW_NUMBER()')) {
+                    $ids = [];
+                    for ($i = 0; $i < $staleCount; $i++) {
+                        $ids[] = ['id' => sprintf('stale-%04d', $i)];
+                    }
+                    return $ids;
                 }
-                // COUNT query per server.
-                if (str_contains($sql, 'COUNT(*)')) {
-                    $serverId = $params !== null ? ($params['server_id'] ?? '') : '';
-                    $prunedServers[] = $serverId;
-                    return [['cnt' => 150]]; // More than keepLast=100.
-                }
-                // DELETE queries.
+                // Phase 2 (KeySweeper): delete exactly those rows by PRIMARY KEY.
                 if (str_contains($sql, 'DELETE FROM server_heartbeats')) {
-                    return 50;
+                    return $staleCount;
                 }
                 return [];
             },
@@ -818,22 +859,66 @@ final class HeartbeatHandlerTest extends TestCase
         $logger = $this->createMock(StructuredLogger::class);
         $handler = $this->createHandler($db, $jwtService, $logger);
 
-        $result = $handler->pruneAllServerHeartbeats(100);
+        return $handler->pruneAllServerHeartbeats(100);
+    }
 
-        // 3 servers × 50 deleted = 150 total.
-        self::assertSame(150, $result);
-        self::assertSame(['server-1', 'server-2', 'server-3'], $prunedServers);
+    /**
+     * hub-tunnel-016: the retain-k law now rides INSIDE the sweep's single
+     * discovery statement — rows are ranked newest-first WITHIN each server
+     * (PARTITION BY server_id, received_at DESC, id DESC tie-break) and every
+     * row ranked past :keep_last is stale. This pins the SQL shape and the
+     * bind on the unit side; the semantic proof against a real InnoDB is
+     * {@see \Phlix\Hub\Tests\Integration\Hub\HeartbeatPruneRealDbTest}.
+     */
+    public function testPruneAllServerHeartbeatsFoldsRetainKIntoTheDiscoveryStatement(): void
+    {
+        /** @var array{sql: string, params: array<string, mixed>}|null $discovery */
+        $discovery = null;
+
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param array<string, mixed>|null $params */
+            function (string $sql, ?array $params = null) use (&$discovery): mixed {
+                if ($discovery === null && str_contains($sql, 'ROW_NUMBER()')) {
+                    /** @var array<string, mixed> $bound */
+                    $bound = $params ?? [];
+                    $discovery = ['sql' => $sql, 'params' => $bound];
+                }
+                if (str_contains($sql, 'DELETE FROM server_heartbeats')) {
+                    return 0;
+                }
+                return [];
+            },
+        );
+
+        $keyManager = new Ed25519KeyManager($this->tmpDir . '/key.pem');
+        $jwtService = new EnrollmentJwtService($keyManager, 'https://hub.example.com');
+        $logger = $this->createMock(StructuredLogger::class);
+        $handler = $this->createHandler($db, $jwtService, $logger);
+
+        self::assertSame(0, $handler->pruneAllServerHeartbeats(42));
+
+        self::assertIsArray($discovery, 'the sweep must issue exactly one stale-id discovery statement');
+        self::assertMatchesRegularExpression(
+            '/ROW_NUMBER\(\) OVER \(PARTITION BY server_id ORDER BY received_at DESC, id DESC\)/',
+            $discovery['sql'],
+            'retain-k must rank per server, newest first, with a deterministic id tie-break',
+        );
+        self::assertStringContainsString('rn > :keep_last', $discovery['sql']);
+        self::assertSame(42, $discovery['params']['keep_last']);
     }
 
     public function testPruneAllServerHeartbeatsHandlesEmptyServerList(): void
     {
+        // Nothing stale: the discovery SELECT answers empty and the sweep must
+        // NOT issue a DELETE at all — one statement, zero deleted.
+        /** @var list<string> $statements */
+        $statements = [];
+
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
-            function (string $sql, ?array $params = null): array {
-                // DISTINCT server_id query returns empty.
-                if (str_contains($sql, 'DISTINCT server_id')) {
-                    return [];
-                }
+            function (string $sql) use (&$statements): mixed {
+                $statements[] = $sql;
                 return [];
             },
         );
@@ -846,6 +931,10 @@ final class HeartbeatHandlerTest extends TestCase
         $result = $handler->pruneAllServerHeartbeats(100);
 
         self::assertSame(0, $result);
+        self::assertCount(1, $statements, 'an empty sweep is discovery only');
+        foreach ($statements as $sql) {
+            self::assertStringNotContainsString('DELETE', $sql);
+        }
     }
 
     // ---- M-HUB-15: server_libraries size caps + stale-row pruning ----

@@ -13,6 +13,7 @@ namespace Phlix\Hub\Hub;
 
 use Phlix\Shared\Database\UpsertSyntax;
 use Phlix\Hub\Auth\RateLimitException;
+use Phlix\Hub\Common\Database\KeySweeper;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
 use Phlix\Hub\Common\Support\Ids;
 use InvalidArgumentException;
@@ -74,6 +75,15 @@ class HeartbeatHandler
      * bytes — the {@see self::libraryListViolation()} precedent.
      */
     public const int MAX_VERSION_CHARS = 32;
+
+    /**
+     * hub-tunnel-016: upper bound of stale rows one
+     * {@see self::pruneAllServerHeartbeats()} sweep may delete per tick.
+     * Matches the family precedent ({@see \Phlix\Hub\ServerReaper::HEARTBEAT_SWEEP_BATCH_SIZE}
+     * and every KeySweeper-backed pruner's 1000): the cap bounds one tick's
+     * lock footprint; any leftover backlog drains on the next tick.
+     */
+    private const int PRUNE_ALL_BATCH_SIZE = 1000;
 
     /**
      * @param Connection           $db         MySQL connection.
@@ -635,8 +645,32 @@ class HeartbeatHandler
      * Prune old heartbeat rows for all servers, keeping only the most recent
      * N rows per server.
      *
-     * Iterates all distinct servers and calls {@see pruneServerHeartbeats()} for
-     * each one.
+     * hub-tunnel-016: set-based retention prune. The old sweep re-discovered
+     * every server each 60s tick (`SELECT DISTINCT server_id`) and then ran
+     * TWO queries per server — a COUNT probe plus a per-server ring-delete
+     * anti-join — an O(servers) N+1 storm on the maintenance worker. The
+     * retain-k law now folds into ONE stale-id discovery statement: a window
+     * function ranks each server's rows newest-first
+     * (`ROW_NUMBER() OVER (PARTITION BY server_id ORDER BY received_at DESC,
+     * id DESC)`) and every row ranked past $keepLast is stale for the whole
+     * fleet at once. The stale ids leave through the shared
+     * {@see KeySweeper} — the same Minor-42 two-phase shape every other hub
+     * pruner uses: one non-locking, PK-ordered, batch-capped SELECT, then one
+     * `DELETE … WHERE id IN (:id_0, …)` that locks exactly the named PRIMARY
+     * KEY rows in PK order, deadlock-retried. The sweep therefore issues a
+     * FIXED number of statements per tick regardless of server count
+     * (pinned by HeartbeatHandlerTest); the {@see self::PRUNE_ALL_BATCH_SIZE}
+     * cap bounds one tick's work and any leftover backlog drains next tick.
+     *
+     * The `id DESC` tie-break keeps the ranking deterministic within one
+     * snapshot, so a row judged stale is stale for every reader of it.
+     *
+     * Twin-sweep disclosure: {@see \Phlix\Hub\ServerReaper::sweepHeartbeats()}
+     * sweeps the SAME table under the OTHER retention law — a time-based
+     * `received_at < NOW() - INTERVAL n DAY` purge, not this per-server row
+     * window. The two are complementary (a burst of beats inside the day
+     * window is pruned here; aged rows outside it are purged there) and the
+     * outside-group consolidation note stays in the plan.
      *
      * @param int $keepLast Number of most-recent rows to keep per server.
      *
@@ -644,26 +678,18 @@ class HeartbeatHandler
      */
     public function pruneAllServerHeartbeats(int $keepLast = 100): int
     {
-        /** @var list<array<string, mixed>> $serverIds */
-        $serverIds = $this->db->query(
-            'SELECT DISTINCT server_id FROM server_heartbeats',
-        );
+        $sweeper = new KeySweeper($this->db, 'server_heartbeats', self::PRUNE_ALL_BATCH_SIZE);
 
-        $totalDeleted = 0;
-        foreach ($serverIds as $row) {
-            /** @var mixed $rawServerId */
-            $rawServerId = $row['server_id'] ?? null;
-            $serverId = is_string($rawServerId) ? $rawServerId : '';
-            if ($serverId === '') {
-                continue;
-            }
-            $totalDeleted += $this->pruneServerHeartbeats($serverId, $keepLast);
-        }
+        $totalDeleted = $sweeper->sweep(
+            'id IN (SELECT id FROM (SELECT id,'
+            . ' ROW_NUMBER() OVER (PARTITION BY server_id ORDER BY received_at DESC, id DESC)'
+            . ' AS rn FROM server_heartbeats) AS ranked WHERE ranked.rn > :keep_last)',
+            ['keep_last' => $keepLast],
+        );
 
         if ($totalDeleted > 0) {
             $this->logger->info('HeartbeatHandler: heartbeat prune sweep complete', [
                 'total_deleted' => $totalDeleted,
-                'servers_checked' => count($serverIds),
                 'keep_last' => $keepLast,
             ]);
         }

@@ -341,8 +341,11 @@ final class IdleReaper
                 $this->sessionManager?->reapStaleSessions();
             },
 
-            // HB-4.3: Prune server_heartbeats rows, keeping only the most
-            // recent ~100 rows per server to prevent unbounded table growth.
+            // HB-4.3 / hub-tunnel-016: Prune server_heartbeats rows, keeping
+            // only the most recent ~100 rows per server to prevent unbounded
+            // table growth. Set-based since S-tunnel-016: one stale-id
+            // discovery SELECT + one PK-keyed batch DELETE per tick, fixed
+            // regardless of server count (the old sweep was 1 + 2N).
             'prune_server_heartbeats' => function (): void {
                 $this->heartbeatHandler?->pruneAllServerHeartbeats(100);
             },
@@ -570,7 +573,11 @@ final class IdleReaper
      *    which the relay worker keeps fresh via {@see tick()}'s `flushAll()`, so
      *    a healthy session is not falsely reaped across the worker boundary.
      *  - HB-4.3 {@see HeartbeatHandler::pruneAllServerHeartbeats()}: keep only
-     *    the most recent ~100 `server_heartbeats` rows per server.
+     *    the most recent ~100 `server_heartbeats` rows per server. Since
+     *    hub-tunnel-016 the retain-k window rides inside ONE set-based
+     *    discovery statement (per-server ROW_NUMBER ranking) feeding the
+     *    shared KeySweeper's PK-keyed batch DELETE — a fixed two statements
+     *    per tick, no per-server COUNT/anti-join storm.
      *  - HB-4.2 {@see ClientRelayTokenService::pruneExpiredTokens()}: prune
      *    client relay tokens that expired more than 1 day ago OR were revoked.
      *  - HB-4.7 (H-A1) {@see Ed25519KeyManager::purgeExpiredPreviousKey()}: unlink
