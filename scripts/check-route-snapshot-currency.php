@@ -39,7 +39,9 @@
  *   - WebPortalRouterWirePathGuardTest::ROUTE_MANIFEST     ( 43 entries)
  *
  * whose union minus the 2 shared rails is the 436-tuple snapshot (395+43−2,
- * mirroring the S280 parity pin — server `90b1dd4b`-era counts, regen #42; the
+ * mirroring the S280 parity pin — server `7c78e57a`-era counts, regen #43, the
+ * bytes tagged in contracts #v0.5.10 (S-ctr-019); SET-IDENTICAL to the
+ * provenance-only regen #42 @`90b1dd4b` it replaced; the
  * prologue's history: 373/410 pre-refresh, 375/412, 379/50−11=418 @`413765b6`).
  * Both server CI jobs
  * compare their const against the FULL rendered production router table

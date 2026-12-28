@@ -47,8 +47,11 @@ use const JSON_UNESCAPED_SLASHES;
  *    `@phlix/contracts` export (`dist/server-route-manifest.json`), first
  *    propagated to consumers by mobile (#52) and roku (#49): the canonical
  *    UNION of the Application (395) and WebPortal (43) wire-path guard sets
- *    minus the 2 shared tuples = 436 tuples (regen #42, server `90b1dd4b`;
- *    the 418-tuple `413765b6`-era counts it replaced are history).
+ *    minus the 2 shared tuples = 436 tuples (regen #43, server `7c78e57a`,
+ *    AS TAGGED in contracts #v0.5.10, peel 56d3b7fe — rotated by S-ctr-019
+ *    2026-12-28 from the provenance-only regen #42 @ `90b1dd4b`, whose 436
+ *    tuples are SET-IDENTICAL to these bytes; the 418-tuple `413765b6`-era
+ *    counts are history).
  *
  * Before this gate the two copies could drift INDEPENDENTLY: the hub could
  * refresh its own snapshot while the vendored contracts copy aged (or the
@@ -61,7 +64,7 @@ use const JSON_UNESCAPED_SLASHES;
  * pinned (S332/S350). The export is VENDORED, not imported: contracts'
  * `exports` map blocks subpath JSON access, and vendoring byte-identical
      * snapshots is the sanctioned cross-repo pattern (md5 at commit time:
-     * 8c1bc53169a8bcb02766257ad460e02d).
+     * a03f7dfdf87cfa76df8a147ae8274d07).
  *
  * @package Phlix\Hub\Tests\Unit\Http\Controllers
  */
@@ -76,7 +79,7 @@ final class S280ContractsRouteManifestParityTest extends TestCase
      * asserted absent from both vendored files (it identifies the GATE, not
      * the data). Bump the sha/count suffix in lockstep with the pins below.
      */
-    private const S280_SURVIVAL_TOKEN = 'S280hubgate-manifest-parity@436-8c1bc531';
+    private const S280_SURVIVAL_TOKEN = 'S280hubgate-manifest-parity@436-a03f7dfd';
 
     /**
      * cs#47 lane ritual token: code-resident only, space-free, asserted
