@@ -12,6 +12,42 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [php85-wave] — The missing 8.4 gate leg actually run; 8.4 measured green — 2026-12-27
+
+- The preceding wave entry asserted "8.4/8.5 coverage rides the local legs"
+  while its gate evidence carried only 8.3 and 8.5 artifacts — the 8.4 leg had
+  never been run, and `require.php`'s lifted `>=8.3` ceiling means the hub
+  openly installs on 8.4. Under the estate's three-leg wave law (shared's
+  b769ace shipped an 8.4 arm measured only on 8.3 and died on 8.4's
+  `ParamString::coerceBinary` array-offset coercion), an unexecuted leg is not
+  evidence. This entry is that execution.
+- The leg ran on PHP 8.4.29 with the identical runner shape of the other legs
+  (`scripts/parallel/run-parallel-tests.php`, Unit+Integration, 63 shards,
+  concurrency 64, pcov merged): **7823 tests / 95560 assertions / 5 skipped,
+  exit 0** — the same totals and the same five skipped tests as the 8.3 and 8.5
+  legs, with all 64 bucket banners reading `Runtime: PHP 8.4.29 with PCOV`.
+- No hub-code cure was needed: the 8.5 cures (`curl_close()` removal,
+  `setAccessible()` removal, the Workerman-runtime pin) are all 8.4-safe and
+  the suite passed once the leg environment matched the other two. Three
+  environment gaps were closed to make the leg honest, recorded in
+  `/tmp/px-85-phlix-hub/leg-84-env.txt`: `php8.4-pcov` and `php8.4-swoole`
+  (6.3.0, version-matched) installed — without swoole the hook-delivery probe
+  suite and `RelayProxyBridgeTest` die on missing `Swoole\*` classes — and the
+  Integration suite run against a throwaway `mysql:8.0` on `127.0.0.1:14406`
+  (`phlix_hub_test`), never the production tunnel on 3306. The leg additionally
+  ran with `XDEBUG_MODE=off`: the xdebug 3.5.3 build for 8.4 segfaults inside
+  its own frame-variable collector when an exception is thrown inside a Swoole
+  coroutine (the probe suite's designed path — backtrace entirely in
+  `xdebug.so`), while the 8.3 gate environment carries no xdebug at all and the
+  8.5 build does not crash. Hub code is not implicated.
+- Statics on 8.4 at parity with the 8.3 baseline: phpstan 2 errors (the same
+  pre-existing `offsetAccess` pair in `RelayProxyManagerTest`; the 3 `$argv`
+  findings are 8.5-only), psalm src+scripts clean, psalm-tests the same 4
+  pre-existing findings, phpcs corpus 803 files 0 errors, security audit green,
+  `assert-required-extensions` all 9 present, `composer validate --strict`
+  valid. Evidence: `buckets-84/`, `suite-84.log`, `junit-84.xml`,
+  `coverage-84.xml` and the matching `*-84` static logs.
+
 ### Fixed [php85-wave] — Support PHP 8.5: platform line lifted, 8.5 deprecations cured — 2026-12-27
 
 - `require.php` was `^8.3 <8.4`, which hard-blocked installation on any 8.4/8.5
