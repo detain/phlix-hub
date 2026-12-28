@@ -311,7 +311,7 @@ class TunnelTest extends TestCase
         $clientWs->expects($this->once())->method('close');
 
         $client = new ClientConnection($clientWs, 'server-123', 'client-1', $this->clientLogger, '');
-        $tunnel->clientConnections->attach($client);
+        $tunnel->clientConnections->offsetSet($client, true);
 
         $this->sessionManager
             ->expects($this->once())

@@ -128,7 +128,7 @@ $worker->onMessage = static function (
     $markerDir,
     $touch,
 ): void {
-    $state = $states->contains($connection) ? $states[$connection] : $freshState();
+    $state = $states->offsetExists($connection) ? $states[$connection] : $freshState();
 
     // Leaf handshake messages are JSON text; relay frames start with the
     // big-endian seq (0x00 for the seq-0 pushes this test exchanges).

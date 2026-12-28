@@ -1875,7 +1875,9 @@ final class Tunnel implements TunnelInterface
         $client->channelId = $channelId;
         $this->channelClients[$channelId] = $client;
 
-        $this->clientConnections->attach($client);
+        // offsetSet/offsetExists/offsetUnset replace attach()/contains()/detach(),
+        // deprecated on PHP 8.5 (HUB85-R2-SPLDEPREC).
+        $this->clientConnections->offsetSet($client, true);
 
         // Send CLIENT_CONNECT notification to the server. The channel id travels
         // in the frame's seq field; the JSON payload is observability only.
@@ -1909,11 +1911,11 @@ final class Tunnel implements TunnelInterface
      */
     public function removeClient(ClientConnection $client): void
     {
-        if (!$this->clientConnections->contains($client)) {
+        if (!$this->clientConnections->offsetExists($client)) {
             return;
         }
 
-        $this->clientConnections->detach($client);
+        $this->clientConnections->offsetUnset($client);
 
         // Cancel any throttle drain timer for this client (S42) so a stale timer
         // cannot fire on a departed connection. Idempotent + null-safe for
@@ -2017,7 +2019,12 @@ final class Tunnel implements TunnelInterface
             $client->close();
         }
 
-        $this->clientConnections->removeAll($this->clientConnections);
+        // removeAll() is 8.5-deprecated too — clear via offsetUnset over a
+        // snapshot (iterator_to_array yields the stored objects as values) so
+        // nothing mutates the storage mid-iteration.
+        foreach (iterator_to_array($this->clientConnections) as $departing) {
+            $this->clientConnections->offsetUnset($departing);
+        }
         $this->channelClients = [];
         $this->pendingClientFrames = [];
         $this->pendingBytesTotal = $this->recountPendingBytes();

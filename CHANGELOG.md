@@ -12,6 +12,42 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [php85-wave] — 8.5 cure completed: the deprecated SplObjectStorage legacy methods on the relay hot path — 2026-12-27
+
+- The two wave entries above claim "8.5 deprecations cured", but that cure
+  covered `curl_close()` and `setAccessible()` only. The hub's own saved 8.5
+  leg evidence (`buckets-85/log-*.txt`) records 11 further PHP 8.5 deprecation
+  triggers — 6× `SplObjectStorage::attach()`, 3× `contains()`, 2× `detach()` —
+  all originating in `src/Relay/Tunnel.php` `registerClient()`/`removeClient()`,
+  the relay tunnel client register/remove hot path: every client connection on
+  an 8.5 runtime emitted deprecations through the error handler. The suite
+  stayed green only because phpunit.xml displays deprecations without gating
+  on them — silent residue, not a cured path.
+- Cured mechanically: `attach()` → `offsetSet($client, true)`, `contains()` →
+  `offsetExists()`, `detach()` → `offsetUnset()`. `removeAll()` (same
+  8.5-deprecated legacy family, not exercised by the measured buckets) is
+  replaced by an `offsetUnset` loop over an `iterator_to_array()` snapshot.
+  Two further un-exercised sites in the same family were cured with it:
+  `tests/Unit/Relay/TunnelTest.php` (`attach()`) and
+  `tests/Support/Federation/tls_federation_master_server.php` (`contains()`).
+- Re-measured on both legs in the wave's runner shape (throwaway `mysql:8.0`
+  on `127.0.0.1:14406`, never the production tunnel on 3306;
+  `XDEBUG_MODE=off`): Unit+Integration **7823 tests / 95560 assertions /
+  5 skipped, exit 0** on PHP 8.3.38 and on PHP 8.5.14 — identical totals and
+  skip set to all three original wave legs. SplObjectStorage deprecation
+  triggers on the 8.5 leg: **0** (was 11). The 8.5 leg still shows 5
+  deprecation triggers of a DIFFERENT family — `PDO::MYSQL_ATTR_INIT_COMMAND`
+  and `PDO::MYSQL_ATTR_USE_BUFFERED_QUERY` (8.5-deprecated; the
+  `Pdo\Mysql::*` replacements are 8.4+ constants, so a drop-in swap is not
+  8.3-safe) — from `vendor/workerman/mysql` and one reference in
+  `src/Common/Database/PhlixMySQLConnection.php`. Those were present in the
+  wave's own logs too and are left as a separate finding, not swept under
+  this cure.
+- Statics at base parity: phpcs corpus 803 files / 0 errors; psalm
+  src+scripts clean; phpstan's 2 errors and psalm-tests' 4 errors are
+  byte-identical to the wave's saved base logs (pre-existing, none in the
+  files this cure touched).
+
 ### Fixed [php85-wave] — The missing 8.4 gate leg actually run; 8.4 measured green — 2026-12-27
 
 - The preceding wave entry asserted "8.4/8.5 coverage rides the local legs"
