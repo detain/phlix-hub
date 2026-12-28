@@ -57,10 +57,8 @@ $order = [];
 
         $ref = new \ReflectionClass(PhlixMySQLConnection::class);
         $pdoProp = $ref->getProperty('pdo');
-        $pdoProp->setAccessible(true);
         $pdoProp->setValue($conn, $pdo);
         $exec = $ref->getMethod('execute');
-        $exec->setAccessible(true);
         try {
             $exec->invoke($conn, 'UPDATE t SET a = 1', []);
         } catch (\PDOException) {

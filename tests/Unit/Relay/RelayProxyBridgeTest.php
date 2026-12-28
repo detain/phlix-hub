@@ -308,7 +308,6 @@ final class RelayProxyBridgeTest extends TestCase
             // Capture the channel stream() is about to consume, before
             // flooding it, so we can inspect its post-stream() state.
             $reflected = new ReflectionProperty(RelayProxyBridge::class, 'pending');
-            $reflected->setAccessible(true);
             /** @var array<string, Channel> $pendingMap */
             $pendingMap = $reflected->getValue($bridge);
             $capturedChannel = $pendingMap[$id] ?? null;
@@ -420,7 +419,6 @@ final class RelayProxyBridgeTest extends TestCase
     {
         foreach (['pending', 'delivering', 'overflow', 'replyFailed'] as $map) {
             $property = new ReflectionProperty(RelayProxyBridge::class, $map);
-            $property->setAccessible(true);
             /** @var array<array-key, mixed> $value */
             $value = $property->getValue($bridge);
             $this->assertSame([], $value, "the '{$map}' map must be empty after teardown");
@@ -455,7 +453,6 @@ final class RelayProxyBridgeTest extends TestCase
         $bridge = new RelayProxyBridge($this->createMock(StructuredLogger::class));
 
         $pendingProp = new ReflectionProperty(RelayProxyBridge::class, 'pending');
-        $pendingProp->setAccessible(true);
         $pendingProp->setValue($bridge, ['req-1' => $fakeChannel]);
 
         // Channel rejects the non-blocking probe — models a full/closed
@@ -508,7 +505,6 @@ final class RelayProxyBridgeTest extends TestCase
         );
 
         $pendingProp = new ReflectionProperty(RelayProxyBridge::class, 'pending');
-        $pendingProp->setAccessible(true);
         $pendingProp->setValue($bridge, ['req-1' => $fakeChannel]);
 
         // Channel rejects the non-blocking probe (full/gone); with no
@@ -527,7 +523,6 @@ final class RelayProxyBridgeTest extends TestCase
     private function registryReplyDrops(MetricsRegistry $registry): int
     {
         $p = new ReflectionProperty(MetricsRegistry::class, 'relayReplyDrops');
-        $p->setAccessible(true);
         /** @var int $v */
         $v = $p->getValue($registry);
         return $v;
@@ -851,7 +846,6 @@ final class RelayProxyBridgeTest extends TestCase
         ];
         foreach ($maps as $name => $value) {
             $property = new ReflectionProperty(RelayProxyBridge::class, $name);
-            $property->setAccessible(true);
             $property->setValue($bridge, $value);
         }
     }
@@ -862,7 +856,6 @@ final class RelayProxyBridgeTest extends TestCase
     private function readBridgeMap(RelayProxyBridge $bridge, string $name): array
     {
         $property = new ReflectionProperty(RelayProxyBridge::class, $name);
-        $property->setAccessible(true);
         /** @var array<array-key, mixed> $value */
         $value = $property->getValue($bridge);
         return $value;
@@ -871,7 +864,6 @@ final class RelayProxyBridgeTest extends TestCase
     private function invokeDeliverer(RelayProxyBridge $bridge, Channel $channel, string $requestId): void
     {
         $method = new ReflectionMethod(RelayProxyBridge::class, 'deliverOverflow');
-        $method->setAccessible(true);
         $method->invoke($bridge, $channel, $requestId);
     }
 }

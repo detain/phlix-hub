@@ -1356,11 +1356,9 @@ final class SyncPlayRelayWorkerTest extends TestCase
         $worker->onMessage($connA, $this->joinFrame('movie-night', 'Alice'));
 
         $roomsProp = new \ReflectionProperty(SyncPlayRelayWorker::class, 'rooms');
-        $roomsProp->setAccessible(true);
         $roomsProp->setValue(null, []);
 
         $clientsProp = new \ReflectionProperty(SyncPlayRelayWorker::class, 'clients');
-        $clientsProp->setAccessible(true);
         /** @var array<mixed, \Phlix\Hub\SyncPlay\SyncPlayClient> $clients */
         $clients = $clientsProp->getValue();
         $client = reset($clients);
@@ -1369,7 +1367,6 @@ final class SyncPlayRelayWorkerTest extends TestCase
         $client->canonical = false;
 
         $leave = new \ReflectionMethod(SyncPlayRelayWorker::class, 'handleGroupLeave');
-        $leave->setAccessible(true);
 
         set_error_handler(static function (int $no, string $str): bool {
             throw new \ErrorException($str, 0, $no);

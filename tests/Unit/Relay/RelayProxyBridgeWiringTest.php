@@ -97,7 +97,6 @@ final class RelayProxyBridgeWiringTest extends TestCase
         self::assertInstanceOf(RelayProxyBridge::class, $bridge);
 
         $prop = new ReflectionProperty(RelayProxyBridge::class, 'metrics');
-        $prop->setAccessible(true);
         $metrics = $prop->getValue($bridge);
 
         self::assertInstanceOf(
@@ -114,7 +113,6 @@ final class RelayProxyBridgeWiringTest extends TestCase
         $bridge = $c->get(RelayProxyBridge::class);
         self::assertInstanceOf(RelayProxyBridge::class, $bridge);
         $prop = new ReflectionProperty(RelayProxyBridge::class, 'metrics');
-        $prop->setAccessible(true);
         $bridgeCollector = $prop->getValue($bridge);
 
         // Same shared MetricsCollector singleton the container hands everyone.

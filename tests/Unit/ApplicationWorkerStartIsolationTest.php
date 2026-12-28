@@ -85,7 +85,6 @@ final class ApplicationWorkerStartIsolationTest extends TestCase
         ?callable $subscribe,
     ): void {
         $method = new ReflectionMethod(Application::class, 'bootHttpWorkerChannels');
-        $method->setAccessible(true);
         $method->invoke(null, '127.0.0.1', 1881, $container, $connect, $subscribe);
     }
 

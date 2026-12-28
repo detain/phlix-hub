@@ -558,7 +558,6 @@ final class FederationDisabledTransportTest extends TestCase
 
         $manager = $this->peerManager(static fn (): bool => false);
         $property = new ReflectionProperty($manager, 'masterConnection');
-        $property->setAccessible(true);
         $property->setValue($manager, $conn);
 
         $manager->connectToMaster();
@@ -577,7 +576,6 @@ final class FederationDisabledTransportTest extends TestCase
     private function armReconnectChain(FederationPeerManager $manager): void
     {
         $method = new ReflectionMethod($manager, 'scheduleReconnect');
-        $method->setAccessible(true);
         $method->invoke($manager);
     }
 
@@ -649,7 +647,6 @@ final class FederationDisabledTransportTest extends TestCase
     private function readProp(FederationPeerManager $manager, string $name): mixed
     {
         $property = new ReflectionProperty($manager, $name);
-        $property->setAccessible(true);
 
         return $property->getValue($manager);
     }

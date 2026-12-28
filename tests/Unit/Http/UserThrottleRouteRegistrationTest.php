@@ -130,15 +130,12 @@ final class UserThrottleRouteRegistrationTest extends TestCase
         $app        = $reflection->newInstanceWithoutConstructor();
 
         $routerProp = $reflection->getProperty('router');
-        $routerProp->setAccessible(true);
         $routerProp->setValue($app, $router);
 
         $containerProp = $reflection->getProperty('container');
-        $containerProp->setAccessible(true);
         $containerProp->setValue($app, $container);
 
         $register = new ReflectionMethod(Application::class, 'registerUserQuotaRoutes');
-        $register->setAccessible(true);
         $register->invoke($app);
 
         return $router;

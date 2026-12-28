@@ -739,7 +739,6 @@ final class FederationMasterTlsDialTest extends TestCase
         );
 
         $method = new ReflectionMethod($manager, 'buildMasterDialPlan');
-        $method->setAccessible(true);
 
         /** @var array{uri: string, transport: string, socket_context: array<string, mixed>} */
         return $method->invoke($manager, $configured, self::LEAF_HUB_ID);
@@ -893,7 +892,6 @@ final class FederationMasterTlsDialTest extends TestCase
     private function readProp(object $object, string $name): mixed
     {
         $prop = new ReflectionProperty($object, $name);
-        $prop->setAccessible(true);
 
         return $prop->getValue($object);
     }

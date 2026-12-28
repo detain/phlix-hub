@@ -173,7 +173,6 @@ final class HubSettingsAllowListTest extends TestCase
     {
         $reflector = new \ReflectionClass(\Phlix\Hub\Http\Controllers\HubSettingsController::class);
         $cache     = $reflector->getProperty('schemaMeta');
-        $cache->setAccessible(true);
         $cache->setValue(null, null);
         $meta = \Phlix\Hub\Http\Controllers\HubSettingsController::schemaMeta();
         // Leave the cache warm exactly as production would find it.

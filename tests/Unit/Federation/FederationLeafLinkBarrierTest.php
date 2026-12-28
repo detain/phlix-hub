@@ -438,7 +438,6 @@ final class FederationLeafLinkBarrierTest extends TestCase
     private function readProp(object $object, string $name): mixed
     {
         $property = new ReflectionProperty($object, $name);
-        $property->setAccessible(true);
 
         return $property->getValue($object);
     }
@@ -446,7 +445,6 @@ final class FederationLeafLinkBarrierTest extends TestCase
     private function writeProp(object $object, string $name, mixed $value): void
     {
         $property = new ReflectionProperty($object, $name);
-        $property->setAccessible(true);
         $property->setValue($object, $value);
     }
 

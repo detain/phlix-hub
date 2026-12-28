@@ -404,7 +404,6 @@ final class CoreUpdateCheckWorkerTest extends TestCase
     private function registeredTask(int $timerId): array
     {
         $property = (new ReflectionClass(Timer::class))->getProperty('tasks');
-        $property->setAccessible(true);
         /** @var array<int, array<int, array{0: callable, 1: array<int, mixed>, 2: bool, 3: float|int}>> $tasks */
         $tasks = $property->getValue();
 

@@ -245,7 +245,6 @@ final class ApplicationStaticAssetCacheTest extends TestCase
     private function invokeStaticFileMemo(string $candidate): array|false
     {
         $method = new ReflectionMethod(Application::class, 'getStaticFileMemo');
-        $method->setAccessible(true);
 
         /** @var array{real: string, mtime: int, size: int}|false $result */
         $result = $method->invoke(null, $candidate);
@@ -298,7 +297,6 @@ final class ApplicationStaticAssetCacheTest extends TestCase
     private function invokeRealPathMemo(string $path): string|false
     {
         $method = new ReflectionMethod(Application::class, 'getRealPathMemo');
-        $method->setAccessible(true);
 
         /** @var string|false $result */
         $result = $method->invoke(null, $path);

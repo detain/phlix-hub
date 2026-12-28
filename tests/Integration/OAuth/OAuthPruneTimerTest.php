@@ -426,7 +426,6 @@ final class OAuthPruneTimerTest extends RealDatabaseTestCase
         $property->setValue(null, $rekeyed);
 
         $tick = new ReflectionMethod(Timer::class, 'tick');
-        $tick->setAccessible(true);
         $tick->invoke(null);
     }
 

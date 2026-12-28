@@ -549,7 +549,6 @@ final class RelayProxyManagerTest extends TestCase
         // Rewind the victim entry's inactivity clock to a provably-stale value
         // so any (even no-op-looking) refresh by a forged frame is detectable.
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         /** @var array<int, array<string, mixed>> $pending */
         $pending = $pendingProp->getValue($manager);
         $pending[$requestId]['lastActivityAt'] = 1000.0;
@@ -1103,7 +1102,6 @@ final class RelayProxyManagerTest extends TestCase
         // that has been open far beyond the absolute ceiling without actually
         // sleeping the test.
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         /** @var array<int, array<string, mixed>> $pending */
         $pending = $pendingProp->getValue($manager);
         $pending[$requestId]['stream_opened_at'] = microtime(true) - 3600.0;
@@ -1123,7 +1121,6 @@ final class RelayProxyManagerTest extends TestCase
 
         // Run the sweep — it must detect the exceeded absolute duration.
         $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
-        $sweep->setAccessible(true);
         $sweep->invoke($manager);
 
         $this->assertSame('end', $this->published[array_key_last($this->published)]['data']['phase'] ?? null);
@@ -1193,7 +1190,6 @@ final class RelayProxyManagerTest extends TestCase
 
         // Fire the inactivity timer directly (no real event loop in PHPUnit).
         $onTimeout = new ReflectionMethod(RelayProxyManager::class, 'onTimeout');
-        $onTimeout->setAccessible(true);
         $onTimeout->invoke($manager, $requestId);
 
         // Exactly the real head phase (status 200) + a terminating end phase —
@@ -1260,7 +1256,6 @@ final class RelayProxyManagerTest extends TestCase
         $requestId = $reqFrame->seq;
 
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
 
         // Stream is well within both the inactivity timeout and absolute ceiling.
         /** @var array<int, array<string, mixed>> $pending */
@@ -1304,7 +1299,6 @@ final class RelayProxyManagerTest extends TestCase
 
         // Run the sweep — it must NOT terminate this fresh entry.
         $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
-        $sweep->setAccessible(true);
         $sweep->invoke($manager);
 
         // No new publishes — entry is still alive.
@@ -1366,7 +1360,6 @@ final class RelayProxyManagerTest extends TestCase
         // is still WITHIN the 900s absolute ceiling. Back-date every clock,
         // including the initial lastActivityAt, so nothing looks recent yet.
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         /** @var array<int, array<string, mixed>> $pending */
         $pending = $pendingProp->getValue($manager);
         $old = microtime(true) - 300.0;
@@ -1398,7 +1391,6 @@ final class RelayProxyManagerTest extends TestCase
         // Run the sweep: idle for ~0s (< 30s timeout) and open for 300s (< 900s
         // ceiling) → it must NOT be terminated.
         $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
-        $sweep->setAccessible(true);
         $sweep->invoke($manager);
 
         // No terminating END phase was published — the active stream survives.
@@ -1469,14 +1461,12 @@ final class RelayProxyManagerTest extends TestCase
         // while keeping stream_opened_at recent, so the INACTIVITY path — not the
         // absolute ceiling — is what terminates the stream.
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         /** @var array<int, array<string, mixed>> $pending */
         $pending = $pendingProp->getValue($manager);
         $pending[$requestId]['lastActivityAt'] = microtime(true) - 45.0; // idle 45s > 30s timeout
         $pendingProp->setValue($manager, $pending);
 
         $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
-        $sweep->setAccessible(true);
         $sweep->invoke($manager);
 
         // Terminated with an END phase (head already on the wire → no fresh 504).
@@ -1545,7 +1535,6 @@ final class RelayProxyManagerTest extends TestCase
         // Back-date ONLY stream_opened_at past the 900s ceiling; leave
         // lastActivityAt recent so the inactivity path cannot be what fires.
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         /** @var array<int, array<string, mixed>> $pending */
         $pending = $pendingProp->getValue($manager);
         $pending[$requestId]['stream_opened_at'] = microtime(true) - 1000.0; // > 900s ceiling
@@ -1560,7 +1549,6 @@ final class RelayProxyManagerTest extends TestCase
         ), 'srv-1');
 
         $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
-        $sweep->setAccessible(true);
         $sweep->invoke($manager);
 
         // Terminated by the ceiling despite recent activity: head, body, end.
@@ -1700,7 +1688,6 @@ final class RelayProxyManagerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(RelayProxyManager::class, 'asTimeout');
-        $reflected->setAccessible(true);
         /** @var float $timeout */
         $timeout = $reflected->invoke($manager, $value);
 
@@ -1722,7 +1709,6 @@ final class RelayProxyManagerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(RelayProxyManager::class, 'asTimeout');
-        $reflected->setAccessible(true);
 
         $this->assertSame(45.0, $reflected->invoke($manager, null));
         $this->assertSame(45.0, $reflected->invoke($manager, 0));
@@ -1756,7 +1742,6 @@ final class RelayProxyManagerTest extends TestCase
         );
 
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
 
         // A valid streaming timeout is stored verbatim.
         $manager->onRequest($this->proxyPayload(['timeout' => 60]));
@@ -1814,9 +1799,7 @@ final class RelayProxyManagerTest extends TestCase
         // Inject a large batch of pending entries via reflection so onCancel
         // must find ours among many — proving it uses the O(1) map, not a scan.
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         $clientToRelayProp = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
-        $clientToRelayProp->setAccessible(true);
 
         // Build many unrelated pending entries (each with a distinct
         // clientRequestId so they don't clash in the map).
@@ -1903,7 +1886,6 @@ final class RelayProxyManagerTest extends TestCase
         );
 
         $clientToRelayProp = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
-        $clientToRelayProp->setAccessible(true);
 
         $manager->onRequest([
             'request_id' => 'req-test',
@@ -1957,7 +1939,6 @@ final class RelayProxyManagerTest extends TestCase
         );
 
         $clientToRelayProp = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
-        $clientToRelayProp->setAccessible(true);
 
         $manager->onRequest([
             'request_id' => 'req-timeout',
@@ -1976,13 +1957,11 @@ final class RelayProxyManagerTest extends TestCase
 
         // Fire the timeout handler directly (no event loop in PHPUnit).
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         /** @var array<int, array<string, mixed>> $pending */
         $pending = $pendingProp->getValue($manager);
         $requestId = self::lastSentFrame($sent)->seq;
 
         $onTimeout = new ReflectionMethod(RelayProxyManager::class, 'onTimeout');
-        $onTimeout->setAccessible(true);
         $onTimeout->invoke($manager, $requestId);
 
         /** @var array<string, int> $mapAfter */
@@ -2014,7 +1993,6 @@ final class RelayProxyManagerTest extends TestCase
         );
 
         $clientToRelayProp = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
-        $clientToRelayProp->setAccessible(true);
 
         $manager->onRequest([
             'request_id' => 'req-fail',
@@ -2062,7 +2040,6 @@ final class RelayProxyManagerTest extends TestCase
         );
 
         $clientToRelayProp = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
-        $clientToRelayProp->setAccessible(true);
 
         $manager->onRequest([
             'request_id' => 'req-cancel',
@@ -2189,7 +2166,6 @@ final class RelayProxyManagerTest extends TestCase
         // frame — since none arrived here it equals `sent_at`, so back-date both
         // to faithfully reproduce a genuinely-stalled request.
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         /** @var array<int, array<string, mixed>> $pending */
         $pending = $pendingProp->getValue($manager);
         $pending[$requestId]['sent_at'] = microtime(true) - 60.0; // 60s ago > 30s timeout
@@ -2198,7 +2174,6 @@ final class RelayProxyManagerTest extends TestCase
 
         // Run the sweep.
         $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
-        $sweep->setAccessible(true);
         $sweep->invoke($manager);
 
         // The entry must be timed out: a 504 reply is published.
@@ -2262,7 +2237,6 @@ final class RelayProxyManagerTest extends TestCase
 
         // Simulate a stream that has been open far beyond the absolute ceiling.
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         /** @var array<int, array<string, mixed>> $pending */
         $pending = $pendingProp->getValue($manager);
         $pending[$requestId]['stream_opened_at'] = microtime(true) - 3600.0; // 1 hour ago > 900s ceiling
@@ -2271,7 +2245,6 @@ final class RelayProxyManagerTest extends TestCase
 
         // Run the sweep.
         $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
-        $sweep->setAccessible(true);
         $sweep->invoke($manager);
 
         // The entry is terminated with an END phase (stream already started).
@@ -2325,7 +2298,6 @@ final class RelayProxyManagerTest extends TestCase
 
         // Run the sweep on a fresh request (well within timeout).
         $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
-        $sweep->setAccessible(true);
         $sweep->invoke($manager);
 
         // No reply published — the request is still alive.
@@ -2333,7 +2305,6 @@ final class RelayProxyManagerTest extends TestCase
 
         // The pending entry is still present.
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         /** @var array<int, array<string, mixed>> $pending */
         $pending = $pendingProp->getValue($manager);
         $this->assertArrayHasKey($requestId, $pending);
@@ -2353,7 +2324,6 @@ final class RelayProxyManagerTest extends TestCase
         );
 
         $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
-        $sweep->setAccessible(true);
 
         // Must not throw.
         $sweep->invoke($manager);
@@ -2401,7 +2371,6 @@ final class RelayProxyManagerTest extends TestCase
         // Run the sweep — must not throw and must not publish anything for
         // the already-removed entry.
         $sweep = new ReflectionMethod(RelayProxyManager::class, 'sweepStreamTimers');
-        $sweep->setAccessible(true);
         $sweep->invoke($manager);
 
         // failServer published 503; sweep must not have published anything else.
@@ -2438,7 +2407,6 @@ final class RelayProxyManagerTest extends TestCase
     private function registryInt(MetricsRegistry $registry, string $property): int
     {
         $p = new ReflectionProperty(MetricsRegistry::class, $property);
-        $p->setAccessible(true);
         /** @var int $v */
         $v = $p->getValue($registry);
         return $v;
@@ -2451,7 +2419,6 @@ final class RelayProxyManagerTest extends TestCase
     private function relayLatencyObservationCount(MetricsRegistry $registry): int
     {
         $p = new ReflectionProperty(MetricsRegistry::class, 'relayLatencyHistogram');
-        $p->setAccessible(true);
         /** @var array<int, array<int, int>> $hist */
         $hist = $p->getValue($registry);
         $total = 0;
@@ -2594,7 +2561,6 @@ final class RelayProxyManagerTest extends TestCase
         $requestId = self::lastSentFrame($sent)->seq;
 
         $onTimeout = new ReflectionMethod(RelayProxyManager::class, 'onTimeout');
-        $onTimeout->setAccessible(true);
         $onTimeout->invoke($manager, $requestId);
 
         $this->assertSame(504, $this->published[0]['data']['status']);
@@ -2771,7 +2737,6 @@ final class RelayProxyManagerTest extends TestCase
         // every later clock reading — an unclamped first-byte sample would be
         // a large negative value.
         $p = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $p->setAccessible(true);
         /** @var array<int|string, array<string, mixed>> $pending */
         $pending = $p->getValue($manager);
         foreach ($pending as $key => $entry) {
@@ -2811,7 +2776,6 @@ final class RelayProxyManagerTest extends TestCase
         $this->assertSame(0, $this->relayLatencyOverflowCount($registry));
 
         $hp = new ReflectionProperty(MetricsRegistry::class, 'relayLatencyHistogram');
-        $hp->setAccessible(true);
         /** @var array<int, array<int, int>> $hist */
         $hist = $hp->getValue($registry);
         $tenMsBucket = 0;
@@ -2834,7 +2798,6 @@ final class RelayProxyManagerTest extends TestCase
     private function backdateSentAt(RelayProxyManager $manager, float $secondsAgo): void
     {
         $p = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $p->setAccessible(true);
         /** @var array<int|string, array<string, mixed>> $pending */
         $pending = $p->getValue($manager);
         $backdated = microtime(true) - $secondsAgo;
@@ -2852,7 +2815,6 @@ final class RelayProxyManagerTest extends TestCase
     private function relayLatencyOverflowCount(MetricsRegistry $registry): int
     {
         $p = new ReflectionProperty(MetricsRegistry::class, 'relayLatencyHistogram');
-        $p->setAccessible(true);
         /** @var array<int, array<int, int>> $hist */
         $hist = $p->getValue($registry);
         $total = 0;
@@ -2931,12 +2893,10 @@ final class RelayProxyManagerTest extends TestCase
         self::assertCount($baseSent + 1, $sent, 'refusal sends NO extra frame down the tunnel');
 
         $pendingProp = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pendingProp->setAccessible(true);
         $pending = $pendingProp->getValue($manager);
         self::assertIsArray($pending);
         self::assertCount(1, $pending, 'only the admitted entry is pending');
         $clientMapProp = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
-        $clientMapProp->setAccessible(true);
         $clientMap = $clientMapProp->getValue($manager);
         self::assertIsArray($clientMap);
         self::assertArrayNotHasKey('req-second', $clientMap);
@@ -2967,7 +2927,6 @@ final class RelayProxyManagerTest extends TestCase
         $baseSent = count($sent);
 
         $bytes = new ReflectionProperty(RelayProxyManager::class, 'pendingBufferedBytes');
-        $bytes->setAccessible(true);
         $bytes->setValue($manager, 100);
 
         $manager->onRequest($this->proxyPayload([
@@ -2987,7 +2946,6 @@ final class RelayProxyManagerTest extends TestCase
         self::assertSame($baseSent, count($sent), 'refusal happens before any tunnel frame is sent');
 
         $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pending->setAccessible(true);
         self::assertSame([], $pending->getValue($manager));
     }
 
@@ -3062,10 +3020,8 @@ final class RelayProxyManagerTest extends TestCase
         self::assertTrue($cancelSeen, 'the paired server is told to stop transferring');
 
         $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pending->setAccessible(true);
         self::assertSame([], $pending->getValue($manager));
         $tracked = new ReflectionProperty(RelayProxyManager::class, 'pendingBufferedBytes');
-        $tracked->setAccessible(true);
         self::assertSame(0, $tracked->getValue($manager), 'failed entry releases its tracked bytes');
     }
 
@@ -3130,7 +3086,6 @@ final class RelayProxyManagerTest extends TestCase
         self::assertCount(1, $this->published);
 
         $perUser = new ReflectionProperty(RelayProxyManager::class, 'pendingPerUser');
-        $perUser->setAccessible(true);
         self::assertSame(['user-aaa' => 1, 'user-bbb' => 1], $perUser->getValue($manager));
     }
 
@@ -3209,7 +3164,6 @@ final class RelayProxyManagerTest extends TestCase
         self::assertCount(1, $this->published);
 
         $perIp = new ReflectionProperty(RelayProxyManager::class, 'pendingPerIp');
-        $perIp->setAccessible(true);
         self::assertSame(['203.0.113.7' => 2, '198.51.100.4' => 1], $perIp->getValue($manager));
 
         // Teardown symmetry: completing one flood request releases its IP slot
@@ -3284,7 +3238,6 @@ final class RelayProxyManagerTest extends TestCase
         self::assertSame([], $this->published);
 
         $perIp = new ReflectionProperty(RelayProxyManager::class, 'pendingPerIp');
-        $perIp->setAccessible(true);
         self::assertSame([], $perIp->getValue($manager), 'attributed entries never consume an IP bucket');
 
         // A fourth attributed request trips the per-user cap as before.
@@ -3367,7 +3320,6 @@ final class RelayProxyManagerTest extends TestCase
         self::assertCount(1, $this->published);
 
         $perIp = new ReflectionProperty(RelayProxyManager::class, 'pendingPerIp');
-        $perIp->setAccessible(true);
         self::assertSame(['198.51.100.4' => 1, '203.0.113.7' => 1], $perIp->getValue($manager));
     }
 
@@ -3403,7 +3355,6 @@ final class RelayProxyManagerTest extends TestCase
         ), 'srv-aged');
 
         $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pending->setAccessible(true);
         /** @var array<int, array<string, mixed>> $entries */
         $entries = $pending->getValue($manager);
         // Over-aged only in the ABSOLUTE sense: lastActivityAt stays fresh, so
@@ -3424,7 +3375,6 @@ final class RelayProxyManagerTest extends TestCase
         self::assertSame('gateway.timeout', $decodedBody['code'] ?? null);
         self::assertSame([], $pending->getValue($manager));
         $clientMap = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
-        $clientMap->setAccessible(true);
         self::assertSame([], $clientMap->getValue($manager));
     }
 
@@ -3457,10 +3407,8 @@ final class RelayProxyManagerTest extends TestCase
         $manager->cancelRequest($requestId);
 
         $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pending->setAccessible(true);
         self::assertSame([], $pending->getValue($manager));
         $clientMap = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
-        $clientMap->setAccessible(true);
         self::assertSame([], $clientMap->getValue($manager), 'the reverse entry leaves with the request');
 
         $cancelSeen = false;
@@ -3496,11 +3444,8 @@ final class RelayProxyManagerTest extends TestCase
             $this->publisher(),
         );
         $bytesProp = new ReflectionProperty(RelayProxyManager::class, 'pendingBufferedBytes');
-        $bytesProp->setAccessible(true);
         $usersProp = new ReflectionProperty(RelayProxyManager::class, 'pendingPerUser');
-        $usersProp->setAccessible(true);
         $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pending->setAccessible(true);
 
         $userHeader = ['X-Phlix-Relay-User' => 'user-tear'];
 
@@ -3597,11 +3542,8 @@ final class RelayProxyManagerTest extends TestCase
             $this->publisher(),
         );
         $pending = new ReflectionProperty(RelayProxyManager::class, 'pending');
-        $pending->setAccessible(true);
         $bytesProp = new ReflectionProperty(RelayProxyManager::class, 'pendingBufferedBytes');
-        $bytesProp->setAccessible(true);
         $usersProp = new ReflectionProperty(RelayProxyManager::class, 'pendingPerUser');
-        $usersProp->setAccessible(true);
 
         $legacy = [
             'reply_event' => 'reply.legacy',
@@ -3620,7 +3562,6 @@ final class RelayProxyManagerTest extends TestCase
         $manager->cancelRequest($legacyId);
         self::assertSame([], $pending->getValue($manager), 'maps still drop symmetrically');
         $clientMap = new ReflectionProperty(RelayProxyManager::class, 'clientToRelayRequestId');
-        $clientMap->setAccessible(true);
         self::assertSame([], $clientMap->getValue($manager));
         self::assertSame(0, $bytesProp->getValue($manager), 'untracked bytes are not subtracted');
         self::assertSame([], $usersProp->getValue($manager));

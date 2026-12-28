@@ -37,7 +37,6 @@ final class TunnelManagerDrainGraceTest extends TestCase
     private function effectiveGrace(TunnelManager $manager): float
     {
         $method = (new ReflectionClass(TunnelManager::class))->getMethod('effectiveDrainGraceSeconds');
-        $method->setAccessible(true);
 
         /** @var float $value */
         $value = $method->invoke($manager);

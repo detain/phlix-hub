@@ -62,7 +62,6 @@ final class ContainerFactoryTest extends TestCase
             // Use reflection to test private method
             $reflection = new \ReflectionClass(ContainerFactory::class);
             $method = $reflection->getMethod('shouldCompile');
-            $method->setAccessible(true);
 
             self::assertFalse($method->invoke(null));
         } finally {
@@ -79,7 +78,6 @@ final class ContainerFactoryTest extends TestCase
 
         $reflection = new \ReflectionClass(ContainerFactory::class);
         $method = $reflection->getMethod('shouldCompile');
-        $method->setAccessible(true);
 
         // Save original value
         $originalValue = getenv('PHLIX_HUB_CONTAINER_COMPILE');
@@ -106,7 +104,6 @@ final class ContainerFactoryTest extends TestCase
     {
         $reflection = new \ReflectionClass(ContainerFactory::class);
         $method = $reflection->getMethod('shouldCompile');
-        $method->setAccessible(true);
 
         // Save original value
         $originalValue = getenv('PHLIX_HUB_CONTAINER_COMPILE');
@@ -155,7 +152,6 @@ final class ContainerFactoryTest extends TestCase
     {
         $reflection = new \ReflectionClass(ContainerFactory::class);
         $method = $reflection->getMethod('shouldCompile');
-        $method->setAccessible(true);
 
         $originalValue = getenv('PHLIX_HUB_CONTAINER_COMPILE');
 

@@ -266,7 +266,6 @@ final class ConnectionPoolGuardTest extends TestCase
     private static function poolConnections(): ReflectionProperty
     {
         $property = (new \ReflectionClass(ConnectionPool::class))->getProperty('connections');
-        $property->setAccessible(true);
         return $property;
     }
 

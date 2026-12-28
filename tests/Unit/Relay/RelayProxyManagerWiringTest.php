@@ -100,7 +100,6 @@ final class RelayProxyManagerWiringTest extends TestCase
         self::assertInstanceOf(RelayProxyManager::class, $proxyManager);
 
         $prop = new ReflectionProperty(RelayProxyManager::class, 'metrics');
-        $prop->setAccessible(true);
         $metrics = $prop->getValue($proxyManager);
 
         self::assertInstanceOf(
@@ -117,7 +116,6 @@ final class RelayProxyManagerWiringTest extends TestCase
         $proxyManager = $c->get(RelayProxyManager::class);
         self::assertInstanceOf(RelayProxyManager::class, $proxyManager);
         $prop = new ReflectionProperty(RelayProxyManager::class, 'metrics');
-        $prop->setAccessible(true);
         $proxyCollector = $prop->getValue($proxyManager);
 
         // Same shared MetricsCollector singleton the container hands everyone.
@@ -145,17 +143,14 @@ final class RelayProxyManagerWiringTest extends TestCase
         self::assertInstanceOf(RelayProxyManager::class, $proxyManager);
 
         $count = new ReflectionProperty(RelayProxyManager::class, 'maxPendingRequests');
-        $count->setAccessible(true);
         self::assertSame(RelayProxyManager::DEFAULT_MAX_PENDING_REQUESTS, $count->getValue($proxyManager));
         self::assertSame(256, $count->getValue($proxyManager));
 
         $bytes = new ReflectionProperty(RelayProxyManager::class, 'maxPendingBytes');
-        $bytes->setAccessible(true);
         self::assertSame(RelayProxyManager::DEFAULT_MAX_PENDING_BYTES, $bytes->getValue($proxyManager));
         self::assertSame(100 * 1024 * 1024, $bytes->getValue($proxyManager));
 
         $perUser = new ReflectionProperty(RelayProxyManager::class, 'maxPendingRequestsPerUser');
-        $perUser->setAccessible(true);
         self::assertSame(RelayProxyManager::DEFAULT_MAX_PENDING_REQUESTS_PER_USER, $perUser->getValue($proxyManager));
         self::assertSame(64, $perUser->getValue($proxyManager));
 
@@ -163,7 +158,6 @@ final class RelayProxyManagerWiringTest extends TestCase
         // unattributed requests must ride the DI wiring too — 0 here would
         // silently disable the gate.
         $perIp = new ReflectionProperty(RelayProxyManager::class, 'maxPendingRequestsPerIp');
-        $perIp->setAccessible(true);
         self::assertSame(RelayProxyManager::DEFAULT_MAX_PENDING_REQUESTS_PER_IP, $perIp->getValue($proxyManager));
         self::assertSame(64, $perIp->getValue($proxyManager));
     }

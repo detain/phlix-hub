@@ -178,7 +178,6 @@ final class HubSettingsControllerTest extends TestCase
         // Reset the static cache before each test.
         $reflector = new \ReflectionClass(HubSettingsController::class);
         $prop = $reflector->getProperty('schemaMeta');
-        $prop->setAccessible(true);
         $prop->setValue(null, null);
 
         $request = new Request();
@@ -200,7 +199,6 @@ final class HubSettingsControllerTest extends TestCase
         // Reset the static cache.
         $reflector = new \ReflectionClass(HubSettingsController::class);
         $prop = $reflector->getProperty('schemaMeta');
-        $prop->setAccessible(true);
         $prop->setValue(null, null);
 
         $meta = HubSettingsController::schemaMeta();
@@ -214,7 +212,6 @@ final class HubSettingsControllerTest extends TestCase
         // Reset the static cache.
         $reflector = new \ReflectionClass(HubSettingsController::class);
         $prop = $reflector->getProperty('schemaMeta');
-        $prop->setAccessible(true);
         $prop->setValue(null, null);
 
         $meta = HubSettingsController::schemaMeta();
@@ -270,7 +267,6 @@ final class HubSettingsControllerTest extends TestCase
         // Reset the static cache.
         $reflector = new \ReflectionClass(HubSettingsController::class);
         $prop = $reflector->getProperty('schemaMeta');
-        $prop->setAccessible(true);
         $prop->setValue(null, null);
 
         $meta = HubSettingsController::schemaMeta();

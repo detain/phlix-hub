@@ -805,7 +805,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
         /** @var bool $inScope */
         $inScope = $reflected->invoke($controller, $method, $path);
 
@@ -1006,7 +1005,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         foreach (['GET', 'HEAD'] as $method) {
             $this->assertFalse(
@@ -3183,7 +3181,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'replyTimeoutForPath');
-        $reflected->setAccessible(true);
         /** @var float $timeout */
         $timeout = $reflected->invoke($controller, $method, $path);
 
@@ -3209,7 +3206,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'replyTimeoutForPath');
-        $reflected->setAccessible(true);
 
         $this->assertSame(90.0, $reflected->invoke($controller, 'GET', '/hls/job/seg-1.ts'));
         $this->assertSame(90.0, $reflected->invoke($controller, 'GET', '/api/v1/media'));
@@ -3233,7 +3229,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'replyTimeoutForPath');
-        $reflected->setAccessible(true);
 
         $this->assertSame(60.0, $reflected->invoke($controller, 'GET', '/dash/job/manifest.mpd'));
         $this->assertSame(10.0, $reflected->invoke($controller, 'GET', '/api/v1/media'));
@@ -3286,7 +3281,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'reconstructBody');
-        $reflected->setAccessible(true);
 
         $request = $this->request('POST', 'user-1');
         $request->body = ['payload' => $sentinel];
@@ -3314,7 +3308,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'reconstructBody');
-        $reflected->setAccessible(true);
 
         $this->assertSame('', $reflected->invoke($controller, $this->request('GET', 'user-1')));
 
@@ -3411,7 +3404,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'reconstructBody');
-        $reflected->setAccessible(true);
 
         // JSON path unchanged: raw + parsed pair still re-encodes.
         $json = $this->requestWith('POST', 'user-1', ['Content-Type' => 'application/json']);
@@ -3936,7 +3928,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertFalse(
             $reflected->invoke($controller, 'GET', $path),
@@ -3971,7 +3962,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertFalse(
             $reflected->invoke($controller, $method, $path),
@@ -4212,7 +4202,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
         /** @var bool $inScope */
         $inScope = $reflected->invoke($controller, $method, $path);
 
@@ -4257,7 +4246,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertTrue(
             $reflected->invoke($controller, $method, $path),
@@ -4566,7 +4554,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $concrete = self::s332ConcretePath($path);
 
@@ -4615,7 +4602,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $concrete = self::s332ConcretePath($path);
 
@@ -4904,7 +4890,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertSame(
             $expected,
@@ -4956,7 +4941,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         // The SUCCEEDING control: the identical path IS in GET scope, so the
         // HEAD refusal below is about the METHOD and nothing else.
@@ -5050,7 +5034,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertFalse(
             $reflected->invoke($controller, 'GET', $path),
@@ -5312,7 +5295,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertTrue(
             $reflected->invoke($controller, 'GET', $path),
@@ -5506,7 +5488,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertFalse(
             $reflected->invoke($controller, 'GET', $path),
@@ -5593,7 +5574,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertFalse(
             $reflected->invoke($controller, $method, $path),
@@ -5671,7 +5651,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertSame(
             $expected,
@@ -5964,7 +5943,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertTrue(
             $reflected->invoke($controller, $method, $path),
@@ -6139,7 +6117,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertFalse(
             $reflected->invoke($controller, $method, $path),
@@ -6218,7 +6195,6 @@ final class ServerProxyControllerTest extends TestCase
         );
 
         $reflected = new ReflectionMethod(ServerProxyController::class, 'isWithinBrowseScope');
-        $reflected->setAccessible(true);
 
         $this->assertFalse(
             $reflected->invoke($controller, $method, $path),

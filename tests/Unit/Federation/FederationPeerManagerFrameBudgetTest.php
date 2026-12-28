@@ -201,7 +201,6 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
     {
         $manager = $this->peerManager();
         $gate = new ReflectionMethod($manager, 'isProtocolShapedFrame');
-        $gate->setAccessible(true);
 
         $parsed = null;
         $args = ['{"type":"hub_hello_ack","n":1}', &$parsed];
@@ -509,7 +508,6 @@ final class FederationPeerManagerFrameBudgetTest extends TestCase
     {
         $manager = $this->peerManager();
         $sniff = new ReflectionMethod($manager, 'isTextFrame');
-        $sniff->setAccessible(true);
 
         $candidates = ['{"type":"hub_hello_ack"}', '[1,2]', '{', '{not json'];
         foreach ($candidates as $frame) {

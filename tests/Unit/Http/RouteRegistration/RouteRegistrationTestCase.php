@@ -191,7 +191,6 @@ abstract class RouteRegistrationTestCase extends TestCase
             : [];
 
         $method = new ReflectionMethod(Application::class, $registrar);
-        $method->setAccessible(true);
         $method->invokeArgs($app, $args);
 
         return $router;
@@ -208,16 +207,13 @@ abstract class RouteRegistrationTestCase extends TestCase
         $app        = $reflection->newInstanceWithoutConstructor();
 
         $routerProp = $reflection->getProperty('router');
-        $routerProp->setAccessible(true);
         $routerProp->setValue($app, $router);
 
         $containerProp = $reflection->getProperty('container');
-        $containerProp->setAccessible(true);
         $containerProp->setValue($app, $this->container);
 
         // registerRoutes() reads config['public_root'] to build SharedUiController.
         $configProp = $reflection->getProperty('config');
-        $configProp->setAccessible(true);
         $configProp->setValue($app, ['public_root' => dirname(__DIR__, 4) . '/public']);
 
         return $app;

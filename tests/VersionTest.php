@@ -49,7 +49,6 @@ final class VersionTest extends TestCase
         // Exercise the constructor through reflection so coverage reflects
         // the intentionally inert body.
         $instance = $reflection->newInstanceWithoutConstructor();
-        $constructor->setAccessible(true);
         $constructor->invoke($instance);
         self::assertInstanceOf(Version::class, $instance);
     }

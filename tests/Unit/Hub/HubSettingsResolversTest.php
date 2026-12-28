@@ -78,7 +78,6 @@ final class HubSettingsResolversTest extends TestCase
     private static function poolProperty(string $name): ReflectionProperty
     {
         $property = (new ReflectionClass(ConnectionPool::class))->getProperty($name);
-        $property->setAccessible(true);
 
         return $property;
     }

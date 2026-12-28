@@ -545,14 +545,12 @@ final class FederationPeerManagerTest extends TestCase
     private function invokeEstablish(FederationPeerManager $manager, array $plan): void
     {
         $method = new ReflectionMethod($manager, 'establishConnection');
-        $method->setAccessible(true);
         $method->invoke($manager, $plan, ['id' => 'l1']);
     }
 
     private function readPropOn(FederationPeerManager $manager, string $name): mixed
     {
         $property = new ReflectionProperty($manager, $name);
-        $property->setAccessible(true);
 
         return $property->getValue($manager);
     }
@@ -594,7 +592,6 @@ final class FederationPeerManagerTest extends TestCase
     private function buildPlan(string $configured, string $leafHubId): array
     {
         $method = new ReflectionMethod($this->manager, 'buildMasterDialPlan');
-        $method->setAccessible(true);
 
         /**
          * @phpstan-var DialPlan
@@ -834,7 +831,6 @@ final class FederationPeerManagerTest extends TestCase
             },
         );
         $property = new ReflectionProperty($this->manager, 'masterConnection');
-        $property->setAccessible(true);
         $property->setValue($this->manager, $conn);
 
         $ack = $this->signedAck(sodium_crypto_sign_secretkey($this->masterKp), 'master-sess-9', 'master-uuid-77');
@@ -940,11 +936,9 @@ final class FederationPeerManagerTest extends TestCase
             },
         );
         $property = new ReflectionProperty($this->manager, 'masterConnection');
-        $property->setAccessible(true);
         $property->setValue($this->manager, $conn);
 
         $method = new ReflectionMethod($this->manager, 'sendHubHello');
-        $method->setAccessible(true);
         $method->invoke($this->manager, $this->hubRepo->getHubConfig());
 
         self::assertCount(1, $sent);
@@ -1112,7 +1106,6 @@ final class FederationPeerManagerTest extends TestCase
     {
         $this->manager = $this->managerWithUserProbe($this->knownUsersProbe());
         $verified = new ReflectionProperty($this->manager, 'channelVerified');
-        $verified->setAccessible(true);
         $verified->setValue($this->manager, true);
 
         $this->hubRepo->expects(self::never())->method('getPeerById');
@@ -1137,7 +1130,6 @@ final class FederationPeerManagerTest extends TestCase
     {
         $this->setMasterPeerId('peer-master-1');
         $verified = new ReflectionProperty($this->manager, 'channelVerified');
-        $verified->setAccessible(true);
         $verified->setValue($this->manager, true);
         $this->boundPeerRow('master-hub-uuid');
 
@@ -1276,7 +1268,6 @@ final class FederationPeerManagerTest extends TestCase
     private function rebase(array $offer): ?array
     {
         $method = new ReflectionMethod($this->manager, 'rebaseOfferIdentity');
-        $method->setAccessible(true);
 
         /** @var array<string, mixed>|null $result */
         $result = $method->invoke($this->manager, $offer);
@@ -1295,7 +1286,6 @@ final class FederationPeerManagerTest extends TestCase
         $this->manager->disconnectFromMaster();
 
         $schedule = new ReflectionMethod($this->manager, 'scheduleReconnect');
-        $schedule->setAccessible(true);
         $schedule->invoke($this->manager);
 
         self::assertFalse((bool) $this->readProperty('reconnectScheduled'));
@@ -1329,7 +1319,6 @@ final class FederationPeerManagerTest extends TestCase
             . $encoder->encodeFederation(RelayFrameType::DATA, 0, '{"n":2}');
 
         $binary = new ReflectionMethod($this->manager, 'handleBinaryFrame');
-        $binary->setAccessible(true);
         $binary->invoke($this->manager, $batch);
 
         $decoder = (new ReflectionProperty($this->manager, 'decoder'))->getValue($this->manager);
@@ -1374,7 +1363,6 @@ final class FederationPeerManagerTest extends TestCase
     public function testIsTextFrameRoutesObjectsToTheTextPath(string $payload, bool $expectedText): void
     {
         $method = new ReflectionMethod($this->manager, 'isTextFrame');
-        $method->setAccessible(true);
 
         self::assertSame($expectedText, $method->invoke($this->manager, $payload));
     }
@@ -1420,7 +1408,6 @@ final class FederationPeerManagerTest extends TestCase
     private function setMasterPeerId(string $peerId): void
     {
         $property = new ReflectionProperty($this->manager, 'masterPeerId');
-        $property->setAccessible(true);
         $property->setValue($this->manager, $peerId);
     }
 
@@ -1437,7 +1424,6 @@ final class FederationPeerManagerTest extends TestCase
         $this->manager = $this->managerWithUserProbe($userProbe);
         $this->setMasterPeerId('peer-master-1');
         $property = new ReflectionProperty($this->manager, 'channelVerified');
-        $property->setAccessible(true);
         $property->setValue($this->manager, true);
     }
 
@@ -1488,7 +1474,6 @@ final class FederationPeerManagerTest extends TestCase
     private function readProperty(string $name): mixed
     {
         $property = new ReflectionProperty($this->manager, $name);
-        $property->setAccessible(true);
 
         return $property->getValue($this->manager);
     }
@@ -1499,14 +1484,12 @@ final class FederationPeerManagerTest extends TestCase
     private function invokeHandleHelloAck(array $msg): void
     {
         $method = new ReflectionMethod($this->manager, 'handleHelloAck');
-        $method->setAccessible(true);
         $method->invoke($this->manager, $msg);
     }
 
     private function invokeHandleDataFrame(string $payload): void
     {
         $method = new ReflectionMethod($this->manager, 'handleDataFrame');
-        $method->setAccessible(true);
         $method->invoke($this->manager, $payload);
     }
 
@@ -1527,10 +1510,8 @@ final class FederationPeerManagerTest extends TestCase
         $conn = $this->createMock(AsyncTcpConnection::class);
         $conn->method('send')->willReturn($verdict);
         $property = new ReflectionProperty($this->manager, 'masterConnection');
-        $property->setAccessible(true);
         $property->setValue($this->manager, $conn);
         $verified = new ReflectionProperty($this->manager, 'channelVerified');
-        $verified->setAccessible(true);
         $verified->setValue($this->manager, true);
     }
 
@@ -1586,7 +1567,6 @@ final class FederationPeerManagerTest extends TestCase
     private function stampAckTimeoutTimer(?int $id): void
     {
         $property = new ReflectionProperty($this->manager, 'ackTimeoutTimerId');
-        $property->setAccessible(true);
         $property->setValue($this->manager, $id);
     }
 
@@ -1609,7 +1589,6 @@ final class FederationPeerManagerTest extends TestCase
         $conn = $this->createMock(AsyncTcpConnection::class);
         $conn->expects(self::never())->method('close');
         $property = new ReflectionProperty($this->manager, 'masterConnection');
-        $property->setAccessible(true);
         $property->setValue($this->manager, $conn);
 
         $this->stampAckTimeoutTimer(4242);
@@ -1639,7 +1618,6 @@ final class FederationPeerManagerTest extends TestCase
         $conn = $this->createMock(AsyncTcpConnection::class);
         $conn->expects(self::never())->method('close');
         $property = new ReflectionProperty($this->manager, 'masterConnection');
-        $property->setAccessible(true);
         $property->setValue($this->manager, $conn);
 
         $this->stampAckTimeoutTimer(777);
@@ -1707,7 +1685,6 @@ final class FederationPeerManagerTest extends TestCase
         );
 
         $method = new ReflectionMethod($this->manager, 'sendHeartbeat');
-        $method->setAccessible(true);
         try {
             for ($i = 0; $i < 22; $i++) {
                 $method->invoke($this->manager);

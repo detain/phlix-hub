@@ -44,7 +44,6 @@ final class HubSettingsBoundsAndMetaTest extends TestCase
 
         // Fresh static cache per test (vendored schema projection).
         $prop = (new ReflectionClass(HubSettingsController::class))->getProperty('schemaMeta');
-        $prop->setAccessible(true);
         $prop->setValue(null, null);
 
         $this->db         = new InMemoryHubSettingsConnection();
@@ -58,7 +57,6 @@ final class HubSettingsBoundsAndMetaTest extends TestCase
     protected function tearDown(): void
     {
         $prop = (new ReflectionClass(HubSettingsController::class))->getProperty('schemaMeta');
-        $prop->setAccessible(true);
         $prop->setValue(null, null);
 
         parent::tearDown();

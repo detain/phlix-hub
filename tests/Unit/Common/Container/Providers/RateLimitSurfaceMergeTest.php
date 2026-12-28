@@ -29,7 +29,6 @@ final class RateLimitSurfaceMergeTest extends TestCase
     private function effectiveSurface(array $spec, array $boot, array $override): array
     {
         $method = new ReflectionMethod(CommonServicesProvider::class, 'effectiveSurface');
-        $method->setAccessible(true);
 
         /** @var array{max: int, window: int} $result */
         $result = $method->invoke(null, $spec, $boot, $override);
@@ -43,7 +42,6 @@ final class RateLimitSurfaceMergeTest extends TestCase
     private function overrideIntOr(array $override, string $key, int $default): int
     {
         $method = new ReflectionMethod(CommonServicesProvider::class, 'overrideIntOr');
-        $method->setAccessible(true);
 
         /** @var int $result */
         $result = $method->invoke(null, $override, $key, $default);

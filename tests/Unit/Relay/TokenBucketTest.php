@@ -192,7 +192,6 @@ final class TokenBucketTest extends TestCase
         $bucket = new TokenBucket(1000.0, 1000.0);
 
         $p = new ReflectionProperty(TokenBucket::class, 'updatedAt');
-        $p->setAccessible(true);
 
         $updatedAt = $p->getValue($bucket);
         $this->assertIsFloat($updatedAt);
@@ -215,7 +214,6 @@ final class TokenBucketTest extends TestCase
         $bucket->spend(2000.0); // deep debt: refill progress becomes observable
 
         $p = new ReflectionProperty(TokenBucket::class, 'updatedAt');
-        $p->setAccessible(true);
         $first = $p->getValue($bucket);
         $this->assertIsFloat($first);
 

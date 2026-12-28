@@ -263,7 +263,6 @@ final class FederationPeerManagerDecoderGenerationTest extends TestCase
     private function invokeEstablish(): void
     {
         $method = new ReflectionMethod($this->manager, 'establishConnection');
-        $method->setAccessible(true);
         $method->invoke($this->manager, [
             'uri' => 'ws://127.0.0.1:1/relay/federation/leaf',
             'transport' => '',
@@ -278,7 +277,6 @@ final class FederationPeerManagerDecoderGenerationTest extends TestCase
     private function invokeHandleMessage(string $data): void
     {
         $method = new ReflectionMethod($this->manager, 'handleMessage');
-        $method->setAccessible(true);
         $method->invoke($this->manager, $data);
     }
 
@@ -298,7 +296,6 @@ final class FederationPeerManagerDecoderGenerationTest extends TestCase
     private function readProp(string $name): mixed
     {
         $property = new ReflectionProperty($this->manager, $name);
-        $property->setAccessible(true);
 
         return $property->getValue($this->manager);
     }
@@ -306,7 +303,6 @@ final class FederationPeerManagerDecoderGenerationTest extends TestCase
     private function writeProp(string $name, mixed $value): void
     {
         $property = new ReflectionProperty($this->manager, $name);
-        $property->setAccessible(true);
         $property->setValue($this->manager, $value);
     }
 }

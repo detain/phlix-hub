@@ -53,7 +53,6 @@ $ref = new ReflectionClass(PhlixMySQLConnection::class);
 
 $read = static function (PhlixMySQLConnection $conn, string $prop) use ($ref) {
     $property = $ref->getProperty($prop);
-    $property->setAccessible(true);
 
     return $property->getValue($conn);
 };

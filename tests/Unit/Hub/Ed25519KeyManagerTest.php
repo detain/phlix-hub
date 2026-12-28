@@ -748,7 +748,6 @@ final class Ed25519KeyManagerTest extends TestCase
     public function testStrictKeyFileModeIsDefaultOnWithExplicitOptOutOnly(): void
     {
         $refuses = new \ReflectionMethod(Ed25519KeyManager::class, 'strictKeyFileModeRefusesAdoption');
-        $refuses->setAccessible(true);
 
         $previous = getenv('HUB_STRICT_KEY_FILE_MODE');
         try {

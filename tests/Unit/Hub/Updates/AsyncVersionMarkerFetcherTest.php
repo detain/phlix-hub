@@ -238,7 +238,6 @@ final class AsyncVersionMarkerFetcherTest extends TestCase
     {
         $fetcher  = new AsyncVersionMarkerFetcher(5);
         $property = (new ReflectionClass(AsyncVersionMarkerFetcher::class))->getProperty('client');
-        $property->setAccessible(true);
 
         self::assertNull($property->getValue($fetcher), 'no client may exist before the first fetch');
 
@@ -261,7 +260,6 @@ final class AsyncVersionMarkerFetcherTest extends TestCase
     {
         $fetcher  = new AsyncVersionMarkerFetcher(5);
         $property = (new ReflectionClass(AsyncVersionMarkerFetcher::class))->getProperty('client');
-        $property->setAccessible(true);
         $fetcher->fetch('not-a-url', static function (?string $body, ?string $error): void {
         });
         $client = $property->getValue($fetcher);
@@ -507,7 +505,6 @@ final class AsyncVersionMarkerFetcherTest extends TestCase
     private function pendingTimerTasks(): array
     {
         $property = (new ReflectionClass(Timer::class))->getProperty('tasks');
-        $property->setAccessible(true);
         /** @var array<int, array<int, array{0: callable, 1: array<int, mixed>, 2: bool, 3: float|int}>> $tasks */
         $tasks = $property->getValue();
 

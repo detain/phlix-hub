@@ -47,7 +47,6 @@ $ref = new ReflectionClass(PhlixMySQLConnection::class);
 
 $read = static function (PhlixMySQLConnection $conn, string $prop) use ($ref) {
     $property = $ref->getProperty($prop);
-    $property->setAccessible(true);
 
     return $property->getValue($conn);
 };
@@ -65,7 +64,6 @@ $read = static function (PhlixMySQLConnection $conn, string $prop) use ($ref) {
     };
 
     $property = (new ReflectionClass(\Phlix\Hub\Common\Database\PhlixMySQLConnection::class))->getProperty('pdo');
-    $property->setAccessible(true);
     $property->setValue($conn, $declining);
 
     $cid = \Swoole\Coroutine::getCid();

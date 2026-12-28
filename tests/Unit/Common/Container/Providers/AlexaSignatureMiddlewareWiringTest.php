@@ -135,7 +135,6 @@ final class AlexaSignatureMiddlewareWiringTest extends TestCase
     public function testTheProviderRefusesASyncOnlyCertFetcherAtBoot(): void
     {
         $guard = new ReflectionMethod(HubServicesProvider::class, 'requireAsyncCertChainFetcher');
-        $guard->setAccessible(true);
 
         $async = new CurlCertChainFetcher();
         self::assertSame(

@@ -377,7 +377,6 @@ final class SharedUiControllerCspTest extends TestCase
             . '{"wsUrl":"wss://relay.example/ws$1${name}x","menu":["$&","$$","$0","$10"]};</script>' . "\n";
 
         $method = new ReflectionMethod(SharedUiController::class, 'injectBootstrapBlock');
-        $method->setAccessible(true);
         $result = $method->invoke(null, '<html><head></head><body></body></html>', $block);
 
         self::assertIsString($result, 'a well-formed <head> must inject, not fail loud');

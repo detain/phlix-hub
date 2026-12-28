@@ -492,7 +492,6 @@ final class FederationMasterDialConstructionTest extends TestCase
         );
 
         $method = new ReflectionMethod($manager, 'buildMasterDialPlan');
-        $method->setAccessible(true);
 
         /** @var array{uri: string, transport: string, socket_context: array<string, mixed>} */
         return $method->invoke($manager, $configured, 'leaf-1');

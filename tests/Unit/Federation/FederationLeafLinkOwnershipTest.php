@@ -521,7 +521,6 @@ final class FederationLeafLinkOwnershipTest extends TestCase
     private function replay(FederationPeerManager $manager, array $hubConfig): void
     {
         $method = new ReflectionMethod($manager, 'replayActiveOutgoingShares');
-        $method->setAccessible(true);
         $method->invoke($manager, $hubConfig);
     }
 
@@ -599,7 +598,6 @@ final class FederationLeafLinkOwnershipTest extends TestCase
     private function readProp(object $object, string $name): mixed
     {
         $property = new ReflectionProperty($object, $name);
-        $property->setAccessible(true);
 
         return $property->getValue($object);
     }
@@ -607,7 +605,6 @@ final class FederationLeafLinkOwnershipTest extends TestCase
     private function writeProp(object $object, string $name, mixed $value): void
     {
         $property = new ReflectionProperty($object, $name);
-        $property->setAccessible(true);
         $property->setValue($object, $value);
     }
 

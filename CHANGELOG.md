@@ -12,6 +12,38 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [php85-wave] — Support PHP 8.5: platform line lifted, 8.5 deprecations cured — 2026-12-27
+
+- `require.php` was `^8.3 <8.4`, which hard-blocked installation on any 8.4/8.5
+  runtime. It is now `>=8.3` (floor unchanged — the estate minimum stays 8.3),
+  and `composer update` re-resolved the lock (phpunit 12.5.51, phpstan 2.4.1,
+  psalm 6.24.0 and routine minor bumps). The lock resolves and installs clean
+  under both 8.3.38 and 8.5.14.
+- PHP 8.5 deprecates `curl_close()` (no-op since 8.0). Both call sites —
+  `HookDelivery::probeAgainst()` and `CurlCertChainFetcher::fetch()` — now let
+  the `CurlHandle` free on scope exit; the deprecation had been surfacing as a
+  caught Throwable inside the hook-delivery probe and failing five
+  `CuratedHookDeliveryProbeTest` cases on the 8.5 leg.
+- PHP 8.5 deprecates `ReflectionMethod/Property::setAccessible()` (no effect
+  since 8.1). All 297 standalone `->setAccessible(true);` statements across
+  tests and scripts were removed; reflection behaviour is unchanged on 8.3.
+- `FederationWorkerRateLimitTest::testWorkerStartInstallsFrameLimiterIntoPeerManagerFirst`
+  was order-dependent: `FederationWorker` does not extend `Workerman\Worker`,
+  so `Channel\Client::connect()` could take the non-Workerman blocking arm and
+  its "Connection refused" warning on the absent broker reds the
+  failOnWarning gate whenever no earlier test in the randomised bucket had
+  loaded `Workerman\Worker`. The test now pins the branch with
+  `WorkermanTimerRuntimeControl::forceWorkermanRuntime()`, the established law
+  of the sibling boot suites (`FederationWorkerBootBootstrapTest`,
+  `PendingCommandChannelRoundTripTest`).
+- Verified green on both legs: Unit+Integration 7823 tests / 95560 assertions /
+  5 skipped (identical on 8.3 and 8.5), phpcs corpus 803 files 0 errors, psalm
+  src+scripts clean. Pre-existing statics untouched and report-only: 2 phpstan
+  offsetAccess findings in `RelayProxyManagerTest` (present at base on 8.3, both
+  phpstan versions), 3 phpstan `$argv` findings that appear only when phpstan
+  itself runs on 8.5 (present at base under 8.5 too), and the 4 psalm-tests
+  findings (2 NoValue, 2 EmptyArrayAccess — identical at base).
+
 ### Fixed [S-identity-018] — Async cert-chain fetch applies its size cap mid-stream, not after full buffering — 2026-12-27
 
 - Finding hub-identity-021: `CurlCertChainFetcher::readChainBody()` read the

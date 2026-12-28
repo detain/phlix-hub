@@ -136,7 +136,6 @@ final class AuditLoggerContainerBindingTest extends RealDatabaseTestCase
         self::assertInstanceOf(AuditLogger::class, $audit);
 
         $property = new ReflectionProperty(AuditLogger::class, 'auditRepo');
-        $property->setAccessible(true);
         /** @var mixed $injected */
         $injected = $property->getValue($audit);
 
@@ -212,12 +211,10 @@ final class AuditLoggerContainerBindingTest extends RealDatabaseTestCase
         $app = $reflection->newInstanceWithoutConstructor();
         foreach (['router' => $router, 'container' => $this->container, 'config' => []] as $name => $value) {
             $property = $reflection->getProperty($name);
-            $property->setAccessible(true);
             $property->setValue($app, $value);
         }
 
         $registrar = new ReflectionMethod(Application::class, 'registerAuditLogRoutes');
-        $registrar->setAccessible(true);
         $registrar->invoke($app);
 
         // The registrar must have produced exactly the path the rest of this test

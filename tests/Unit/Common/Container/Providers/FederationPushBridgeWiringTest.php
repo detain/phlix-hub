@@ -147,7 +147,6 @@ final class FederationPushBridgeWiringTest extends TestCase
         self::assertInstanceOf(FederationMasterPusher::class, $pusher);
 
         $prop = new ReflectionProperty(FederationMasterPusher::class, 'bridge');
-        $prop->setAccessible(true);
         /** @var mixed $bridge */
         $bridge = $prop->getValue($pusher);
 
@@ -173,7 +172,6 @@ final class FederationPushBridgeWiringTest extends TestCase
         self::assertInstanceOf(FederationPushDispatcher::class, $dispatcher);
 
         $prop = new ReflectionProperty(FederationPushDispatcher::class, 'connMgr');
-        $prop->setAccessible(true);
         /** @var mixed $connMgr */
         $connMgr = $prop->getValue($dispatcher);
 
@@ -194,7 +192,6 @@ final class FederationPushBridgeWiringTest extends TestCase
         self::assertInstanceOf(FederationMasterPusher::class, $pusher);
 
         $prop = new ReflectionProperty(FederationMasterPusher::class, 'connMgr');
-        $prop->setAccessible(true);
         /** @var mixed $connMgr */
         $connMgr = $prop->getValue($pusher);
 
@@ -212,7 +209,6 @@ final class FederationPushBridgeWiringTest extends TestCase
         $dispatcher = $container->get(FederationPushDispatcher::class);
         self::assertInstanceOf(FederationPushDispatcher::class, $dispatcher);
         $prop = new ReflectionProperty(FederationPushDispatcher::class, 'peerManager');
-        $prop->setAccessible(true);
         /** @var mixed $peerManager */
         $peerManager = $prop->getValue($dispatcher);
 

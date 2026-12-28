@@ -38,7 +38,6 @@ final class AuthServicesProviderTest extends TestCase
         // Read the static back: the provider must store THE callable it was
         // given — the original `|| true` line asserted nothing at all.
         $property = new \ReflectionProperty(AuthServicesProvider::class, 'devFallbackWarner');
-        $property->setAccessible(true);
         $this->assertSame($warner, $property->getValue(), 'the dev-fallback warner must be stored');
     }
 
@@ -48,7 +47,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIsTruthyEnvReturnsTrueFor1(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'isTruthyEnv');
-        $method->setAccessible(true);
 
         // We need to set the env var temporarily
         putenv('PHLIX_TEST_KEY=1');
@@ -66,7 +64,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIsTruthyEnvReturnsTrueForTrue(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'isTruthyEnv');
-        $method->setAccessible(true);
 
         putenv('PHLIX_TEST_KEY=true');
         try {
@@ -83,7 +80,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIsTruthyEnvReturnsTrueForYes(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'isTruthyEnv');
-        $method->setAccessible(true);
 
         putenv('PHLIX_TEST_KEY=yes');
         try {
@@ -100,7 +96,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIsTruthyEnvReturnsTrueForOn(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'isTruthyEnv');
-        $method->setAccessible(true);
 
         putenv('PHLIX_TEST_KEY=on');
         try {
@@ -117,7 +112,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIsTruthyEnvIsCaseInsensitive(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'isTruthyEnv');
-        $method->setAccessible(true);
 
         putenv('PHLIX_TEST_KEY=TRUE');
         try {
@@ -134,7 +128,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIsTruthyEnvReturnsFalseForMissingEnv(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'isTruthyEnv');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, 'PHLIX_NONEXISTENT_KEY_12345');
         $this->assertFalse($result);
@@ -146,7 +139,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIsTruthyEnvReturnsFalseFor0(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'isTruthyEnv');
-        $method->setAccessible(true);
 
         putenv('PHLIX_TEST_KEY=0');
         try {
@@ -163,7 +155,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIsTruthyEnvReturnsFalseForFalse(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'isTruthyEnv');
-        $method->setAccessible(true);
 
         putenv('PHLIX_TEST_KEY=false');
         try {
@@ -180,7 +171,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIntOrReturnsIntegerForIntValue(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'intOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, ['test' => 42], 'test', 10);
         $this->assertSame(42, $result);
@@ -192,7 +182,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIntOrReturnsIntegerForNumericString(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'intOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, ['test' => '123'], 'test', 10);
         $this->assertSame(123, $result);
@@ -204,7 +193,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIntOrReturnsDefaultForMissingKey(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'intOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, [], 'test', 99);
         $this->assertSame(99, $result);
@@ -216,7 +204,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testIntOrReturnsDefaultForNonNumericString(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'intOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, ['test' => 'abc'], 'test', 10);
         $this->assertSame(10, $result);
@@ -228,7 +215,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testStringOrReturnsStringForNonEmptyValue(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'stringOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, ['test' => 'hello'], 'test', 'default');
         $this->assertSame('hello', $result);
@@ -240,7 +226,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testStringOrReturnsDefaultForMissingKey(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'stringOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, [], 'test', 'default');
         $this->assertSame('default', $result);
@@ -252,7 +237,6 @@ final class AuthServicesProviderTest extends TestCase
     public function testStringOrReturnsDefaultForEmptyString(): void
     {
         $method = new ReflectionMethod(AuthServicesProvider::class, 'stringOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, ['test' => ''], 'test', 'default');
         $this->assertSame('default', $result);

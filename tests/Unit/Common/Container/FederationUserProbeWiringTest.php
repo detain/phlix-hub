@@ -118,7 +118,6 @@ final class FederationUserProbeWiringTest extends TestCase
         self::assertInstanceOf(FederationPeerManager::class, $manager);
 
         $property = new ReflectionProperty($manager, 'localUserProbe');
-        $property->setAccessible(true);
 
         /** @var mixed $probe */
         $probe = $property->getValue($manager);

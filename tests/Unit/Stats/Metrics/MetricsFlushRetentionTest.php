@@ -63,7 +63,6 @@ final class MetricsFlushRetentionTest extends TestCase
     {
         $pool = (new ReflectionClass(\Phlix\Hub\Common\Database\ConnectionPool::class));
         $prop = $pool->getProperty('connections');
-        $prop->setAccessible(true);
         $prop->setValue(null, ['mysql' => $conn, 'metrics' => $conn]);
     }
 
@@ -71,7 +70,6 @@ final class MetricsFlushRetentionTest extends TestCase
     {
         $pool = (new ReflectionClass(\Phlix\Hub\Common\Database\ConnectionPool::class));
         $prop = $pool->getProperty('connections');
-        $prop->setAccessible(true);
         $prop->setValue(null, []);
     }
 

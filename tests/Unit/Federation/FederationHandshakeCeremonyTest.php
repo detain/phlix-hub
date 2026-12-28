@@ -285,7 +285,6 @@ final class FederationHandshakeCeremonyTest extends TestCase
     private function invokeProtected(object $target, string $method, array $args): mixed
     {
         $ref = new ReflectionMethod($target, $method);
-        $ref->setAccessible(true);
 
         return $ref->invoke($target, ...$args);
     }
@@ -293,7 +292,6 @@ final class FederationHandshakeCeremonyTest extends TestCase
     private function readProtected(object $target, string $property): mixed
     {
         $ref = new ReflectionProperty($target, $property);
-        $ref->setAccessible(true);
 
         return $ref->getValue($target);
     }

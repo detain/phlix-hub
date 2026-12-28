@@ -244,9 +244,10 @@ final class CurlCertChainFetcher implements CertChainFetcherInterface, AsyncCert
         } catch (\Throwable) {
             // Fail closed: the caller reads null as "reject this request".
             return null;
-        } finally {
-            curl_close($handle);
         }
+        // No curl_close(): the function has had no effect since PHP 8.0 and is
+        // deprecated since 8.5 — the CurlHandle object is released when $handle
+        // leaves scope at the return above.
     }
 
     /**

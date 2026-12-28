@@ -46,7 +46,6 @@ final class TransactionLockConnection
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 
         $pdoProp = $ref->getProperty('pdo');
-        $pdoProp->setAccessible(true);
         $pdoProp->setValue($conn, $pdo);
 
         return $conn;

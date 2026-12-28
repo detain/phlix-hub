@@ -22,7 +22,6 @@ final class ApplicationRouteTemplateTest extends TestCase
     private function routeTemplate(string $path): string
     {
         $method = new ReflectionMethod(Application::class, 'routeTemplate');
-        $method->setAccessible(true);
 
         /** @var string $result */
         $result = $method->invoke(null, $path);
@@ -81,7 +80,6 @@ final class ApplicationRouteTemplateTest extends TestCase
     private function metricsRouteTemplate(?string $stashed, string $path): string
     {
         $method = new ReflectionMethod(Application::class, 'metricsRouteTemplate');
-        $method->setAccessible(true);
 
         /** @var string $result */
         $result = $method->invoke(null, $stashed, $path);

@@ -64,7 +64,6 @@ PHP;
         // Use reflection to verify the config path was stored
         $reflection = new \ReflectionClass(LoggerFactory::class);
         $property = $reflection->getProperty('configPath');
-        $property->setAccessible(true);
 
         $this->assertSame($this->tempConfigPath, $property->getValue());
     }
@@ -179,7 +178,6 @@ PHP;
         LoggerFactory::reset();
 
         $property = (new \ReflectionClass(LoggerFactory::class))->getProperty('configPath');
-        $property->setAccessible(true);
         $this->assertSame('', $property->getValue());
 
         // The dangling-pointer scenario: the temp config is gone (as every
@@ -228,7 +226,6 @@ PHP;
     private function loadedLoggerConfig(StructuredLogger $logger): array
     {
         $property = new \ReflectionProperty(StructuredLogger::class, 'config');
-        $property->setAccessible(true);
 
         /** @var array<string, mixed> $config */
         $config = $property->getValue($logger);

@@ -77,7 +77,6 @@ final class MetricsRepositoryTest extends TestCase
         // Mock the static ConnectionPool::getConnection() to return our mock.
         $reflPool = new \ReflectionClass(\Phlix\Hub\Common\Database\ConnectionPool::class);
         $connProp = $reflPool->getProperty('connections');
-        $connProp->setAccessible(true);
         $connProp->setValue(null, ['mysql' => $mock]);
 
         $repo = new MetricsRepository();
@@ -103,7 +102,6 @@ final class MetricsRepositoryTest extends TestCase
 
         $reflPool = new \ReflectionClass(\Phlix\Hub\Common\Database\ConnectionPool::class);
         $connProp = $reflPool->getProperty('connections');
-        $connProp->setAccessible(true);
         $connProp->setValue(null, ['mysql' => $mock]);
 
         $repo = new MetricsRepository();
@@ -143,7 +141,6 @@ final class MetricsRepositoryTest extends TestCase
 
         $reflPool = new \ReflectionClass(\Phlix\Hub\Common\Database\ConnectionPool::class);
         $connProp = $reflPool->getProperty('connections');
-        $connProp->setAccessible(true);
         $connProp->setValue(null, ['mysql' => $mock]);
 
         $repo = new MetricsRepository();
@@ -176,7 +173,6 @@ final class MetricsRepositoryTest extends TestCase
 
         $reflPool = new \ReflectionClass(\Phlix\Hub\Common\Database\ConnectionPool::class);
         $connProp = $reflPool->getProperty('connections');
-        $connProp->setAccessible(true);
         $connProp->setValue(null, ['mysql' => $mock]);
 
         $repo = new MetricsRepository();
@@ -224,7 +220,6 @@ final class MetricsRepositoryTest extends TestCase
 
         $reflPool = new \ReflectionClass(\Phlix\Hub\Common\Database\ConnectionPool::class);
         $connProp = $reflPool->getProperty('connections');
-        $connProp->setAccessible(true);
         $connProp->setValue(null, ['mysql' => $mock]);
 
         $repo = new MetricsRepository();
@@ -266,7 +261,6 @@ final class MetricsRepositoryTest extends TestCase
 
         $reflPool = new \ReflectionClass(\Phlix\Hub\Common\Database\ConnectionPool::class);
         $connProp = $reflPool->getProperty('connections');
-        $connProp->setAccessible(true);
         $connProp->setValue(null, ['mysql' => $mock]);
 
         $repo = new MetricsRepository();
@@ -300,7 +294,6 @@ final class MetricsRepositoryTest extends TestCase
 
         $reflPool = new \ReflectionClass(\Phlix\Hub\Common\Database\ConnectionPool::class);
         $connProp = $reflPool->getProperty('connections');
-        $connProp->setAccessible(true);
         $connProp->setValue(null, ['mysql' => $mock]);
 
         $repo = new MetricsRepository(['connection_ttl_seconds' => 42]);
@@ -320,7 +313,6 @@ final class MetricsRepositoryTest extends TestCase
 
         $reflPool = new \ReflectionClass(\Phlix\Hub\Common\Database\ConnectionPool::class);
         $connProp = $reflPool->getProperty('connections');
-        $connProp->setAccessible(true);
         $connProp->setValue(null, ['mysql' => $mock]);
 
         $repo = new MetricsRepository();

@@ -1114,7 +1114,6 @@ class TunnelTest extends TestCase
 
         // Simulate the safety timer firing (armed via Timer::add, a no-op in tests).
         $method = new \ReflectionMethod($tunnel, 'handleClientBackpressureTimeout');
-        $method->setAccessible(true);
         $method->invoke($tunnel);
 
         $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel->status);
@@ -1172,7 +1171,6 @@ class TunnelTest extends TestCase
             ->with('session-456', 'server_replaced');
 
         $method = new \ReflectionMethod($tunnel, 'handleDrainTimeout');
-        $method->setAccessible(true);
         $method->invoke($tunnel);
 
         $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel->status);
@@ -1341,7 +1339,6 @@ class TunnelTest extends TestCase
     private function seedPendingRequest(\Phlix\Hub\Relay\RelayProxyManager $pm, string $serverId): void
     {
         $prop = new \ReflectionProperty(\Phlix\Hub\Relay\RelayProxyManager::class, 'pending');
-        $prop->setAccessible(true);
         $prop->setValue($pm, [
             42 => [
                 'reply_event' => 'reply-x',
@@ -1368,7 +1365,6 @@ class TunnelTest extends TestCase
     private function pendingRequests(\Phlix\Hub\Relay\RelayProxyManager $pm): array
     {
         $prop = new \ReflectionProperty(\Phlix\Hub\Relay\RelayProxyManager::class, 'pending');
-        $prop->setAccessible(true);
         /** @var array<int, mixed> $pending */
         $pending = $prop->getValue($pm);
         return $pending;
@@ -1477,7 +1473,6 @@ class TunnelTest extends TestCase
             ->with('session-456', 'backpressure_timeout');
 
         $method = new \ReflectionMethod($tunnel, 'handleServerBackpressureTimeout');
-        $method->setAccessible(true);
         $method->invoke($tunnel);
 
         $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel->status);
@@ -1626,7 +1621,6 @@ class TunnelTest extends TestCase
         $tunnel->sendToClient($client->channelId, new RelayFrame(RelayFrameType::DATA, $client->channelId, 'x'));
 
         $count = new \ReflectionProperty($tunnel, 'serverBackpressureCount');
-        $count->setAccessible(true);
         $this->assertSame(1, $count->getValue($tunnel), 'server paused while the client is congested');
 
         $tunnel->removeClient($client);
@@ -1669,7 +1663,6 @@ class TunnelTest extends TestCase
         $tunnel->sendToClient($c2->channelId, new RelayFrame(RelayFrameType::DATA, $c2->channelId, 'b'));
 
         $count = new \ReflectionProperty($tunnel, 'serverBackpressureCount');
-        $count->setAccessible(true);
         $this->assertSame(2, $count->getValue($tunnel));
 
         // First client drains — server must STAY paused.
@@ -1949,7 +1942,6 @@ class TunnelTest extends TestCase
     {
         $tunnel = $this->activeTunnel();
         $method = new \ReflectionMethod($tunnel, 'isHighPriorityFrame');
-        $method->setAccessible(true);
 
         $head = new RelayHttpRequestHead('POST', '/api/v1/x', '', ['content-type' => 'application/json']);
 

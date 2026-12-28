@@ -21,7 +21,6 @@ final class CommonServicesProviderTest extends TestCase
     public function testIntOrReturnsIntegerForIntValue(): void
     {
         $method = new ReflectionMethod(CommonServicesProvider::class, 'intOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, ['test' => 42], 'test', 10);
         $this->assertSame(42, $result);
@@ -33,7 +32,6 @@ final class CommonServicesProviderTest extends TestCase
     public function testIntOrReturnsIntegerForNumericString(): void
     {
         $method = new ReflectionMethod(CommonServicesProvider::class, 'intOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, ['test' => '123'], 'test', 10);
         $this->assertSame(123, $result);
@@ -45,7 +43,6 @@ final class CommonServicesProviderTest extends TestCase
     public function testIntOrReturnsDefaultForMissingKey(): void
     {
         $method = new ReflectionMethod(CommonServicesProvider::class, 'intOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, [], 'test', 99);
         $this->assertSame(99, $result);
@@ -57,7 +54,6 @@ final class CommonServicesProviderTest extends TestCase
     public function testIntOrReturnsDefaultForNonNumericString(): void
     {
         $method = new ReflectionMethod(CommonServicesProvider::class, 'intOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, ['test' => 'abc'], 'test', 10);
         $this->assertSame(10, $result);
@@ -69,7 +65,6 @@ final class CommonServicesProviderTest extends TestCase
     public function testIntOrReturnsDefaultForNull(): void
     {
         $method = new ReflectionMethod(CommonServicesProvider::class, 'intOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, ['test' => null], 'test', 10);
         $this->assertSame(10, $result);
@@ -81,7 +76,6 @@ final class CommonServicesProviderTest extends TestCase
     public function testIntOrReturnsDefaultForArray(): void
     {
         $method = new ReflectionMethod(CommonServicesProvider::class, 'intOr');
-        $method->setAccessible(true);
 
         $result = $method->invoke(null, ['test' => [1, 2, 3]], 'test', 10);
         $this->assertSame(10, $result);

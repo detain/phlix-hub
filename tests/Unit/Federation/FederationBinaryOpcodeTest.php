@@ -274,7 +274,6 @@ final class FederationBinaryOpcodeTest extends TestCase
             $manager->claimLeafLinkOwnership();
 
             $establish = new ReflectionMethod($manager, 'establishConnection');
-            $establish->setAccessible(true);
             $establish->invoke($manager, [
                 'uri' => 'ws://127.0.0.1:1',
                 'transport' => '',

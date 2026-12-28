@@ -31,6 +31,7 @@ use Phlix\Hub\Relay\FederationWorker;
 use Phlix\Hub\Relay\WebSocketCloseFrame;
 use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
 use Phlix\Hub\Tests\Support\Relay\RecordingMountLimiter;
+use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
@@ -52,6 +53,7 @@ use Workerman\Protocols\Http\Request as WorkermanRequest;
 final class FederationWorkerRateLimitTest extends TestCase
 {
     use LoggerFactoryIsolation;
+    use WorkermanTimerRuntimeControl;
 
     /** Hub id used by the canonical upgrade path below. */
     private const HUB_ID = 'hub-alpha-uuid';
@@ -783,9 +785,23 @@ final class FederationWorkerRateLimitTest extends TestCase
             RateLimitProfiles::FEDERATION_FRAME => $frameLimiter,
         ]);
 
-        // ChannelClient::connect to the absent broker throws inside the
-        // already-guarded join block; the peer-manager block precedes it and
-        // must have completed both calls regardless.
+        // Pin the Workerman runtime branch before the join, exactly as the
+        // sibling boot suites (FederationWorkerBootBootstrapTest,
+        // PendingCommandChannelRoundTripTest) do: Channel\Client::connect()
+        // latches on class_exists('Workerman\Worker', false), and
+        // FederationWorker does NOT extend Worker — so without this the join
+        // silently takes the non-Workerman blocking stream_socket_client arm
+        // whenever no earlier test in the (randomised) bucket loaded
+        // Workerman\Worker, and its "Connection refused" on the absent broker
+        // is a PHP warning the failOnWarning gate then reds. With the registry
+        // seeded, connect() takes the async arm and the join block still fails
+        // downstream — the dispatcher stays unresolvable in this container —
+        // which is the failure the assertion below is about.
+        $this->forceWorkermanRuntime();
+
+        // The join still fails (no FederationPushDispatcher in this container),
+        // inside its guard; the peer-manager block precedes it and must have
+        // completed both calls regardless.
         $worker->onWorkerStart();
 
         self::assertSame(['install', 'bootstrap'], $order);

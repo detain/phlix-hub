@@ -111,7 +111,6 @@ final class TunnelManagerJwtWiringTest extends TestCase
         self::assertInstanceOf(TunnelManager::class, $manager);
 
         $prop = new ReflectionProperty(TunnelManager::class, 'jwtService');
-        $prop->setAccessible(true);
         $jwtService = $prop->getValue($manager);
 
         // The law: NOT null. A null here makes every tunnel fail closed —
@@ -130,7 +129,6 @@ final class TunnelManagerJwtWiringTest extends TestCase
         self::assertInstanceOf(TunnelManager::class, $manager);
 
         $managerProp = new ReflectionProperty(TunnelManager::class, 'jwtService');
-        $managerProp->setAccessible(true);
         /** @var EnrollmentJwtService $managerJwt */
         $managerJwt = $managerProp->getValue($manager);
         self::assertInstanceOf(EnrollmentJwtService::class, $managerJwt);
@@ -138,7 +136,6 @@ final class TunnelManagerJwtWiringTest extends TestCase
         $tunnel = $manager->acceptServer('server-jwt-wiring', $this->createMock(TcpConnection::class));
 
         $tunnelProp = new ReflectionProperty(Tunnel::class, 'jwtService');
-        $tunnelProp->setAccessible(true);
 
         self::assertSame(
             $managerJwt,

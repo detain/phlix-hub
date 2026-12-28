@@ -640,12 +640,10 @@ final class OAuthResourceServerTest extends RealDatabaseTestCase
 
         foreach (['router' => $router, 'container' => $this->container, 'config' => []] as $name => $value) {
             $property = $reflection->getProperty($name);
-            $property->setAccessible(true);
             $property->setValue($app, $value);
         }
 
         $registrar = new ReflectionMethod(Application::class, 'registerOAuthRoutes');
-        $registrar->setAccessible(true);
         $registrar->invoke($app);
 
         $paths = [];

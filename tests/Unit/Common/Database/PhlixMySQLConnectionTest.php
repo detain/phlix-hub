@@ -31,7 +31,6 @@ final class PhlixMySQLConnectionTest extends TestCase
     {
         $prop = (new ReflectionClass(PhlixMySQLConnection::class))
             ->getProperty('parameters');
-        $prop->setAccessible(true);
         /** @var list<array{int, mixed}> $params */
         $params = $prop->getValue($conn);
 
@@ -84,7 +83,6 @@ final class PhlixMySQLConnectionTest extends TestCase
     private function invokePrivate(PhlixMySQLConnection $conn, string $method, mixed ...$args)
     {
         $ref = (new ReflectionClass(PhlixMySQLConnection::class))->getMethod($method);
-        $ref->setAccessible(true);
 
         return $ref->invoke($conn, ...$args);
     }
@@ -114,7 +112,6 @@ final class PhlixMySQLConnectionTest extends TestCase
             ->newInstanceWithoutConstructor();
 
         $holder = (new ReflectionClass(PhlixMySQLConnection::class))->getProperty('queryLockHolder');
-        $holder->setAccessible(true);
         $holder->setValue($conn, 7);
 
         // cid 7 already holds the lock → reentrant acquire returns false.
@@ -122,7 +119,6 @@ final class PhlixMySQLConnectionTest extends TestCase
 
         // No Channel should have been allocated on the reentrant path.
         $lock = (new ReflectionClass(PhlixMySQLConnection::class))->getProperty('queryLock');
-        $lock->setAccessible(true);
         $this->assertNull($lock->getValue($conn));
     }
 
@@ -148,7 +144,6 @@ final class PhlixMySQLConnectionTest extends TestCase
     private function readProp(PhlixMySQLConnection $conn, string $name): mixed
     {
         $prop = (new ReflectionClass(PhlixMySQLConnection::class))->getProperty($name);
-        $prop->setAccessible(true);
 
         return $prop->getValue($conn);
     }
@@ -159,7 +154,6 @@ final class PhlixMySQLConnectionTest extends TestCase
     private function writeProp(PhlixMySQLConnection $conn, string $name, mixed $value): void
     {
         $prop = (new ReflectionClass(PhlixMySQLConnection::class))->getProperty($name);
-        $prop->setAccessible(true);
         $prop->setValue($conn, $value);
     }
 
@@ -182,10 +176,8 @@ final class PhlixMySQLConnectionTest extends TestCase
         // leaves it for coroutine `$cid` (holder acquired, lease opened).
         $this->machineState($conn);
         $stProp = (new \ReflectionClass(\Phlix\Shared\Database\MysqlTxLockState::class))->getProperty('holder');
-        $stProp->setAccessible(true);
         $stProp->setValue($this->machineState($conn), $cid);
         $nProp = (new \ReflectionClass(\Phlix\Shared\Database\MysqlTxLockState::class))->getProperty('nesting');
-        $nProp->setAccessible(true);
         $nProp->setValue($this->machineState($conn), 1);
         // The local shadow the consumer maintains alongside the machine.
         $this->writeProp($conn, 'queryLockHolder', $cid);
@@ -424,11 +416,9 @@ final class PhlixMySQLConnectionTest extends TestCase
         $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
         $ref = new ReflectionClass(PhlixMySQLConnection::class);
         $pdoProp = $ref->getProperty('pdo');
-        $pdoProp->setAccessible(true);
         $pdoProp->setValue($conn, $pdo);
 
         $exec = $ref->getMethod('execute');
-        $exec->setAccessible(true);
         try {
             $exec->invoke($conn, 'UPDATE t SET a = 1', []);
             $this->fail('expected PDOException');
@@ -619,11 +609,9 @@ final class PhlixMySQLConnectionTest extends TestCase
 
         $ref = new ReflectionClass(PhlixMySQLConnection::class);
         $pdoProp = $ref->getProperty('pdo');
-        $pdoProp->setAccessible(true);
         $pdoProp->setValue($conn, $pdo);
 
         $exec = $ref->getMethod('execute');
-        $exec->setAccessible(true);
         try {
             $exec->invoke($conn, "INSERT INTO t VALUES ('x')", []);
             self::fail('the fabricated duplicate-key failure must propagate');
@@ -654,7 +642,6 @@ final class PhlixMySQLConnectionTest extends TestCase
     private function machineState(PhlixMySQLConnection $conn): \Phlix\Shared\Database\MysqlTxLockState
     {
         $m = (new ReflectionClass(PhlixMySQLConnection::class))->getMethod('txState');
-        $m->setAccessible(true);
         $state = $m->invoke($conn);
         // invoke() is mixed-typed; the accessor's contract (and this test's
         // reason for existence) is that it yields the machine ledger.

@@ -102,7 +102,6 @@ final class CertFetcherBoundsPinTest extends TestCase
         $fetcher = new CurlCertChainFetcher();
 
         $method = new \ReflectionMethod(CurlCertChainFetcher::class, 'curlOptions');
-        $method->setAccessible(true);
         /** @var array<int, mixed> $options */
         $options = $method->invoke($fetcher, 'https://example.invalid/chain.pem');
 

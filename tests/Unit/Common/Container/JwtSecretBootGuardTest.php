@@ -92,7 +92,6 @@ final class JwtSecretBootGuardTest extends TestCase
     public function testResolveSecretRefusesAPlaceholderFromConfig(): void
     {
         $resolve = new ReflectionMethod(AuthServicesProvider::class, 'resolveSecret');
-        $resolve->setAccessible(true);
 
         $this->expectException(MissingJwtSecretException::class);
         $this->expectExceptionMessageMatches('/placeholder/i');
@@ -106,7 +105,6 @@ final class JwtSecretBootGuardTest extends TestCase
         putenv('HUB_JWT_SECRET=' . self::README_PLACEHOLDER);
         try {
             $resolve = new ReflectionMethod(AuthServicesProvider::class, 'resolveSecret');
-            $resolve->setAccessible(true);
 
             $this->expectException(MissingJwtSecretException::class);
             $this->expectExceptionMessageMatches('/placeholder/i');
@@ -128,7 +126,6 @@ final class JwtSecretBootGuardTest extends TestCase
         putenv('HUB_JWT_SECRET=' . $secret);
         try {
             $resolve = new ReflectionMethod(AuthServicesProvider::class, 'resolveSecret');
-            $resolve->setAccessible(true);
 
             self::assertSame($secret, $resolve->invoke(null, []));
         } finally {
@@ -255,7 +252,6 @@ final class JwtSecretBootGuardTest extends TestCase
         $current = bin2hex(random_bytes(32));
         $old = bin2hex(random_bytes(32));
         $resolve = new ReflectionMethod(AuthServicesProvider::class, 'currentKidFor');
-        $resolve->setAccessible(true);
 
         self::assertSame(
             'v2',
@@ -279,7 +275,6 @@ final class JwtSecretBootGuardTest extends TestCase
         putenv('HUB_JWT_SECRETS');
         try {
             $resolve = new ReflectionMethod(AuthServicesProvider::class, 'resolveKeyedSecrets');
-            $resolve->setAccessible(true);
             /** @var array<string, string> $map */
             $map = $resolve->invoke(null, $authConfig);
             return $map;
@@ -303,7 +298,6 @@ final class JwtSecretBootGuardTest extends TestCase
         putenv('HUB_JWT_SECRETS=' . $raw);
         try {
             $resolve = new ReflectionMethod(AuthServicesProvider::class, 'resolveKeyedSecrets');
-            $resolve->setAccessible(true);
             /** @var array<string, string> $map */
             $map = $resolve->invoke(null, $authConfig);
             return $map;

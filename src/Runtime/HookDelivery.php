@@ -231,7 +231,8 @@ final class HookDelivery
         // added to the snapshot, and one missed cannot remove it.
         $observed = $ticks;
         $stop['sampling'] = false;
-        curl_close($handle);
+        // No curl_close(): the function is a no-op since PHP 8.0 and deprecated
+        // since 8.5 — the handle frees on its destructor at scope exit.
 
         $inconclusive = $blockedMs < (float) $blockMs * self::MIN_BLOCKED_FRACTION;
         if ($inconclusive) {

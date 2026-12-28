@@ -192,15 +192,12 @@ final class AdminUpdatesRouteRegistrationTest extends TestCase
         $app        = $reflection->newInstanceWithoutConstructor();
 
         $routerProp = $reflection->getProperty('router');
-        $routerProp->setAccessible(true);
         $routerProp->setValue($app, $router);
 
         $containerProp = $reflection->getProperty('container');
-        $containerProp->setAccessible(true);
         $containerProp->setValue($app, $container);
 
         $register = new ReflectionMethod(Application::class, 'registerAdminUpdatesRoutes');
-        $register->setAccessible(true);
         $register->invoke($app);
 
         return $router;

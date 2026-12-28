@@ -328,7 +328,6 @@ class TunnelManagerTest extends TestCase
         // Simulate the drain grace timer firing (armed via Timer::add — a no-op
         // in tests). The incumbent then hard-closes.
         $method = new \ReflectionMethod($tunnel1, 'handleDrainTimeout');
-        $method->setAccessible(true);
         $method->invoke($tunnel1);
 
         $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel1->status);
