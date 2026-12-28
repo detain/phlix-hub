@@ -395,17 +395,15 @@ final class AuditLoggerTest extends TestCase
 
         $repo->expects(self::once())
             ->method('log')
-            ->willReturnCallback(self::onRepoLog(static function (array $row) use ($longReason): void {
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
                 self::assertSame('hub_disconnect', $row['event']);
+                // The exact expected string pins both halves of the contract
+                // at once: the 128-char ceiling (the VARCHAR(128) width) and
+                // that the clamp keeps the LEADING characters of the reason.
                 self::assertSame(
-                    AuditLogger::MAX_AUDITED_ACTION_CHARS,
-                    mb_strlen((string) $row['action']),
-                    'action column must never exceed the VARCHAR(128) width',
-                );
-                self::assertSame(
-                    substr($longReason, 0, AuditLogger::MAX_AUDITED_ACTION_CHARS),
+                    str_repeat('x', AuditLogger::MAX_AUDITED_ACTION_CHARS),
                     $row['action'],
-                    'the clamp must keep the leading characters of the peer reason',
+                    'action column must carry the peer reason clamped to the VARCHAR(128) width',
                 );
                 self::assertSame(['peer_name' => 'Leaf'], $row['context']);
             }));
