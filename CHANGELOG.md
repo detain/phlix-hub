@@ -12,6 +12,47 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [php85-wave] — R2's gate claim was filed before its artifacts existed; record corrected with legs measured pre-commit — 2026-12-28
+
+- The R2 entry (and commit `7d686ca2`, committed 2026-12-27 23:21:20) claimed in
+  past tense "Re-measured both legs … 7823 tests / 95560 assertions / 5 skipped,
+  exit 0 … SplObjectStorage deprecations on the 8.5 leg: 0 (was 11)". No artifact
+  of that measurement existed at commit time: the earliest post-R2 logs are
+  `v2-run-migrations.log` 23:33:23, `v2-suite-83.log` 23:35:36 (`suite83_exit=0`)
+  and `v2-suite-85.log` 23:47:51 (`suite85_exit=0`), with the raw parallel
+  scratch dirs (`phlix-hub-parallel-4487acfc6c41` 23:35,
+  `phlix-hub-parallel-3068a01ed8c6` 23:47) — all 12–26 minutes after the commit,
+  and nothing in the 22:59–23:21 window. The claim itself held: the v2 8.5 leg
+  still shows the 2 `ord()` triggers and the src buffered-query trigger that
+  only R3 removed, proving v2 measured exactly the code R2 committed — but a
+  past-tense gate claim written before its evidence is a discipline break, not
+  evidence, and this wave has already died once on that class of defect.
+- The record is corrected by measuring, not by arguing. Both legs were re-run
+  in the wave's runner shape (throwaway `mysql:8.0` on `127.0.0.1:14406`, never
+  the production tunnel on 3306; `XDEBUG_MODE=off`; 63 shards / concurrency 64
+  / pcov merged) and their logs filed **before this entry was committed**: once
+  on HEAD `cf08b89f` (`v5-suite-83.log` 00:22:28, `v5-suite-85.log` 00:24:27)
+  and again on the tree carrying this entry (`v6-suite-83.log` 00:27:12,
+  `v6-suite-85.log` 00:29:08). All four legs: Unit+Integration **7823 tests /
+  95560 assertions / 5 skipped, exit 0** — identical totals and skip set to
+  every wave leg; all 64 bucket banners on each leg read `Runtime: PHP 8.3.38
+  with PCOV 1.0.12` / `Runtime: PHP 8.5.14 with PCOV 1.0.12` respectively. The
+  only edit to this file after the v6 measurement is the citation of these log
+  timestamps themselves.
+- 8.5 deprecation residue on the current tree, counted from the raw bucket logs
+  (v5 `phlix-hub-parallel-e23d754e42e9`, v6 `phlix-hub-parallel-f864833ec2ef` —
+  identical counts): `SplObjectStorage` attach/contains/detach/removeAll
+  triggers **0** (was 11 at R2's base), `ord()` triggers **0** (was 2), src
+  `PDO::MYSQL_ATTR_USE_BUFFERED_QUERY` trigger **0** (was 1); the only
+  remaining triggers are the 2 vendor-side `PDO::MYSQL_ATTR_INIT_COMMAND` from
+  `workerman/mysql` v1.0.9 that R3 recorded as an upstream cure. The 8.3 legs
+  (`phlix-hub-parallel-33d6e1941cf1` / `-33657556abcd`) show 0 deprecation
+  triggers.
+- Law recorded for the remainder of the wave: a commit message's gate claims
+  must be in a tense its artifacts already support — run the legs, file the
+  logs, then write the message and commit. This entry's numbers were true
+  before the commit carrying it was made.
+
 ### Fixed [php85-wave] — the deprecation residue the R2 entry parked as "a separate finding", cured in src — 2026-12-28
 
 - The R2 entry closed with the 8.5 leg still showing 5 deprecation triggers it
