@@ -25,14 +25,36 @@ namespace Phlix\Hub\Hub;
  * files are missing, so callers can detect "not provisioned" without
  * being lied to.
  *
+ * Expiry reads (S-tunnel-015) are in-process: the certificate is parsed
+ * with openssl_x509_parse() — the precedent set by
+ * {@see \Phlix\Hub\Http\Middleware\AlexaSignatureMiddleware} — behind an
+ * mtime-keyed memo, so the server-detail request path spawns no `openssl`
+ * child process at all.
+ *
  * @package Phlix\Hub\Hub
-  *
+   *
  * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
  */
 class TlsCertificateManager
 {
     /** Duration before expiry to trigger renewal (60 days). */
     private const int RENEW_BEFORE_DAYS = 60;
+
+    /**
+     * Upper bound on the expiry memo (paths retained). The memo key is
+     * derived from caller-supplied subdomain labels, so — same law as the
+     * Alexa chain cache — it is bounded with oldest-first eviction rather
+     * than allowed to grow with every distinct path a caller can mint.
+     */
+    private const int MEMO_CAPACITY = 256;
+
+    /**
+     * Parsed notAfter per certificate path, keyed by the mtime recorded at
+     * parse time: a re-stat hit serves the memo, a changed mtime re-parses.
+     *
+     * @var array<string, array{mtime: int, expiry: int|null}>
+     */
+    private array $expiryMemo = [];
 
     /**
      * @param string $certsDir Directory holding operator-installed certificates.
@@ -119,7 +141,8 @@ class TlsCertificateManager
     /**
      * Get the number of days until the certificate expires.
      *
-     * Pure read; never mutates state or invokes ACME.
+     * Reads through the mtime-keyed memo (S-tunnel-015): no subprocess,
+     * no re-parse while the file's mtime is unchanged. Never invokes ACME.
      *
      * @param string $subdomain Subdomain label.
      *
@@ -134,39 +157,21 @@ class TlsCertificateManager
             return null;
         }
 
-        $certFile = file_get_contents($certPath);
-        if ($certFile === false || !str_contains($certFile, 'BEGIN CERTIFICATE')) {
+        $expiry = $this->expiryTimestamp($certPath);
+        if ($expiry === null) {
             return null;
         }
 
-        $exitCode = 0;
-        $output = $this->runOpenssl(
-            ['openssl', 'x509', '-noout', '-enddate'],
-            (string) $certFile,
-            $exitCode,
-        );
-
-        if ($exitCode !== 0 || $output === '') {
-            return null;
-        }
-
-        $lines = preg_split('/\r?\n/', $output) ?: [];
-        $firstLine = $lines[0] ?? '';
-        if ($firstLine !== '' && preg_match('/notAfter=(.+)/i', $firstLine, $matches) === 1) {
-            $expiry = strtotime(trim($matches[1]));
-            if ($expiry !== false) {
-                return (int) ceil(($expiry - time()) / 86400);
-            }
-        }
-
-        return null;
+        return (int) ceil(($expiry - time()) / 86400);
     }
 
     /**
      * Check if a certificate needs renewal.
      *
-     * Used by external monitoring/cron scripts. Pure read; never
-     * mutates state or invokes ACME.
+     * Used by external monitoring/cron scripts and by the server-detail
+     * request path. Reads through the mtime-keyed memo (S-tunnel-015):
+     * no subprocess, no re-parse while the file's mtime is unchanged.
+     * Never invokes ACME.
      *
      * @param string $subdomain Subdomain label.
      *
@@ -182,95 +187,94 @@ class TlsCertificateManager
             return true;
         }
 
-        $certFile = file_get_contents($certPath);
-        if ($certFile === false) {
-            return true;
-        }
-        if (!str_contains($certFile, 'BEGIN CERTIFICATE')) {
+        $expiry = $this->expiryTimestamp($certPath);
+        if ($expiry === null) {
             return true;
         }
 
-        // Use proc_open with an argv array so the FQDN-derived path
-        // cannot influence shell parsing. The cert content is fed via
-        // stdin rather than letting the shell expand redirection.
-        $exitCode = 0;
-        $output = $this->runOpenssl(
-            ['openssl', 'x509', '-noout', '-enddate'],
-            $certFile,
-            $exitCode,
-        );
+        $renewalTime = $expiry - (self::RENEW_BEFORE_DAYS * 86400);
 
-        if ($exitCode !== 0 || $output === '') {
-            return true;
-        }
-
-        $lines = preg_split('/\r?\n/', $output) ?: [];
-        $firstLine = $lines[0] ?? '';
-        if ($firstLine !== '' && preg_match('/notAfter=(.+)/i', $firstLine, $matches) === 1) {
-            $expiry = strtotime(trim($matches[1]));
-            if ($expiry !== false) {
-                $renewalTime = $expiry - (self::RENEW_BEFORE_DAYS * 86400);
-                return time() >= $renewalTime;
-            }
-        }
-
-        return true;
+        return time() >= $renewalTime;
     }
 
     /**
-     * Run an openssl command via proc_open with an argv array.
+     * Parse (or reuse the memoized parse of) a certificate's notAfter.
      *
-     * No shell, no escapeshellcmd. Argument values cannot be
-     * misinterpreted as flags or redirection.
+     * S-tunnel-015: the expiry read was a blocking `openssl x509` child
+     * process per call — two per server-detail request. It is now the
+     * in-process openssl_x509_parse() the Alexa chain verifier already
+     * uses ({@see \Phlix\Hub\Http\Middleware\AlexaSignatureMiddleware}),
+     * behind a memo keyed by the file's mtime: a repeat read of an
+     * unchanged certificate costs one stat, and an operator-installed
+     * replacement (new mtime) is picked up on the next read.
      *
-     * NOTE: This method blocks the calling coroutine/worker while waiting
-     * for the child process to complete. In the current build it is only
-     * reached from the read-side expiry helpers, which feed one small
-     * `openssl x509` invocation. If it is ever called on a hot path, the
-     * call should be moved to a dedicated maintenance worker or run
-     * inside a Swoole coroutine so it does not stall request-serving
-     * workers.
+     * The fullchain is passed whole; like the old `openssl x509` stdin
+     * read, the parse takes the first (leaf) certificate in the PEM.
      *
-     * @param list<string> $argv     Argv (argv[0] is the program).
-     * @param string|null  $stdin    Optional stdin payload.
-     * @param int          $exitCode Out-param: child exit code.
-     *
-     * @return string Captured stdout.
+     * @return int|null The notAfter unix timestamp, or null when the
+     *                  certificate cannot be read or does not parse.
      */
-    private function runOpenssl(array $argv, ?string $stdin, int &$exitCode): string
+    private function expiryTimestamp(string $certPath): ?int
     {
-        $descriptors = [
-            0 => ['pipe', 'r'],
-            1 => ['pipe', 'w'],
-            2 => ['pipe', 'w'],
-        ];
-
-        $process = proc_open($argv, $descriptors, $pipes);
-        if (!is_resource($process)) {
-            $exitCode = -1;
-            return '';
+        // The worker process is long-lived and PHP's stat cache never
+        // expires on its own: without this, an operator-installed
+        // replacement could hide behind a cached mtime forever. The memo
+        // saves the read + parse; the one fresh stat is the point.
+        clearstatcache(true, $certPath);
+        $mtime = filemtime($certPath);
+        if ($mtime === false) {
+            return null;
         }
 
-        if ($stdin !== null) {
-            // Non-blocking stdin: a small child that exits before fully
-            // draining stdin must not deadlock the parent fwrite() if a
-            // future caller passes a large payload.
-            stream_set_blocking($pipes[0], false);
-            fwrite($pipes[0], $stdin);
+        $memoEntry = $this->expiryMemo[$certPath] ?? null;
+        if ($memoEntry !== null && $memoEntry['mtime'] === $mtime) {
+            return $memoEntry['expiry'];
         }
-        fclose($pipes[0]);
 
-        // Defensive: ensure stdout reads block until the child
-        // closes its end, so stream_get_contents() returns the
-        // full output rather than a partial buffer.
-        stream_set_blocking($pipes[1], true);
-        $stdout = (string) stream_get_contents($pipes[1]);
-        fclose($pipes[1]);
+        $expiry = $this->parseExpiry($certPath);
 
-        fclose($pipes[2]);
+        // Bounded memo: the key derives from caller-supplied subdomain
+        // labels, so — the Alexa chain-cache law — insertions evict the
+        // oldest entry rather than growing with every distinct path a
+        // caller can mint.
+        while (count($this->expiryMemo) >= self::MEMO_CAPACITY) {
+            $oldest = array_key_first($this->expiryMemo);
+            if ($oldest === null) {
+                break;
+            }
+            unset($this->expiryMemo[$oldest]);
+        }
+        $this->expiryMemo[$certPath] = ['mtime' => $mtime, 'expiry' => $expiry];
 
-        $exitCode = proc_close($process);
+        return $expiry;
+    }
 
-        return $stdout;
+    /**
+     * Read and parse a certificate's notAfter in one shot (no memo).
+     *
+     * @return int|null The notAfter unix timestamp, or null when the
+     *                  certificate cannot be read or does not parse.
+     */
+    private function parseExpiry(string $certPath): ?int
+    {
+        $certFile = file_get_contents($certPath);
+        if ($certFile === false) {
+            return null;
+        }
+        if (!str_contains($certFile, 'BEGIN CERTIFICATE')) {
+            return null;
+        }
+
+        $parsed = openssl_x509_parse($certFile);
+        if (!is_array($parsed)) {
+            return null;
+        }
+
+        $validTo = $parsed['validTo_time_t'] ?? null;
+        if (!is_int($validTo)) {
+            return null;
+        }
+
+        return $validTo;
     }
 }

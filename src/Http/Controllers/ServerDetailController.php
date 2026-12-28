@@ -69,6 +69,11 @@ final class ServerDetailController
      *   (finding phlix-hub-edge-025) folds both answers into one
      *   byte-identical frame so the detail surface is not an existence
      *   oracle over server UUIDs (ServerProxyController's M-HUB-27 law).
+     *
+     * The tls_status legs (S-tunnel-015): needsRenewal() and
+     * getExpiryDaysRemaining() parse the certificate in-process behind an
+     * mtime-keyed memo, so the two expiry reads of one request cost at
+     * most a single x509 parse — no subprocess is spawned on this path.
      */
     public function getServerDetail(Request $request, array $params): Response
     {
