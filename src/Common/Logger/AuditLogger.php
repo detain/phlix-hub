@@ -81,7 +81,7 @@ class AuditLogger
      * {@see \Phlix\Hub\Http\Middleware\AlexaSignatureMiddleware::MAX_AUDITED_REQUEST_ID_CHARS}
      * took for the other peer-controlled string this class writes.
      */
-    public const MAX_AUDITED_ACTION_CHARS = 128;
+    public const int MAX_AUDITED_ACTION_CHARS = 128;
 
     /**
      * Correlation fingerprint for a plaintext identifier (username, email, …).
