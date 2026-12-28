@@ -2067,15 +2067,25 @@ final class ServerProxyController
      * Reconstruct a request body to forward.
      *
      * Phase 1 is browse traffic (GET), so bodies are normally empty. When the
-     * hub parsed a JSON body, re-encode it so POST proxies still work.
+     * inbound Content-Type is JSON, re-encode the parsed body so POST proxies
+     * still work (unchanged JSON path).
      *
-     * A body that cannot be re-encoded (e.g. malformed UTF-8 smuggled in under
-     * a non-JSON content type) still forwards as an empty body — but now with
-     * one bounded warning trace (phlix-hub-edge-047): the drop is visible to
-     * operators instead of vanishing silently. The trace names the request
-     * coordinates and the encoder complaint only, never the body bytes. This
-     * method runs once per forwarded request, so the trace is once-per-request
-     * by construction.
+     * Any OTHER content type forwards the original wire bytes
+     * ({@see Request::$rawBody}) unchanged (phlix-hub-edge-024, S-edge-041):
+     * the parsed array is only a projection of the body, and
+     * {@see self::buildForwardHeaders()} ships the inbound Content-Type
+     * verbatim, so re-encoding a form-parsed body as JSON made the server
+     * receive JSON bytes labeled application/x-www-form-urlencoded. With raw
+     * forwarding, bytes and label stay the pair the client sent. A body with
+     * no raw bytes to ship (test doubles that set {@see Request::$body}
+     * directly) keeps falling through to the re-encode path.
+     *
+     * A JSON-labeled body that cannot be re-encoded still forwards as an
+     * empty body — but now with one bounded warning trace
+     * (phlix-hub-edge-047): the drop is visible to operators instead of
+     * vanishing silently. The trace names the request coordinates and the
+     * encoder complaint only, never the body bytes. This method runs once per
+     * forwarded request, so the trace is once-per-request by construction.
      *
      * @param Request $request The inbound request.
      *
@@ -2083,6 +2093,11 @@ final class ServerProxyController
      */
     private function reconstructBody(Request $request): string
     {
+        $contentType = strtolower($request->getHeader('Content-Type') ?? '');
+        if ($request->rawBody !== '' && !str_contains($contentType, 'application/json')) {
+            return $request->rawBody;
+        }
+
         if ($request->body === []) {
             return '';
         }

@@ -3324,6 +3324,125 @@ final class ServerProxyControllerTest extends TestCase
     }
 
     // ---------------------------------------------------------------------
+    // S-edge-041 (phlix-hub-edge-024): non-JSON bodies forward as raw bytes.
+    // ---------------------------------------------------------------------
+
+    /**
+     * A form-encoded POST through the proxy must reach the relay byte-identical
+     * with its original Content-Type (recording relay double). The old shape
+     * re-encoded the parsed array as JSON while buildForwardHeaders() shipped
+     * the inbound Content-Type verbatim — the paired server received JSON bytes
+     * wearing an application/x-www-form-urlencoded label.
+     */
+    public function testFormEncodedProxyBodyForwardsRawBytesWithOriginalContentType(): void
+    {
+        $info = $this->createMock(ServerInfoHandler::class);
+        $info->method('getOwnerAndStatus')->willReturn(
+            ['userId' => 'user-1', 'status' => 'online', 'relayActive' => true],
+        );
+
+        /** @var array<string, mixed>|null $forwarded */
+        $forwarded = null;
+        $bridge = null;
+        $publisher = function (string $event, array $data) use (&$bridge, &$forwarded): void {
+            $forwarded = $data;
+            /** @var RelayProxyBridge $bridge */
+            $bridge->onReply([
+                'request_id' => $data['request_id'],
+                'status' => 200,
+                'headers' => ['Content-Type' => 'application/json'],
+                'body' => '{"success":true}',
+            ]);
+        };
+        $bridge = $this->bridge($publisher);
+
+        // Mirror what fromWorkerman() builds for a form POST: the parsed
+        // projection AND the original wire bytes.
+        $rawForm = 'name=library+one&visibility=private';
+        $request = $this->requestWith('POST', 'user-1', [
+            'Content-Type' => 'application/x-www-form-urlencoded',
+        ]);
+        $request->rawBody = $rawForm;
+        $request->body = ['name' => 'library one', 'visibility' => 'private'];
+
+        $controller = $this->controller($info, $bridge);
+        $response = $controller->proxy($request, [
+            'id' => 'srv-1',
+            'path' => 'api/v1/cast/devices/living-room/seek',
+        ]);
+
+        $this->assertSame(200, $response->statusCode, 'the form POST must be forwarded, not refused');
+        $this->assertIsArray($forwarded, 'the form POST must reach the relay bridge');
+        // The bridge base64s the body onto the wire; decode rather than assert
+        // the encoded form, so this row keeps meaning if the encoding changes.
+        $this->assertIsString($forwarded['body_b64'] ?? null);
+        /** @var string $encoded */
+        $encoded = $forwarded['body_b64'];
+        $this->assertSame(
+            $rawForm,
+            base64_decode($encoded, true),
+            'a non-JSON body must cross the relay byte-identical, not re-encoded as JSON',
+        );
+        /** @var array<string, string> $fwdHeaders */
+        $fwdHeaders = $forwarded['headers'];
+        // SCREAMING-keyed bag (S-hub-edge-10 ingress normalisation).
+        $this->assertSame(
+            'application/x-www-form-urlencoded',
+            $fwdHeaders['CONTENT-TYPE'] ?? null,
+            'the raw bytes must ship with the Content-Type the client sent',
+        );
+    }
+
+    /**
+     * reconstructBody() unit twins: a JSON-labeled raw+parsed pair still
+     * re-encodes (the unchanged JSON path); a non-JSON label forwards rawBody
+     * verbatim even when the parsed projection disagrees with it; a body with
+     * no raw bytes (test doubles that set ->body directly) keeps the legacy
+     * re-encode fallback, which is what every pre-existing row relies on.
+     */
+    public function testReconstructBodyForwardsRawForNonJsonAndReEncodesJson(): void
+    {
+        $controller = new ServerProxyController(
+            $this->createMock(ServerInfoHandler::class),
+            $this->bridge(static fn () => null),
+            $this->createMock(StructuredLogger::class),
+            $this->createMock(RelaySessionManager::class),
+            new RateLimiter(60, 600),
+        );
+
+        $reflected = new ReflectionMethod(ServerProxyController::class, 'reconstructBody');
+        $reflected->setAccessible(true);
+
+        // JSON path unchanged: raw + parsed pair still re-encodes.
+        $json = $this->requestWith('POST', 'user-1', ['Content-Type' => 'application/json']);
+        $json->rawBody = '{"b":2,"a":1}';
+        $json->body = ['b' => 2, 'a' => 1];
+        $this->assertSame('{"b":2,"a":1}', $reflected->invoke($controller, $json));
+
+        // A charset parameter on the JSON label is still the JSON path
+        // (same str_contains test fromWorkerman() uses to parse).
+        $jsonCs = $this->requestWith('POST', 'user-1', [
+            'Content-Type' => 'application/json; charset=utf-8',
+        ]);
+        $jsonCs->rawBody = '{"a":1}';
+        $jsonCs->body = ['a' => 1];
+        $this->assertSame('{"a":1}', $reflected->invoke($controller, $jsonCs));
+
+        // Non-JSON label: raw bytes win over any re-encode, byte-for-byte.
+        $form = $this->requestWith('POST', 'user-1', ['Content-Type' => 'text/plain']);
+        $form->rawBody = "line\x00with\xffbytes";
+        $form->body = ['anything' => 'else'];
+        $this->assertSame("line\x00with\xffbytes", $reflected->invoke($controller, $form));
+
+        // Fallback: parsed-only body, no raw bytes, still re-encodes.
+        $legacy = $this->requestWith('POST', 'user-1', [
+            'Content-Type' => 'application/x-www-form-urlencoded',
+        ]);
+        $legacy->body = ['name' => 'library'];
+        $this->assertSame('{"name":"library"}', $reflected->invoke($controller, $legacy));
+    }
+
+    // ---------------------------------------------------------------------
     // HB-3.4 G4: cap enforcement at proxy admission.
     // ---------------------------------------------------------------------
 
