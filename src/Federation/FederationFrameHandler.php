@@ -833,22 +833,38 @@ final class FederationFrameHandler
         // Identity-scoped unmap so a racing close cannot evict a newer conn.
         $this->connMgr->removeConnectionByConn($conn);
 
-        // Find and close the session for the RESOLVED local peer row.
-        $peer = $this->hubRepo->getPeerById($hubId);
-        if ($peer !== null) {
-            /** @var string $peerId */
-            $peerId = $peer['id'];
-            $session = $this->sessions->getActiveSession($peerId);
-            if ($session !== null) {
-                /** @var string $sessionId */
-                $sessionId = is_string($session['id']) ? $session['id'] : '';
-                if ($sessionId !== '') {
-                    $this->sessions->closeSession($sessionId);
+        // hub-tunnel-013: the DB block sits inside the try so a failing
+        // session/audit write can never strand an open, unmapped socket —
+        // the unmap above already happened and the close below is the
+        // authoritative teardown step. The reason reaching the audit row is
+        // clamped at the boundary (AuditLogger::logHubDisconnect), so the
+        // historical 1406 trigger is gone; this catch is the belt for every
+        // other way a DB write can fail.
+        try {
+            // Find and close the session for the RESOLVED local peer row.
+            $peer = $this->hubRepo->getPeerById($hubId);
+            if ($peer !== null) {
+                /** @var string $peerId */
+                $peerId = $peer['id'];
+                $session = $this->sessions->getActiveSession($peerId);
+                if ($session !== null) {
+                    /** @var string $sessionId */
+                    $sessionId = is_string($session['id']) ? $session['id'] : '';
+                    if ($sessionId !== '') {
+                        $this->sessions->closeSession($sessionId);
+                    }
                 }
+                /** @var string $peerName */
+                $peerName = is_string($peer['name'] ?? null) ? $peer['name'] : 'unknown';
+                $this->audit->logHubDisconnect($peerId, $peerName, $reason);
             }
-            /** @var string $peerName */
-            $peerName = is_string($peer['name'] ?? null) ? $peer['name'] : 'unknown';
-            $this->audit->logHubDisconnect($peerId, $peerName, $reason);
+        } catch (Throwable $e) {
+            // The DB is precisely the sink that just refused us — attribute
+            // the failure on the file channel and close anyway.
+            $this->log()->error('Federation DISCONNECTED teardown: audit write failed, closing anyway', [
+                'route_hub_id' => $hubId,
+                'error' => $e->getMessage(),
+            ]);
         }
 
         try {

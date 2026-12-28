@@ -15,6 +15,7 @@ use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Tests\Support\FederationFrameAssertions;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 use Workerman\Connection\ConnectionInterface;
 
 /**
@@ -1647,6 +1648,44 @@ final class FederationFrameHandlerTest extends TestCase
         $handler->handleBinaryFrame('leaf-via-hubid', '{"reason":"bye"}', 7, $conn); // DISCONNECTED = 0x07
 
         self::assertFalse($this->realConnMgr->isConnected('leaf-via-hubid'));
+    }
+
+    /**
+     * hub-tunnel-013: the audit write sits between the identity-scoped unmap
+     * and the socket close. When it throws — the historical trigger was MySQL
+     * 1406 on an uncapped peer-supplied reason overflowing audit_logs.action —
+     * the socket must STILL be unmapped and closed: an open, unmapped
+     * connection is stranded state on the :8805 listener.
+     */
+    public function testHandleDisconnectedClosesSocketEvenWhenAuditWriteThrows(): void
+    {
+        $conn = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturn($this->peerRow('connected'));
+
+        $sessions = $this->createMock(FederationSessionManager::class);
+        $sessions->method('getActiveSession')->with('peer-1')
+            ->willReturn(['id' => 'sess-1', 'peer_id' => 'peer-1']);
+
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->method('logHubDisconnect')->willThrowException(
+            new RuntimeException('SQLSTATE[22001]: String data, right truncated: 1406 Data too long for column'),
+        );
+
+        $handler = $this->handler($hubRepo, $sessions, audit: $audit);
+        $handler->handleBinaryFrame('leaf-hub-1', '{"reason":"' . str_repeat('x', 500) . '"}', 7, $conn);
+
+        self::assertFalse(
+            $this->realConnMgr->isConnected('leaf-hub-1'),
+            'Socket must be unmapped despite the failed audit write',
+        );
+        self::assertSame(
+            1,
+            $this->closeCountOf($conn),
+            'conn->close() must execute even when the audit insert throws',
+        );
     }
 
     // ------------------------------------------------------------- DATA sync

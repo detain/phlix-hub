@@ -13,6 +13,8 @@ namespace Phlix\Hub\Common\Logger;
 
 use Phlix\Hub\Hub\AuditLogRepository;
 
+use function mb_substr;
+
 /**
  * Specialised logger for security and audit events on the hub.
  *
@@ -67,6 +69,19 @@ class AuditLogger
      * persisted verbatim in an audit trail (S-hub-once-08).
      */
     private const array PII_CONTEXT_KEYS = ['username', 'email', 'identifier'];
+
+    /**
+     * Ceiling on the number of characters of a peer-supplied disconnect reason
+     * that may ride into the `audit_logs.action` column (finding
+     * hub-tunnel-013).
+     *
+     * The column is `VARCHAR(128)` (migrations/029_audit_logs.sql), and the
+     * width is measured in characters, not bytes — the hub's established
+     * measurement law (mb_strlen/mb_substr), the same shape
+     * {@see \Phlix\Hub\Http\Middleware\AlexaSignatureMiddleware::MAX_AUDITED_REQUEST_ID_CHARS}
+     * took for the other peer-controlled string this class writes.
+     */
+    public const MAX_AUDITED_ACTION_CHARS = 128;
 
     /**
      * Correlation fingerprint for a plaintext identifier (username, email, …).
@@ -577,10 +592,18 @@ class AuditLogger
             'reason' => $reason,
         ]);
 
+        // hub-tunnel-013: the reason is PEER-SUPPLIED (the DISCONNECTED frame
+        // payload) and rides into `audit_logs.action`, a VARCHAR(128) column.
+        // Uncapped, a 500-byte goodbye raised MySQL 1406 on strict servers —
+        // and that throw used to strand an open, unmapped socket at the call
+        // site (fixed there by closing around the audit write). Clamp at the
+        // boundary so the row is always written, and so a non-strict server
+        // stores exactly what a strict one would (no silently poisoned
+        // forensics). The full string stays on the file channel above.
         $this->auditRepo?->log(
             event: 'hub_disconnect',
             resource: $peerId,
-            action: $reason,
+            action: mb_substr($reason, 0, self::MAX_AUDITED_ACTION_CHARS),
             context: ['peer_name' => $peerName],
         );
     }

@@ -379,4 +379,55 @@ final class AuditLoggerTest extends TestCase
 
         (new AuditLogger($logger, $repo))->logServerDeregister('server-1');
     }
+
+    /**
+     * hub-tunnel-013: the disconnect reason is PEER-SUPPLIED and rides into
+     * `audit_logs.action`, a VARCHAR(128) column. Uncapped it raised MySQL
+     * 1406 on strict servers (and silently poisoned forensics on non-strict
+     * ones); the clamp must happen AT this boundary, measured in characters.
+     */
+    public function testHubDisconnectClampsPeerReasonToTheActionColumnWidth(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $repo = $this->createMock(AuditLogRepository::class);
+
+        $longReason = str_repeat('x', 500);
+
+        $repo->expects(self::once())
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row) use ($longReason): void {
+                self::assertSame('hub_disconnect', $row['event']);
+                self::assertSame(
+                    AuditLogger::MAX_AUDITED_ACTION_CHARS,
+                    mb_strlen((string) $row['action']),
+                    'action column must never exceed the VARCHAR(128) width',
+                );
+                self::assertSame(
+                    substr($longReason, 0, AuditLogger::MAX_AUDITED_ACTION_CHARS),
+                    $row['action'],
+                    'the clamp must keep the leading characters of the peer reason',
+                );
+                self::assertSame(['peer_name' => 'Leaf'], $row['context']);
+            }));
+
+        (new AuditLogger($logger, $repo))->logHubDisconnect('peer-1', 'Leaf', $longReason);
+    }
+
+    /**
+     * The clamp is a ceiling, not a rewrite: a machine reason that already
+     * fits the column lands byte-identical.
+     */
+    public function testHubDisconnectPassesShortReasonThroughUnchanged(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $repo = $this->createMock(AuditLogRepository::class);
+
+        $repo->expects(self::once())
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
+                self::assertSame('session_expired', $row['action']);
+            }));
+
+        (new AuditLogger($logger, $repo))->logHubDisconnect('peer-1', 'Leaf', 'session_expired');
+    }
 }
