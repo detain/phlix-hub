@@ -384,6 +384,69 @@ final class ApplicationRouteCompositionTest extends RouteRegistrationTestCase
     }
 
     /**
+     * phlix-hub-once-090 — the two legacy pointers that interpolate a path
+     * param into their Location (`/servers/{id}`, `/invite/{token}`) must
+     * re-encode the segment. Router::decodePathParams() percent-DECODES every
+     * captured segment before the handler sees it, so a raw concat puts those
+     * bytes straight into the header: a %0d%0a-shaped value makes Workerman's
+     * head builder silently DROP the Location line (the 302 leaves with no
+     * redirect at all — a dead pointer that looks healthy above the socket),
+     * and a decoded space ships a field value that is not a URI-reference.
+     * Both shapes are pinned for both sites, and the CR/LF case additionally
+     * at the wire: the rendered head must still carry the Location line.
+     */
+    public function testLegacyParamPointersReEncodeTheInterpolatedSegment(): void
+    {
+        $router = $this->runRegistrar('registerRoutes');
+
+        // %0d%0a-shaped id / token — decodes to a raw CR+LF prefix.
+        $crlfId = $router->dispatch($this->request('GET', '/servers/%0d%0aevil'));
+        self::assertSame(302, $crlfId->statusCode);
+        self::assertSame(
+            '/app/servers/%0D%0Aevil',
+            $crlfId->headers['Location'] ?? null,
+            'a %0d%0a-shaped id must ship percent-encoded, never as raw CR/LF bytes',
+        );
+
+        $crlfToken = $router->dispatch($this->request('GET', '/invite/%0d%0aevil'));
+        self::assertSame(302, $crlfToken->statusCode);
+        self::assertSame(
+            '/app/invite/%0D%0Aevil',
+            $crlfToken->headers['Location'] ?? null,
+            'a %0d%0a-shaped token must ship percent-encoded too',
+        );
+
+        // Space-shaped id / token — %20 decodes to a literal space, which is
+        // not a legal field value for a URI-reference; the pointer must
+        // round-trip it back to %20.
+        $spaceId = $router->dispatch($this->request('GET', '/servers/aa%20bb'));
+        self::assertSame(302, $spaceId->statusCode);
+        self::assertSame('/app/servers/aa%20bb', $spaceId->headers['Location'] ?? null);
+
+        $spaceToken = $router->dispatch($this->request('GET', '/invite/aa%20bb'));
+        self::assertSame(302, $spaceToken->statusCode);
+        self::assertSame('/app/invite/aa%20bb', $spaceToken->headers['Location'] ?? null);
+
+        // The dropped-header law at the socket boundary: the vendor head
+        // builder skips any header line whose value contains CR or LF, so
+        // pre-fix this 302 rendered with NO Location at all. Post-fix the
+        // encoded value survives and the line must appear in the head.
+        $head = (string) $crlfId->toWorkermanResponse();
+        self::assertStringContainsString(
+            "Location: /app/servers/%0D%0Aevil\r\n",
+            $head,
+            'the rendered 302 head must carry the Location line — a raw CRLF value would be silently dropped',
+        );
+
+        $tokenHead = (string) $crlfToken->toWorkermanResponse();
+        self::assertStringContainsString(
+            "Location: /app/invite/%0D%0Aevil\r\n",
+            $tokenHead,
+            'same law on the invite pointer',
+        );
+    }
+
+    /**
      * Every admin route in the manifest must be gated by BOTH middleware, in
      * that order — proven structurally as well as by dispatch, so a chain that
      * ran the admin check BEFORE auth (which would 401 for the wrong reason)

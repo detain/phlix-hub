@@ -939,7 +939,15 @@ final class Application
             $r->get('', static function (Request $request, array $params): Response {
                 /** @var string $id */
                 $id = $params['id'];
-                return (new Response())->redirect('/app/servers/' . $id);
+                // phlix-hub-once-090: Router::decodePathParams() hands every
+                // captured segment over PERCENT-DECODED, so a raw concat puts
+                // those bytes straight into Location. A CR/LF in a header
+                // value makes Workerman's head builder skip the line entirely
+                // — the 302 leaves with no Location at all, a dead redirect
+                // that looks healthy to everything above the socket — and a
+                // decoded space ships a field that is not a URI-reference.
+                // Re-encode the one segment this handler composes.
+                return (new Response())->redirect('/app/servers/' . rawurlencode($id));
             });
         });
 
@@ -2009,7 +2017,11 @@ final class Application
         $this->router->get('/invite/{token}', static function (Request $request, array $params): Response {
             /** @var string $token */
             $token = $params['token'];
-            return (new Response())->redirect('/app/invite/' . $token);
+            // phlix-hub-once-090: the token arrives percent-DECODED from the
+            // router (see the note on the /servers/{id} pointer) — re-encode
+            // it so CR/LF cannot silently drop the Location header and a
+            // decoded space cannot ship an invalid field.
+            return (new Response())->redirect('/app/invite/' . rawurlencode($token));
         });
 
         // JSON API for invite links (protected).
