@@ -12,6 +12,33 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-identity-018] — Async cert-chain fetch applies its size cap mid-stream, not after full buffering — 2026-12-27
+
+- Finding hub-identity-021: `CurlCertChainFetcher::readChainBody()` read the
+  whole async body into memory and only then compared `strlen($body)` to
+  `maxBytes`, so an oversized chain from a peer that declared no length cost the
+  resident worker everything it pushed inside the 5 s transfer deadline before
+  refusal. The sync leg has `CURLOPT_MAXFILESIZE` to abort mid-transfer; the
+  workerman/http-client leg had no analogue, so the cap was a reader-side after
+  the fact.
+- The reader now accumulates a streaming body in bounded `READ_CHUNK_BYTES`
+  steps and DESTROYS it the instant the running total crosses `maxBytes`, so the
+  over-cap tail is never materialised — the reader-held worst case drops to
+  `maxBytes + READ_CHUNK_BYTES`. A declared `Content-Length` above the cap is
+  refused on the header line before `getBody()` is touched, the async twin of the
+  sync leg's `CURLOPT_MAXFILESIZE` fast-fail and the belt under the unknown-length
+  accumulate path. The seekable-buffer rewind the old `(string) $stream` got for
+  free from `Stream::__toString()` is now explicit, so the transport's
+  post-write EOF pointer cannot make a real chain read empty.
+- The sync leg's `fetch()` and its `CURLOPT_MAXFILESIZE` option are byte-for-byte
+  untouched. New pins in `AlexaAsyncCertChainFetcherTest`: a streamed unknown-
+  length body over the cap aborts at the first chunk past it and closes the
+  stream (`delivered === maxBytes + READ_CHUNK_BYTES`, far short of the full
+  body); an at-cap streamed chain still verifies and is not destroyed; a real
+  seekable `Workerman\Psr7\Stream` left at EOF by the transport's writes still
+  verifies (the rewind's teeth); and a declared over-cap length refuses without
+  ever reaching `getBody()`.
+
 ### Fixed [S-tunnel-034] — Forward migration drops the dead shared_libraries table — 2026-12-24
 
 - Finding hub-tunnel-052: `shared_libraries` (003) was the hub's first attempt

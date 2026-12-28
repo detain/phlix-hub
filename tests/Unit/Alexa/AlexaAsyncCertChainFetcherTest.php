@@ -8,6 +8,7 @@ use Phlix\Hub\Alexa\AsyncCertChainFetcherInterface;
 use Phlix\Hub\Alexa\CertChainFetcherInterface;
 use Phlix\Hub\Alexa\CurlCertChainFetcher;
 use Phlix\Hub\Tests\Support\Alexa\RecordingCertChainHttpClient;
+use Phlix\Hub\Tests\Support\Alexa\StreamingBodyDouble;
 use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -57,6 +58,43 @@ final class AlexaAsyncCertChainFetcherTest extends TestCase
             }
 
             public function getBody(): string
+            {
+                return $this->body;
+            }
+
+            public function getStatusCode(): int
+            {
+                return $this->status;
+            }
+        };
+    }
+
+    /**
+     * A lazily-yielding PSR-7-ish stream double: hands out `$total` bytes in
+     * `read()` steps and records how many were actually pulled and whether the
+     * reader destroyed it. This is the "fake streamed response with unknown
+     * length" of the S-identity-018 acceptance — the reader must abort and
+     * `close()` it, never drain the whole oversized tail into memory.
+     */
+    private function stream(int $total): StreamingBodyDouble
+    {
+        return new StreamingBodyDouble($total);
+    }
+
+    /**
+     * A response double that hands back a STREAM body (no getHeaderLine, so the
+     * Content-Length belt is skipped and the chunked accumulate path runs).
+     */
+    private function streamResponse(object $body, int $status = 200): object
+    {
+        return new class ($body, $status) {
+            public function __construct(
+                private readonly object $body,
+                private readonly int $status,
+            ) {
+            }
+
+            public function getBody(): object
             {
                 return $this->body;
             }
@@ -209,6 +247,152 @@ final class AlexaAsyncCertChainFetcherTest extends TestCase
         $client->successOf(0)($this->response(str_repeat('A', $max)));
 
         self::assertSame([str_repeat('A', $max)], $seen);
+    }
+
+    /**
+     * THE S-identity-018 acceptance headline: a streamed response whose length
+     * the peer never declared, running over the cap. The reader must ABORT at
+     * the first chunk past `maxBytes` and destroy the stream — never drain the
+     * whole oversized tail into the resident worker's memory. `delivered` is the
+     * proof of mid-stream abort: it is capped at `maxBytes + READ_CHUNK_BYTES`,
+     * far short of the `total` the peer could have pushed.
+     */
+    public function testAStreamedOverCapBodyAbortsAndDestroysBeforeFullMaterialization(): void
+    {
+        $max   = CurlCertChainFetcher::MAX_CHAIN_BYTES;
+        $total = $max * 3;
+        $chunk = (new ReflectionClass(CurlCertChainFetcher::class))->getConstant('READ_CHUNK_BYTES');
+        self::assertIsInt($chunk);
+
+        $stream  = $this->stream($total);
+        $client  = new RecordingCertChainHttpClient();
+        $fetcher = new CurlCertChainFetcher(maxBytes: $max, client: $client);
+
+        $seen = [];
+        $fetcher->startFetch(self::URL, static function (?string $pem) use (&$seen): void {
+            $seen[] = $pem;
+        });
+
+        $client->successOf(0)($this->streamResponse($stream));
+
+        self::assertSame([null], $seen, 'an over-cap streamed body must complete null');
+        self::assertTrue(
+            $stream->closed,
+            'the over-cap stream must be destroyed (close()) before full materialization',
+        );
+        self::assertSame(
+            $max + $chunk,
+            $stream->delivered,
+            'abort at the first chunk past maxBytes — never the full ' . $total . '-byte tail',
+        );
+        self::assertLessThan($total, $stream->delivered, 'delivered bytes must be short of the full body');
+    }
+
+    /**
+     * The at-cap case on the streamed path: a body of exactly `maxBytes` must
+     * still verify (the cap is `>`, not `>=`), and the stream must NOT be
+     * destroyed — it read cleanly to eof.
+     */
+    public function testAStreamedBodyOfExactlyTheCapStillVerifiesAndIsNotDestroyed(): void
+    {
+        $max    = CurlCertChainFetcher::MAX_CHAIN_BYTES;
+        $stream = $this->stream($max);
+
+        $client  = new RecordingCertChainHttpClient();
+        $fetcher = new CurlCertChainFetcher(maxBytes: $max, client: $client);
+
+        $seen = [];
+        $fetcher->startFetch(self::URL, static function (?string $pem) use (&$seen): void {
+            $seen[] = $pem;
+        });
+
+        $client->successOf(0)($this->streamResponse($stream));
+
+        self::assertSame([str_repeat('A', $max)], $seen, 'an at-cap streamed chain must verify');
+        self::assertFalse($stream->closed, 'a cleanly-read stream is not destroyed');
+    }
+
+    /**
+     * Production-shape proof for the rewind guard. The real transport writes
+     * each chunk into a seekable `Workerman\Psr7\Stream` body, so when the
+     * success callback fires the pointer sits AT EOF — exactly what
+     * `Stream::__toString()` used to paper over by seeking to 0. This feeds a
+     * real Stream left in that post-write state; if `accumulateBounded()`
+     * forgot to rewind it would read zero bytes and the async leg would silently
+     * break on every real fetch (no double here would catch it).
+     */
+    public function testASeekableStreamLeftAtEofByTheTransportStillVerifies(): void
+    {
+        $max  = CurlCertChainFetcher::MAX_CHAIN_BYTES;
+        $body = str_repeat('A', $max);
+
+        $resource = fopen('php://temp', 'r+');
+        self::assertIsResource($resource);
+        $stream = new \Workerman\Psr7\Stream($resource);
+        $stream->write($body);
+        // The transport's writes leave the read pointer at the end of the buffer.
+        self::assertSame($max, $stream->tell(), 'precondition: pointer sits at EOF, as production hands it over');
+
+        $client  = new RecordingCertChainHttpClient();
+        $fetcher = new CurlCertChainFetcher(maxBytes: $max, client: $client);
+
+        $seen = [];
+        $fetcher->startFetch(self::URL, static function (?string $pem) use (&$seen): void {
+            $seen[] = $pem;
+        });
+
+        $client->successOf(0)($this->streamResponse($stream));
+
+        self::assertSame([$body], $seen, 'a seekable body at EOF must still verify — the rewind is load-bearing');
+    }
+
+    /**
+     * The Content-Length belt: a peer that DECLARES a body above the cap is
+     * refused on the header line, and getBody() is never touched — the async
+     * twin of the sync leg's CURLOPT_MAXFILESIZE header fast-fail.
+     */
+    public function testADeclaredContentLengthOverCapIsRefusedBeforeTheBodyIsRead(): void
+    {
+        $max = CurlCertChainFetcher::MAX_CHAIN_BYTES;
+
+        $bodyTouched = false;
+        $response    = new class ((string) ($max + 1), $bodyTouched) {
+            public function __construct(
+                private readonly string $declared,
+                private bool &$touched,
+            ) {
+            }
+
+            public function getStatusCode(): int
+            {
+                return 200;
+            }
+
+            public function getHeaderLine(string $name): string
+            {
+                return strtolower($name) === 'content-length' ? $this->declared : '';
+            }
+
+            public function getBody(): string
+            {
+                $this->touched = true;
+
+                return str_repeat('A', (int) $this->declared);
+            }
+        };
+
+        $client  = new RecordingCertChainHttpClient();
+        $fetcher = new CurlCertChainFetcher(maxBytes: $max, client: $client);
+
+        $seen = [];
+        $fetcher->startFetch(self::URL, static function (?string $pem) use (&$seen): void {
+            $seen[] = $pem;
+        });
+
+        $client->successOf(0)($response);
+
+        self::assertSame([null], $seen, 'a declared over-cap length must refuse at the header line');
+        self::assertFalse($bodyTouched, 'getBody() must never be reached once the declared length busts the cap');
     }
 
     public function testAnEmptyBodyCompletesWithNull(): void

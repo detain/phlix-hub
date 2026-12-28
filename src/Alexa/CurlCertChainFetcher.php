@@ -96,6 +96,14 @@ final class CurlCertChainFetcher implements CertChainFetcherInterface, AsyncCert
     private const USER_AGENT = 'phlix-hub-alexa-cert-fetch/1';
 
     /**
+     * Bytes asked for per step when the async leg accumulates a streamed body.
+     * The cap is re-checked between steps, so an over-cap chain costs the worker
+     * at most `maxBytes + this` of reader-held bytes — never whatever the peer
+     * happens to push inside the transfer deadline.
+     */
+    private const READ_CHUNK_BYTES = 8192;
+
+    /**
      * TLS context for the async leg — verification ON.
      *
      * The vendored connection pool defaults to `verify_peer => false`
@@ -324,6 +332,17 @@ final class CurlCertChainFetcher implements CertChainFetcherInterface, AsyncCert
      * leg pins by mutation holds for this leg too
      * ({@see \Phlix\Hub\Tests\Unit\Alexa\AlexaAsyncCertChainFetcherTest}).
      *
+     * S-identity-018 (finding hub-identity-021): the cap is applied as the body
+     * ARRIVES, not after it has all been materialised. A streaming body is read
+     * in {@see READ_CHUNK_BYTES} steps and the stream is DESTROYED the moment the
+     * running total crosses `maxBytes`, so an over-cap chain costs the resident
+     * worker at most `maxBytes + READ_CHUNK_BYTES` of reader-held bytes rather
+     * than whatever the peer pushes inside the 5 s transfer deadline. A declared
+     * `Content-Length` above the cap is refused at the header line, before a
+     * single body byte is read — the async twin of the sync leg's
+     * `CURLOPT_MAXFILESIZE` header fast-fail, and the belt under the chunked
+     * (unknown-length) accumulate path the reader still has to walk.
+     *
      * @param mixed $response Whatever the client handed the success callback.
      */
     private function readChainBody(mixed $response): ?string
@@ -342,10 +361,29 @@ final class CurlCertChainFetcher implements CertChainFetcherInterface, AsyncCert
             return null;
         }
 
+        // Belt: a peer that DECLARES a body above the cap is refused on the
+        // header line, before getBody() is touched at all.
+        if ($this->declaredLengthExceedsCap($response)) {
+            return null;
+        }
+
         try {
             /** @var mixed $stream */
             $stream = $response->getBody();
-            $body   = is_scalar($stream) || (is_object($stream) && method_exists($stream, '__toString'))
+        } catch (\Throwable) {
+            return null;
+        }
+
+        // A stream (the shape workerman/http-client hands the success callback,
+        // and the shape an unknown-length peer forces) is accumulated in bounded
+        // chunks and destroyed past the cap. Anything else keeps the original
+        // whole-body law.
+        if (is_object($stream) && method_exists($stream, 'read') && method_exists($stream, 'eof')) {
+            return $this->accumulateBounded($stream);
+        }
+
+        try {
+            $body = is_scalar($stream) || (is_object($stream) && method_exists($stream, '__toString'))
                 ? (string) $stream
                 : '';
         } catch (\Throwable) {
@@ -357,5 +395,117 @@ final class CurlCertChainFetcher implements CertChainFetcherInterface, AsyncCert
         }
 
         return $body;
+    }
+
+    /**
+     * True when the response declares a `Content-Length` above the cap.
+     *
+     * A missing accessor, a non-numeric or absent value, or a throwing header
+     * read all return false: this is a fast-fail optimisation, never a new
+     * reason to refuse a body the accumulate path would have accepted.
+     */
+    private function declaredLengthExceedsCap(object $response): bool
+    {
+        if (!method_exists($response, 'getHeaderLine')) {
+            return false;
+        }
+
+        try {
+            /** @var mixed $declared */
+            $declared = $response->getHeaderLine('Content-Length');
+        } catch (\Throwable) {
+            return false;
+        }
+
+        if (!is_string($declared) || $declared === '' || !ctype_digit($declared)) {
+            return false;
+        }
+
+        return (int) $declared > $this->maxBytes;
+    }
+
+    /**
+     * Read a streaming body under the cap, destroying it the instant the
+     * running total crosses `maxBytes`.
+     *
+     * @param object $stream A PSR-7-ish readable stream: `read(int): string`,
+     *        `eof(): bool`, and a `close()`/`detach()` we call to abort.
+     */
+    private function accumulateBounded(object $stream): ?string
+    {
+        // The call site duck-types these in; re-assert here so this function is
+        // self-contained to the analysers (the same method_exists-then-call
+        // shape readChainBody() uses for getBody()/getStatusCode()).
+        if (!method_exists($stream, 'eof') || !method_exists($stream, 'read')) {
+            return null;
+        }
+
+        $body = '';
+
+        // The transport writes each arriving chunk into the body stream, so by
+        // the time the success callback fires the pointer sits at the end of a
+        // seekable buffer. Rewind before accumulating — the original
+        // `(string) $stream` relied on `Stream::__toString()` doing exactly
+        // this. A forward-only (non-seekable) stream is already at its start and
+        // either lacks rewind() or throws it; read it from where it sits.
+        try {
+            if (method_exists($stream, 'rewind')) {
+                $stream->rewind();
+            }
+        } catch (\Throwable) {
+            // Non-seekable: nothing to reset, continue reading forward.
+        }
+
+        try {
+            while (!$stream->eof()) {
+                /** @var mixed $chunk */
+                $chunk = $stream->read(self::READ_CHUNK_BYTES);
+                if (!is_string($chunk) || $chunk === '') {
+                    // A stream that yields nothing (or a non-string, which a
+                    // well-behaved PSR-7 read never is) without reaching eof is
+                    // a stalled/broken transport, not a chain: stop, refuse.
+                    break;
+                }
+
+                $body .= $chunk;
+
+                if (strlen($body) > $this->maxBytes) {
+                    // First chunk past the cap: destroy before reading another
+                    // byte, then refuse. This is the mid-stream abort the
+                    // finding asked for — the over-cap tail is never materialised.
+                    $this->destroyStream($stream);
+
+                    return null;
+                }
+            }
+        } catch (\Throwable) {
+            $this->destroyStream($stream);
+
+            return null;
+        }
+
+        return $body === '' ? null : $body;
+    }
+
+    /**
+     * Best-effort destroy of a stream we have decided to stop reading. A stream
+     * we cannot close is still a stream we refused to finish reading, so every
+     * failure here is swallowed: the caller has already resolved to null.
+     */
+    private function destroyStream(object $stream): void
+    {
+        try {
+            if (method_exists($stream, 'close')) {
+                $stream->close();
+
+                return;
+            }
+
+            if (method_exists($stream, 'detach')) {
+                $stream->detach();
+            }
+        } catch (\Throwable) {
+            // Refused regardless; nothing to report.
+        }
     }
 }
