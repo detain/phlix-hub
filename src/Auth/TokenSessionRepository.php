@@ -16,6 +16,7 @@ use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Support\Ids;
 use Phlix\Shared\Auth\GrantConsume;
+use RuntimeException;
 use Workerman\MySQL\Connection;
 
 /**
@@ -110,6 +111,44 @@ class TokenSessionRepository
      * migrations/061 for the deploy-time backlog.
      */
     private const int REVOKED_SESSION_RETENTION_SECONDS = 7776000;
+
+    /**
+     * hub-identity-026: shortest spacing between write-time prune sweeps of
+     * the grants ledger, in monotonic nanoseconds (60 s).
+     *
+     * The sweep is amortised janitorship, not a security decision: it exists
+     * so the ledger stays bounded between {@see \Phlix\Hub\Relay\IdleReaper::dbMaintenanceJobs()}
+     * ticks, and running its two bounded SELECT arms on EVERY mint — refresh
+     * rotation is the busiest write on the auth path — taxed exactly the busy
+     * moments for zero correctness, almost always matching 0 rows. One sweep
+     * per minute per PROCESS cannot be outpaced by a worker's mint rate, and
+     * the reaper's own 60-second cadence stays the backstop behind it.
+     *
+     * The window is deliberately the same width as the reaper's cycle: a
+     * shorter latch would re-introduce the per-write round-trips this cured,
+     * a longer one would leave the bound looser than the table's own contract.
+     */
+    private const int PRUNE_LATCH_NS = 60_000_000_000;
+
+    /**
+     * hub-identity-026: monotonic nanoseconds of the last grants sweep this
+     * PROCESS ran from {@see self::recordGrant()} (null = never, so the first
+     * write after boot always sweeps and the bound stays honest at steady
+     * state). Process-wide rather than per-instance on purpose: the container
+     * hands out one store but {@see UserRepository} builds its own, and the
+     * finding counts round-trips per worker, not per object.
+     */
+    private static ?int $pruneSweptAtNs = null;
+
+    /**
+     * Injectable monotonic clock (nanoseconds) for tests, per the pinnable-seam
+     * precedent of {@see \Phlix\Hub\Http\HeaderPhaseGuard::setMonotonicClockForTests()};
+     * null (the default) reads hrtime(true). Only differences of two readings
+     * are ever consumed, so the since-boot domain is safe.
+     *
+     * @var (\Closure(): int)|null
+     */
+    private static ?\Closure $pruneClockForTests = null;
 
     /**
      * Rows one listActiveSessions() call may return — the published ceiling
@@ -275,6 +314,14 @@ class TokenSessionRepository
      * firing the way a cadence-owned sweep could, and rotation makes every
      * mint a prune opportunity, so the table stays bounded by construction.
      *
+     * hub-identity-026 keeps that law and drops its per-write price: the
+     * opportunity is latched to one sweep per {@see self::PRUNE_LATCH_NS} per
+     * process, so the bound is "the oldest expired row outlives one minute of
+     * traffic", not "one minute of traffic outlives every row". The first
+     * write after boot always sweeps, and the maintenance worker's own
+     * 60-second cycle ({@see \Phlix\Hub\Relay\IdleReaper::dbMaintenanceJobs()})
+     * stays the backstop behind it.
+     *
      * @param string      $jti        The new refresh token's `jti`.
      * @param string      $sessionId  Family that owns it.
      * @param int|null    $expiresAt  UNIX expiry of THAT token (its signed
@@ -298,8 +345,20 @@ class TokenSessionRepository
         // it is swallowed here only in the sense that the mint proceeds.
         // pruneExpired() itself keeps its honest `int` contract for direct
         // callers (tests, operators).
+        //
+        // hub-identity-026: the sweep is latched to one claim per
+        // PRUNE_LATCH_NS per process, so a burst of rotations pays one pair
+        // of bounded SELECTs rather than one per mint. The claim happens
+        // INSIDE the guard on purpose — the monotonic clock read is part of
+        // the housekeeping, and nothing here may reach the caller as a
+        // throw. A swallowed failure still consumes the window (the loud
+        // WARNING is the operator's cue), which is what keeps the bound
+        // "at most one sweep per minute" rather than "one per failed
+        // attempt".
         try {
-            $this->pruneExpired();
+            if (self::claimPruneWindow()) {
+                $this->pruneExpired();
+            }
         } catch (\Throwable $pruneFailure) {
             LoggerFactory::get(LogChannels::AUTH)->warning(
                 'expiry prune failed during grant mint; minting anyway: {error}',
@@ -353,6 +412,77 @@ class TokenSessionRepository
         return $pruned + $sweeper->sweep(
             'expires_at IS NULL AND created_at < NOW() - INTERVAL ' . self::UNSTAMPED_RETENTION_SECONDS . ' SECOND',
         );
+    }
+
+    /**
+     * Claim this process's next grants-sweep window (hub-identity-026).
+     *
+     * True — and the latch stamped — when this process has never swept or the
+     * {@see self::PRUNE_LATCH_NS} window has elapsed; false while the window
+     * is still held, so the mint path skips the sweep outright.
+     *
+     * @return bool
+     */
+    private static function claimPruneWindow(): bool
+    {
+        $nowNs = self::pruneNanos();
+
+        if (self::$pruneSweptAtNs !== null && $nowNs - self::$pruneSweptAtNs < self::PRUNE_LATCH_NS) {
+            return false;
+        }
+
+        self::$pruneSweptAtNs = $nowNs;
+
+        return true;
+    }
+
+    /**
+     * Monotonic nanoseconds for the prune latch — hrtime(true), the estate
+     * idiom of {@see \Phlix\Hub\Common\Time\MonotonicClock} and
+     * {@see \Phlix\Hub\Http\HeaderPhaseGuard}. Only differences of two
+     * readings are ever consumed, so the since-boot domain is safe; what a
+     * wall-clock pair could not promise is a window an NTP step can neither
+     * stretch nor shrink.
+     *
+     * @throws RuntimeException When hrtime() is unavailable and the window
+     *         therefore cannot be measured. Callers on the mint path hold
+     *         this inside their janitor guard: the mint survives, the
+     *         failure is announced.
+     */
+    private static function pruneNanos(): int
+    {
+        if (self::$pruneClockForTests !== null) {
+            return (self::$pruneClockForTests)();
+        }
+
+        $nanos = hrtime(true);
+        if (!is_int($nanos)) {
+            throw new RuntimeException('hrtime() is unavailable; cannot read the hub grant-prune latch.');
+        }
+
+        return $nanos;
+    }
+
+    /**
+     * hub-identity-026 test seam: rewind the process-wide grants-prune latch
+     * to "never swept" and optionally install an advancing fake clock
+     * (callable(): int nanoseconds) so a test can pin the window without
+     * sleeping a minute. Passing null restores the hrtime() default.
+     *
+     * The seam is what makes a PROCESS-wide latch testable at all: without it,
+     * whichever test happened to run first would latch every later write-time
+     * prune assertion in the same PHP process.
+     *
+     * @param (callable(): int)|null $clock Fake clock, or null for hrtime().
+     *
+     * @return void
+     */
+    public static function resetPruneLatchForTests(?callable $clock = null): void
+    {
+        /** @var (\Closure(): int)|null $pruneClock the seam contract documents an int clock; null restores the default */
+        $pruneClock = $clock === null ? null : \Closure::fromCallable($clock);
+        self::$pruneClockForTests = $pruneClock;
+        self::$pruneSweptAtNs      = null;
     }
 
     /**

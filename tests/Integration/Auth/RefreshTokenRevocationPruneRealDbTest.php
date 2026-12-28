@@ -73,6 +73,16 @@ final class RefreshTokenRevocationPruneRealDbTest extends RealDatabaseTestCase
     /** Presented by the second real revoke() — the convergence trigger row. */
     private const SECOND_JTI = 'shi25-04-second';
 
+    #[\Override]
+    protected function setUp(): void
+    {
+        parent::setUp();
+        // hub-identity-026: the registry prune is latched per PROCESS, so each
+        // case here must start from an unclaimed window — otherwise the first
+        // test's revoke would latch every later sweep assertion.
+        RefreshTokenRevocationService::resetPruneLatchForTests();
+    }
+
     public function testRefreshRevocationPruneRunsOnARealRevokeCallAndSparesTheInGraceRows(): void
     {
         $this->insertRevokedRow(self::PAST_GRACE_JTI, -2 * 86400 - 10);

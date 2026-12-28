@@ -43,6 +43,11 @@ final class RefreshTokenRevocationServiceTest extends TestCase
     {
         $this->log = [];
         $this->table = [];
+        // hub-identity-026: the write-time prune is latched per PROCESS, so
+        // every case here starts from an unclaimed window — otherwise the
+        // first test's revoke would hold the latch and the sweep-ordering
+        // pins below would see only the INSERT.
+        RefreshTokenRevocationService::resetPruneLatchForTests();
     }
 
     public function testRevokeRejectsEmptyJtiWithoutTouchingTheDb(): void

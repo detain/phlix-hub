@@ -78,6 +78,10 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
     protected function setUp(): void
     {
         parent::setUp();
+        // hub-identity-026: the write-time prune is latched per PROCESS, so a
+        // test that asserts "minting sweeps dead grants" must start from an
+        // unclaimed window rather than inherit whichever mint ran first.
+        TokenSessionRepository::resetPruneLatchForTests();
         $this->store = new TokenSessionRepository($this->db);
     }
 

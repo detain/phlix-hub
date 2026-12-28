@@ -61,6 +61,10 @@ final class TokenSessionFamilyTest extends TestCase
     protected function setUp(): void
     {
         AuthMiddleware::resetCache();
+        // hub-identity-026: the mint-path sweep is latched per PROCESS, so the
+        // fail-open pin below must start from an unclaimed window (it asserts
+        // the sweep is ATTEMPTED and the mint survives).
+        TokenSessionRepository::resetPruneLatchForTests();
     }
 
     // ------------------------------------------------------------------
