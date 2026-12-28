@@ -373,12 +373,16 @@ final class McpTokenControllerTest extends TestCase
      * S-hub-identity-04: a caller at the standing-token ceiling gets the
      * registered quota frame, not a 500.
      *
-     * The service is the REAL one over the doubled connection, so the probe,
-     * the refusal and the controller mapping all run on the path a caller's
-     * 21st mint takes. The central dispatch flattens any uncaught exception
-     * into a constant 'Internal Server Error' body that names no ceiling and
-     * no remedy; the local catch in create() is what turns the refusal into
-     * an actionable explanation, and this pins that the wire stays honest.
+     * The service is the REAL one over the doubled connection, so the guarded
+     * write, the refusal and the controller mapping all run on the path a
+     * caller's 21st mint takes. S-identity-024 made the ceiling structural:
+     * the mint is ONE self-guarding INSERT ... SELECT and the driver's
+     * zero-row answer (null) IS the refusal — the fake below hands back
+     * exactly what a real MySQL returns when the guard's WHERE matched
+     * nothing. The central dispatch flattens any uncaught exception into a
+     * constant 'Internal Server Error' body that names no ceiling and no
+     * remedy; the local catch in create() is what turns the refusal into an
+     * actionable explanation, and this pins that the wire stays honest.
      */
     public function testMcpTokenBoundsCeilingMintsTheQuotaFrameNotAFiveHundred(): void
     {
@@ -387,10 +391,10 @@ final class McpTokenControllerTest extends TestCase
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
             /** @param array<string, mixed> $params */
-            static function (string $sql, array $params = []) use (&$seen): array {
+            static function (string $sql, array $params = []) use (&$seen): ?string {
                 $seen[] = $sql;
 
-                return [['cnt' => McpTokenService::MAX_ACTIVE_TOKENS_PER_USER]];
+                return null;
             },
         );
 
@@ -412,10 +416,13 @@ final class McpTokenControllerTest extends TestCase
         self::assertSame('mcp_tokens', $body['quota_kind'] ?? null);
         self::assertSame('on_release', $body['quota_reset'] ?? null);
 
-        self::assertCount(1, $seen, 'the ceiling is checked before anything is written.');
-        foreach ($seen as $sql) {
-            self::assertStringNotContainsString('INSERT INTO mcp_tokens', $sql);
-        }
+        self::assertCount(1, $seen, 'the refusal is one self-guarded statement.');
+        self::assertStringContainsString('INSERT INTO mcp_tokens', $seen[0]);
+        self::assertStringContainsString(
+            'standing.cnt < ' . McpTokenService::MAX_ACTIVE_TOKENS_PER_USER,
+            $seen[0],
+            'the write that was refused carried the ceiling in its own WHERE.',
+        );
     }
 
     // ------------------------------------------------------------------

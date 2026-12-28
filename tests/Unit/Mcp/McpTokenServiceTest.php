@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Mcp;
 
+use PDOException;
 use Phlix\Hub\Mcp\McpScopes;
 use Phlix\Hub\Mcp\McpTokenLimitExceededException;
 use Phlix\Hub\Mcp\McpTokenService;
+use Phlix\Shared\Database\MysqlError;
 use PHPUnit\Framework\TestCase;
 use Workerman\MySQL\Connection;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -32,22 +34,19 @@ final class McpTokenServiceTest extends TestCase
 
         /** @var array<string, mixed> $captured */
         $captured = [];
-        // S-hub-identity-04: mint now probes the standing-token count before
-        // the INSERT, so the double sees two queries. Only the INSERT leg's
-        // params may be captured; the count arm reports a roomy ceiling.
-        $db->expects(self::exactly(2))
+        // S-identity-024: the ceiling now rides INSIDE the write — mint is a
+        // SINGLE self-guarding INSERT ... SELECT, so the double sees one
+        // query. The driver's answer for a landed insert on this
+        // auto-increment-less CHAR(36) table is the string '0'
+        // (lastInsertId), which is what the fake hands back.
+        $db->expects(self::exactly(1))
             ->method('query')
-            ->willReturnCallback(function (string $sql, array $params) use (&$captured): array {
-                if (!str_contains($sql, 'INSERT INTO mcp_tokens')) {
-                    self::assertStringContainsString('COUNT(*) AS cnt', $sql);
-
-                    return [['cnt' => 0]];
-                }
-
+            ->willReturnCallback(function (string $sql, array $params) use (&$captured): string {
                 self::assertStringContainsString('INSERT INTO mcp_tokens', $sql);
+                self::assertStringContainsString('COUNT(*) AS cnt', $sql);
                 $captured = $params;
 
-                return [];
+                return '0';
             });
 
         $minted = (new McpTokenService($db))->mint('user-1', 'Claude Desktop', McpScopes::all());
@@ -66,7 +65,7 @@ final class McpTokenServiceTest extends TestCase
     public function testAMintedTokenCarriesThePrefixAndEnoughEntropy(): void
     {
         $db = $this->createMock(Connection::class);
-        $db->method('query')->willReturn([]);
+        $db->method('query')->willReturn('0');
         $service = new McpTokenService($db);
 
         $a = $service->mint('user-1', '', McpScopes::all())['token'];
@@ -86,10 +85,10 @@ final class McpTokenServiceTest extends TestCase
         /** @var array<string, mixed> $captured */
         $captured = [];
         $db->method('query')->willReturnCallback(
-            static function (string $sql, array $params) use (&$captured): array {
+            static function (string $sql, array $params) use (&$captured): string {
                 $captured = $params;
 
-                return [];
+                return '0';
             },
         );
 
@@ -102,7 +101,7 @@ final class McpTokenServiceTest extends TestCase
     public function testTheDefaultTtlIsLongButFinite(): void
     {
         $db = $this->createMock(Connection::class);
-        $db->method('query')->willReturn([]);
+        $db->method('query')->willReturn('0');
 
         $before = time();
         $minted = (new McpTokenService($db))->mint('user-1', '', McpScopes::all());
@@ -117,7 +116,7 @@ final class McpTokenServiceTest extends TestCase
     public function testANonPositiveTtlFallsBackToTheDefault(): void
     {
         $db = $this->createMock(Connection::class);
-        $db->method('query')->willReturn([]);
+        $db->method('query')->willReturn('0');
 
         $before = time();
         $minted = (new McpTokenService($db, 0))->mint('user-1', '', McpScopes::all());
@@ -488,9 +487,13 @@ final class McpTokenServiceTest extends TestCase
 
     /**
      * Minting a 21st standing token is refused and writes nothing (the
-     * refusal, not an eviction, is the finding's cure). The message names
-     * the ceiling AND the remedy (Minor 59's clarity law carries into
-     * exception prose even though only the human frame reaches the wire).
+     * refusal, not an eviction, is the finding's cure). S-identity-024 moved
+     * the enforcement INTO the write: the guarded INSERT selects its one row
+     * out of the standing-count and matches nothing at the ceiling, so the
+     * driver answers the zero-row INSERT with null — and that null IS the
+     * refusal. The message names the ceiling AND the remedy (Minor 59's
+     * clarity law carries into exception prose even though only the human
+     * frame reaches the wire).
      */
     public function testMcpTokenBoundsMintRefusesAtTheActiveTokenCeiling(): void
     {
@@ -499,10 +502,13 @@ final class McpTokenServiceTest extends TestCase
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
             /** @param mixed $params */
-            static function (string $sql, $params = null) use (&$seen): array {
+            static function (string $sql, $params = null) use (&$seen): ?string {
                 $seen[] = $sql;
 
-                return [['cnt' => McpTokenService::MAX_ACTIVE_TOKENS_PER_USER]];
+                // The driver's measured answer for a zero-row INSERT (vendor
+                // Connection::query() falls through to null when rowCount
+                // is 0): the guard matched nothing, nothing was written.
+                return null;
             },
         );
 
@@ -514,20 +520,25 @@ final class McpTokenServiceTest extends TestCase
             self::assertStringContainsString('revoking one frees a slot', $failure->getMessage());
         }
 
-        self::assertSame(1, count($seen), 'the refusal is checked BEFORE any write.');
-        self::assertStringContainsString('COUNT(*) AS cnt', $seen[0]);
-        self::assertStringContainsString('user_id = :user_id', $seen[0]);
+        self::assertSame(1, count($seen), 'the refusal is ONE statement — no check-then-insert window.');
+        self::assertStringContainsString('INSERT INTO mcp_tokens', $seen[0]);
+        self::assertStringContainsString('SELECT COUNT(*) AS cnt FROM mcp_tokens', $seen[0]);
+        self::assertStringContainsString('user_id = :guard_user_id', $seen[0]);
         self::assertStringContainsString('revoked_at IS NULL', $seen[0]);
         self::assertStringContainsString('expires_at > NOW()', $seen[0]);
-        foreach ($seen as $sql) {
-            self::assertStringNotContainsString('INSERT INTO mcp_tokens', $sql);
-        }
+        self::assertStringContainsString(
+            'standing.cnt < ' . McpTokenService::MAX_ACTIVE_TOKENS_PER_USER,
+            $seen[0],
+        );
     }
 
     /**
-     * Dark rows (revoked or expired) never occupy a slot: the count probe is
-     * exactly the standing condition validate() enforces, so a user who
-     * revokes 19 of 20 tokens can mint again immediately.
+     * Dark rows (revoked or expired) never occupy a slot: the guard's COUNT
+     * predicate is exactly the standing condition validate() enforces, so a
+     * user who revokes 19 of 20 tokens frees those slots and can mint again
+     * immediately. S-identity-024: the predicate rides INSIDE the single
+     * guarded INSERT — the exact derived-table shape is pinned so a future
+     * edit that loosens it to count all rows reddens here.
      */
     public function testMcpTokenBoundsCeilingCountsOnlyStandingRows(): void
     {
@@ -535,36 +546,146 @@ final class McpTokenServiceTest extends TestCase
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
             /** @param mixed $params */
-            static function (string $query, $params = null) use (&$sql): array {
-                if (str_contains($query, 'COUNT(*)')) {
-                    $sql = $query;
-                }
+            static function (string $query, $params = null) use (&$sql): string {
+                $sql = $query;
 
-                return [];
+                return '0';
             },
         );
 
         (new McpTokenService($db))->mint('user-1', 'ok', McpScopes::all());
 
-        self::assertStringContainsString('revoked_at IS NULL', $sql);
-        self::assertStringContainsString('expires_at > NOW()', $sql);
-        // A malformed read-back is 0 (fail-open on an abuse bound, never on
-        // an auth law): the mint above proceeded despite the [] count arm.
+        self::assertStringContainsString(
+            'FROM (SELECT COUNT(*) AS cnt FROM mcp_tokens'
+                . ' WHERE user_id = :guard_user_id AND revoked_at IS NULL AND expires_at > NOW()) AS standing',
+            $sql,
+        );
+        // A mint proceeds on the driver's landed answer even though the
+        // ceiling arm never matched zero (fail-open on an abuse bound was
+        // never the point once the bound became structural).
         self::assertStringNotContainsString('revoked_at =', $sql);
     }
 
     /**
-     * Some drivers hand COUNT(*) back as a numeric string; the ceiling must
-     * still bind, and one-below must still mint.
+     * S-identity-024 driver-shape pin: the landed-vs-refused signal is the
+     * INSERT's own answer, and the LANDED answer on this auto-increment-less
+     * CHAR(36) table is the falsy string '0' (lastInsertId). A truthiness
+     * regression (`if (!$landed)`) would refuse every successful mint on
+     * that '0' and redden the first leg; the strict `=== null` keeps the
+     * refusal honest on the second.
      */
-    public function testMcpTokenBoundsCeilingHonoursAStringTypedCount(): void
+    public function testMcpTokenBoundsHonoursTheFalsyStringLandedAnswer(): void
     {
-        $db = $this->createMock(Connection::class);
-        $db->method('query')
-            ->willReturn([['cnt' => (string) McpTokenService::MAX_ACTIVE_TOKENS_PER_USER]]);
+        $landedDb = $this->createMock(Connection::class);
+        $landedDb->method('query')->willReturn('0');
+
+        $minted = (new McpTokenService($landedDb))->mint('user-1', 'x', McpScopes::all());
+        self::assertStringStartsWith(McpTokenService::TOKEN_PREFIX, $minted['token']);
+
+        $refusedDb = $this->createMock(Connection::class);
+        $refusedDb->method('query')->willReturn(null);
 
         $this->expectException(McpTokenLimitExceededException::class);
+        (new McpTokenService($refusedDb))->mint('user-1', 'x', McpScopes::all());
+    }
+
+    /**
+     * THE CONCURRENCY CURE (hub-identity-027): a racing loser of the guarded
+     * INSERT can be killed as the InnoDB deadlock victim (40001/1213) rather
+     * than blocked to a refusal — measured live on the real-DB race leg.
+     * The victim wrote NOTHING, so mint re-runs the identical statement up
+     * to three times: here the first answer is a wire deadlock and the
+     * second is the driver's landed '0', and the mint must return normally
+     * after exactly two queries.
+     */
+    public function testMintRetriesAWireDeadlockAndLandsOnTheSecondAttempt(): void
+    {
+        $deadlock = new PDOException(
+            'SQL:INSERT INTO mcp_tokens ... SQLSTATE[40001]: Serialization failure: 1213 '
+                . 'Deadlock found when trying to get lock; try restarting transaction',
+            40001,
+        );
+        $deadlock->errorInfo = ['40001', 1213, 'Deadlock found when trying to get lock'];
+
+        $calls = 0;
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::exactly(2))
+            ->method('query')
+            ->willReturnCallback(
+                /** @param mixed $params */
+                static function (string $sql, $params = null) use (&$calls, $deadlock): string {
+                    $calls++;
+                    if ($calls === 1) {
+                        throw $deadlock;
+                    }
+
+                    return '0';
+                },
+            );
+
+        $minted = (new McpTokenService($db))->mint('user-1', 'race loser', McpScopes::all());
+
+        self::assertStringStartsWith(McpTokenService::TOKEN_PREFIX, $minted['token']);
+        self::assertSame(2, $calls, 'the retried mint re-issues the SAME guarded statement');
+    }
+
+    /**
+     * The retry arm is wire-identified ONLY: a gone-away (2006) may have
+     * LANDED server-side, and re-issuing the mint would collide on its own
+     * PRIMARY KEY — so it propagates untouched on the first throw, exactly
+     * as the ServerReaper/KeySweeper family pins demand.
+     */
+    public function testMintNeverRetriesANonDeadlockFailure(): void
+    {
+        $gone = new PDOException('SQL:INSERT INTO mcp_tokens ... MySQL server has gone away', 2006);
+        $gone->errorInfo = ['HY000', 2006, 'MySQL server has gone away'];
+
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::once())
+            ->method('query')
+            ->willThrowException($gone);
+
+        $this->expectException(PDOException::class);
         (new McpTokenService($db))->mint('user-1', 'x', McpScopes::all());
+    }
+
+    /**
+     * The ladder is BOUNDED: three wire deadlocks exhaust it and the last
+     * failure propagates — a persistently contended ceiling must surface
+     * honestly, never spin.
+     */
+    public function testMintDeadlockRetryIsBounded(): void
+    {
+        $deadlock = static function (): PDOException {
+            $e = new PDOException(
+                'SQL:INSERT INTO mcp_tokens ... SQLSTATE[40001]: Serialization failure: 1213 '
+                    . 'Deadlock found when trying to get lock; try restarting transaction',
+                40001,
+            );
+            $e->errorInfo = ['40001', 1213, 'Deadlock found when trying to get lock'];
+
+            return $e;
+        };
+
+        $calls = 0;
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::exactly(3))
+            ->method('query')
+            ->willReturnCallback(
+                /** @param mixed $params */
+                static function (string $sql, $params = null) use (&$calls, $deadlock): string {
+                    $calls++;
+
+                    throw $deadlock();
+                },
+            );
+
+        try {
+            (new McpTokenService($db))->mint('user-1', 'x', McpScopes::all());
+            self::fail('an exhausted deadlock ladder must propagate the last failure');
+        } catch (PDOException $failure) {
+            self::assertSame(1213, MysqlError::driverCode($failure->errorInfo));
+        }
     }
 
     public function testMcpTokenBoundsOneBelowTheCeilingStillMints(): void
@@ -574,17 +695,20 @@ final class McpTokenServiceTest extends TestCase
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
             /** @param mixed $params */
-            static function (string $sql, $params = null) use (&$seen): array {
+            static function (string $sql, $params = null) use (&$seen): string {
                 $seen[] = $sql;
 
-                return [['cnt' => McpTokenService::MAX_ACTIVE_TOKENS_PER_USER - 1]];
+                // 19 standing tokens ⇒ the guard's WHERE matches the derived
+                // row, the INSERT writes it, and the driver answers with the
+                // string '0' (lastInsertId on an auto-increment-less table).
+                return '0';
             },
         );
 
         $minted = (new McpTokenService($db))->mint('user-1', 'last slot', McpScopes::all());
 
         self::assertStringStartsWith(McpTokenService::TOKEN_PREFIX, $minted['token']);
-        self::assertSame(2, count($seen), 'count probe first, then the INSERT.');
-        self::assertStringContainsString('INSERT INTO mcp_tokens', $seen[1]);
+        self::assertSame(1, count($seen), 'the whole mint is one self-guarded statement.');
+        self::assertStringContainsString('INSERT INTO mcp_tokens', $seen[0]);
     }
 }

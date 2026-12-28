@@ -11,8 +11,10 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Mcp;
 
+use PDOException;
 use Phlix\Hub\Common\Database\KeySweeper;
 use Phlix\Hub\Common\Support\Ids;
+use Phlix\Shared\Database\MysqlError;
 use Workerman\MySQL\Connection;
 
 use function hash;
@@ -139,8 +141,35 @@ final class McpTokenService
      * you no longer use, then mint. ACTIVE means unrevoked and unexpired —
      * rows the auth path could never authenticate again (revoked, or past
      * expires_at) never occupy a slot.
+     *
+     * S-identity-024 (finding hub-identity-027) moved the bound's ENFORCEMENT
+     * into the write itself: {@see self::mint()} carries the ceiling as the
+     * WHERE of a guarded INSERT, so the bound is held by the SQL, not by a
+     * preceding count read, and it survives two mints racing for the last
+     * slot.
      */
     public const int MAX_ACTIVE_TOKENS_PER_USER = 20;
+
+    /**
+     * Serialization retries for the guarded mint INSERT — the same three-try
+     * ladder as {@see KeySweeper::sweep()} and
+     * {@see \Phlix\Hub\ServerReaper::runWithDeadlockRetry()}, so the family
+     * keeps ONE backstop number rather than inventing a fourth.
+     *
+     * S-identity-024 (measured on the real-DB leg): two racing
+     * `INSERT ... SELECT` scans on one user's index range can DEADLOCK —
+     * each holds shared next-key locks from its scan while asking an insert
+     * intention lock the other's scan blocks — and InnoDB kills one side
+     * (SQLSTATE 40001 / errno 1213). The victim wrote NOTHING (its statement
+     * rolled back), so re-running the identical statement is safe, and after
+     * the winner commits the retry's guard counts the winner's row, matches
+     * nothing, and the loser surfaces as the honest
+     * {@see McpTokenLimitExceededException} — a 409 quota frame on the wire,
+     * never a raw 500. Only wire-identified deadlocks retry (see
+     * {@see self::isDeadlockError()}); any other failure propagates
+     * untouched, exactly as the two sibling ladders behave.
+     */
+    private const int MINT_MAX_ATTEMPTS = 3;
 
     /** @var Connection Async MySQL connection used for all queries. */
     private Connection $db;
@@ -180,11 +209,24 @@ final class McpTokenService
      * responsible for having authenticated `$userId` first; this method trusts
      * its argument, exactly as `ClientRelayTokenService::mint()` does.
      *
-     * The mint is refused once the user already holds
-     * {@see self::MAX_ACTIVE_TOKENS_PER_USER} standing tokens — see the const
-     * docblock for why this surface refuses rather than evicts. ACTIVE means
+     * The ceiling is enforced BY THE STATEMENT, not by a prior read
+     * (S-identity-024): the INSERT selects its one row out of a derived COUNT
+     * of the user's ACTIVE tokens and matches nothing once
+     * {@see self::MAX_ACTIVE_TOKENS_PER_USER} are standing — see the const
+     * docblock for why this surface refuses rather than evicts. The old
+     * check-then-insert shape left a window between probe and write in which
+     * two concurrent mints could both see room and both land; in the guarded
+     * shape InnoDB serialises rival scans — an INSERT ... SELECT that reads
+     * its own target table takes exclusive locks on the rows read — so the
+     * loser resumes after the winner's commit, counts the winner's row, and
+     * writes nothing. Zero affected rows IS the refusal. ACTIVE means
      * unrevoked and unexpired (`revoked_at IS NULL AND expires_at > NOW()`):
      * rows the auth path could never authenticate again do not occupy a slot.
+     * A deadlock victim of the race (40001/1213) is retried on the same
+     * statement up to {@see self::MINT_MAX_ATTEMPTS} times — the victim
+     * wrote nothing, and the retry's guard sees the winner's committed row —
+     * so the boundary loser is refused with this exception rather than with
+     * a raw serialization failure.
      *
      * @param string       $userId Hub user UUID the token authenticates as.
      * @param string       $name   Operator-supplied label for the token list.
@@ -194,38 +236,82 @@ final class McpTokenService
      *         The row id, the plaintext token, its absolute Unix expiry, and
      *         the scopes actually granted (after {@see McpScopes} filtering).
      *
-     * @throws McpTokenLimitExceededException when the user's standing-token
-     *         ceiling is already reached and no row was written.
+     * @throws McpTokenLimitExceededException when the guarded INSERT wrote no
+     *         row — the user's standing-token ceiling was already reached and
+     *         nothing was persisted. A deadlock victim of the race (40001/1213)
+     *         is retried on the same statement up to
+     *         {@see self::MINT_MAX_ATTEMPTS} times, so the boundary loser is
+     *         refused with THIS exception rather than with a raw
+     *         serialization failure.
      */
     public function mint(string $userId, string $name, array $scopes): array
     {
         $granted = McpScopes::parse(McpScopes::toStorage($scopes));
 
-        $standing = $this->countActiveForUser($userId);
-        if ($standing >= self::MAX_ACTIVE_TOKENS_PER_USER) {
+        $token = self::TOKEN_PREFIX . Ids::token();
+        $id = Ids::uuidV4();
+        $expiresAt = time() + $this->ttlSeconds;
+
+        // The ceiling rides INSIDE the write. The COUNT lives in a derived
+        // table in the SELECT's FROM clause — the one same-table shape MySQL
+        // permits for INSERT ... SELECT (a subquery naming the target table
+        // raises 1093). Every placeholder name appears exactly once: the
+        // vendored workerman/mysql driver binds named params POSITIONALLY, so
+        // the guard's owner id travels under its own name (`guard_user_id`),
+        // bound to the same value as the row's `user_id`.
+        $landed = false;
+        for ($attempt = 1; $attempt <= self::MINT_MAX_ATTEMPTS; $attempt++) {
+            try {
+                /** @var mixed $answer */
+                $answer = $this->db->query(
+                    'INSERT INTO mcp_tokens (id, token_hash, user_id, name, scopes, expires_at)'
+                        . ' SELECT :id, :token_hash, :user_id, :name, :scopes, FROM_UNIXTIME(:expires_at)'
+                        . ' FROM (SELECT COUNT(*) AS cnt FROM mcp_tokens'
+                        . ' WHERE user_id = :guard_user_id AND revoked_at IS NULL AND expires_at > NOW()) AS standing'
+                        . ' WHERE standing.cnt < ' . self::MAX_ACTIVE_TOKENS_PER_USER,
+                    [
+                        'id' => $id,
+                        'token_hash' => $this->hashToken($token),
+                        'user_id' => $userId,
+                        'name' => $name,
+                        'scopes' => McpScopes::toStorage($granted),
+                        'expires_at' => $expiresAt,
+                        'guard_user_id' => $userId,
+                    ],
+                );
+
+                // Driver contract for the INSERT arm (vendor
+                // Connection::query()): a row-count above zero answers with
+                // lastInsertId() — the STRING '0' on this auto-increment-less
+                // CHAR(36) table — and a zero-row insert answers with null.
+                // Only null means "the guard matched nothing", so the test is
+                // against null rather than truthiness: a truthiness check
+                // would refuse every successful mint on the falsy '0' a
+                // LANDED insert carries (the same contract
+                // AuthManager::electFirstAdminAtomically documents at its
+                // guard row).
+                $landed = $answer !== null;
+                break;
+            } catch (PDOException $failure) {
+                if ($attempt === self::MINT_MAX_ATTEMPTS || !self::isDeadlockError($failure)) {
+                    throw $failure;
+                }
+                // Retry: the victim's statement rolled back having written
+                // nothing; the re-run's guard scan sees the winner's committed
+                // row (a locking read reads the LATEST committed version, not
+                // the rolled-back snapshot) and refuses cleanly.
+            }
+        }
+
+        // $landed was decided inside the ladder by the driver contract
+        // documented there: null from query() IS the refusal.
+        if (!$landed) {
             throw new McpTokenLimitExceededException(
                 'MCP token mint refused: this user already holds '
                     . self::MAX_ACTIVE_TOKENS_PER_USER . ' active tokens'
                     . ' (revoking one frees a slot)',
             );
         }
-
-        $token = self::TOKEN_PREFIX . Ids::token();
-        $id = Ids::uuidV4();
-        $expiresAt = time() + $this->ttlSeconds;
-
-        $this->db->query(
-            'INSERT INTO mcp_tokens (id, token_hash, user_id, name, scopes, expires_at)'
-                . ' VALUES (:id, :token_hash, :user_id, :name, :scopes, FROM_UNIXTIME(:expires_at))',
-            [
-                'id' => $id,
-                'token_hash' => $this->hashToken($token),
-                'user_id' => $userId,
-                'name' => $name,
-                'scopes' => McpScopes::toStorage($granted),
-                'expires_at' => $expiresAt,
-            ],
-        );
 
         return [
             'id' => $id,
@@ -236,37 +322,28 @@ final class McpTokenService
     }
 
     /**
-     * How many ACTIVE tokens a user currently holds.
+     * Is this PDOException the InnoDB deadlock the mint ladder may retry?
      *
-     * The predicate is exactly the standing condition {@see validate()}
-     * enforces (unrevoked, unexpired) so the ceiling counts the rows that can
-     * still authenticate — dark rows never occupy a slot and the sweeper
-     * removes them. A malformed read-back is treated as zero: this is an
-     * abuse-bound ceiling on a fully-authenticated self-service surface, not
-     * an authentication law, so a driver-shape quirk must not deny a user
-     * their own mint.
-     *
-     * @param string $userId Hub user UUID to count standing tokens for.
+     * Wire identity ONLY, the HUB-m56 sweep law: the canonical
+     * {@see MysqlError::driverCode()} over the raw `errorInfo` triple, then
+     * over the vendor re-wrap's rendered message (the estate's two shapes,
+     * per the MysqlError class doc), and finally the SQLSTATE-as-code the
+     * re-wrap carries. English prose is consulted nowhere — retrying on a
+     * sentence the server never promised to speak is the conviction
+     * ServerReaper's pin removed, and for THIS site it would be worse than
+     * cosmetic: a text-triggered retry of a statement that actually LANDED
+     * (a lost-response gone-away) would collide on the minted row's own
+     * PRIMARY KEY. A wire-identified 1213 alone guarantees nothing was
+     * written, which is what makes the re-run safe.
      */
-    private function countActiveForUser(string $userId): int
+    private static function isDeadlockError(PDOException $failure): bool
     {
-        /** @var mixed $rows */
-        $rows = $this->db->query(
-            'SELECT COUNT(*) AS cnt FROM mcp_tokens'
-                . ' WHERE user_id = :user_id'
-                . ' AND revoked_at IS NULL'
-                . ' AND expires_at > NOW()',
-            ['user_id' => $userId],
-        );
-
-        if (!is_array($rows) || !isset($rows[0]) || !is_array($rows[0])) {
-            return 0;
+        $code = MysqlError::driverCode($failure->errorInfo) ?? MysqlError::driverCode($failure->getMessage());
+        if ($code !== null) {
+            return MysqlError::isDeadlock($code);
         }
 
-        /** @var mixed $count */
-        $count = $rows[0]['cnt'] ?? null;
-
-        return is_numeric($count) ? (int) $count : 0;
+        return (string) $failure->getCode() === MysqlError::SQLSTATE_SERIALIZATION_FAILURE;
     }
 
     /**
