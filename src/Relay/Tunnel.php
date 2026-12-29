@@ -30,9 +30,11 @@ use Workerman\Timer;
 
 use function array_shift;
 use function count;
+use function error_log;
 use function is_array;
 use function is_string;
 use function json_encode;
+use function sprintf;
 use function strlen;
 
 /**
@@ -45,9 +47,10 @@ use function strlen;
  * ## Channel multiplexing (multi-client)
  *
  * Each {@see ClientConnection} attached to this tunnel is assigned a stable,
- * monotonically increasing uint32 **channel id** (1, 2, 3, …). The channel id
- * travels in the frame's `seq` field (see {@see RelayFrame}) on every
- * client-scoped frame:
+ * monotonically increasing uint32 **channel id** (1, 2, 3, …, wrapping at
+ * {@see MAX_CHANNEL_ID} and skipping ids still held by live channels —
+ * hub-tunnel-075). The channel id travels in the frame's `seq` field (see
+ * {@see RelayFrame}) on every client-scoped frame:
  *
  *   - CLIENT_CONNECT / CLIENT_DISCONNECT carry the client's channel id, so the
  *     server can open/close the matching local connection.
@@ -119,7 +122,6 @@ final class Tunnel implements TunnelInterface
         $this->nextChannelId = 0;
         $this->openedAt = (int) MonotonicClock::now();
         $this->lastFrameAt = (int) MonotonicClock::now();
-        $this->seq = 0;
         $this->status = self::STATUS_PENDING;
     }
 
@@ -146,7 +148,8 @@ final class Tunnel implements TunnelInterface
     private array $channelClients;
 
     /**
-     * @var int Highest channel id assigned so far (channels start at 1).
+     * @var int Channel-id cursor — the last id handed out (channels start at 1;
+     *          the cursor WRAPS at {@see MAX_CHANNEL_ID}, hub-tunnel-075).
      */
     private int $nextChannelId;
 
@@ -163,14 +166,6 @@ final class Tunnel implements TunnelInterface
      *          a tunnel.
      */
     public int $lastFrameAt;
-
-    /**
-     * @var int Legacy per-tunnel counter. No longer used for frame routing —
-     *          client-scoped frames carry a per-client channel id in `seq`
-     *          (see {@see registerClient()} / {@see RelayFrame}). Retained at 0
-     *          for diagnostics/back-compat; not incremented.
-     */
-    public int $seq;
 
     /**
      * @var string Current tunnel status (STATUS_PENDING|STATUS_ACTIVE|STATUS_CLOSING|STATUS_CLOSED).
@@ -248,6 +243,24 @@ final class Tunnel implements TunnelInterface
      * the same `backpressure_overflow` close well inside the 256M worker limit.
      */
     public const MAX_PENDING_BYTES = 33554432;
+
+    /**
+     * Largest channel id the wire can carry: the channel id travels in the
+     * frame's uint32 `seq` field and the codec refuses seq > 0xFFFFFFFF
+     * ({@see FrameDecoder::encodeFrame()}). hub-tunnel-075: the allocation
+     * cursor in {@see registerClient()} WRAPS at this bound and skips ids
+     * still held by live channels — it can never emit an id the wire rejects.
+     */
+    public const MAX_CHANNEL_ID = 0xFFFFFFFF;
+
+    /**
+     * How many candidate ids a post-wrap allocation scan may probe before the
+     * registration is refused. Live channels are bounded by the hub's
+     * connection slots, so this many consecutive in-use ids means the id
+     * space is genuinely saturated, not merely fragmented — and the bounded
+     * scan can never spin the event loop.
+     */
+    private const CHANNEL_ID_SCAN_LIMIT = 1024;
 
     /**
      * Drain-timer interval (seconds) for a throttled client's rate-limit backlog
@@ -844,6 +857,7 @@ final class Tunnel implements TunnelInterface
             $this->logger->error('Relay: high-priority queue full under backpressure, closing tunnel', [
                 'server_id' => $this->serverId,
                 'tunnel_id' => $this->tunnelId,
+                'queue' => 'high_priority',
                 'queue_size' => count($this->pendingHighPriorityFrames),
             ]);
             $this->close('backpressure_overflow');
@@ -932,6 +946,7 @@ final class Tunnel implements TunnelInterface
             $this->logger->error('Relay: body queue full under backpressure, closing tunnel', [
                 'server_id' => $this->serverId,
                 'tunnel_id' => $this->tunnelId,
+                'queue' => 'body',
                 'queue_size' => $this->bodyQueueTotal(),
             ]);
             $this->close('backpressure_overflow');
@@ -1301,6 +1316,7 @@ final class Tunnel implements TunnelInterface
             $this->logger->warning('Relay: throttled client queue full, closing channel', [
                 'server_id' => $this->serverId,
                 'tunnel_id' => $this->tunnelId,
+                'queue' => 'throttled_client',
                 'client_id' => $client->clientId,
                 'channel_id' => $channelId,
             ]);
@@ -1372,8 +1388,8 @@ final class Tunnel implements TunnelInterface
     /**
      * Arm the repeating throttle drain timer for a client if one is not already
      * running. {@see Timer::add} throws outside a Workerman event loop (e.g. under
-     * PHPUnit) — swallow that so unit tests can exercise the enqueue path; the
-     * drain itself is driven directly in tests. Idempotent.
+     * PHPUnit); the failure is logged and the enqueue path continues (hub-tunnel-062)
+     * — the drain itself is driven directly in tests. Idempotent.
      *
      * @param ClientConnection $client The throttled client.
      *
@@ -1392,9 +1408,12 @@ final class Tunnel implements TunnelInterface
                     $this->drainThrottled($client);
                 },
             );
-        } catch (Throwable) {
-            // Timer unavailable (outside the event loop / tests) — no-op.
+        } catch (Throwable $e) {
+            // Timer unavailable (outside the event loop / tests) — log and
+            // continue; the backlog stays bounded by MAX_CLIENT_QUEUE either
+            // way (hub-tunnel-062).
             $client->throttleDrainTimerId = null;
+            $this->logTimerArmFailure('throttle_drain', $e);
         }
     }
 
@@ -1482,6 +1501,7 @@ final class Tunnel implements TunnelInterface
             $this->logger->error('Relay: client queue full under backpressure, closing tunnel', [
                 'server_id' => $this->serverId,
                 'tunnel_id' => $this->tunnelId,
+                'queue' => 'client',
                 'client_id' => $client->clientId,
                 'channel_id' => $channelId,
             ]);
@@ -1574,9 +1594,10 @@ final class Tunnel implements TunnelInterface
      * Arm the one-shot safety timer for the current CLIENT backpressure episode
      * and store its id so it can be cancelled on drain
      * ({@see cancelClientBackpressureTimer}). Timer::add throws outside a
-     * Workerman event loop (e.g. under PHPUnit) — swallow that so unit tests can
-     * exercise the backpressure path; production always has a live loop. The
-     * timeout body lives in a named method so it is directly testable.
+     * Workerman event loop (e.g. under PHPUnit); the failure is logged and the
+     * backpressure path continues so unit tests can exercise it (hub-tunnel-062);
+     * production always has a live loop. The timeout body lives in a named
+     * method so it is directly testable.
      *
      * @return void
      */
@@ -1587,9 +1608,11 @@ final class Tunnel implements TunnelInterface
                 $this->clientBackpressureTimerId = null;
                 $this->handleClientBackpressureTimeout();
             }, [], false);
-        } catch (Throwable) {
-            // Timer unavailable (outside the event loop / tests) — no-op.
+        } catch (Throwable $e) {
+            // Timer unavailable (outside the event loop / tests) — log and
+            // continue (hub-tunnel-062).
             $this->clientBackpressureTimerId = null;
+            $this->logTimerArmFailure('client_backpressure', $e);
         }
     }
 
@@ -1765,9 +1788,9 @@ final class Tunnel implements TunnelInterface
      * Arm the one-shot safety timer for the current SERVER backpressure episode
      * and store its id so it can be cancelled on drain
      * ({@see cancelServerBackpressureTimer}). Timer::add throws outside a
-     * Workerman event loop (e.g. under PHPUnit) — swallow that so unit tests can
-     * exercise the path. The timeout body lives in a named method so it is
-     * directly testable.
+     * Workerman event loop (e.g. under PHPUnit); the failure is logged and the
+     * path continues so unit tests can exercise it (hub-tunnel-062). The
+     * timeout body lives in a named method so it is directly testable.
      *
      * @return void
      */
@@ -1778,9 +1801,11 @@ final class Tunnel implements TunnelInterface
                 $this->serverBackpressureTimerId = null;
                 $this->handleServerBackpressureTimeout();
             }, [], false);
-        } catch (Throwable) {
-            // Timer unavailable (outside the event loop / tests) — no-op.
+        } catch (Throwable $e) {
+            // Timer unavailable (outside the event loop / tests) — log and
+            // continue (hub-tunnel-062).
             $this->serverBackpressureTimerId = null;
+            $this->logTimerArmFailure('server_backpressure', $e);
         }
     }
 
@@ -1801,6 +1826,42 @@ final class Tunnel implements TunnelInterface
             // Timer unavailable (outside the event loop / tests) — no-op.
         }
         $this->serverBackpressureTimerId = null;
+    }
+
+    /**
+     * Record a contained {@see Timer::add()} failure, then continue.
+     *
+     * hub-tunnel-062: every safety-timer arm in this class catches the throw
+     * Timer::add produces outside a Workerman event loop (unit tests). The
+     * same throw in production means the event driver died and the safety
+     * timer the tunnel relies on was never armed — a silent swallow hid
+     * exactly that. Mirrors InboundHandshakeGuard::arm(): log-and-continue,
+     * with the same last-resort error_log() fallback as its emitGuardLog so a
+     * throwing log write cannot take down the Workerman callback this runs
+     * inside.
+     *
+     * @param string    $arm Which timer arm failed (log discriminator).
+     * @param Throwable $e   The caught Timer::add failure.
+     *
+     * @return void
+     */
+    private function logTimerArmFailure(string $arm, Throwable $e): void
+    {
+        try {
+            $this->logger->error('Relay: safety timer arm failed (no event loop?)', [
+                'server_id' => $this->serverId,
+                'tunnel_id' => $this->tunnelId,
+                'timer' => $arm,
+                'error' => $e->getMessage(),
+            ]);
+        } catch (Throwable $logFailure) {
+            error_log(sprintf(
+                '[phlix-hub] relay tunnel %s timer arm failed (%s); log write failed (%s)',
+                $arm,
+                $e->getMessage(),
+                $logFailure->getMessage(),
+            ));
+        }
     }
 
     /**
@@ -1868,10 +1929,21 @@ final class Tunnel implements TunnelInterface
             return;
         }
 
-        // Assign a stable channel id for this client (1, 2, 3, …) and record the
-        // channel → client mapping used to route server→client DATA frames.
-        $this->nextChannelId++;
-        $channelId = $this->nextChannelId;
+        // Assign a stable channel id for this client (1, 2, 3, …, wrapping at
+        // the uint32 wire bound) and record the channel → client mapping used
+        // to route server→client DATA frames. hub-tunnel-075: the id is
+        // allocated before any state mutation, so a saturated id space refuses
+        // the registration cleanly instead of emitting a frame the codec
+        // rejects mid-handshake.
+        $channelId = $this->allocateChannelId();
+        if ($channelId === null) {
+            $this->logger->error('Relay: channel id space exhausted, refusing client registration', [
+                'server_id' => $this->serverId,
+                'tunnel_id' => $this->tunnelId,
+                'client_id' => $client->clientId,
+            ]);
+            return;
+        }
         $client->channelId = $channelId;
         $this->channelClients[$channelId] = $client;
 
@@ -1900,6 +1972,35 @@ final class Tunnel implements TunnelInterface
             'client_id' => $client->clientId,
             'channel_id' => $channelId,
         ]);
+    }
+
+    /**
+     * Advance the channel-id cursor with a uint32 wrap (hub-tunnel-075),
+     * skipping ids still held by live channels.
+     *
+     * The cursor wraps to 1 at {@see MAX_CHANNEL_ID} — id 0 is the "no
+     * channel" sentinel ({@see removeClient()} guards on `$channelId > 0`),
+     * so it is never handed out. The scan is bounded by
+     * {@see CHANNEL_ID_SCAN_LIMIT} probes so a saturated space cannot spin
+     * the event loop.
+     *
+     * @return int|null A free channel id, or null when the bounded scan found
+     *                  none (id space saturated — the caller must refuse the
+     *                  registration).
+     */
+    private function allocateChannelId(): ?int
+    {
+        for ($probe = 0; $probe < self::CHANNEL_ID_SCAN_LIMIT; $probe++) {
+            $this->nextChannelId = $this->nextChannelId >= self::MAX_CHANNEL_ID
+                ? 1
+                : $this->nextChannelId + 1;
+
+            if (!isset($this->channelClients[$this->nextChannelId])) {
+                return $this->nextChannelId;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -2204,16 +2305,19 @@ final class Tunnel implements TunnelInterface
         ]);
 
         // One-shot grace timer (§0.4: `[], false` — must NOT repeat). Timer::add
-        // throws outside a Workerman event loop (e.g. under PHPUnit); swallow that
-        // so unit tests can exercise the drain path (they invoke
-        // handleDrainTimeout() directly). Production always has a live loop.
+        // throws outside a Workerman event loop (e.g. under PHPUnit); the failure
+        // is logged and the drain path continues (hub-tunnel-062) so unit tests
+        // can exercise it (they invoke handleDrainTimeout() directly). Production
+        // always has a live loop.
         try {
             $this->drainTimerId = Timer::add($graceSeconds, function (): void {
                 $this->drainTimerId = null;
                 $this->handleDrainTimeout();
             }, [], false);
-        } catch (Throwable) {
+        } catch (Throwable $e) {
+            // Timer unavailable — log and continue (hub-tunnel-062).
             $this->drainTimerId = null;
+            $this->logTimerArmFailure('reconnect_drain_grace', $e);
         }
     }
 

@@ -57,7 +57,11 @@ class TunnelTest extends TestCase
         $this->assertSame(Tunnel::STATUS_PENDING, $tunnel->status);
         $this->assertSame('server-123', $tunnel->serverId);
         $this->assertCount(0, $tunnel->clientConnections);
-        $this->assertSame(0, $tunnel->seq);
+        // S-tunnel-038 (hub-tunnel-057) recorded choice: the dead per-tunnel
+        // $seq property is DELETED, not stamped. It was never incremented and
+        // no wire path read it — client-scoped frames carry the per-client
+        // channel id in RelayFrame::$seq. The removed assertion pinned a
+        // vestigial zero; this comment is the close-audit stamp.
         $this->assertNotEmpty($tunnel->tunnelId);
     }
 
@@ -1702,11 +1706,30 @@ class TunnelTest extends TestCase
             ->method('closeSession')
             ->with('session-456', 'backpressure_overflow');
 
+        // hub-tunnel-063: the overflow close-log carries the queue discriminator
+        // so operators can tell WHICH backpressure leg fired. Recorded rather
+        // than strict-once because under PHPUnit the client-backpressure safety
+        // timer arm also fails and (hub-tunnel-062) logs its own error line.
+        /** @var list<array{0: string, 1: array<string, mixed>}> $errorCalls */
+        $errorCalls = [];
+        $this->logger->method('error')->willReturnCallback(
+            static function (string $message, array $context) use (&$errorCalls): void {
+                $errorCalls[] = [$message, $context];
+            }
+        );
+
         $max = (new \ReflectionClassConstant(Tunnel::class, 'MAX_CLIENT_QUEUE'))->getValue();
         self::assertIsInt($max, 'MAX_CLIENT_QUEUE is an integer constant');
         for ($i = 0; $i <= $max; $i++) {
             $tunnel->sendToClient($client->channelId, new RelayFrame(RelayFrameType::DATA, $client->channelId, 'x'));
         }
+
+        $overflow = array_values(array_filter(
+            $errorCalls,
+            static fn (array $call): bool => str_contains($call[0], 'client queue full under backpressure'),
+        ));
+        $this->assertCount(1, $overflow, 'exactly one client-queue overflow error');
+        $this->assertSame('client', $overflow[0][1]['queue'] ?? null, 'overflow leg discriminator present');
 
         $this->assertSame(Tunnel::STATUS_CLOSED, $tunnel->status);
     }
@@ -2346,10 +2369,15 @@ class TunnelTest extends TestCase
         $client = new ClientConnection($clientWs, 'server-123', 'client-1', $this->clientLogger, '', 8_000_000);
         $tunnel->registerClient($client);
 
-        // The overflow warning is logged (channel_id present).
+        // The overflow warning is logged (channel_id present) and carries the
+        // evict-leg discriminator (hub-tunnel-063).
         $this->logger->expects($this->atLeastOnce())
             ->method('warning')
-            ->with($this->stringContains('throttled client queue full'), $this->anything());
+            ->with(
+                $this->stringContains('throttled client queue full'),
+                $this->callback(static fn (array $ctx): bool => ($ctx['queue'] ?? null) === 'throttled_client'
+                    && isset($ctx['channel_id'])),
+            );
 
         // Pre-fill the channel's queue right up to the cap, then one more frame.
         $this->writePendingClientFrames($tunnel, [
@@ -2800,5 +2828,172 @@ class TunnelTest extends TestCase
         /** @var list<string> $delivered */
         $this->assertCount(1, $delivered, 'the backlog flush must deliver the queued frame');
         $this->assertSame($wire, $delivered[0], 'backlog flush must preserve the received wire bytes verbatim');
+    }
+
+    // ---------------------------------------------------------------------
+    // S-tunnel-038 — hub-tunnel-075 (channel-id uint32 wrap) and
+    // hub-tunnel-062 (Timer::add swallow arms log-and-continue).
+    // ---------------------------------------------------------------------
+
+    /**
+     * Boundary pin (hub-tunnel-075): the allocation cursor must reach the
+     * uint32 wire ceiling exactly and WRAP to 1 past it — never emit
+     * 2^32, which the codec refuses (FrameDecoder::encodeFrame throws on
+     * seq > 0xFFFFFFFF, taking the registration down mid-handshake).
+     */
+    public function testChannelIdWrapsAtUint32BoundInsteadOfOverflowing(): void
+    {
+        $tunnel = $this->activeTunnel();
+        $this->serverWs->method('send')->willReturn(true);
+
+        $max = (new \ReflectionClassConstant(Tunnel::class, 'MAX_CHANNEL_ID'))->getValue();
+        self::assertSame(0xFFFFFFFF, $max, 'the ceiling is the uint32 wire bound');
+        (new \ReflectionProperty($tunnel, 'nextChannelId'))->setValue($tunnel, $max - 1);
+
+        $client1 = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'c1', $this->clientLogger, '');
+        $client2 = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'c2', $this->clientLogger, '');
+        $tunnel->registerClient($client1);
+        $tunnel->registerClient($client2);
+
+        $this->assertSame($max, $client1->channelId, 'allocation must reach the uint32 ceiling exactly');
+        $this->assertSame(1, $client2->channelId, 'the allocation past the ceiling must wrap to 1, never 2^32');
+    }
+
+    /**
+     * Wrap hygiene: id 0 is the "no channel" sentinel and an id still held by
+     * a live channel must be skipped on wrap — a re-used id would cross-route
+     * two clients' DATA.
+     */
+    public function testChannelIdWrapSkipsIdsStillHeldByLiveChannels(): void
+    {
+        $tunnel = $this->activeTunnel();
+        $this->serverWs->method('send')->willReturn(true);
+
+        $max = (new \ReflectionClassConstant(Tunnel::class, 'MAX_CHANNEL_ID'))->getValue();
+        (new \ReflectionProperty($tunnel, 'nextChannelId'))->setValue($tunnel, $max - 1);
+
+        // The ceiling id itself is still live: the wrap must skip it.
+        $occupant = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'occupant', $this->clientLogger, '');
+        (new \ReflectionProperty($tunnel, 'channelClients'))->setValue($tunnel, [$max => $occupant]);
+
+        $client = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'c1', $this->clientLogger, '');
+        $tunnel->registerClient($client);
+
+        $this->assertSame(1, $client->channelId, 'wrap must skip the in-use ceiling id and land on the first free id');
+        $this->assertSame($occupant, $this->readChannelClients($tunnel)[$max], 'the live occupant keeps its channel');
+    }
+
+    /**
+     * Saturation: when the bounded scan finds no free id, the registration is
+     * REFUSED cleanly (error log, client left unregistered) instead of handing
+     * out an id the wire layer rejects.
+     */
+    public function testSaturatedChannelIdSpaceRefusesRegistration(): void
+    {
+        $tunnel = $this->activeTunnel();
+        $this->serverWs->expects($this->never())->method('send');
+
+        $limit = (new \ReflectionClassConstant(Tunnel::class, 'CHANNEL_ID_SCAN_LIMIT'))->getValue();
+        self::assertIsInt($limit, 'the scan bound is an integer constant');
+        (new \ReflectionProperty($tunnel, 'nextChannelId'))->setValue($tunnel, 0);
+
+        $occupant = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'occupant', $this->clientLogger, '');
+        (new \ReflectionProperty($tunnel, 'channelClients'))
+            ->setValue($tunnel, array_fill_keys(range(1, $limit), $occupant));
+
+        $this->logger->expects($this->once())
+            ->method('error')
+            ->with(
+                $this->stringContains('channel id space exhausted'),
+                $this->callback(static fn (array $ctx): bool => ($ctx['client_id'] ?? null) === 'c1'),
+            );
+
+        $client = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'c1', $this->clientLogger, '');
+        $tunnel->registerClient($client);
+
+        $this->assertSame(0, $client->channelId, 'a refused registration must leave the sentinel id untouched');
+        $this->assertCount(0, $tunnel->clientConnections, 'the refused client must not be attached');
+        $this->assertSame(Tunnel::STATUS_ACTIVE, $tunnel->status, 'refusal is per-registration, never a tunnel close');
+    }
+
+    /**
+     * hub-tunnel-062: a Timer::add failure on the CLIENT backpressure safety
+     * arm is logged and the backpressure path continues (log-and-continue like
+     * InboundHandshakeGuard::arm) — it must never be a silent swallow, and it
+     * must never take the tunnel down.
+     */
+    public function testClientBackpressureTimerArmFailureIsLoggedNotSwallowed(): void
+    {
+        $this->forceNoWorkermanRuntime();
+        self::assertStringStartsWith('throw:', $this->timerAddOutcome(), 'premise: Timer::add must take its throwing arm');
+
+        $tunnel = $this->activeTunnel();
+        $this->serverWs->method('send')->willReturn(true);
+
+        $this->logger->expects($this->once())
+            ->method('error')
+            ->with(
+                $this->stringContains('safety timer arm failed'),
+                $this->callback(static fn (array $ctx): bool => ($ctx['timer'] ?? null) === 'client_backpressure'
+                    && isset($ctx['error'])),
+            );
+
+        $clientWs = $this->createMock(TcpConnection::class);
+        $clientWs->method('send')->willReturn(false); // congested client
+        $client = new ClientConnection($clientWs, 'server-123', 'client-1', $this->clientLogger, '');
+        $tunnel->registerClient($client);
+        $tunnel->sendToClient($client->channelId, new RelayFrame(RelayFrameType::DATA, $client->channelId, 'x'));
+
+        // Log-and-continue: the frame was still re-queued and the tunnel lives.
+        $this->assertArrayHasKey($client->channelId, $this->readPendingClientFrames($tunnel));
+        $this->assertNull((new \ReflectionProperty($tunnel, 'clientBackpressureTimerId'))->getValue($tunnel));
+        $this->assertSame(Tunnel::STATUS_ACTIVE, $tunnel->status);
+    }
+
+    /**
+     * hub-tunnel-062: the throttle drain arm failure is likewise logged, and
+     * the timer id stays null (no stale id recorded for a timer that never
+     * armed). The backlog remains bounded either way.
+     */
+    public function testThrottleDrainTimerArmFailureIsLoggedNotSwallowed(): void
+    {
+        $this->forceNoWorkermanRuntime();
+        self::assertStringStartsWith('throw:', $this->timerAddOutcome(), 'premise: Timer::add must take its throwing arm');
+
+        $tunnel = $this->activeThrottleTunnel();
+
+        $this->logger->expects($this->once())
+            ->method('error')
+            ->with(
+                $this->stringContains('safety timer arm failed'),
+                $this->callback(static fn (array $ctx): bool => ($ctx['timer'] ?? null) === 'throttle_drain'),
+            );
+
+        $clientWs = $this->createMock(TcpConnection::class);
+        $client = new ClientConnection($clientWs, 'server-123', 'client-1', $this->clientLogger, '', 8_000_000);
+        $bucket = new TokenBucket(100.0, 100.0, 1000.0);
+        $bucket->spend(100.0); // empty at t=1000 → the drain leaves a backlog
+        $client->throttleBucket = $bucket;
+        $tunnel->registerClient($client);
+        $this->writePendingClientFrames($tunnel, [$client->channelId => ['x']]);
+
+        $drain = new \ReflectionMethod($tunnel, 'drainThrottled');
+        $drain->invoke($tunnel, $client, 1000.0);
+
+        $this->assertNull($client->throttleDrainTimerId, 'a failed arm must not record a timer id');
+        $this->assertSame(Tunnel::STATUS_ACTIVE, $tunnel->status);
+    }
+
+    /**
+     * Read the private channel-id → client routing map.
+     *
+     * @return array<int, ClientConnection>
+     */
+    private function readChannelClients(Tunnel $tunnel): array
+    {
+        $prop = new \ReflectionProperty($tunnel, 'channelClients');
+        /** @var array<int, ClientConnection> $value */
+        $value = $prop->getValue($tunnel);
+        return $value;
     }
 }
