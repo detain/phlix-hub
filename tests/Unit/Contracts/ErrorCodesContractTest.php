@@ -47,7 +47,7 @@ use const JSON_THROW_ON_ERROR;
 use const JSON_UNESCAPED_SLASHES;
 
 /**
- * Pins the hub's error-code vocabulary to `@phlix/contracts` v0.5.5 and
+ * Pins the hub's error-code vocabulary to `@phlix/contracts` v0.5.10 and
  * enforces the hub-side wire law: every literal the hub places on a
  * `code`/`error_code` wire field is a REGISTERED stable code.
  *
@@ -56,7 +56,7 @@ use const JSON_UNESCAPED_SLASHES;
  * The W3 emit-wave doctrine is error-code-first: stable registered codes on
  * the wire, English text as debug fallback. The SSOT vocabulary is
  * `@phlix/contracts` `dist/error-codes.json` (205 codes / 37 domains at
- * v0.5.5). This test is the hub half of the vendored-fixture law modelled on
+ * v0.5.10). This test is the hub half of the vendored-fixture law modelled on
  * {@see \Phlix\Hub\Tests\Unit\Mcp\McpScopesContractTest}: same byte-copied
  * artifact, same one-line PIN, same anti-vacuity floor asserted BEFORE any
  * comparison, same fixture-honesty marker check, same hardcoded tag literal
@@ -158,7 +158,7 @@ final class ErrorCodesContractTest extends TestCase
      * `tests/fixtures/contracts/error-codes.PIN` and the re-vendored fixture
      * in one commit.
      */
-    private const string CONTRACT_TAG = 'v0.5.5';
+    private const string CONTRACT_TAG = 'v0.5.10';
 
     private const string FIXTURE = __DIR__ . '/../../fixtures/contracts/error-codes.json';
 
