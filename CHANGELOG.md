@@ -12,6 +12,44 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-tunnel-032] — Vestigial jwks_json/throttle_bps columns: projections dropped, migration 072 retires the columns — 2026-12-28
+
+- Finding hub-tunnel-049: three columns carried payload no live code read.
+  `servers.jwks_json` and `server_claims.jwks_json` are 002's NOT NULL blobs,
+  relaxed to NULL by 030 precisely because the code never populated them (007's
+  `public_key_jwk` is the real key); `relay_user_quotas.throttle_bps` (042) has
+  been frozen since 043 moved the durable throttle to `relay_user_settings`.
+  The three hot `server_claims` SELECTs in `ClaimRequestHandler` (the claim
+  `FOR UPDATE`, the poll, and the per-pairing dedupe scan) stopped projecting
+  `jwks_json` — they never consumed it, it rode the wire as dead payload.
+- Seat-drift disclosure: the finding named `ServerManageController.php:89` as
+  "still writes servers.jwks_json" — on disk that line is docblock prose in
+  the rename endpoint, which writes `server_name` ONLY (pinned by the
+  name-only-law test). The sole production writer of the blob columns was
+  already gone; the docblock was corrected to stop naming the retired column.
+- Migration 072 drops all three under the 054/058/071 replay-safe guard family
+  (per-column `information_schema.COLUMNS` probe: present -> plain
+  `ALTER TABLE ... DROP COLUMN`, gone -> `SELECT 0`). The seat's acceptance
+  offered "after a release of code-drop OR same migration with honest
+  docblock"; the plan call recorded here is SAME RELEASE — the hub deploys
+  code and migrations together, and the fresh-chain order (042 adds -> 043
+  backfill reads -> 072 drops) keeps the historical migration event intact.
+  043's debt-roster row (`docs/db-migration-debt.md`) is annotated: a
+  checksum-divergence re-apply of 043 now fails LOUD (1054 unknown column)
+  instead of silently resurrecting a stale period-scoped throttle — a wedged
+  chain an operator repairs beats a silent monthly-revert regression.
+- Tests: `DropVestigialDeadColumnsMigrationTest` pins the three guard arms,
+  the plain-DDL ban, zero `src/` references to `jwks_json`, the no-statement
+  pairing `relay_user_quotas` with `throttle_bps`, and 002/030/042
+  immutability. `DropVestigialDeadColumnsRealDbTest` walks both guard arms
+  against a real InnoDB and proves the chain end state. The throttle
+  integration test and the 043 data-migration runner test were re-armed for
+  the dropped column (the latter reconstructs the 042 shape to exercise the
+  043 SQL, then restores the end state); the claim fixtures that seeded
+  `jwks_json` no longer name it. `MigrationFileTest`'s roster gains 072;
+  `test-durations.json` hand-blessed for the new unit file per the
+  DurationCacheTracksSuiteTest law.
+
 ### Fixed [php85-wave] — R5's finding: the README carry landed after every gate artifact; HEAD tree re-measured on both legs — 2026-12-28
 
 - Commit `7d9d1b4c` (docs: carry README through the constraint lift, committed

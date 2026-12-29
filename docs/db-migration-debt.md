@@ -51,7 +51,7 @@ divergence never fires and the backfill never re-runs. Editing it to silence War
 
 | Site | Construct | Why it stays | RE-VERIFY-BY |
 | --- | --- | --- | --- |
-| `migrations/043_relay_user_settings.sql:47` | `ON DUPLICATE KEY UPDATE throttle_bps = VALUES(throttle_bps)` (engine Warning 1287 on MySQL 8.0.20+) | Cross-engine portability (MariaDB has no row-alias form) **and** checksum immutability: editing the applied file triggers the runner's warn + re-apply, and the re-run backfill reads a column that is no longer authoritative after `043` | 2027-06-04 |
+| `migrations/043_relay_user_settings.sql:47` | `ON DUPLICATE KEY UPDATE throttle_bps = VALUES(throttle_bps)` (engine Warning 1287 on MySQL 8.0.20+) | Cross-engine portability (MariaDB has no row-alias form) **and** checksum immutability: editing the applied file triggers the runner's warn + re-apply, and the re-run backfill reads a column that is no longer authoritative after `043`. **Hazard shape changed by `072` (hub-tunnel-049, 2026-12-28):** `072` drops `relay_user_quotas.throttle_bps` as the chain's end state, so a checksum-divergence re-apply of `043` now fails LOUD (1054 unknown column) and wedges the chain for operator repair instead of silently resurrecting a stale period-scoped throttle over the durable value — the safer failure. The file stays byte-frozen; `072` runs after `043` in filename order, so the historical apply and the fresh-chain replay are both unaffected. | 2027-06-04 |
 
 No other `VALUES()` upsert site exists in this repository's migrations; the remaining
 `VALUES()` text in `src/` is comment prose describing this very debt

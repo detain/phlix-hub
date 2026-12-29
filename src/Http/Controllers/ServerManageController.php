@@ -86,9 +86,12 @@ final class ServerManageController
      * `PATCH /api/v1/me/servers/{id}` — rename a claimed server.
      *
      * Updates the display name (servers.server_name) ONLY: the claim-flow
-     * fields (version, jwks_json, hostname_candidates_json, status) are
+     * fields (version, public_key_jwk, hostname_candidates_json, status) are
      * owned by the claim/heartbeat protocol and must never be reachable
-     * through a rename. The name law mirrors the claim flow byte-for-byte
+     * through a rename. (hub-tunnel-049 / S-tunnel-032: the vestigial JWKS
+     * blob column this list used to carry is gone — migration 072 drops it,
+     * and this statement never wrote it.) The name law mirrors the claim flow
+     * byte-for-byte
      * (ClaimRequestHandler): non-empty, at most 255 bytes; violations get
      * the registered 400 invalid_payload envelope with a constant message
      * (no operator-detail echo, no new wire vocabulary).

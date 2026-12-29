@@ -415,6 +415,14 @@ final class MigrationRunnerIntegrationTest extends RealDatabaseTestCase
      * `relay_user_settings` store, and the data migration preserves each user's
      * most-recent NON-DEFAULT throttle so no admin setting is lost — proving the
      * "throttle silently reverts to 3 Mbps on the 1st of the month" bug is fixed.
+     *
+     * hub-tunnel-049 (S-tunnel-032): migration 072 DROPS the rollup's dead
+     * `throttle_bps` column as the chain's end state, so this test first asserts
+     * that end state, then RECONSTRUCTS the 042 shape (the exact DDL 042 ran) to
+     * exercise 043's backfill SQL — the historical event under test, which on a
+     * fresh chain still runs mid-way, long before 072. The reconstructed column
+     * is dropped again in a `finally`, leaving the chain's end state (and the
+     * harness's schema fingerprint) exactly as it was found.
      */
     public function testThrottleSettingDataMigratesFromQuotasToDurableStore(): void
     {
@@ -424,42 +432,77 @@ final class MigrationRunnerIntegrationTest extends RealDatabaseTestCase
             $this->tableExists('relay_user_settings'),
             'relay_user_settings must exist after migration 043',
         );
-
-        // Seed a realistic pre-existing state on the OLD period-scoped rollup:
-        //  u-A: admin set 50 Mbps in an old month, then a NEW-month default row
-        //       was auto-created (the exact monthly-revert scenario) — 50 Mbps
-        //       must survive because we take the most-recent NON-default value.
-        //  u-B: admin set Unlimited (0) — must survive as 0, not the 3 Mbps default.
-        //  u-C: only ever default rows — nothing to preserve (no durable row).
-        $this->insertUser('u-A', 'alice', 'a@example.com');
-        $this->insertUser('u-B', 'bob', 'b@example.com');
-        $this->insertUser('u-C', 'carol', 'c@example.com');
-
-        $this->seedQuotaThrottle('u-A', '2026-05-01', 50000000);
-        $this->seedQuotaThrottle('u-A', '2026-06-01', 3000000);
-        $this->seedQuotaThrottle('u-B', '2026-06-01', 0);
-        $this->seedQuotaThrottle('u-C', '2026-06-01', 3000000);
-
-        // Run ONLY the data-migration statement from the shipped 043 file against
-        // the now-seeded rollup — this exercises the actual SQL. (When 043 ran as
-        // part of the chain it saw an empty relay_user_quotas and was a no-op, so
-        // it is this explicit invocation that is under test either way.)
-        $this->db->query($this->dataMigrationStatement());
-
-        self::assertSame(
-            50000000,
-            $this->settingsThrottle('u-A'),
-            'admin-set high cap must survive a calendar-month rollover',
+        self::assertFalse(
+            $this->rollupThrottleColumnPresent(),
+            'relay_user_quotas.throttle_bps must NOT survive the chain (migration 072 retires it)',
         );
-        self::assertSame(
-            0,
-            $this->settingsThrottle('u-B'),
-            'Unlimited (0) must be preserved, not coerced to the 3 Mbps default',
+
+        $this->db->query(
+            'ALTER TABLE relay_user_quotas'
+            . ' ADD COLUMN throttle_bps BIGINT UNSIGNED NOT NULL DEFAULT 3000000',
         );
-        self::assertNull(
-            $this->settingsThrottle('u-C'),
-            'a default-only user needs no durable row (the read falls back to the default)',
+        try {
+            // Seed a realistic pre-existing state on the OLD period-scoped rollup:
+            //  u-A: admin set 50 Mbps in an old month, then a NEW-month default row
+            //       was auto-created (the exact monthly-revert scenario) — 50 Mbps
+            //       must survive because we take the most-recent NON-default value.
+            //  u-B: admin set Unlimited (0) — must survive as 0, not the 3 Mbps default.
+            //  u-C: only ever default rows — nothing to preserve (no durable row).
+            $this->insertUser('u-A', 'alice', 'a@example.com');
+            $this->insertUser('u-B', 'bob', 'b@example.com');
+            $this->insertUser('u-C', 'carol', 'c@example.com');
+
+            $this->seedQuotaThrottle('u-A', '2026-05-01', 50000000);
+            $this->seedQuotaThrottle('u-A', '2026-06-01', 3000000);
+            $this->seedQuotaThrottle('u-B', '2026-06-01', 0);
+            $this->seedQuotaThrottle('u-C', '2026-06-01', 3000000);
+
+            // Run ONLY the data-migration statement from the shipped 043 file against
+            // the now-seeded rollup — this exercises the actual SQL. (When 043 ran as
+            // part of the chain it saw an empty relay_user_quotas and was a no-op, so
+            // it is this explicit invocation that is under test either way.)
+            $this->db->query($this->dataMigrationStatement());
+
+            self::assertSame(
+                50000000,
+                $this->settingsThrottle('u-A'),
+                'admin-set high cap must survive a calendar-month rollover',
+            );
+            self::assertSame(
+                0,
+                $this->settingsThrottle('u-B'),
+                'Unlimited (0) must be preserved, not coerced to the 3 Mbps default',
+            );
+            self::assertNull(
+                $this->settingsThrottle('u-C'),
+                'a default-only user needs no durable row (the read falls back to the default)',
+            );
+        } finally {
+            $this->db->query('ALTER TABLE relay_user_quotas DROP COLUMN throttle_bps');
+        }
+
+        self::assertFalse(
+            $this->rollupThrottleColumnPresent(),
+            'the reconstruction must leave the chain end state as it found it',
         );
+    }
+
+    /**
+     * Whether the rollup's retired throttle column is present in the live schema.
+     */
+    private function rollupThrottleColumnPresent(): bool
+    {
+        $rows = $this->db->query(
+            'SELECT COLUMN_NAME FROM information_schema.COLUMNS'
+            . ' WHERE TABLE_SCHEMA = :schema AND TABLE_NAME = :tbl AND COLUMN_NAME = :col',
+            [
+                'schema' => self::testDatabaseName(),
+                'tbl' => 'relay_user_quotas',
+                'col' => 'throttle_bps',
+            ],
+        );
+
+        return is_array($rows) && $rows !== [];
     }
 
     private function seedQuotaThrottle(string $userId, string $periodStart, int $throttleBps): void

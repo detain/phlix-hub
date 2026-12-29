@@ -1598,7 +1598,7 @@ A deployment running a non-default sql_mode must re-verify both paths.
 | `auth_token_sessions` | Session-family revocation store for the hub's JWT auth path (migration 055) — one row per device session, enabling per-device sign-out; migration 061 retired the unbounded revoked history (90-day retention sweep) and indexed the listing (`idx_ats_user_status_last`); migration 068 dropped the redundant standalone `idx_ats_user` — user-scoped reads ride the composites' left prefix |
 | `auth_refresh_grants` | Refresh-token reuse-detection ledger (migrations 055/056/068) — one row per minted refresh grant with its own `expires_at`, cascade-deleted with its session; migration 068 widened `jti` to `VARCHAR(64)`, the width 047 declares for the revoked-token ledger |
 | **Servers and libraries** | |
-| `servers` | Claimed media servers and their operational state (status, JWKS, hostname candidates) |
+| `servers` | Claimed media servers and their operational state (status, enrollment key `public_key_jwk`, hostname candidates); the vestigial `jwks_json` blob 002 declared is dropped by migration `072_drop_vestigial_dead_columns.sql` |
 | `server_claims` | Pending/paired claim codes minted during pairing |
 | `server_heartbeats` | Recent heartbeats for liveness and clock-skew detection |
 | `server_libraries` | Libraries reported by servers via heartbeat |

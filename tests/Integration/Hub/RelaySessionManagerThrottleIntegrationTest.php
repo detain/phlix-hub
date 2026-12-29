@@ -72,68 +72,45 @@ final class RelaySessionManagerThrottleIntegrationTest extends RealDatabaseTestC
         self::assertSame(1, $this->settingsRowCount('u-rt'), 'the upsert must keep exactly one row');
     }
 
-    public function testReadIgnoresPeriodScopedQuotaRollup(): void
+    /**
+     * hub-tunnel-049 (S-tunnel-032): the period-scoped rollup's dead
+     * `throttle_bps` column (042) is dropped by migration 072 — the old, buggy
+     * throttle home no longer exists in the schema at all, so the durable
+     * `relay_user_settings` store is the ONLY place a throttle can live. This
+     * replaces the earlier proof (seed the rollup, show the read ignores it):
+     * with the column gone, the "seed the rollup" leg is physically impossible
+     * and ignoring it is structural.
+     */
+    public function testRollupThrottleColumnIsGoneAndDurableStoreIsSoleHome(): void
     {
-        // Seed ONLY the period-scoped rollup (the old, buggy location) with a
-        // non-default throttle and NO durable row. The durable read must ignore it
-        // and fall back to the default — proving the throttle is no longer read
-        // from relay_user_quotas.
-        // Migration 063 added FK relay_user_quotas.user_id -> users(id): the
-        // period-scoped row below needs its parent user seeded first.
-        $this->db->query(
-            'INSERT INTO users (id, username, email, password_hash)'
-                . ' VALUES (:id, :username, :email, :pwd)',
-            [
-                'id' => 'u-legacy',
-                'username' => 'legacy-throttle-user',
-                'email' => 'legacy-throttle@example.com',
-                'pwd' => password_hash('irrelevant', PASSWORD_ARGON2ID),
-            ],
+        self::assertFalse(
+            $this->rollupThrottleColumnPresent(),
+            'relay_user_quotas.throttle_bps must NOT survive the chain (migration 072 retires it)',
         );
-        $this->seedQuotaThrottle('u-legacy', '2026-06-01', 77_000_000);
-        self::assertNull($this->settingsThrottle('u-legacy'), 'precondition: no durable row yet');
+
+        // The durable store round-trips normally against the post-072 schema:
+        // default for an unconfigured user, exact value once set.
         self::assertSame(
             RelaySessionManager::DEFAULT_THROTTLE_BPS,
-            $this->manager->getUserThrottleBps('u-legacy'),
-            'the read must come from the durable store, not the period-scoped rollup',
+            $this->manager->getUserThrottleBps('u-sole-home'),
         );
-
-        // Once an admin sets it durably, the durable value wins even though the
-        // stale period-scoped rollup still holds a different number.
-        $this->manager->setUserThrottle('u-legacy', 50_000_000);
-        self::assertSame(50_000_000, $this->manager->getUserThrottleBps('u-legacy'));
-        self::assertSame(
-            77_000_000,
-            $this->quotaThrottle('u-legacy', '2026-06-01'),
-            'the period-scoped rollup is left untouched by setUserThrottle',
-        );
+        $this->manager->setUserThrottle('u-sole-home', 50_000_000);
+        self::assertSame(50_000_000, $this->manager->getUserThrottleBps('u-sole-home'));
     }
 
-    private function seedQuotaThrottle(string $userId, string $periodStart, int $throttleBps): void
-    {
-        $this->db->query(
-            'INSERT INTO relay_user_quotas (user_id, period_start, throttle_bps)'
-            . ' VALUES (:user_id, :period_start, :throttle_bps)',
-            ['user_id' => $userId, 'period_start' => $periodStart, 'throttle_bps' => $throttleBps],
-        );
-    }
-
-    private function quotaThrottle(string $userId, string $periodStart): ?int
+    private function rollupThrottleColumnPresent(): bool
     {
         $rows = $this->db->query(
-            'SELECT throttle_bps FROM relay_user_quotas WHERE user_id = :user_id AND period_start = :ps',
-            ['user_id' => $userId, 'ps' => $periodStart],
+            'SELECT COLUMN_NAME FROM information_schema.COLUMNS'
+            . ' WHERE TABLE_SCHEMA = :schema AND TABLE_NAME = :tbl AND COLUMN_NAME = :col',
+            [
+                'schema' => self::testDatabaseName(),
+                'tbl' => 'relay_user_quotas',
+                'col' => 'throttle_bps',
+            ],
         );
-        return $this->firstThrottle($rows);
-    }
 
-    private function settingsThrottle(string $userId): ?int
-    {
-        $rows = $this->db->query(
-            'SELECT throttle_bps FROM relay_user_settings WHERE user_id = :user_id',
-            ['user_id' => $userId],
-        );
-        return $this->firstThrottle($rows);
+        return is_array($rows) && $rows !== [];
     }
 
     private function settingsRowCount(string $userId): int
@@ -147,20 +124,5 @@ final class RelaySessionManagerThrottleIntegrationTest extends RealDatabaseTestC
         }
         $row = $rows[0];
         return is_array($row) && is_numeric($row['c'] ?? null) ? (int) $row['c'] : 0;
-    }
-
-    /**
-     * @param mixed $rows
-     */
-    private function firstThrottle($rows): ?int
-    {
-        if (!is_array($rows) || $rows === []) {
-            return null;
-        }
-        $row = $rows[0];
-        if (!is_array($row) || !isset($row['throttle_bps']) || !is_numeric($row['throttle_bps'])) {
-            return null;
-        }
-        return (int) $row['throttle_bps'];
     }
 }

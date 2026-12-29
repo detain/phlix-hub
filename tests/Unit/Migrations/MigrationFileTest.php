@@ -129,6 +129,7 @@ final class MigrationFileTest extends TestCase
             '069_federation_session_reap_index.sql',
             '070_server_claims_dedupe_index.sql',
             '071_drop_shared_libraries.sql',
+            '072_drop_vestigial_dead_columns.sql',
         ];
 
         $files = array_map('basename', glob(self::MIGRATIONS_DIR . '/*.sql') ?: []);

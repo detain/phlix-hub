@@ -456,7 +456,7 @@ class ClaimRequestHandler
             // hashing, so the collation trick is retired with the column.
             /** @var list<array<string, mixed>> $rows */
             $rows = $this->db->query(
-                'SELECT id, user_id, server_name, version, jwks_json, '
+                'SELECT id, user_id, server_name, version, '
                 . 'hostname_candidates_json, protocol_version, public_key_jwk, status, expires_at, claimed_by, '
                 . 'claimed_at, paired_at, paired_server_id FROM server_claims WHERE claim_code_hash = :hash FOR '
                 . 'UPDATE',
@@ -655,7 +655,7 @@ class ClaimRequestHandler
     {
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
-            'SELECT id, user_id, server_name, version, jwks_json, '
+            'SELECT id, user_id, server_name, version, '
             . 'hostname_candidates_json, protocol_version, public_key_jwk, status, expires_at, claimed_by, '
             . 'claimed_at, paired_at, paired_server_id FROM server_claims WHERE id = :id',
             ['id' => $claimId],
@@ -952,7 +952,7 @@ class ClaimRequestHandler
         $fingerprint = $this->jwkFingerprint($publicKeyJwk);
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
-            'SELECT id, user_id, server_name, version, jwks_json, '
+            'SELECT id, user_id, server_name, version, '
              . 'hostname_candidates_json, protocol_version, public_key_jwk, status, expires_at, '
              . 'claimed_by, claimed_at, paired_at, paired_server_id FROM server_claims'
              . "\n             WHERE claimed_by IS NULL AND expires_at > :now"

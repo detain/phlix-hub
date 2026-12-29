@@ -306,6 +306,7 @@
         "tests/Unit/Mcp/WorkermanStreamTimersTest.php": 0.003,
         "tests/Unit/Migrations/AuthTokenSessionsCleanupMigrationTest.php": 0.002,
         "tests/Unit/Migrations/DropSharedLibrariesMigrationTest.php": 0.012,
+        "tests/Unit/Migrations/DropVestigialDeadColumnsMigrationTest.php": 0.02,
         "tests/Unit/Migrations/FederationSessionReapIndexMigrationTest.php": 0.002,
         "tests/Unit/Migrations/InviteLinksRevokedAtMigrationTest.php": 0.002,
         "tests/Unit/Migrations/LibraryIdChar36MigrationTest.php": 0.003,

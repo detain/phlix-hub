@@ -412,15 +412,14 @@ final class ClaimCodeHashRealDbTest extends RealDatabaseTestCase
     {
         $this->db->query(
             'INSERT INTO server_claims
-                (id, claim_code_hash, server_name, version, jwks_json, hostname_candidates_json,
+                (id, claim_code_hash, server_name, version, hostname_candidates_json,
                  public_key_jwk, protocol_version, expires_at, created_at)
-             VALUES (:id, :claim_code_hash, :server_name, :version, :jwks, :hosts, :jwk, :pv, :exp, :now)',
+             VALUES (:id, :claim_code_hash, :server_name, :version, :hosts, :jwk, :pv, :exp, :now)',
             [
                 'id' => $id,
                 'claim_code_hash' => self::hashOf($claimCode),
                 'server_name' => 'hash-flow',
                 'version' => '0.12.0',
-                'jwks' => '{}',
                 'hosts' => '[]',
                 'jwk' => json_encode(['kty' => 'OKP', 'crv' => 'Ed25519', 'x' => 'aaa'], JSON_THROW_ON_ERROR),
                 'pv' => 'v1',

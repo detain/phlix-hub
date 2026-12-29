@@ -120,16 +120,15 @@ final class ServerClaimCapLockRealDbTest extends RealDatabaseTestCase
         $lock->fetch(PDO::FETCH_ASSOC);
         $ins = $this->holder->prepare(
             'INSERT INTO servers
-                (id, user_id, server_name, version, jwks_json, public_key_jwk,
+                (id, user_id, server_name, version, public_key_jwk,
                  hostname_candidates_json, status, last_seen_at, created_at, enrolled_at)
-             VALUES (:id, :uid, :name, :ver, :jwks, :jwk, :hosts, \'online\', NOW(), NOW(), :ea)',
+             VALUES (:id, :uid, :name, :ver, :jwk, :hosts, \'online\', NOW(), NOW(), :ea)',
         );
         $ins->execute([
             'id'   => $this->uuid(),
             'uid'  => $userId,
             'name' => 'holder-transaction',
             'ver'  => '0.12.0',
-            'jwks' => '{}',
             'jwk'  => '{}',
             'hosts' => '[]',
             'ea'   => time(),
@@ -245,9 +244,9 @@ final class ServerClaimCapLockRealDbTest extends RealDatabaseTestCase
         // hashing arm.
         $this->db->query(
             'INSERT INTO server_claims
-                (id, claim_code_hash, server_name, version, jwks_json, hostname_candidates_json,
+                (id, claim_code_hash, server_name, version, hostname_candidates_json,
                  public_key_jwk, protocol_version, expires_at, created_at)
-             VALUES (:id, :claim_code_hash, :server_name, :version, :jwks, :hosts, :jwk, :pv, :exp, :now)',
+             VALUES (:id, :claim_code_hash, :server_name, :version, :hosts, :jwk, :pv, :exp, :now)',
             [
                 'id' => $id,
                 'claim_code_hash' => hash(
@@ -256,7 +255,6 @@ final class ServerClaimCapLockRealDbTest extends RealDatabaseTestCase
                 ),
                 'server_name' => 'cap-lock-probe',
                 'version' => '0.12.0',
-                'jwks' => '{}',
                 'hosts' => '[]',
                 'jwk' => json_encode(['kty' => 'OKP', 'crv' => 'Ed25519', 'x' => 'aaa'], JSON_THROW_ON_ERROR),
                 'pv' => 'v1',
