@@ -2847,11 +2847,12 @@ class TunnelTest extends TestCase
         $this->serverWs->method('send')->willReturn(true);
 
         $max = (new \ReflectionClassConstant(Tunnel::class, 'MAX_CHANNEL_ID'))->getValue();
+        self::assertIsInt($max, 'the ceiling constant is an integer');
         self::assertSame(0xFFFFFFFF, $max, 'the ceiling is the uint32 wire bound');
         (new \ReflectionProperty($tunnel, 'nextChannelId'))->setValue($tunnel, $max - 1);
 
-        $client1 = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'c1', $this->clientLogger, '');
-        $client2 = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'c2', $this->clientLogger, '');
+        $client1 = $this->newClient('c1');
+        $client2 = $this->newClient('c2');
         $tunnel->registerClient($client1);
         $tunnel->registerClient($client2);
 
@@ -2870,13 +2871,14 @@ class TunnelTest extends TestCase
         $this->serverWs->method('send')->willReturn(true);
 
         $max = (new \ReflectionClassConstant(Tunnel::class, 'MAX_CHANNEL_ID'))->getValue();
+        self::assertIsInt($max, 'the ceiling constant is an integer');
         (new \ReflectionProperty($tunnel, 'nextChannelId'))->setValue($tunnel, $max - 1);
 
         // The ceiling id itself is still live: the wrap must skip it.
-        $occupant = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'occupant', $this->clientLogger, '');
+        $occupant = $this->newClient('occupant');
         (new \ReflectionProperty($tunnel, 'channelClients'))->setValue($tunnel, [$max => $occupant]);
 
-        $client = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'c1', $this->clientLogger, '');
+        $client = $this->newClient('c1');
         $tunnel->registerClient($client);
 
         $this->assertSame(1, $client->channelId, 'wrap must skip the in-use ceiling id and land on the first free id');
@@ -2897,7 +2899,7 @@ class TunnelTest extends TestCase
         self::assertIsInt($limit, 'the scan bound is an integer constant');
         (new \ReflectionProperty($tunnel, 'nextChannelId'))->setValue($tunnel, 0);
 
-        $occupant = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'occupant', $this->clientLogger, '');
+        $occupant = $this->newClient('occupant');
         (new \ReflectionProperty($tunnel, 'channelClients'))
             ->setValue($tunnel, array_fill_keys(range(1, $limit), $occupant));
 
@@ -2908,7 +2910,7 @@ class TunnelTest extends TestCase
                 $this->callback(static fn (array $ctx): bool => ($ctx['client_id'] ?? null) === 'c1'),
             );
 
-        $client = new ClientConnection($this->createMock(TcpConnection::class), 'server-123', 'c1', $this->clientLogger, '');
+        $client = $this->newClient('c1');
         $tunnel->registerClient($client);
 
         $this->assertSame(0, $client->channelId, 'a refused registration must leave the sentinel id untouched');
@@ -2925,7 +2927,11 @@ class TunnelTest extends TestCase
     public function testClientBackpressureTimerArmFailureIsLoggedNotSwallowed(): void
     {
         $this->forceNoWorkermanRuntime();
-        self::assertStringStartsWith('throw:', $this->timerAddOutcome(), 'premise: Timer::add must take its throwing arm');
+        self::assertStringStartsWith(
+            'throw:',
+            $this->timerAddOutcome(),
+            'premise: Timer::add must take its throwing arm',
+        );
 
         $tunnel = $this->activeTunnel();
         $this->serverWs->method('send')->willReturn(true);
@@ -2958,7 +2964,11 @@ class TunnelTest extends TestCase
     public function testThrottleDrainTimerArmFailureIsLoggedNotSwallowed(): void
     {
         $this->forceNoWorkermanRuntime();
-        self::assertStringStartsWith('throw:', $this->timerAddOutcome(), 'premise: Timer::add must take its throwing arm');
+        self::assertStringStartsWith(
+            'throw:',
+            $this->timerAddOutcome(),
+            'premise: Timer::add must take its throwing arm',
+        );
 
         $tunnel = $this->activeThrottleTunnel();
 
@@ -2982,6 +2992,21 @@ class TunnelTest extends TestCase
 
         $this->assertNull($client->throttleDrainTimerId, 'a failed arm must not record a timer id');
         $this->assertSame(Tunnel::STATUS_ACTIVE, $tunnel->status);
+    }
+
+    /**
+     * A client with a fresh socket mock (unthrottled unless $throttleBps given).
+     */
+    private function newClient(string $clientId, int $throttleBps = 0): ClientConnection
+    {
+        return new ClientConnection(
+            $this->createMock(TcpConnection::class),
+            'server-123',
+            $clientId,
+            $this->clientLogger,
+            '',
+            $throttleBps,
+        );
     }
 
     /**
