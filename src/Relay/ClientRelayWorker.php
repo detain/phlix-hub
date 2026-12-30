@@ -577,10 +577,27 @@ final class ClientRelayWorker
         // refusal is a raw HTTP 403 before the `101` ({@see
         // RelayOriginGate}). An ABSENT Origin — a native client — passes.
         if (!$this->originGate->allowsUpgradeOrigin(self::upgradeHeader($request, 'origin'))) {
+            $refusalOrigin = self::upgradeHeader($request, 'origin') ?? '';
             $logger->warning('Relay: client WS upgrade refused, Origin not allowlisted', [
-                'origin' => self::upgradeHeader($request, 'origin') ?? '',
+                'origin' => $refusalOrigin,
             ]);
-            $connection->close(RelayOriginGate::REFUSAL_RESPONSE, true);
+            // r1 minor cure (S-tunnel-044): the estate's R2/R3 containment law
+            // (WebSocketCloseFrame::reject(), both arms) applies to this close
+            // too — it runs on a resident worker's callback funnel, and a
+            // dead-socket throw escaping here reaches ConnectionInterface::error
+            // → Worker::stopAll(250) and takes the worker, and every connection
+            // it serves, down. A peer already gone mid-handshake is the COMMON
+            // case for a refused origin. Contain it: attribute one error line,
+            // swallow; the connection is dying either way.
+            try {
+                $connection->close(RelayOriginGate::REFUSAL_RESPONSE, true);
+            } catch (Throwable $e) {
+                $logger->error(
+                    'Relay: client Origin refusal close failed — contained',
+                    ['origin' => $refusalOrigin, 'error' => $e->getMessage()],
+                );
+            }
+
             return;
         }
 

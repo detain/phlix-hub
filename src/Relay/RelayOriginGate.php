@@ -43,18 +43,30 @@ use InvalidArgumentException;
  *   port-mismatched `https://allowed.test:8443` against a listed
  *   `https://allowed.test`.
  * - **PRESENT but malformed → refuse (fail CLOSED).** A present `Origin`
- *   that is not a well-formed `scheme://host[:port]` — empty, the opaque
- *   `null` origin a sandboxed/file:// page sends, anything with a path,
- *   userinfo, query, fragment, wildcard, comma (duplicate merged headers),
- *   or whitespace — can never match an allowlist entry and is refused.
- *   This is a documented choice, not an oversight: the only clients that
- *   send a malformed Origin are non-conformant or hostile, and the
- *   absent-header path above already carries every legitimate native
- *   client, so there is no working deployment that fails closed here.
+ *   that, once surrounding whitespace is trimmed, is not a well-formed
+ *   `scheme://host[:port]` — empty, the opaque `null` origin a
+ *   sandboxed/file:// page sends, anything with a path, userinfo, query,
+ *   fragment, wildcard, comma (duplicate merged headers), or INTERNAL
+ *   whitespace (`https://allowed. test`) — can never match an allowlist
+ *   entry and is refused. This is a documented choice, not an oversight:
+ *   the only clients that send a malformed Origin are non-conformant or
+ *   hostile, and the absent-header path above already carries every
+ *   legitimate native client, so there is no working deployment that fails
+ *   closed here. Stated precisely about whitespace (r1 minor): leading and
+ *   trailing OWS is NOT a refusal case — the HTTP layer trims a header
+ *   value's surrounding whitespace before the gate ever sees it (vendor
+ *   `Protocols/Http.php`), and the `trim()` below mirrors that so a value
+ *   reaching this class from any other caller behaves identically. Thus
+ *   `' https://allowed.test '` matches; what fails closed is a value that
+ *   is still not an origin after trimming.
  * - **Empty allowlist → refuse every PRESENT origin, allow every ABSENT
  *   one.** Setting `HUB_RELAY_ALLOWED_ORIGINS=` (empty) is therefore a
  *   meaningful operator posture: no browser may use the relay, native
- *   tunnels keep running.
+ *   tunnels keep running. The config seam honors that literally — this key
+ *   is read with a direct `getenv()` in `config/server.php`, so UNSET
+ *   falls back to the hub-base origin while SET-BUT-EMPTY yields the empty
+ *   list below (an `$envStr`-style empty-means-unset seam would silently
+ *   replace this fail-closed posture with its opposite).
  *
  * ## Where the refusal happens, and why it is a real gate
  *

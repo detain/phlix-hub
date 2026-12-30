@@ -122,17 +122,35 @@ final class RelayAllowedOriginsConfigTest extends TestCase
     public function testEmptyEnvMeansRefuseEveryPresentOrigin(): void
     {
         // `HUB_RELAY_ALLOWED_ORIGINS=` (set-but-empty) is the documented
-        // "no browsers on this relay" posture: the $envStr seam falls back to
-        // the base-origin default ONLY on unset/empty env, so an operator who
-        // truly wants deny-all sets a value that parses empty. Pin what the
-        // seam actually does: empty env → the default (same-origin browsers
-        // still work). Deny-all is expressed by a non-matching list, e.g. a
-        // single origin nothing dials.
+        // "no browsers on this relay" posture, and the seam SHIPS it: this
+        // key is read with a direct getenv(), so UNSET (false) falls back to
+        // the hub-base default (pinned by the default tests above) while
+        // SET-BUT-EMPTY yields the empty string that the gate parses as an
+        // EMPTY allowlist — refuse every present origin, absent origins
+        // still pass. (r1 major cure: the promise lives in README + config
+        // comment + gate docblock; the seam now honors it for this key
+        // without changing $envStr's empty-means-unset for any other.)
         putenv('HUB_RELAY_ALLOWED_ORIGINS=');
 
-        self::assertSame('http://localhost:8800', $this->allowedOrigins());
+        self::assertSame('', $this->allowedOrigins());
 
-        $denyAll = RelayOriginGate::fromConfigValue('https://invalid.invalid');
+        $denyAll = RelayOriginGate::fromConfigValue($this->allowedOrigins());
+        self::assertFalse($denyAll->allowsUpgradeOrigin('http://localhost:8800'));
+        self::assertFalse($denyAll->allowsUpgradeOrigin('https://dash.example.com'));
+        self::assertTrue($denyAll->allowsUpgradeOrigin(null), 'native clients are never gated');
+    }
+
+    public function testWhitespaceOnlyEnvAlsoDeniesAll(): void
+    {
+        // A value that TRIMS to empty (a blank line pasted into an env file)
+        // is the same deny-all posture, not a silent fall-through to the
+        // same-origin default: the gate ignores blank entries, so every
+        // present origin is refused and native clients still pass.
+        putenv('HUB_RELAY_ALLOWED_ORIGINS=   ');
+
+        self::assertSame('   ', $this->allowedOrigins());
+
+        $denyAll = RelayOriginGate::fromConfigValue($this->allowedOrigins());
         self::assertFalse($denyAll->allowsUpgradeOrigin('http://localhost:8800'));
         self::assertTrue($denyAll->allowsUpgradeOrigin(null));
     }

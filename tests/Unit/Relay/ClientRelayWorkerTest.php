@@ -34,6 +34,7 @@ use PHPUnit\Framework\Assert;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Container\ContainerInterface;
+use RuntimeException;
 use Workerman\Connection\TcpConnection;
 use Workerman\MySQL\Connection;
 use stdClass;
@@ -505,6 +506,40 @@ final class ClientRelayWorkerTest extends TestCase
             $conn->expects($this->once())->method('close')->with('', true);
             $worker->onWebSocketConnect($conn, $request);
         }
+    }
+
+    /**
+     * r1 minor cure (S-tunnel-044 round 1), the :8803 twin: the refusal
+     * close obeys the estate's R2/R3 containment law — an escaping
+     * close-throw on a resident worker reaches Worker::stopAll(250) and
+     * kills every connection that worker serves. The throw is contained
+     * (the hook RETURNS without propagating) and attributed in the log.
+     */
+    public function testOriginGateRefusalCloseThrowIsContained(): void
+    {
+        $worker = new ClientRelayWorker(
+            $this->buildContainer(),
+            originGate: new RelayOriginGate(['https://hub.example.com']),
+        );
+
+        $conn = $this->createMock(TcpConnection::class);
+        $conn->method('getRemoteIp')->willReturn('192.0.2.13');
+        $conn->expects($this->once())
+            ->method('close')
+            ->with(RelayOriginGate::REFUSAL_RESPONSE, true)
+            ->willThrowException(new RuntimeException('dead socket mid-teardown'));
+
+        $worker->onWebSocketConnect($conn, $this->makeUpgradeRequest('/client/server-uuid-aaa', [
+            'Origin' => 'https://evil.example',
+        ]));
+
+        self::addToAssertionCount(1); // reached without a rethrow
+
+        $log = is_file($this->tmpDir . '/capture.log')
+            ? (string) file_get_contents($this->tmpDir . '/capture.log')
+            : '';
+        self::assertStringContainsString('Origin refusal close failed — contained', $log);
+        self::assertStringContainsString('dead socket mid-teardown', $log);
     }
 
     /**

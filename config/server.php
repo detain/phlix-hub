@@ -340,7 +340,23 @@ return [
         // refuse every browser origin while native tunnels keep running —
         // a present-but-unlisted (or malformed) Origin always fails CLOSED.
         // Consumer: \Phlix\Hub\Relay\RelayOriginGate via Application.
-        'allowed_origins' => $envStr('HUB_RELAY_ALLOWED_ORIGINS', $hubOrigin($hubBaseUrl)),
+        //
+        // Read with a DIRECT getenv() instead of this file's $envStr seam,
+        // and that distinction IS the security posture (S-tunnel-044 r1
+        // major). $envStr folds set-but-empty into unset, which would turn
+        // the documented "set it EMPTY to refuse every browser origin"
+        // fail-closed control into its opposite: an operator blanking the
+        // var would silently get the hub-base default and same-origin
+        // browsers would keep walking in. Here UNSET (getenv() === false)
+        // → the hub-base default, SET-BUT-EMPTY ('') → an empty allowlist,
+        // which the gate reads as refuse-every-present-origin. Other keys
+        // in this file keep the shared empty-means-unset semantics on
+        // purpose (e.g. HUB_SONARR_API_KEY, HUB_PUBLIC_DOMAIN default '' and
+        // rely on ''-collapses-to-default); this is a deliberate per-key
+        // exception, not a change to the helper.
+        'allowed_origins' => ($v = getenv('HUB_RELAY_ALLOWED_ORIGINS')) !== false
+            ? $v
+            : $hubOrigin($hubBaseUrl),
     ],
 
     // ── TLS posture family (S-hub-edge-34 / phlix-hub-edge-043) ──────────

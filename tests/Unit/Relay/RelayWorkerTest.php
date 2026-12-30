@@ -29,6 +29,7 @@ use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
+use RuntimeException;
 use Workerman\Connection\TcpConnection;
 use Workerman\Protocols\Http\Request as WorkermanRequest;
 use Workerman\Timer;
@@ -977,6 +978,45 @@ final class RelayWorkerTest extends TestCase
                 ->with(RelayOriginGate::REFUSAL_RESPONSE, true);
             $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest(['Origin' => $origin]));
         }
+    }
+
+    /**
+     * r1 minor cure (S-tunnel-044 round 1): the refusal close obeys the
+     * estate's R2/R3 containment law. The hook runs on a resident worker's
+     * callback funnel — a close() that throws there (peer already gone
+     * mid-handshake is the COMMON case for a refused origin) must not escape:
+     * an escaping throw reaches ConnectionInterface::error →
+     * Worker::stopAll(250) and takes the worker — and every connection it
+     * serves — down. Same containment WebSocketCloseFrame::reject() applies
+     * to both its arms. The pin: the throw is contained (this call RETURNS
+     * without propagating) and the failure is attributed in the log.
+     */
+    public function testOriginGateRefusalCloseThrowIsContained(): void
+    {
+        $relay = new RelayWorker(
+            $this->buildContainer(),
+            0,
+            originGate: new RelayOriginGate(['https://hub.example.com']),
+        );
+
+        $conn = $this->createMock(TcpConnection::class);
+        $conn->method('getRemoteIp')->willReturn('192.0.2.13');
+        $conn->expects($this->once())
+            ->method('close')
+            ->with(RelayOriginGate::REFUSAL_RESPONSE, true)
+            ->willThrowException(new RuntimeException('dead socket mid-teardown'));
+
+        // Pre-cure this propagated straight out of the hook — the exact
+        // process-killer the containment law exists to prevent.
+        $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest(['Origin' => 'https://evil.example']));
+
+        self::addToAssertionCount(1); // reached without a rethrow
+
+        $log = is_file($this->tmpDir . '/capture.log')
+            ? (string) file_get_contents($this->tmpDir . '/capture.log')
+            : '';
+        self::assertStringContainsString('Origin refusal close failed — contained', $log);
+        self::assertStringContainsString('dead socket mid-teardown', $log);
     }
 
     // ---- phlix-hub-tunnel-011: post-upgrade first-message window -----------
