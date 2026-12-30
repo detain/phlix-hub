@@ -17,6 +17,7 @@ use Phlix\Hub\Hub\ServerInfoHandler;
 use Phlix\Hub\Relay\ClientRelayWorker;
 use Phlix\Hub\Relay\FrameDecoder;
 use Phlix\Hub\Relay\FrameEncoder;
+use Phlix\Hub\Relay\RelayOriginGate;
 use Phlix\Hub\Relay\Tunnel;
 use Phlix\Hub\Relay\TunnelManager;
 use Phlix\Hub\Relay\TunnelManagerInterface;
@@ -396,6 +397,135 @@ final class ClientRelayWorkerTest extends TestCase
         $connection = $this->createMock(TcpConnection::class);
         $worker->onWebSocketConnect($connection, $request);
         $this->assertRejectedWithCloseFrame($connection, ClientMountController::CLOSE_INTERNAL_ERROR);
+    }
+
+    // ---- S-tunnel-044: pre-auth Origin gate on the :8803 door --------------
+
+    /**
+     * The :8803 twin of the :8802 gate (one guarded door and one open door is
+     * the classic partial fix — and this is the door a browser CAN dial). An
+     * unlisted Origin is refused with the raw HTTP 403 INSIDE the upgrade
+     * hook, ahead of the server_id parse, the mount limiter and every token
+     * branch: no limiter bucket is spent, no close-frame arm is left behind,
+     * no auth material is read.
+     */
+    public function testOriginGateRefusesUnlistedOriginWithRawHttpBeforeUpgrade(): void
+    {
+        $limiter = new RecordingMountLimiter();
+        $worker = new ClientRelayWorker(
+            $this->buildContainer(null, null, null, $limiter),
+            originGate: new RelayOriginGate(['https://hub.example.com']),
+        );
+
+        $conn = $this->createMock(TcpConnection::class);
+        $conn->method('getRemoteIp')->willReturn('192.0.2.7');
+        $conn->expects($this->once())
+            ->method('close')
+            ->with(RelayOriginGate::REFUSAL_RESPONSE, true);
+
+        // A path that WOULD parse a server_id — the refusal must be about the
+        // Origin, and must not depend on anything downstream being wrong.
+        $worker->onWebSocketConnect($conn, $this->makeUpgradeRequest('/client/server-uuid-aaa', [
+            'Origin' => 'https://evil.example',
+        ]));
+
+        self::assertNull(
+            $conn->onWebSocketConnected ?? null,
+            'an Origin refusal must terminate the upgrade pre-101, not arm a post-handshake close frame',
+        );
+        self::assertSame([], $limiter->hits, 'the Origin gate must run ahead of the mount limiter');
+
+        $log = is_file($this->tmpDir . '/capture.log')
+            ? (string) file_get_contents($this->tmpDir . '/capture.log')
+            : '';
+        self::assertStringContainsString('Origin not allowlisted', $log);
+        self::assertStringContainsString('https://evil.example', $log);
+    }
+
+    /**
+     * The bypass shapes, refused through the hook (each gets the raw 403,
+     * none gets a WebSocket).
+     */
+    public function testOriginGateRefusesBypassShapesThroughTheHook(): void
+    {
+        $worker = new ClientRelayWorker(
+            $this->buildContainer(),
+            originGate: new RelayOriginGate(['https://allowed.test']),
+        );
+
+        foreach (
+            [
+                'evilhttp://allowed.test',
+                'https://allowed.test.attacker.example',
+                'https://allowed.test:8443',
+                'https://allowed.test/',
+                '',
+                'null',
+            ] as $origin
+        ) {
+            $conn = $this->createMock(TcpConnection::class);
+            $conn->method('getRemoteIp')->willReturn('192.0.2.11');
+            $conn->expects($this->once())
+                ->method('close')
+                ->with(RelayOriginGate::REFUSAL_RESPONSE, true);
+            $worker->onWebSocketConnect($conn, $this->makeUpgradeRequest('/client/server-uuid-aaa', [
+                'Origin' => $origin,
+            ]));
+            self::assertNull($conn->onWebSocketConnected ?? null, $origin . ' must be refused pre-101');
+        }
+    }
+
+    /**
+     * ABSENT Origin passes the gate untouched — and the discriminator is the
+     * close the hook makes AFTER the gate: the missing-server_id branch's
+     * `close('', true)`, byte-distinct from the gate's 403. Same proof for a
+     * listed and a case-variant Origin.
+     */
+    public function testOriginGatePassesAbsentAndListedOriginsThroughToNextBranch(): void
+    {
+        $worker = new ClientRelayWorker(
+            $this->buildContainer(),
+            originGate: new RelayOriginGate(['https://hub.example.com']),
+        );
+
+        $requests = [
+            // Absent header entirely (native client).
+            $this->makeUpgradeRequest('/relay/not-a-client-path'),
+            // Exact match.
+            $this->makeUpgradeRequest('/relay/not-a-client-path', ['Origin' => 'https://hub.example.com']),
+            // Case variant.
+            $this->makeUpgradeRequest('/relay/not-a-client-path', ['Origin' => 'HTTPS://Hub.Example.COM']),
+        ];
+
+        foreach ($requests as $request) {
+            $conn = $this->createMock(TcpConnection::class);
+            $conn->method('getRemoteIp')->willReturn('192.0.2.8');
+            // The gate passed: the hook continued to the server_id branch and
+            // closed with ITS bytes, not the 403.
+            $conn->expects($this->once())->method('close')->with('', true);
+            $worker->onWebSocketConnect($conn, $request);
+        }
+    }
+
+    /**
+     * The worker's no-argument default is the refuse-every-present-origin
+     * gate — a construction site that forgets the wiring fails CLOSED for
+     * browsers, never open (this is what every pre-existing test in this file
+     * runs against, which is why they all send no Origin).
+     */
+    public function testDefaultGateRefusesEveryPresentOrigin(): void
+    {
+        $worker = new ClientRelayWorker($this->buildContainer());
+
+        $conn = $this->createMock(TcpConnection::class);
+        $conn->method('getRemoteIp')->willReturn('192.0.2.9');
+        $conn->expects($this->once())
+            ->method('close')
+            ->with(RelayOriginGate::REFUSAL_RESPONSE, true);
+
+        $worker->onWebSocketConnect($conn, $this->makeUpgradeRequest('/client/server-uuid-aaa', [
+            'Origin' => 'https://hub.example.com',
+        ]));
     }
 
     // ---- HB-4.6f: client-mount rate limit (WS close 1013) ---------------

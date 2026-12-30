@@ -137,6 +137,13 @@ final class RelayWorker
      *                                         <= 0 disables the guard.
      * @param string             $bindHost    Listen host (config `relay_bind_host` /
      *                                         HUB_RELAY_BIND); default 0.0.0.0 preserved.
+     * @param RelayOriginGate    $originGate  S-tunnel-044 pre-auth Origin allowlist
+     *                                         (config `relay.allowed_origins` /
+     *                                         HUB_RELAY_ALLOWED_ORIGINS). The
+     *                                         refuse-every-present-origin default is
+     *                                         deliberate: a construction site that
+     *                                         forgets the gate fails CLOSED for
+     *                                         browsers, never open.
      */
     public function __construct(
         private readonly ContainerInterface $container,
@@ -150,6 +157,7 @@ final class RelayWorker
         private readonly bool $requireTls = false,
         private readonly float $handshakeTimeoutSeconds = InboundHandshakeGuard::DEFAULT_TIMEOUT_SECONDS,
         private readonly string $bindHost = '0.0.0.0',
+        private readonly RelayOriginGate $originGate = new RelayOriginGate([]),
     ) {
         ProcessLocalTopology::assertSingleProcess($count, 'phlix-hub-relay-ws (:8802)');
     }
@@ -621,6 +629,22 @@ final class RelayWorker
         // rate-limited connection (closed below) can never have its deadline
         // fire against a reused object id later.
         InboundHandshakeGuard::cancel($connection);
+
+        // S-tunnel-044 (hub-tunnel-034): PRE-AUTH Origin gate, ahead of the
+        // rate limiter and any HELLO/token state — a browser presenting a
+        // present-but-unlisted (or malformed) Origin is refused with a raw
+        // HTTP 403 before the `101` is ever sent, so the socket never becomes
+        // a WebSocket and no session state is touched for it (see
+        // {@see RelayOriginGate} for the full law and the vendor mechanics).
+        // An ABSENT Origin — every native relay client — passes untouched.
+        if (!$this->originGate->allowsUpgradeOrigin(self::upgradeHeader($request, 'origin'))) {
+            LoggerFactory::get(LogChannels::RELAY)->warning(
+                'Relay: server WS upgrade refused, Origin not allowlisted',
+                ['origin' => self::upgradeHeader($request, 'origin') ?? ''],
+            );
+            $connection->close(RelayOriginGate::REFUSAL_RESPONSE, true);
+            return;
+        }
 
         // HB-4.6e: throttle inbound server relay-connects by remote IP BEFORE any
         // HELLO processing, closing the H-H1 tunnel-displacement DoS surface (a

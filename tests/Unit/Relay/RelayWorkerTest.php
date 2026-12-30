@@ -14,6 +14,7 @@ use Phlix\Hub\Hub\RelaySessionManager;
 use Phlix\Hub\Relay\ClientConnection;
 use Phlix\Hub\Relay\FrameDecoder;
 use Phlix\Hub\Relay\InboundHandshakeGuard;
+use Phlix\Hub\Relay\RelayOriginGate;
 use Phlix\Hub\Relay\RelayWorker;
 use Phlix\Hub\Relay\Tunnel;
 use Phlix\Hub\Relay\TunnelManager;
@@ -797,6 +798,185 @@ final class RelayWorkerTest extends TestCase
             $log,
         );
         self::assertStringContainsString('Unknown service', $log);
+    }
+
+    // ---- S-tunnel-044: pre-auth Origin gate (raw 403, pre-101) -------------
+
+    /**
+     * The :8802 wiring: a PRESENT but unlisted Origin is refused with the raw
+     * HTTP 403 written INSIDE the upgrade hook — deliberately NOT via
+     * WebSocketCloseFrame::reject(), which must complete the `101` first.
+     * Asserting `onWebSocketConnected` stays UNSET is the shape proof: if it
+     * were armed, the upgrade would have finished and the "gate" would have
+     * handed the peer a live WebSocket. The refusal must also arm NOTHING
+     * further (no first-message deadline) and log the announcement.
+     */
+    public function testOriginGateRefusesUnlistedOriginWithRawHttpBeforeUpgrade(): void
+    {
+        $loop = new ScriptedEventDriver();
+        (new \ReflectionProperty(Timer::class, 'event'))->setValue(null, $loop);
+
+        $relay = new RelayWorker(
+            $this->buildContainer(),
+            0,
+            originGate: new RelayOriginGate(['https://hub.example.com']),
+        );
+
+        $conn = $this->createMock(TcpConnection::class);
+        $conn->method('getRemoteIp')->willReturn('192.0.2.7');
+        $conn->expects($this->once())
+            ->method('close')
+            ->with(RelayOriginGate::REFUSAL_RESPONSE, true);
+
+        $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest(['Origin' => 'https://evil.example']));
+
+        self::assertNull(
+            $conn->onWebSocketConnected ?? null,
+            'an Origin refusal must terminate the upgrade pre-101, not arm a post-handshake close frame',
+        );
+        self::assertSame([], $loop->delays, 'a refused connection must not arm a first-message deadline');
+        self::assertSame(0, InboundHandshakeGuard::armedCount());
+
+        $log = is_file($this->tmpDir . '/capture.log')
+            ? (string) file_get_contents($this->tmpDir . '/capture.log')
+            : '';
+        self::assertStringContainsString('Origin not allowlisted', $log);
+        self::assertStringContainsString('https://evil.example', $log);
+    }
+
+    /**
+     * PRE-AUTH ordering: the gate runs before the relay-connect rate limiter,
+     * so a refused browser origin cannot even spend a limiter token (and the
+     * refusal shape is the 403, never the 1013 close frame).
+     */
+    public function testOriginGateRunsBeforeRateLimiterAndTouchesNoState(): void
+    {
+        $limiter = new RecordingMountLimiter();
+        $relay = new RelayWorker(
+            $this->buildContainerWithLimiter($limiter),
+            0,
+            originGate: new RelayOriginGate(['https://hub.example.com']),
+        );
+
+        $conn = $this->createMock(TcpConnection::class);
+        $conn->method('getRemoteIp')->willReturn('192.0.2.7');
+        $conn->expects($this->once())
+            ->method('close')
+            ->with(RelayOriginGate::REFUSAL_RESPONSE, true);
+
+        $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest(['Origin' => 'https://evil.example']));
+
+        self::assertSame([], $limiter->hits, 'the Origin gate must run ahead of the connect limiter');
+    }
+
+    /**
+     * THE release-breaking regression this seat exists to avoid: an ABSENT
+     * Origin — phlix-server's RelayConsumer, CLI probes, native apps — passes
+     * the gate UNTOUCHED, even when the allowlist refuses every present
+     * origin (the worker's own no-argument default). No close, and the hook
+     * continues to its normal first-message-deadline arm.
+     */
+    public function testOriginGatePassesAbsentOriginThroughDefaultRefuseEverythingGate(): void
+    {
+        $loop = new ScriptedEventDriver();
+        (new \ReflectionProperty(Timer::class, 'event'))->setValue(null, $loop);
+
+        // No originGate argument at all: the shipped fail-closed-for-browsers
+        // default must still leave native clients completely unaffected.
+        $relay = new RelayWorker($this->buildContainer(), 0);
+
+        $conn = $this->createMock(TcpConnection::class);
+        $conn->method('getRemoteIp')->willReturn('192.0.2.8');
+        $conn->method('getStatus')->willReturn(TcpConnection::STATUS_ESTABLISHED);
+        $conn->method('send')->willReturn(true);
+        $conn->expects($this->never())->method('close');
+
+        $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest());
+
+        self::assertSame(
+            [30.0],
+            $loop->delays,
+            'an absent-Origin (native) connect must proceed through the whole hook',
+        );
+    }
+
+    /**
+     * Matching + case-variant Origins pass through the real header path
+     * (Workerman lower-cases header names at parse; the gate normalizes the
+     * VALUE), and the mismatch shapes that must die are exercised by
+     * {@see RelayOriginGateTest} at the semantics level — here we pin they
+     * are refused through the hook, not just in the unit.
+     */
+    public function testOriginGateAllowsListedAndCaseVariantOrigins(): void
+    {
+        $relay = new RelayWorker(
+            $this->buildContainer(),
+            0,
+            originGate: new RelayOriginGate(['https://hub.example.com']),
+        );
+
+        foreach (['https://hub.example.com', 'HTTPS://Hub.Example.COM'] as $origin) {
+            $conn = $this->createMock(TcpConnection::class);
+            $conn->method('getRemoteIp')->willReturn('192.0.2.9');
+            $conn->expects($this->never())->method('close');
+            $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest(['Origin' => $origin]));
+        }
+    }
+
+    /**
+     * The suffix-traversal and scheme-substitution bypasses, refused through
+     * the hook (each gets the raw 403; none gets a WebSocket).
+     */
+    public function testOriginGateRefusesBypassShapesThroughTheHook(): void
+    {
+        $relay = new RelayWorker(
+            $this->buildContainer(),
+            0,
+            originGate: new RelayOriginGate(['https://allowed.test']),
+        );
+
+        foreach (
+            [
+                'evilhttp://allowed.test',
+                'https://allowed.test.attacker.example',
+                'https://allowed.test:8443',
+                'https://allowed.test/',
+            ] as $origin
+        ) {
+            $conn = $this->createMock(TcpConnection::class);
+            $conn->method('getRemoteIp')->willReturn('192.0.2.11');
+            $conn->expects($this->once())
+                ->method('close')
+                ->with(RelayOriginGate::REFUSAL_RESPONSE, true);
+            $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest(['Origin' => $origin]));
+            self::assertNull($conn->onWebSocketConnected ?? null, $origin . ' must be refused pre-101');
+        }
+    }
+
+    /**
+     * A present-but-MALFORMED Origin fails CLOSED through the hook too: the
+     * empty header (`Origin:` on the wire) and the opaque `null` origin are
+     * refused, never treated as "absent".
+     */
+    public function testOriginGateRefusesMalformedPresentOrigins(): void
+    {
+        $relay = new RelayWorker(
+            $this->buildContainer(),
+            0,
+            originGate: new RelayOriginGate(['https://allowed.test']),
+        );
+
+        // 'Origin' => '' puts a present-but-empty header on the wire; the
+        // vendor parses it to '' (not null) — the gate must read it as
+        // PRESENT and refuse.
+        foreach (['', '   ', 'null'] as $origin) {
+            $conn = $this->createMock(TcpConnection::class);
+            $conn->method('getRemoteIp')->willReturn('192.0.2.12');
+            $conn->expects($this->once())
+                ->method('close')
+                ->with(RelayOriginGate::REFUSAL_RESPONSE, true);
+            $relay->onWebSocketConnect($conn, $this->makeUpgradeRequest(['Origin' => $origin]));
+        }
     }
 
     // ---- phlix-hub-tunnel-011: post-upgrade first-message window -----------

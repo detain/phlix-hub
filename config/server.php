@@ -21,6 +21,22 @@ $hubBaseUrl = ($v = getenv('HUB_BASE_URL')) !== false && $v !== ''
         ? 'https://' . $hubPublicDomain
         : 'http://localhost:' . $hubPort);
 
+// S-tunnel-044: the ORIGIN (scheme://host[:port]) of $hubBaseUrl — the
+// shipped default entry of the relay Origin allowlist below, so a browser
+// served from the hub's own public base keeps working with zero operator
+// action. A malformed/unparseable HUB_BASE_URL degrades to the empty
+// string (= refuse every PRESENT origin; absent origins still pass), never
+// to a wildcard grant and never to a boot crash.
+$hubOrigin = static function (string $url): string {
+    $parts = parse_url($url);
+    if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
+        return '';
+    }
+
+    return strtolower($parts['scheme']) . '://' . strtolower($parts['host'])
+        . (isset($parts['port']) ? ':' . $parts['port'] : '');
+};
+
 return [
     // S-hub-edge-34 (phlix-hub-edge-043): 'host' defaults to 0.0.0.0 — the hub
     // deliberately binds all interfaces so installers work out of the box.
@@ -311,6 +327,20 @@ return [
         // :8805 is governed too (HUB-S32): same deadline, same env knob.
         // Consumer: \Phlix\Hub\Relay\InboundHandshakeGuard via Application.
         'ws_handshake_timeout_seconds' => $envFloat('HUB_RELAY_WS_HANDSHAKE_TIMEOUT_SECONDS', 30.0),
+        // S-tunnel-044 (hub-tunnel-034): comma-separated EXACT origins a
+        // browser may open a relay WebSocket from. A PRESENT `Origin` header
+        // must match one entry (normalized scheme://host[:port], case-folded)
+        // or the upgrade is refused with a raw HTTP 403 BEFORE any auth
+        // state exists; an ABSENT `Origin` (native/CLI/app clients — every
+        // non-browser relay consumer in the estate, they never send one) is
+        // unaffected. Default: the origin of `hub_base_url` above, so a
+        // browser served from the hub's own public base keeps working with
+        // zero operator action. Set HUB_RELAY_ALLOWED_ORIGINS to add other
+        // web UIs (e.g. a dashboard on a second host); set it EMPTY to
+        // refuse every browser origin while native tunnels keep running —
+        // a present-but-unlisted (or malformed) Origin always fails CLOSED.
+        // Consumer: \Phlix\Hub\Relay\RelayOriginGate via Application.
+        'allowed_origins' => $envStr('HUB_RELAY_ALLOWED_ORIGINS', $hubOrigin($hubBaseUrl)),
     ],
 
     // ── TLS posture family (S-hub-edge-34 / phlix-hub-edge-043) ──────────

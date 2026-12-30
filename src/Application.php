@@ -26,6 +26,7 @@ use Phlix\Hub\Federation\FederationPushBridge;
 use Phlix\Hub\Health\HealthController;
 use Phlix\Hub\Relay\ClientRelayWorker;
 use Phlix\Hub\Relay\InboundHandshakeGuard;
+use Phlix\Hub\Relay\RelayOriginGate;
 use Phlix\Hub\Relay\RelayProxyBridge;
 use Phlix\Hub\Relay\RelayProxyProtocol;
 use Phlix\Hub\Relay\RelayWorker;
@@ -3232,6 +3233,16 @@ final class Application
         /** @var mixed $wsHandshakeTimeoutRaw */
         $wsHandshakeTimeoutRaw = is_array($relayConfig) ? ($relayConfig['ws_handshake_timeout_seconds'] ?? null) : null;
         $wsHandshakeTimeoutSeconds = InboundHandshakeGuard::resolveTimeoutSeconds($wsHandshakeTimeoutRaw);
+        // S-tunnel-044 (hub-tunnel-034): the pre-auth Origin allowlist for the
+        // two governed relay doors (:8802, :8803), parsed once at boot by the
+        // gate's own boundary parser — a malformed ENTRY throws here, pre-fork,
+        // loudly (same fail-loud law as CorsPolicy). Absent config key → the
+        // parser's empty list → refuse every present origin; config/server.php
+        // ships the hub-base origin as the default, so the env-less boot
+        // behavior is "same-origin browsers work, everything else refused".
+        /** @var mixed $relayAllowedOriginsRaw */
+        $relayAllowedOriginsRaw = is_array($relayConfig) ? ($relayConfig['allowed_origins'] ?? null) : null;
+        $relayOriginGate = RelayOriginGate::fromConfigValue($relayAllowedOriginsRaw);
         // SH-064 (hub__secnet#1): the bind-time TLS posture trio + listen host
         // for the two client-facing surfaces. All default off/0.0.0.0 in
         // config/server.php — today's bind behavior plus the new knobs; the
@@ -3275,6 +3286,8 @@ final class Application
             $wsHandshakeTimeoutSeconds,
             // Listen-host knob (HUB_RELAY_BIND); default 0.0.0.0 = historical literal.
             $relayBindHost,
+            // S-tunnel-044: pre-auth Origin gate for the :8802 door.
+            originGate: $relayOriginGate,
         );
         // R14-01/R16-01: the relay worker's own onWorkerStart is set inside
         // RelayWorker::start() (a file outside this lane), so prepend the
@@ -3300,6 +3313,8 @@ final class Application
             tlsCert: $clientRelayTlsCert,
             tlsKey: $clientRelayTlsKey,
             requireTls: $clientRelayRequireTls,
+            // S-tunnel-044: pre-auth Origin gate for the :8803 door.
+            originGate: $relayOriginGate,
         );
         // R14-01/R16-01: prepend the curated-hook step to this worker's
         // class-owned onWorkerStart (same wrap law as the relay worker).

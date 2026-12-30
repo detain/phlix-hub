@@ -232,6 +232,11 @@ final class ClientRelayWorker
      * @param string|null        $tlsKey    local_pk PEM (HUB_CLIENT_RELAY_TLS_KEY).
      * @param bool               $requireTls Fail-closed mandate (HUB_CLIENT_RELAY_REQUIRE_TLS):
      *        plaintext + mandate = start() throws before any socket exists.
+     * @param RelayOriginGate    $originGate S-tunnel-044 pre-auth Origin allowlist
+     *        (config `relay.allowed_origins` / HUB_RELAY_ALLOWED_ORIGINS), the
+     *        same gate instance the :8802 door gets. The refuse-every-present-
+     *        origin default is deliberate: a forgotten gate fails CLOSED for
+     *        browsers, never open.
      */
     public function __construct(
         private readonly ContainerInterface $container,
@@ -247,6 +252,7 @@ final class ClientRelayWorker
         private readonly ?string $tlsCert = null,
         private readonly ?string $tlsKey = null,
         private readonly bool $requireTls = false,
+        private readonly RelayOriginGate $originGate = new RelayOriginGate([]),
     ) {
         ProcessLocalTopology::assertSingleProcess($count, 'phlix-hub-client-relay-ws (:8803)');
     }
@@ -561,6 +567,23 @@ final class ClientRelayWorker
         InboundHandshakeGuard::cancel($connection);
 
         $logger = LoggerFactory::get(LogChannels::RELAY);
+
+        // S-tunnel-044 (hub-tunnel-034): PRE-AUTH Origin gate, the :8803 twin
+        // of the one on :8802 — one guarded door and one open door is the
+        // classic partial fix, and this is the door a browser CAN dial (the
+        // remote-client UI mounts here). Runs ahead of the server_id parse,
+        // the rate limiter and every token/auth branch, so a refused origin
+        // touches no path state, no limiter bucket and no auth material; the
+        // refusal is a raw HTTP 403 before the `101` ({@see
+        // RelayOriginGate}). An ABSENT Origin — a native client — passes.
+        if (!$this->originGate->allowsUpgradeOrigin(self::upgradeHeader($request, 'origin'))) {
+            $logger->warning('Relay: client WS upgrade refused, Origin not allowlisted', [
+                'origin' => self::upgradeHeader($request, 'origin') ?? '',
+            ]);
+            $connection->close(RelayOriginGate::REFUSAL_RESPONSE, true);
+            return;
+        }
+
         $connId = spl_object_id($connection);
 
         $serverId = self::parseServerId($request->path());
