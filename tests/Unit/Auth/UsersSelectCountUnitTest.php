@@ -230,6 +230,53 @@ final class UsersSelectCountUnitTest extends TestCase
         );
     }
 
+    /**
+     * The third arm of the thread-through guard: a row that carries the RIGHT
+     * id but no `password_hash` is still not the full users row
+     * verifyPassword() may authenticate against, so the shape check inside
+     * UserRepository::rowForId() refuses it and the historical lookup answers.
+     *
+     * This is the arm no other pin in this file reaches — the pins above hand a
+     * complete row, no row, and a foreign-id row. Delete the shape check and
+     * the hash-less projection is accepted, the null-compare that follows it in
+     * verifyPassword() refuses a CORRECT password, and the contract stated in
+     * that method's docblock ("a row keyed by a different id … falls back to
+     * the lookup, so every caller keeps the historical answer") is broken with
+     * the rest of the corpus green. Both legs assert the answer AND the read
+     * that produced it, so the mutation reddens this method by name.
+     */
+    public function testVerifyPasswordFallsBackForARightIdRowWithoutAPasswordHash(): void
+    {
+        $repo = new UserRepository($this->recorder());
+        $hashless = $this->loadedRow();
+        unset($hashless['password_hash']);
+
+        self::assertTrue(
+            $repo->verifyPassword(self::USER_ID, self::PASSWORD, $hashless),
+            'a right-id row without a password_hash must fall back to the lookup, not reject a correct password',
+        );
+        self::assertSame(
+            [self::SQL_FIND_BY_ID],
+            $this->statements,
+            'the fallback lookup is what answers for a hash-less projection',
+        );
+
+        $this->statements = [];
+
+        // The refusal arm survives the same way: a wrong password is rejected
+        // against the stored hash the lookup returned, never by the column the
+        // projection happens to be missing.
+        self::assertFalse(
+            $repo->verifyPassword(self::USER_ID, 'wrong-pw', $hashless),
+            'a wrong password must still be refused on the fallback path',
+        );
+        self::assertSame(
+            [self::SQL_FIND_BY_ID],
+            $this->statements,
+            'the wrong-password leg must reach the same lookup, not short-circuit on the projection',
+        );
+    }
+
     private function manager(bool $usernameHits): AuthManager
     {
         return new AuthManager(
