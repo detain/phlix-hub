@@ -863,7 +863,9 @@ class AuthManager
         }
 
         $userId = self::asString($user['id'] ?? null);
-        if ($userId === '' || !$this->userRepository->verifyPassword($userId, $password)) {
+        // hub-identity-028: the row this request just read rides into the
+        // verification — the repository must not re-fetch it by id.
+        if ($userId === '' || !$this->userRepository->verifyPassword($userId, $password, $user)) {
             $this->recordFailedAttempt($clientIp, $usernameOrEmail);
             $this->auditLogger->logLogin($userId, $deviceId, false, 'bad_password', $clientIp);
             throw new InvalidArgumentException('Invalid username or password');
@@ -877,7 +879,14 @@ class AuthManager
         $this->logger->info('User logged in', ['user_id' => $userId, 'device_id' => $deviceId]);
         $this->dispatchUserLoggedIn($userId, $deviceId);
 
-        return $this->createAuthResponse($userId);
+        // The response echo reuses the row already in hand — no second read.
+        // Honest consequence, stated rather than hidden: `user.updated_at` in
+        // the login envelope is now the value read at lookup time, i.e. the
+        // PREVIOUS activity stamp, not the one updateLastLogin() just wrote.
+        // Every other field of the echo is identical (same projection, same
+        // columns); the hub has no other reader of that cell in a login
+        // response, and one-users-SELECT is the law this thread-through buys.
+        return $this->createAuthResponse($userId, null, $user);
     }
 
     /**
@@ -1282,7 +1291,8 @@ class AuthManager
             throw new InvalidArgumentException('Invalid or expired refresh token');
         }
 
-        if ($this->userRepository->findById($claims->sub) === null) {
+        $user = $this->userRepository->findById($claims->sub);
+        if ($user === null) {
             throw new InvalidArgumentException('Invalid or expired refresh token');
         }
 
@@ -1311,7 +1321,10 @@ class AuthManager
             $this->adjudicateRefreshFamily($claims->sub, $sessionId, $claims->jti);
         }
 
-        return $this->createAuthResponse($claims->sub, $sessionId);
+        // hub-identity-028: the existence gate's row is REUSED for the mint
+        // response instead of being discarded and re-fetched — one users
+        // SELECT for the whole refresh.
+        return $this->createAuthResponse($claims->sub, $sessionId, $user);
     }
 
     /**
@@ -1599,11 +1612,15 @@ class AuthManager
     /**
      * Fetch the current user record by id, with `password_hash` stripped.
      *
+     * @param array<string, mixed>|null $loadedRow A users row this request
+     *        already read for `$userId` (hub-identity-028): when supplied it
+     *        is projected WITHOUT a second read; null keeps the lookup.
+     *
      * @return array<string, mixed>|null
      */
-    public function getCurrentUser(string $userId): ?array
+    public function getCurrentUser(string $userId, ?array $loadedRow = null): ?array
     {
-        $user = $this->userRepository->findById($userId);
+        $user = self::rowOwnedBy($loadedRow, $userId) ?? $this->userRepository->findById($userId);
         if ($user === null) {
             return null;
         }
@@ -1635,10 +1652,14 @@ class AuthManager
      * @param string      $userId     Owner of the tokens.
      * @param string|null $familyHint Existing family to continue (rotation),
      *                                or null to open a new one.
+     * @param array<string, mixed>|null $loadedRow Users row the caller already
+     *                                read for `$userId` — echoed (minus the
+     *                                secret) instead of re-fetched
+     *                                (hub-identity-028).
      *
      * @return array{access_token:string,refresh_token:string,token_type:string,expires_in:int,user:array<string,mixed>,claims:array<string,mixed>}
      */
-    private function createAuthResponse(string $userId, ?string $familyHint = null): array
+    private function createAuthResponse(string $userId, ?string $familyHint = null, ?array $loadedRow = null): array
     {
         $sessionId = null;
         if ($this->tokenSessions !== null) {
@@ -1648,7 +1669,7 @@ class AuthManager
         $accessToken = $this->jwtHandler->createAccessToken($userId, sessionId: $sessionId);
         $refreshToken = $this->jwtHandler->createRefreshToken($userId, $sessionId);
         $claims = $this->jwtHandler->validateAccessToken($accessToken);
-        $user = $this->getCurrentUser($userId) ?? [];
+        $user = $this->getCurrentUser($userId, $loadedRow) ?? [];
 
         if ($this->tokenSessions !== null && $sessionId !== null) {
             // Authoritative `jti` from the token the handler actually signed;
@@ -1741,5 +1762,24 @@ class AuthManager
             return (string) $value;
         }
         return '';
+    }
+
+    /**
+     * The caller-supplied row when it genuinely belongs to `$userId`; null
+     * otherwise. A thread-through read is an optimisation, never a licence to
+     * echo somebody else's profile: a row whose id does not match (or is
+     * missing/malformed) is refused here and the caller falls back to its own
+     * lookup.
+     *
+     * @param array<string, mixed>|null $row
+     * @return array<string, mixed>|null
+     */
+    private static function rowOwnedBy(?array $row, string $userId): ?array
+    {
+        if ($row === null) {
+            return null;
+        }
+
+        return self::asString($row['id'] ?? null) === $userId ? $row : null;
     }
 }

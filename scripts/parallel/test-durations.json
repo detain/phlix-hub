@@ -36,6 +36,7 @@
         "tests/Unit/Auth/TokenSessionListingOrderTest.php": 0.01,
         "tests/Unit/Auth/UserDeletionCredentialTeardownTest.php": 0.014,
         "tests/Unit/Auth/UserRepositoryTest.php": 3.861,
+        "tests/Unit/Auth/UsersSelectCountUnitTest.php": 2.762,
         "tests/Unit/Auth/WriteTimePruneLatchTest.php": 0.008,
         "tests/Unit/Bootstrap/StopTimeoutBudgetTest.php": 0.001,
         "tests/Unit/Bootstrap/WorkermanLogRotationPinTest.php": 0.028,

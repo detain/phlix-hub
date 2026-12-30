@@ -592,10 +592,19 @@ class UserRepository
      *    re-mint line below, and no write happens on a wrong guess;
      *  - successful verify of a non-canonical hash: forward-only cost
      *    correction (see below).
+     *
+     * @param array<string, mixed>|null $loadedRow The row the caller ALREADY
+     *        holds for `$id` — the `findById()`/`findByUsername()`/
+     *        `findByEmail()` return of this very request. When it carries that
+     *        id its `password_hash` is verified directly and NO second read of
+     *        the users row happens (hub-identity-028: an auth request must cost
+     *        exactly one users SELECT). A null, or a row keyed by a different
+     *        id, falls back to the lookup, so every caller keeps the historical
+     *        answer for every arm (absent-user burn included).
      */
-    public function verifyPassword(string $id, string $password): bool
+    public function verifyPassword(string $id, string $password, ?array $loadedRow = null): bool
     {
-        $user = $this->findById($id);
+        $user = self::rowForId($loadedRow, $id) ?? $this->findById($id);
         if ($user === null) {
             $this->burnPasswordVerifyTime($password);
             return false;
@@ -633,6 +642,32 @@ class UserRepository
         }
 
         return true;
+    }
+
+    /**
+     * The caller-supplied row when it genuinely IS the full users row for
+     * `$id`; null otherwise, which sends {@see self::verifyPassword()} back to
+     * its own lookup so the historical answer is kept for every degenerate
+     * input (wrong id, projection without `password_hash`, malformed id).
+     *
+     * @param array<string, mixed>|null $row
+     * @return array<string, mixed>|null
+     */
+    private static function rowForId(?array $row, string $id): ?array
+    {
+        if ($row === null) {
+            return null;
+        }
+        $rowId = $row['id'] ?? null;
+        if (!is_string($rowId) || $rowId !== $id) {
+            return null;
+        }
+        $hash = $row['password_hash'] ?? null;
+        if (!is_string($hash)) {
+            return null;
+        }
+
+        return $row;
     }
 
     /**
