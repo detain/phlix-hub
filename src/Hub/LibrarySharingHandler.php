@@ -43,6 +43,20 @@ use Phlix\Shared\Support\Json;
 class LibrarySharingHandler
 {
     /**
+     * The `$maxUsersResolver` seam in its stored form (hub-tunnel-065).
+     *
+     * It used to be a nullable-`mixed` slot that every read re-tested
+     * with `is_callable()` — a type the checker could not see, so a wiring bug
+     * (a resolver that is not callable at all) was indistinguishable from "no
+     * cap configured" and quietly disabled the share cap forever. Callability
+     * is now proven ONCE, at the constructor boundary, and normalised into a
+     * Closure; the readers below only ever ask whether the seam is wired.
+     *
+     * @var (\Closure(): int)|null
+     */
+    private readonly ?\Closure $maxUsersResolver;
+
+    /**
      * @param Connection        $db         MySQL connection.
      * @param UserRepository    $users      User repository for email lookups.
      * @param StructuredLogger  $logger     Application logger.
@@ -50,7 +64,9 @@ class LibrarySharingHandler
      *        `server.max_users_per_server` (0 = unlimited;
      *        HubSettingsResolvers::int, clamped 0..10000, fail-safe to boot
      *        default). Null (tests, unbooted pool wiring) disables the cap —
-     *        the pre-setting behavior.
+     *        the pre-setting behavior. Typed `?callable` rather than `mixed`:
+     *        the engine validates callability once here and the seam is stored
+     *        as a `?\Closure` (hub-tunnel-065).
      * @param AuditLogger|null  $audit      Durable audit trail for the
      *        grant/revoke mutations (hub-tunnel-069, S-tunnel-049). Null is
      *        the test/unwired posture — file-log only, no `audit_logs` rows;
@@ -61,9 +77,12 @@ class LibrarySharingHandler
         private readonly Connection $db,
         private readonly UserRepository $users,
         private readonly StructuredLogger $logger,
-        private readonly mixed $maxUsersResolver = null,
+        ?callable $maxUsersResolver = null,
         private readonly ?AuditLogger $audit = null,
     ) {
+        $this->maxUsersResolver = $maxUsersResolver === null
+            ? null
+            : \Closure::fromCallable($maxUsersResolver);
     }
 
     /**
@@ -356,7 +375,7 @@ class LibrarySharingHandler
     private function assertWithinShareCap(string $serverId, string $collaboratorId, int $now): void
     {
         $resolver = $this->maxUsersResolver;
-        if (!is_callable($resolver)) {
+        if ($resolver === null) {
             return;
         }
 

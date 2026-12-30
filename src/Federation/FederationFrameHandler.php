@@ -102,6 +102,21 @@ final class FederationFrameHandler
     private const HELLO_ACCEPTED_STATUSES = ['pending', 'connected', 'disconnected'];
 
     /**
+     * The `$enabledResolver` seam in its stored form (hub-tunnel-065).
+     *
+     * It used to be a nullable-`mixed` slot that every read re-tested
+     * with `is_callable()` — a type the checker could not see, so a wiring bug
+     * (a resolver that is not callable at all) was indistinguishable from "no
+     * resolver configured" and silently kept the always-on admission posture.
+     * Callability is now proven ONCE, at the constructor boundary, and
+     * normalised into a Closure; the reader below only ever asks whether the
+     * seam is wired.
+     *
+     * @var (\Closure(): bool)|null
+     */
+    private readonly ?\Closure $enabledResolver;
+
+    /**
      * @param FederationHubRepository          $hubRepo        Hub repository for peer lookups.
      * @param FederationSessionManager         $sessions       Session manager for federation sessions.
      * @param FederationLibraryShareRepository $libraryShares  Library shares repository.
@@ -114,7 +129,9 @@ final class FederationFrameHandler
      *        behavior. When false: text frames close with 'federation_disabled'
      *        and binary frames (HEARTBEAT/DATA/DISCONNECTED) are dropped — the
      *        :8805 listener itself stays bound because its socket is created in
-     *        the pre-fork master; unbinding it needs a process restart.
+     *        the pre-fork master; unbinding it needs a process restart. Typed
+     *        `?callable` rather than `mixed`: the engine validates callability
+     *        once here and the seam is stored as a `?\Closure` (hub-tunnel-065).
      */
     public function __construct(
         private readonly FederationHubRepository $hubRepo,
@@ -123,9 +140,12 @@ final class FederationFrameHandler
         private readonly FederationConnectionManager $connMgr,
         private readonly AuditLogger $audit,
         private readonly Ed25519KeyManager $keyManager,
-        private readonly mixed $enabledResolver = null,
+        ?callable $enabledResolver = null,
     ) {
-        $this->encoder = new FrameEncoder();
+        $this->encoder         = new FrameEncoder();
+        $this->enabledResolver = $enabledResolver === null
+            ? null
+            : \Closure::fromCallable($enabledResolver);
     }
 
     /**
@@ -135,7 +155,7 @@ final class FederationFrameHandler
     {
         $resolver = $this->enabledResolver;
 
-        return is_callable($resolver) ? $resolver() : true;
+        return $resolver !== null ? $resolver() : true;
     }
 
     /**

@@ -125,6 +125,20 @@ class ClaimRequestHandler
     private const int STORED_JWK_MAX_DEPTH = 4;
 
     /**
+     * The `$maxServersResolver` seam in its stored form (hub-tunnel-065).
+     *
+     * It used to be a nullable-`mixed` slot that every read re-tested
+     * with `is_callable()` — a type the checker could not see, so a wiring bug
+     * (a resolver that is not callable at all) was indistinguishable from "no
+     * cap configured" and quietly disabled the quota forever. Callability is
+     * now proven ONCE, at the constructor boundary, and normalised into a
+     * Closure; the readers below only ever ask whether the seam is wired.
+     *
+     * @var (\Closure(): int)|null
+     */
+    private readonly ?\Closure $maxServersResolver;
+
+    /**
      * @param Connection          $db         MySQL connection.
      * @param EnrollmentJwtService $jwtService The hub's enrollment-JWT minter.
      *        Constructor-injected as the container singleton (finding
@@ -142,7 +156,9 @@ class ClaimRequestHandler
      * @param (callable(): int)|null $maxServersResolver LIVE reader of
      *        `server.max_servers_per_user` (0 = unlimited; HubSettingsResolvers::int,
      *        clamped 0..1000, fail-safe to boot default). Null (tests, unbooted
-     *        pool wiring) disables the cap — the pre-setting behavior.
+     *        pool wiring) disables the cap — the pre-setting behavior. Typed
+     *        `?callable` rather than `mixed`: the engine validates callability
+     *        once here and the seam is stored as a `?\Closure` (hub-tunnel-065).
      */
     public function __construct(
         private readonly Connection $db,
@@ -150,8 +166,11 @@ class ClaimRequestHandler
         private readonly StructuredLogger $logger,
         private readonly AuditLogger $audit,
         private readonly string $hubBaseUrl,
-        private readonly mixed $maxServersResolver = null,
+        ?callable $maxServersResolver = null,
     ) {
+        $this->maxServersResolver = $maxServersResolver === null
+            ? null
+            : \Closure::fromCallable($maxServersResolver);
     }
 
     /**
@@ -178,7 +197,7 @@ class ClaimRequestHandler
     private function assertWithinServerCap(string $userId): void
     {
         $resolver = $this->maxServersResolver;
-        if (!is_callable($resolver)) {
+        if ($resolver === null) {
             return;
         }
 

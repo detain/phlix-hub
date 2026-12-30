@@ -512,6 +512,31 @@ class FederationPeerManager
     private bool $channelVerified = false;
 
     /**
+     * The three callable seams in their stored form (hub-tunnel-065).
+     *
+     * They used to be nullable-`mixed` slots that every read re-tested
+     * with `is_callable()` — a type the checker could not see, so a wiring bug
+     * (a seam handed something that is not callable at all) was
+     * indistinguishable from "no seam configured" and silently kept the
+     * default posture. Callability is now proven ONCE, at the constructor
+     * boundary, and each seam is normalised into a Closure; the readers below
+     * only ever ask whether a seam is wired.
+     *
+     * @var (\Closure(): bool)|null
+     */
+    private readonly ?\Closure $enabledResolver;
+
+    /**
+     * @var (\Closure(): bool)|null
+     */
+    private readonly ?\Closure $tlsExtensionProbe;
+
+    /**
+     * @var (\Closure(string): bool)|null
+     */
+    private readonly ?\Closure $localUserProbe;
+
+    /**
      * @param FederationHubRepository            $hubRepo       Hub + peer repository.
      * @param FederationSessionManager           $sessions      Federation session manager.
      * @param FederationLibraryShareRepository $libraryShares Library shares repository.
@@ -520,19 +545,25 @@ class FederationPeerManager
      * @param Ed25519KeyManager                 $keyManager    This leaf's Ed25519 keypair (`hub_hello_auth` proof).
      * @param (callable(): bool)|null           $enabledResolver LIVE reader of
      *        `federation.enabled` (HubSettingsResolvers::bool, fail-safe to the
-     *        boot flag); null keeps the pre-W5 always-on dial behavior.
+     *        boot flag); null keeps the pre-W5 always-on dial behavior. Typed
+     *        `?callable` rather than `mixed`: the engine validates callability
+     *        once here and the seam is stored as a `?\Closure` (hub-tunnel-065).
      * @param (callable(): bool)|null           $tlsExtensionProbe testable seam
      *        over `extension_loaded('openssl')` checked at DIAL time (owner
      *        2026-10-06 spec: a TLS master in a process without the extension
      *        must fail loud naming openssl, never as an opaque stream error);
-     *        null reads the real extension state.
+     *        null reads the real extension state. Typed `?callable` rather than
+     *        `mixed`: the engine validates callability once here and the seam is
+     *        stored as a `?\Closure` (hub-tunnel-065).
      * @param (callable(string): bool)|null     $localUserProbe R17-07 seam over
      *        THIS hub's `users` table (wired to UserRepository::userExists):
      *        an admin-delegation payload's user_id is only persisted when the
      *        probe resolves it. Null FAILS CLOSED — an unwired probe refuses
      *        every delegation with its own audit reason, so a construction
      *        site that forgets the wiring can never silently open the
-     *        dangling-row write path (the column has no FK to catch it).
+     *        dangling-row write path (the column has no FK to catch it). Typed
+     *        `?callable` rather than `mixed`: the engine validates callability
+     *        once here and the seam is stored as a `?\Closure` (hub-tunnel-065).
      */
     public function __construct(
         private readonly FederationHubRepository $hubRepo,
@@ -558,20 +589,29 @@ class FederationPeerManager
         // pre-fork, poisoned latch post-fork). Links that survive the
         // off-window still re-admit traffic instantly (per-frame gates); the
         // ≤60s exponential backoff ladder on the ENABLED path is unchanged.
-        private readonly mixed $enabledResolver = null,
+        ?callable $enabledResolver = null,
         // Owner lane 2026-10-06: dial-time probe over extension_loaded('openssl').
         // S258 (scripts/assert-required-extensions.php) asserts the extension in
         // CI and the image ships it; this is the RUNTIME voice for a production
         // host provisioned without it — see tlsExtensionAvailable() and the
         // guard at the top of establishConnection(). Null (every production and
         // pre-existing construction site) reads the real extension state.
-        private readonly mixed $tlsExtensionProbe = null,
+        ?callable $tlsExtensionProbe = null,
         // R17-07: local-user resolution seam for admin-delegation payloads —
         // see the constructor @param and handleAdminDelegation()'s law.
-        private readonly mixed $localUserProbe = null,
+        ?callable $localUserProbe = null,
     ) {
-        $this->decoder = new FrameDecoder();
-        $this->encoder = new FrameEncoder();
+        $this->decoder           = new FrameDecoder();
+        $this->encoder           = new FrameEncoder();
+        $this->enabledResolver   = $enabledResolver === null
+            ? null
+            : \Closure::fromCallable($enabledResolver);
+        $this->tlsExtensionProbe = $tlsExtensionProbe === null
+            ? null
+            : \Closure::fromCallable($tlsExtensionProbe);
+        $this->localUserProbe    = $localUserProbe === null
+            ? null
+            : \Closure::fromCallable($localUserProbe);
     }
 
     /**
@@ -581,7 +621,7 @@ class FederationPeerManager
     {
         $resolver = $this->enabledResolver;
 
-        return is_callable($resolver) ? $resolver() : true;
+        return $resolver !== null ? $resolver() : true;
     }
 
     /**
@@ -597,7 +637,7 @@ class FederationPeerManager
     {
         $probe = $this->tlsExtensionProbe;
 
-        return is_callable($probe) ? $probe() : extension_loaded('openssl');
+        return $probe !== null ? $probe() : extension_loaded('openssl');
     }
 
     /**
@@ -2847,7 +2887,7 @@ class FederationPeerManager
         }
 
         $probe = $this->localUserProbe;
-        if (!is_callable($probe)) {
+        if ($probe === null) {
             $this->refuseAdminDelegation('admin_delegation_user_probe_unwired', [
                 'peer_id' => $this->masterPeerId,
                 'user_id' => $userId,

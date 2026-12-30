@@ -80,6 +80,20 @@ final class MaintenanceGate
     /** Memo TTL in seconds for the live setting read. */
     private const MEMO_TTL_SECONDS = 1;
 
+    /**
+     * The `$clock` seam in its stored form (hub-tunnel-065).
+     *
+     * It used to be a nullable-`mixed` slot that every read re-tested
+     * with `is_callable()` — a type the checker could not see, so a wiring bug
+     * (a clock that is not callable at all) was indistinguishable from "no
+     * clock injected" and silently fell back to time(). Callability is now
+     * proven ONCE, at the constructor boundary, and normalised into a Closure;
+     * the reader below only ever asks whether the seam is wired.
+     *
+     * @var (\Closure(): int)|null
+     */
+    private readonly ?\Closure $clock;
+
     private ?HubSettingsRepository $repository = null;
 
     private int $memoExpiresAt = 0;
@@ -89,13 +103,18 @@ final class MaintenanceGate
     /**
      * @param bool           $bootEnabled Value from env/config at wire time:
      *                                    the answer when no store is reachable.
-     * @param callable():int|null $clock  Injectable monotone-ish second clock
+     * @param (callable(): int)|null $clock  Injectable monotone-ish second clock
      *                                    (tests pin it; production uses time()).
+     *                                    Typed `?callable` rather than `mixed`:
+     *                                    the engine validates callability once
+     *                                    here and the seam is stored as a
+     *                                    `?\Closure` (hub-tunnel-065).
      */
     public function __construct(
         private readonly bool $bootEnabled = false,
-        private readonly mixed $clock = null,
+        ?callable $clock = null,
     ) {
+        $this->clock       = $clock === null ? null : \Closure::fromCallable($clock);
         $this->memoEnabled = $bootEnabled;
     }
 
@@ -172,9 +191,10 @@ final class MaintenanceGate
 
     private function now(): int
     {
-        if (is_callable($this->clock)) {
+        $clock = $this->clock;
+        if ($clock !== null) {
             /** @var int $tick */
-            $tick = ($this->clock)();
+            $tick = $clock();
 
             return $tick;
         }

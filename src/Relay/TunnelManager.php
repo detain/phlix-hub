@@ -60,6 +60,22 @@ final class TunnelManager implements TunnelManagerInterface
      * cannot reintroduce the unbounded growth.
      */
     public const MAX_TUNNEL_CLIENTS = 50;
+
+    /**
+     * The `$drainGraceResolver` seam in its stored form (hub-tunnel-065).
+     *
+     * It used to be a nullable-`mixed` slot that every read re-tested
+     * with `is_callable()` — a type the checker could not see, so a wiring bug
+     * (a resolver that is not callable at all) was indistinguishable from "no
+     * resolver configured" and silently kept the boot grace forever.
+     * Callability is now proven ONCE, at the constructor boundary, and
+     * normalised into a Closure; the reader below only ever asks whether the
+     * seam is wired.
+     *
+     * @var (\Closure(): float)|null
+     */
+    private readonly ?\Closure $drainGraceResolver;
+
     /**
      * @param RelaySessionManager       $sessionManager Session manager for byte accounting.
      * @param RelayWireCodecInterface   $codec         Wire codec for frame encoding/decoding.
@@ -80,6 +96,11 @@ final class TunnelManager implements TunnelManagerInterface
      *                                                 fail-safe to the boot value above). Consulted at
      *                                                 each displacement — a rare event, never a hot
      *                                                 path. Null (tests) keeps the boot value.
+     *                                                 Typed `?callable` rather than
+     *                                                 `mixed`: the engine validates
+     *                                                 callability once here and the seam
+     *                                                 is stored as a `?\Closure`
+     *                                                 (hub-tunnel-065).
      */
     public function __construct(
         private readonly RelaySessionManager $sessionManager,
@@ -87,9 +108,12 @@ final class TunnelManager implements TunnelManagerInterface
         private readonly StructuredLogger $logger,
         private readonly ?EnrollmentJwtService $jwtService = null,
         private readonly float $reconnectDrainGraceSeconds = self::DEFAULT_RECONNECT_DRAIN_GRACE_SECONDS,
-        private readonly mixed $drainGraceResolver = null,
+        ?callable $drainGraceResolver = null,
     ) {
-        $this->tunnels = [];
+        $this->tunnels            = [];
+        $this->drainGraceResolver = $drainGraceResolver === null
+            ? null
+            : \Closure::fromCallable($drainGraceResolver);
     }
 
     /**
@@ -100,7 +124,7 @@ final class TunnelManager implements TunnelManagerInterface
     {
         $resolver = $this->drainGraceResolver;
 
-        return is_callable($resolver) ? $resolver() : $this->reconnectDrainGraceSeconds;
+        return $resolver !== null ? $resolver() : $this->reconnectDrainGraceSeconds;
     }
 
     /**
