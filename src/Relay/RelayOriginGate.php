@@ -72,12 +72,18 @@ use InvalidArgumentException;
  *
  * The refusal is {@see REFUSAL_RESPONSE} written from inside
  * `onWebSocketConnect` via `close($bytes, true)`. Workerman fires that
- * callback BEFORE it sends the `101 Switching Protocol` (vendor
- * `Protocols/Websocket.php`: callback at :531, handshake response at :559),
- * and `TcpConnection::send()` returns false once `close()` has set
+ * callback BEFORE it sends the `101 Switching Protocol`, and
+ * `TcpConnection::send()` returns false once `close()` has set
  * `STATUS_CLOSING` — so the peer's ONLY handshake answer is the 403: the
  * socket never becomes a WebSocket, no auth/session state is ever touched
- * for it, and no later frame is dispatched on it. This is deliberately NOT
+ * for it, and no later frame is dispatched on it. That ordering is pinned
+ * by observable wire behavior, not by a vendor line number: the tripwire
+ * test `tests/Unit/Relay/RelayOriginGateWireTripwireTest.php` boots the
+ * real worker on loopback and asserts a refused peer reads a raw
+ * `HTTP/1.1 403` and never a `101`, while the allowlisted and
+ * absent-Origin controls must read the `101`. A quoted vendor line is the
+ * fragile form and this block is the proof — the two it used to carry were
+ * off by two (r2 minor). This is deliberately NOT
  * {@see WebSocketCloseFrame::reject()}: that helper must COMPLETE the `101`
  * first to deliver a close code (L-4), which is right for a rate-limit
  * (try-again-later) but makes it the wrong shape for a security refusal —
@@ -98,8 +104,13 @@ final class RelayOriginGate
      * before the `101` exists (see class docblock, "Where the refusal
      * happens"). Header-only: like the vendor's own pre-upgrade `400`, this
      * widens no wire surface — a WS client only observes a failed handshake,
-     * and the human-readable meaning lives in the log line the caller emits
-     * and docs/websockets.md.
+     * and the human-readable meaning lives in the log line the caller emits:
+     * `Relay: server WS upgrade refused, Origin not allowlisted` on :8802
+     * and `Relay: client WS upgrade refused, Origin not allowlisted` on
+     * :8803, both on the relay channel with the refused `origin` in
+     * context. (r2 minor: the old pointer to `docs/websockets.md` was
+     * dropped — that document never mentioned Origin, 403 or the
+     * allowlist, so it pointed at text that does not exist there.)
      */
     public const REFUSAL_RESPONSE = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
 
