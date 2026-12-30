@@ -82,8 +82,8 @@ use InvalidArgumentException;
  * real worker on loopback and asserts a refused peer reads a raw
  * `HTTP/1.1 403` and never a `101`, while the allowlisted and
  * absent-Origin controls must read the `101`. A quoted vendor line is the
- * fragile form and this block is the proof — the two it used to carry were
- * off by two (r2 minor). This is deliberately NOT
+ * fragile form and the wire test is the proof — the send line-number this
+ * block used to quote was off by two (r2 minor). This is deliberately NOT
  * {@see WebSocketCloseFrame::reject()}: that helper must COMPLETE the `101`
  * first to deliver a close code (L-4), which is right for a rate-limit
  * (try-again-later) but makes it the wrong shape for a security refusal —
