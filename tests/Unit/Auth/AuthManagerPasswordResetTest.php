@@ -267,11 +267,19 @@ final class AuthManagerPasswordResetTest extends TestCase
 
     public function testConfirmLegRotatesSpendsAndRetiresOnTheWinningVerdict(): void
     {
+        // S-identity-002 re-pin: the retirement sweep is the user-keyed bulk
+        // revoke — ONE revokeAllForUser() with reason 'password_reset', the
+        // same call shape changePassword() uses — and ZERO row-by-row
+        // revokeSession()/listActiveSessions() traffic. The old drain was
+        // capped at the newest MAX_LISTED_SESSIONS page and silently spared
+        // every family beyond it (the end-state proof is
+        // testResetSweepRevokesEveryFamilyBeyondTheListedPageCap below).
         $sessions = $this->createMock(TokenSessionRepository::class);
-        $sessions->method('listActiveSessions')->with('u-1')->willReturn([
-            ['id' => 's-1', 'created_at' => 'x', 'last_used_at' => 'x', 'device_type' => null, 'device_name' => null],
-        ]);
-        $sessions->expects(self::once())->method('revokeSession')->with('s-1', 'password_reset');
+        $sessions->expects(self::never())->method('revokeSession');
+        $sessions->expects(self::never())->method('listActiveSessions');
+        $sessions->expects(self::once())->method('revokeAllForUser')
+            ->with('u-1', 'password_reset')
+            ->willReturn(1);
 
         $resets = $this->createMock(PasswordResetService::class);
         $resets->method('findByToken')->with('good-token')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
@@ -291,6 +299,161 @@ final class AuthManagerPasswordResetTest extends TestCase
         $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
 
         self::assertSame(0, $limiter->peek(self::BUCKET)->count, 'a successful recovery spends no budget');
+    }
+
+    /**
+     * S-identity-002 (hub-identity-002): the 201-family fixture.
+     *
+     * The old drain iterated {@see TokenSessionRepository::listActiveSessions()},
+     * whose SELECT is SQL-capped at MAX_LISTED_SESSIONS (newest 200) — so on an
+     * account with 201 live families the 201st survived a "completed" reset.
+     * The cure is the user-keyed bulk UPDATE {@see
+     * TokenSessionRepository::revokeAllForUser()}, which carries no LIMIT.
+     *
+     * The double below emulates each real method's SQL semantics over ONE
+     * live row set (active-only capped page, per-id flip, whole-account
+     * flip), so the verdict judges the END STATE a real store would hold —
+     * every family revoked — not merely the list of calls the manager made.
+     * Against the pre-fix loop the last assertion is RED: the capped page
+     * revokes 200 and family s-201 stays active.
+     */
+    public function testResetSweepRevokesEveryFamilyBeyondTheListedPageCap(): void
+    {
+        /** @var array<string, string> $families id => status, the emulated rows */
+        $families = [];
+        for ($n = 1; $n <= 201; $n++) {
+            $families['s-' . $n] = 'active';
+        }
+
+        $sessions = $this->createMock(TokenSessionRepository::class);
+        $sessions->method('listActiveSessions')
+            ->willReturnCallback(static function () use (&$families): array {
+                // Faithful to the real SELECT: active-only, newest-first,
+                // capped at the page ceiling the drain used to inherit.
+                $page = [];
+                foreach ($families as $id => $status) {
+                    if ($status !== 'active') {
+                        continue;
+                    }
+                    $page[] = [
+                        'id' => $id,
+                        'created_at' => 'x',
+                        'last_used_at' => 'x',
+                        'device_type' => null,
+                        'device_name' => null,
+                    ];
+                    if (count($page) >= TokenSessionRepository::MAX_LISTED_SESSIONS) {
+                        break;
+                    }
+                }
+
+                return $page;
+            });
+        $sessions->method('revokeSession')
+            ->willReturnCallback(static function (string $sessionId) use (&$families): void {
+                // Faithful to the real UPDATE: id-keyed, active-only (an
+                // already-dark family keeps its original reason).
+                if (($families[$sessionId] ?? null) === 'active') {
+                    $families[$sessionId] = 'revoked';
+                }
+            });
+        $sessions->method('revokeAllForUser')
+            ->willReturnCallback(static function (string $userId) use (&$families): int {
+                // Faithful to the real UPDATE: user-keyed, NO LIMIT — the
+                // whole live account flips in one statement.
+                $count = 0;
+                foreach ($families as $id => $status) {
+                    if ($status === 'active') {
+                        $families[$id] = 'revoked';
+                        $count++;
+                    }
+                }
+
+                return $count;
+            });
+
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('findByToken')->with('good-token')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
+        $resets->method('consume')->with('r-1')->willReturn(true);
+        $resets->expects(self::once())->method('revokeOutstandingFor')->with('u-1');
+
+        [$manager, $repo] = $this->manager($resets, $sessions);
+        $repo->expects(self::once())->method('update')->with('u-1', ['password' => 'brand-new-secret']);
+
+        $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
+
+        $survivors = array_keys(array_filter($families, static fn (string $s): bool => $s === 'active'));
+        self::assertSame(
+            [],
+            $survivors,
+            'no family of the account may outlive the reset — the 201st family beyond the old capped page included',
+        );
+        self::assertCount(201, array_filter($families, static fn (string $s): bool => $s === 'revoked'));
+    }
+
+    /**
+     * S-identity-002, shell-017 law: the behavioral pins above cannot see a
+     * mutation that keeps the drain but renames or re-types it, and a
+     * comment-only "fix" cannot pass a code-shape grep. So the METHOD BODY
+     * itself is pinned after comment removal through PHP's own lexer: no
+     * row-by-row revoke, no capped-list read, exactly one bulk revoke with
+     * the literal reason string 'password_reset' (a variable laundered
+     * through the same value fails the literal), inside the same
+     * null-guard idiom changePassword() uses.
+     */
+    public function testResetSweepSourceFormIsTheBulkRevokeNotTheCappedDrain(): void
+    {
+        $src = file_get_contents(dirname(__DIR__, 3) . '/src/Auth/AuthManager.php');
+        self::assertIsString($src);
+        $stripped = self::stripComments($src);
+
+        $signature = 'public function completePasswordReset(';
+        $start = strpos($stripped, $signature);
+        self::assertNotFalse($start, 'the confirm door must exist on the pinned surface');
+        $rest = substr($stripped, $start + strlen($signature));
+        $next = strpos($rest, 'public function ');
+        self::assertNotFalse($next, 'the method body must be followed by another member (extraction guard)');
+        $body = substr($rest, 0, $next);
+
+        self::assertStringNotContainsString(
+            'revokeSession',
+            $body,
+            'the row-by-row drain is dead code-shape, not just prose: no per-family revoke inside this method',
+        );
+        self::assertStringNotContainsString(
+            'listActiveSessions',
+            $body,
+            'the capped page must never be read here again — a raised cap behind the same list read stays caught',
+        );
+        self::assertSame(
+            1,
+            preg_match('/revokeAllForUser\(\s*\$userId\s*,\s*\'password_reset\'\s*\)/', $body),
+            'exactly one bulk revoke with the literal reason string, symmetric with changePassword\'s call shape',
+        );
+        self::assertSame(
+            1,
+            preg_match('/\$this->tokenSessions\s*!==\s*null/', $body),
+            'the bulk revoke keeps the null-guard idiom (unwired store = honest no-capability case)',
+        );
+    }
+
+    /**
+     * Comment removal through PHP's own lexer (the estate's shell-017
+     * idiom): comments are their OWN token types, so prose that merely
+     * names a retired call can no longer satisfy — or launder — a
+     * code-shape grep. String literals survive verbatim.
+     */
+    private static function stripComments(string $code): string
+    {
+        $out = '';
+        foreach (token_get_all($code) as $token) {
+            if (is_array($token) && ($token[0] === T_COMMENT || $token[0] === T_DOC_COMMENT)) {
+                continue;
+            }
+            $out .= is_array($token) ? $token[1] : $token;
+        }
+
+        return $out;
     }
 
     public function testSuccessfulResetClearsTheAccountLegNotTheSharedBucket(): void

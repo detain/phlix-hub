@@ -1138,10 +1138,14 @@ class AuthManager
         $this->userRepository->update($userId, ['password' => $newPassword]);
 
         $this->resets()->revokeOutstandingFor($userId);
+        // S-identity-002: the sweep is the user-keyed bulk UPDATE, symmetric
+        // with changePassword() — one statement, no LIMIT, whole account dies.
+        // This used to drain listActiveSessions() row-by-row, but that read is
+        // SQL-capped at the newest MAX_LISTED_SESSIONS page, so every family
+        // beyond the cap silently outlived a "completed" reset. The bulk
+        // primitive is cap-free by construction (see revokeAllForUser()).
         if ($this->tokenSessions !== null) {
-            foreach ($this->tokenSessions->listActiveSessions($userId) as $session) {
-                $this->tokenSessions->revokeSession($session['id'], 'password_reset');
-            }
+            $this->tokenSessions->revokeAllForUser($userId, 'password_reset');
         }
 
         $this->auditLogger->logAdminAction($userId, 'user.reset_password', $userId, [
