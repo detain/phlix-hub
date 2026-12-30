@@ -9,6 +9,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 use function json_encode;
+use function str_repeat;
 
 /**
  * S91 — the defects this suite catches in {@see AlexaEnvelope}.
@@ -156,6 +157,28 @@ final class AlexaEnvelopeTest extends TestCase
         self::assertNotNull(
             AlexaEnvelope::fromRawBody('{"request":{"type":"IntentRequest","intent":{"name":"X"}}}'),
         );
+    }
+
+    /**
+     * S-identity-017 (finding hub-identity-020): the seam RETHROWS depth
+     * exhaustion instead of returning the malformed null, and this reader
+     * catches that class into the same null arm — an over-nested body is
+     * refused, never half-parsed. The control half: the same bracket shape
+     * one level inside the ceiling parses. In production nothing over-nested
+     * reaches this class (the signature gate refuses it upstream with its own
+     * logged reason); this is the belt for direct callers.
+     */
+    public function testAnOverNestedBodyIsRefusedToNullNotHalfParsed(): void
+    {
+        // 512 bracket levels need a depth argument of 513; the seam's ceiling
+        // is Json::MAX_INBOUND_DEPTH (512), so this trips it.
+        $deep = '{"request":' . str_repeat('[', 511) . str_repeat(']', 511) . '}';
+        self::assertNull(AlexaEnvelope::fromRawBody($deep));
+
+        $within = '{"request":{"type":"LaunchRequest","notes":' . str_repeat('[', 508) . str_repeat(']', 508) . '}}';
+        $envelope = AlexaEnvelope::fromRawBody($within);
+        self::assertNotNull($envelope, 'nesting inside the ceiling must still parse');
+        self::assertSame('LaunchRequest', $envelope->type());
     }
 
     // ------------------------------------------------------------------

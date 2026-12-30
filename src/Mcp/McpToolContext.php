@@ -11,13 +11,14 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Mcp;
 
+use JsonException;
 use Phlix\Hub\Http\Controllers\ServerListController;
 use Phlix\Hub\Http\Controllers\ServerProxyController;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
+use Phlix\Shared\Support\Json;
 
 use function is_array;
-use function json_decode;
 use function ltrim;
 
 /**
@@ -275,14 +276,21 @@ final class McpToolContext
      *
      * A non-JSON or unparseable body becomes `{"raw": "…"}` rather than being
      * dropped: a tool result that silently loses the server's own error text is
-     * worse than one that passes it through verbatim.
+     * worse than one that passes it through verbatim. Over-nesting (the seam's
+     * rethrown depth class, S-identity-017) takes the SAME raw-passthrough arm
+     * — these are hub-side replies, and the logged refusals for hostile depth
+     * live at the wire gates, not here.
      *
      * @return array{status: int, payload: array<string, mixed>}
      */
     private static function decode(Response $response): array
     {
-        /** @var mixed $decoded */
-        $decoded = json_decode($response->body, true);
+        try {
+            /** @var mixed $decoded */
+            $decoded = Json::decodeInbound($response->body, Json::MAX_INBOUND_DEPTH);
+        } catch (JsonException) {
+            return ['status' => $response->statusCode, 'payload' => ['raw' => $response->body]];
+        }
         if (!is_array($decoded)) {
             return ['status' => $response->statusCode, 'payload' => ['raw' => $response->body]];
         }

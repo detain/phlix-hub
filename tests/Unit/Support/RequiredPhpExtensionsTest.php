@@ -81,7 +81,7 @@ final class RequiredPhpExtensionsTest extends TestCase
         'curl' => ['curl_exec', 'src/Alexa/CurlCertChainFetcher.php'],
         'sodium' => ['sodium_crypto_sign_verify_detached', 'src/Hub/EnrollmentJwtService.php'],
         'mbstring' => ['mb_substr', 'src/Http/Middleware/AlexaSignatureMiddleware.php'],
-        'json' => ['json_decode', 'src/Http/Middleware/AlexaSignatureMiddleware.php'],
+        'json' => ['json_decode', 'src/SyncPlay/SyncPlayRelayWorker.php'],
         'hash' => ['hash', 'src/Hub/ClientRelayTokenService.php'],
         'filter' => ['filter_var', 'src/Common/Http/TrustedProxyResolver.php'],
         'ctype' => ['ctype_digit', 'src/Common/Http/TrustedProxyResolver.php'],

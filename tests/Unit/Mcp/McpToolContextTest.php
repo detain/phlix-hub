@@ -10,6 +10,7 @@ use Phlix\Hub\Hub\RelaySessionManager;
 use Phlix\Hub\Hub\ServerInfoHandler;
 use Phlix\Hub\Http\Controllers\ServerListController;
 use Phlix\Hub\Http\Controllers\ServerProxyController;
+use Phlix\Hub\Http\Response;
 use Phlix\Hub\Mcp\McpScopes;
 use Phlix\Hub\Mcp\McpToken;
 use Phlix\Hub\Mcp\McpToolContext;
@@ -17,9 +18,11 @@ use Phlix\Hub\Relay\RelayProxyBridge;
 use Phlix\Shared\Hub\ServerInfoDto;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
+use ReflectionMethod;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 use function sprintf;
+use function str_repeat;
 
 /**
  * Execution coverage for {@see McpToolContext}'s byte-streaming backstop (S62).
@@ -353,6 +356,46 @@ final class McpToolContextTest extends TestCase
     // ------------------------------------------------------------------
     // Fixtures
     // ------------------------------------------------------------------
+
+    /**
+     * S-identity-017 (finding hub-identity-020): the reply-decode helper rides
+     * the shared depth-capped seam. Over-nesting (the rethrown structural
+     * class) takes the SAME raw-passthrough arm as an unparseable body — these
+     * are hub-side replies and losing the server's own bytes is the worse
+     * failure — while a well-nested object still decodes normally. The seam
+     * must never let a `JsonException` escape `decode()` into a tool call.
+     */
+    public function testTheReplyDecoderKeepsOverNestedAndMalformedBodiesAsRawBytes(): void
+    {
+        $decode = new ReflectionMethod(McpToolContext::class, 'decode');
+
+        // 512 bracket levels need a depth argument of 513; the seam's ceiling
+        // is Json::MAX_INBOUND_DEPTH (512), so this trips it.
+        $deep = str_repeat('[', 512) . str_repeat(']', 512);
+        $deepResponse = new Response();
+        $deepResponse->statusCode = 502;
+        $deepResponse->body = $deep;
+        /** @var array{status: int, payload: array<array-key, mixed>} $deepOutcome */
+        $deepOutcome = $decode->invoke(null, $deepResponse);
+        self::assertSame(502, $deepOutcome['status']);
+        self::assertSame(['raw' => $deep], $deepOutcome['payload']);
+
+        // Control 1: an honest malformed body keeps the pre-seam raw arm.
+        $garbage = new Response();
+        $garbage->statusCode = 502;
+        $garbage->body = '<html>gateway exploded</html>';
+        self::assertSame(
+            ['status' => 502, 'payload' => ['raw' => '<html>gateway exploded</html>']],
+            $decode->invoke(null, $garbage),
+        );
+
+        // Control 2: a well-nested object still decodes — the refusal above
+        // was the depth, not the seam swallowing everything.
+        $good = new Response();
+        $good->statusCode = 200;
+        $good->body = '{"ok":true}';
+        self::assertSame(['status' => 200, 'payload' => ['ok' => true]], $decode->invoke(null, $good));
+    }
 
     private function context(): McpToolContext
     {

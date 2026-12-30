@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Http\Middleware;
 
+use JsonException;
 use Phlix\Hub\Alexa\AlexaRejectionAuditorInterface;
 use Phlix\Hub\Alexa\AsyncCertChainFetcherInterface;
 use Phlix\Hub\Alexa\CertChainFetcherInterface;
@@ -19,6 +20,7 @@ use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Shared\Support\Json;
 
 /**
  * Amazon Alexa request-signature verification — the security gate for the whole
@@ -63,7 +65,7 @@ use Phlix\Hub\Common\Logger\StructuredLogger;
  * {@see openssl_verify()} is given `$request->rawBody` — the exact bytes off the
  * wire. Verifying a re-encoded body would accept any payload that is merely
  * *semantically* equal to the signed one: reorder the keys, change the unicode
- * escaping, add whitespace, and `json_encode(json_decode($b))` produces a
+ * escaping, add whitespace, and decoding then re-encoding the bytes produces a
  * different byte string that would still be "the same request". Step 6 then
  * parses those same already-verified bytes, so the timestamp that is checked is
  * provably the timestamp that Amazon signed.
@@ -224,6 +226,20 @@ final class AlexaSignatureMiddleware
      * `audit_logs.context_json`.
      */
     public const MAX_AUDITED_REQUEST_ID_CHARS = 128;
+
+    /**
+     * S-identity-017 (finding hub-identity-020): hub-private audit reason
+     * token for an over-nested body — nesting beyond the shared inbound-depth
+     * ceiling ({@see Json::MAX_INBOUND_DEPTH}). The seam RETHROWS that class
+     * instead of collapsing it into the malformed-input null, and this gate
+     * answers it on the EXISTING registered arm (the contracts error registry
+     * is FROZEN in-lane — SH-050's precedent), with this token in the
+     * log/audit-only detail so an operator can tell a hostile-deep document
+     * apart from an honest typo. Promoting it to a shared enum case is
+     * owner-gated (identity-015's `refresh_legacy_sid_missing` stayed a
+     * hub-side private const the same way).
+     */
+    private const string AUDIT_REASON_OVER_NESTED_BODY = 'alexa_body_over_nested';
 
     /**
      * Legacy SCREAMING rejection literal → registered dotted wire code.
@@ -975,11 +991,32 @@ final class AlexaSignatureMiddleware
      * rejected as well, since otherwise a captured request could be replayed
      * indefinitely by dating it forward.
      *
+     * S-identity-017: the body is read through the shared depth-capped
+     * {@see Json::decodeInbound()} seam. Malformed bytes keep the seam's
+     * documented null arm and the existing MALFORMED verdict verbatim; depth
+     * exhaustion is the structural class and is refused on the same
+     * registered arm with the hub-private {@see AUDIT_REASON_OVER_NESTED_BODY}
+     * token in the log/audit detail — logged, and tellable apart from a typo,
+     * never a silent null collapse.
+     *
      * @return Response|null A 400 to reject, or null to allow the request through.
      */
     private function rejectTimestamp(Request $request, string $verifiedRawBody): ?Response
     {
-        $decoded = json_decode($verifiedRawBody, true);
+        try {
+            /** @var mixed $decoded */
+            $decoded = Json::decodeInbound($verifiedRawBody, Json::MAX_INBOUND_DEPTH);
+        } catch (JsonException) {
+            // Depth exhaustion, not a syntax error: refuse on the existing
+            // registered arm (SH-050 shape — the client-visible literal is
+            // byte-identical to every other malformed-body answer) with the
+            // named reason in the log/audit-only detail.
+            return $this->reject(
+                $request,
+                'ALEXA_TIMESTAMP_MALFORMED',
+                self::AUDIT_REASON_OVER_NESTED_BODY . ': body nesting exceeds the inbound JSON depth ceiling',
+            );
+        }
         if (!is_array($decoded)) {
             return $this->reject($request, 'ALEXA_TIMESTAMP_MALFORMED', 'body is not a JSON object');
         }
@@ -1051,8 +1088,19 @@ final class AlexaSignatureMiddleware
      */
     private function rejectApplicationId(Request $request, string $verifiedRawBody): ?Response
     {
-        /** @var mixed $decoded */
-        $decoded = json_decode($verifiedRawBody, true);
+        try {
+            /** @var mixed $decoded */
+            $decoded = Json::decodeInbound($verifiedRawBody, Json::MAX_INBOUND_DEPTH);
+        } catch (JsonException) {
+            // Same bytes, same ceiling: rejectTimestamp already refuses the
+            // over-nested body one arm earlier, so reaching here means the
+            // envelope cannot be read for the application node. Treat it as
+            // the seam's unreadable arm (decoded = null) and let the posture
+            // logic below answer — the dev/test permissive arm keeps its
+            // pre-seam behavior, and the strict arm refuses on the existing
+            // ALEXA_VERIFICATION_ERROR literal.
+            $decoded = null;
+        }
         /** @var mixed $requestNode */
         $requestNode = is_array($decoded) ? ($decoded['request'] ?? null) : null;
         /** @var mixed $applicationNode */
@@ -1141,7 +1189,11 @@ final class AlexaSignatureMiddleware
      * signature has ALREADY been proven, and this is the opposite situation. The
      * value is treated as hostile — string-checked and clamped to
      * {@see MAX_AUDITED_REQUEST_ID_CHARS} — and is only ever used as a bound
-     * parameter in the audit INSERT.
+     * parameter in the audit INSERT. Depth exhaustion (the seam's rethrown
+     * class, S-identity-017) is simply "no correlatable id": this helper
+     * decorates an audit row for a request the gate has ALREADY refused — the
+     * logged, named depth refusal is {@see rejectTimestamp()}'s verdict, not
+     * something to mint a second one from here.
      */
     private static function auditableRequestId(string $rawBody): ?string
     {
@@ -1149,7 +1201,12 @@ final class AlexaSignatureMiddleware
             return null;
         }
 
-        $decoded = json_decode($rawBody, true);
+        try {
+            /** @var mixed $decoded */
+            $decoded = Json::decodeInbound($rawBody, Json::MAX_INBOUND_DEPTH);
+        } catch (JsonException) {
+            return null;
+        }
         if (!is_array($decoded)) {
             return null;
         }

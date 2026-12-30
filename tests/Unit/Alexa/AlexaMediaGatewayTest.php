@@ -27,6 +27,7 @@ use function file_get_contents;
 use function json_encode;
 use function parse_str;
 use function sort;
+use function str_repeat;
 use function str_starts_with;
 
 /**
@@ -536,6 +537,28 @@ final class AlexaMediaGatewayTest extends TestCase
 
         self::assertSame(502, $result['status']);
         self::assertSame(['raw' => '<html>gateway exploded</html>'], $result['payload']);
+    }
+
+    /**
+     * S-identity-017 (finding hub-identity-020): an over-nested reply is the
+     * seam's rethrown structural class and takes the SAME raw-passthrough arm
+     * as the unparseable body above — the server's bytes survive, and no
+     * `JsonException` escapes `decode()` into the intent handler. These are
+     * hub-side replies; the logged, named depth refusals live at the wire
+     * gates (McpController, AlexaSignatureMiddleware), not here.
+     */
+    public function testAnOverNestedReplyBodyKeepsItsBytesUnderRaw(): void
+    {
+        // 512 bracket levels need a depth argument of 513; the seam's ceiling
+        // is Json::MAX_INBOUND_DEPTH (512), so this trips it.
+        $deep = str_repeat('[', 512) . str_repeat(']', 512);
+        $forwarded = [];
+        $gateway = $this->gateway($forwarded, self::OWNER, $deep, 502);
+
+        $result = $gateway->search(self::SERVER_ID, 'Inception', 5);
+
+        self::assertSame(502, $result['status']);
+        self::assertSame(['raw' => $deep], $result['payload']);
     }
 
     /**

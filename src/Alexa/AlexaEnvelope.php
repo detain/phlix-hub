@@ -11,9 +11,11 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Alexa;
 
+use JsonException;
+use Phlix\Shared\Support\Json;
+
 use function is_array;
 use function is_string;
-use function json_decode;
 
 /**
  * A parsed Alexa skill request envelope (S91).
@@ -41,6 +43,14 @@ use function json_decode;
  * controller answers such a body with a 400 and no speech. A thrown exception
  * would have to be caught at exactly one call site to produce the same result,
  * and an uncaught one inside a resident Workerman worker is strictly worse.
+ * The shared inbound seam ({@see Json::decodeInbound()}) rethrows the
+ * depth-exhaustion class, and this reader catches it into the same null arm:
+ * an over-nested body is refused, never laundered into a partial parse. The
+ * LOGGED, DISTINGUISHABLE refusal for that body lives one gate upstream —
+ * {@see \Phlix\Hub\Http\Middleware\AlexaSignatureMiddleware} decodes the same
+ * verified bytes first and answers depth with its own named audit reason, so
+ * nothing over-nested reaches this class in production; the catch here is the
+ * belt for direct callers.
  *
  * ## The access token is read from BOTH documented places
  *
@@ -96,7 +106,10 @@ final class AlexaEnvelope
      *
      * @return self|null Null when the payload is not a usable Alexa envelope:
      *         not a JSON object, no `request` object, no `request.type` string,
-     *         or an `IntentRequest` with no `intent.name`.
+     *         an `IntentRequest` with no `intent.name`, or nesting beyond the
+     *         seam's inbound-depth ceiling (caught here into the null arm —
+     *         see the class docblock; the logged refusal is upstream at the
+     *         signature gate).
      */
     public static function fromRawBody(string $rawBody): ?self
     {
@@ -104,8 +117,13 @@ final class AlexaEnvelope
             return null;
         }
 
-        /** @var mixed $decoded */
-        $decoded = json_decode($rawBody, true);
+        try {
+            /** @var mixed $decoded */
+            $decoded = Json::decodeInbound($rawBody, Json::MAX_INBOUND_DEPTH);
+        } catch (JsonException) {
+            // Depth exhaustion: structural impossibility, refused as null.
+            return null;
+        }
         if (!is_array($decoded)) {
             return null;
         }

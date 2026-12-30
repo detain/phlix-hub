@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Alexa;
 
+use JsonException;
 use Phlix\Hub\Http\Controllers\ServerListController;
 use Phlix\Hub\Http\Controllers\ServerProxyController;
 use Phlix\Hub\Http\Request;
@@ -18,13 +19,13 @@ use Phlix\Hub\Http\Response;
 use Phlix\Hub\Mcp\McpArguments;
 use Phlix\Hub\Mcp\McpInvalidArgumentsException;
 use Phlix\Shared\Database\Uuid;
+use Phlix\Shared\Support\Json;
 
 use function array_combine;
 use function array_keys;
 use function array_map;
 use function http_build_query;
 use function is_array;
-use function json_decode;
 use function ltrim;
 
 /**
@@ -298,14 +299,21 @@ final class AlexaMediaGateway
      *
      * A non-JSON or unparseable body becomes `{"raw": "…"}` rather than being
      * dropped, so the server's own error text survives into the log rather than
-     * vanishing behind a generic apology.
+     * vanishing behind a generic apology. Over-nesting (the seam's rethrown
+     * depth class, S-identity-017) takes the SAME raw-passthrough arm: the
+     * bytes are hub-side replies and the refusal that matters is logged at
+     * the wire gates; here losing the payload would be the worse failure.
      *
      * @return array{status: int, payload: array<string, mixed>}
      */
     private static function decode(Response $response): array
     {
-        /** @var mixed $decoded */
-        $decoded = json_decode($response->body, true);
+        try {
+            /** @var mixed $decoded */
+            $decoded = Json::decodeInbound($response->body, Json::MAX_INBOUND_DEPTH);
+        } catch (JsonException) {
+            return ['status' => $response->statusCode, 'payload' => ['raw' => $response->body]];
+        }
         if (!is_array($decoded)) {
             return ['status' => $response->statusCode, 'payload' => ['raw' => $response->body]];
         }

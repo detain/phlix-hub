@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Http\Controllers;
 
+use JsonException;
 use Phlix\Hub\Auth\RateLimitException;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
@@ -37,13 +38,9 @@ use function explode;
 use function is_array;
 use function is_int;
 use function is_string;
-use function json_decode;
-use function json_last_error;
 use function strlen;
 use function strtolower;
 use function trim;
-
-use const JSON_ERROR_NONE;
 
 /**
  * `POST /mcp` + `GET /mcp` — the hub's Model Context Protocol endpoint (S62/S63).
@@ -141,6 +138,18 @@ final class McpController
      * so a large body is refused before it is parsed.
      */
     private const int MAX_BODY_BYTES = 262144;
+
+    /**
+     * S-identity-017 (finding hub-identity-020): hub-private audit reason for
+     * an over-nested request body — nesting beyond the shared inbound-depth
+     * ceiling ({@see Json::MAX_INBOUND_DEPTH}). The JSON-RPC error CODE stays
+     * the already-registered {@see JsonRpc::PARSE_ERROR}; what was silent is
+     * now logged under this named reason, so a depth refusal is tellable apart
+     * from an honest typo in the log. Promoting it to a shared enum case is
+     * owner-gated (precedent: identity-015's `refresh_legacy_sid_missing`
+     * stayed a hub-side private const), so it lives here.
+     */
+    private const string REFUSAL_REASON_OVER_NESTED_BODY = 'mcp_body_over_nested';
 
     /**
      * @param McpTokenService       $tokens      Validates the presented PAT.
@@ -408,9 +417,33 @@ final class McpController
             ));
         }
 
-        /** @var mixed $decoded */
-        $decoded = json_decode($raw, true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
+        try {
+            /** @var mixed $decoded */
+            $decoded = Json::decodeInbound($raw);
+        } catch (JsonException) {
+            // Depth exhaustion is a structural impossibility, not a bad-payload
+            // verdict (S-identity-017): logged under its own reason and named
+            // distinctly on the wire, where the pre-seam default-depth call
+            // collapsed it into the same 'not valid JSON' null arm as a typo.
+            $this->logger->warning('MCP: refused over-nested request body', [
+                'reason' => self::REFUSAL_REASON_OVER_NESTED_BODY,
+                'bytes' => strlen($raw),
+                'max_depth' => Json::MAX_INBOUND_DEPTH,
+            ]);
+
+            return $this->rpc(JsonRpc::error(
+                null,
+                JsonRpc::PARSE_ERROR,
+                'Request body exceeds the JSON nesting limit.',
+            ));
+        }
+        if ($decoded === null) {
+            // The seam's documented null arm: malformed syntax or invalid
+            // UTF-8. Disclosed nuance: the literal document `null` decodes to
+            // the same null here and now answers PARSE_ERROR where the old
+            // call answered 'Request must be a JSON object.' — both ride the
+            // same HTTP 200 + id:null error frame, and the seam states that
+            // this distinction lives at the transport layer, not in it.
             return $this->rpc(JsonRpc::error(null, JsonRpc::PARSE_ERROR, 'Request body is not valid JSON.'));
         }
 

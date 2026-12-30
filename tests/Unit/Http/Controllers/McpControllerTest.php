@@ -308,6 +308,70 @@ final class McpControllerTest extends TestCase
         self::assertSame(JsonRpc::INVALID_REQUEST, self::errorCode($body));
     }
 
+    /**
+     * S-identity-017 (finding hub-identity-020): an over-nested body is a
+     * structural impossibility, not a typo, and the seam rethrows that class
+     * instead of collapsing it into the malformed null. It is refused on the
+     * registered PARSE_ERROR code with its OWN message AND a logged refusal
+     * under the hub-private reason const — distinguishable from every other
+     * parse failure, which is the half of the acceptance the silent-null
+     * pre-seam call could not satisfy.
+     */
+    public function testAnOverNestedBodyIsRefusedLoudlyAndNamed(): void
+    {
+        // 512 bracket levels need a depth argument of 513; the seam's ceiling
+        // is Json::MAX_INBOUND_DEPTH (512), so this trips it.
+        $deep = str_repeat('[', 512) . str_repeat(']', 512);
+
+        $logger = $this->createMock(StructuredLogger::class);
+        $reason = (new ReflectionClass(McpController::class))
+            ->getConstant('REFUSAL_REASON_OVER_NESTED_BODY');
+        self::assertIsString($reason, 'the hub-private depth-refusal reason const must exist');
+        $logger->expects(self::once())->method('warning')
+            ->with(
+                'MCP: refused over-nested request body',
+                self::callback(static fn (array $context): bool => ($context['reason'] ?? null) === $reason),
+            );
+
+        $body = self::body($this->controller(logger: $logger)->handle(
+            $this->request($deep, self::GOOD_TOKEN),
+        ));
+
+        self::assertSame(JsonRpc::PARSE_ERROR, self::errorCode($body));
+        /** @var array<string, mixed> $error */
+        $error = $body['error'];
+        self::assertIsString($error['message']);
+        self::assertStringContainsString('nesting limit', $error['message']);
+    }
+
+    /**
+     * Control for the pin above: the SAME document one bracket level shallower
+     * clears the ceiling and is answered by the envelope law (INVALID_REQUEST,
+     * missing "method") — so the refusal above was the DEPTH, not the shape.
+     */
+    public function testBodyNestingInsideTheCeilingIsNotDepthRefused(): void
+    {
+        $within = str_repeat('[', 511) . str_repeat(']', 511);
+
+        $body = self::body($this->controller()->handle($this->request($within, self::GOOD_TOKEN)));
+
+        self::assertSame(JsonRpc::INVALID_REQUEST, self::errorCode($body));
+    }
+
+    /**
+     * Disclosed seam nuance (S-identity-017): the literal document `null`
+     * decodes to the seam's documented null arm and now answers PARSE_ERROR
+     * where the pre-seam call reached the 'must be a JSON object' arm. Both
+     * ride HTTP 200 with an id:null JSON-RPC error; pinned so the flip is a
+     * booked decision, never drift.
+     */
+    public function testTheLiteralNullDocumentIsRefusedAsUnparseable(): void
+    {
+        $body = self::body($this->controller()->handle($this->request('null', self::GOOD_TOKEN)));
+
+        self::assertSame(JsonRpc::PARSE_ERROR, self::errorCode($body));
+    }
+
     public function testAnUnknownMethodIsMethodNotFound(): void
     {
         $body = self::body($this->controller()->handle(
@@ -1483,6 +1547,7 @@ final class McpControllerTest extends TestCase
         McpToken|false|null $validToken = false,
         ?RecordingMcpTool $extraTool = null,
         ?RecordingStreamTimers $timers = null,
+        ?StructuredLogger $logger = null,
     ): McpController {
         $resolved = $validToken === false
             ? new McpToken('row-1', self::USER_A, McpScopes::all())
@@ -1553,7 +1618,7 @@ final class McpControllerTest extends TestCase
             $proxy,
             new ServerListController($serverInfo),
             $limiter ?? new RateLimiter(900, 10, 1000),
-            $this->createMock(StructuredLogger::class),
+            $logger ?? $this->createMock(StructuredLogger::class),
             new McpSseStream($timers ?? new RecordingStreamTimers()),
         );
     }

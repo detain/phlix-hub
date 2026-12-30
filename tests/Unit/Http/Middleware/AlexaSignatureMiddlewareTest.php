@@ -15,6 +15,7 @@ use Phlix\Hub\Tests\Support\Alexa\RecordingAlexaRejectionAuditor;
 use Phlix\Hub\Tests\Support\Alexa\RecordingCertChainFetcher;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionClass;
 use RuntimeException;
 
 /**
@@ -520,6 +521,86 @@ final class AlexaSignatureMiddlewareTest extends TestCase
         );
     }
 
+    /**
+     * S-identity-017 (finding hub-identity-020): an over-nested body read
+     * through the depth-capped seam is the rethrown structural class, and the
+     * gate must refuse it LOUDLY — on the existing registered arm (the
+     * contracts registry is FROZEN in-lane, SH-050's precedent), with the
+     * hub-private reason token in the log/audit-only detail so an operator
+     * can tell a hostile-deep document apart from an honest typo. The control
+     * half: an honest malformed body takes the null arm with the OLD detail
+     * text verbatim, so the two refusals are distinguishable on the audit
+     * record even though the client-visible frame is byte-identical.
+     */
+    public function testAnOverNestedBodyIsRefusedWithItsOwnNamedReason(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $auditor = new RecordingAlexaRejectionAuditor();
+        $middleware = $this->middleware(
+            new RecordingCertChainFetcher($fixture->chain('valid')),
+            auditor: $auditor,
+        );
+
+        // 512 bracket levels need a depth argument of 513; the seam's
+        // inbound ceiling is Json::MAX_INBOUND_DEPTH (512), so this trips it
+        // AFTER the signature verifies — the depth refusal is a verdict on
+        // bytes Amazon provably signed, which is exactly why it must not
+        // collapse into the typo arm.
+        $deep = str_repeat('[', 512) . str_repeat(']', 512);
+        $this->assertRejected($middleware(self::request($deep, $fixture->sign($deep))), 'ALEXA_TIMESTAMP_MALFORMED');
+
+        $reason = (new ReflectionClass(AlexaSignatureMiddleware::class))
+            ->getConstant('AUDIT_REASON_OVER_NESTED_BODY');
+        self::assertIsString($reason, 'the hub-private depth-refusal reason const must exist');
+        self::assertCount(1, $auditor->records);
+        self::assertStringContainsString(
+            $reason,
+            $auditor->records[0]['detail'],
+            'the depth refusal must carry its own named reason in the audit detail',
+        );
+
+        // Control: an honest malformed body is refused on the same arm with
+        // the historical detail verbatim and WITHOUT the depth token — the
+        // two classes stay tellable apart.
+        $typoAuditor = new RecordingAlexaRejectionAuditor();
+        $typo = $this->middleware(
+            new RecordingCertChainFetcher($fixture->chain('valid')),
+            auditor: $typoAuditor,
+        );
+        $typoBody = 'not json at all';
+        $this->assertRejected($typo(self::request($typoBody, $fixture->sign($typoBody))), 'ALEXA_TIMESTAMP_MALFORMED');
+        self::assertSame('body is not a JSON object', $typoAuditor->records[0]['detail']);
+        self::assertStringNotContainsString($reason, $typoAuditor->records[0]['detail']);
+    }
+
+    /**
+     * The audit-correlation helper must not itself become a depth bomb: an
+     * over-nested UNVERIFIED body yields "no correlatable id" (null), never a
+     * throw escaping through reject() into __invoke()'s fail-closed catch.
+     */
+    public function testAnOverNestedBodyStillReachesTheNamedDepthArmNotTheFailClosedCatch(): void
+    {
+        $fixture = AlexaCertificateFixture::shared();
+        $auditor = new RecordingAlexaRejectionAuditor();
+        $middleware = $this->middleware(
+            new RecordingCertChainFetcher($fixture->chain('valid')),
+            auditor: $auditor,
+        );
+
+        $deep = str_repeat('[', 512) . str_repeat(']', 512);
+        $response = $middleware(self::request($deep, $fixture->sign($deep)));
+
+        self::assertNotNull($response);
+        // The frame is the TIMESTAMP arm, not the VERIFICATION_ERROR arm the
+        // fail-closed catch would have produced had the depth exception
+        // escaped auditableRequestId().
+        self::assertSame('ALEXA_TIMESTAMP_MALFORMED', self::decode($response)['error'] ?? null);
+        // The over-nested body carries no readable requestId: the correlation
+        // helper swallows the depth class to null rather than throwing inside
+        // reject() — that throw would have relabelled the frame above.
+        self::assertNull($auditor->records[0]['requestId']);
+    }
+
     public function testAFetchFailureIsRejectedNotIgnored(): void
     {
         $fixture = AlexaCertificateFixture::shared();
@@ -961,6 +1042,7 @@ final class AlexaSignatureMiddlewareTest extends TestCase
         CertChainFetcherInterface $fetcher,
         ?string $applicationId = null,
         bool $unconfiguredIsRejection = false,
+        ?RecordingAlexaRejectionAuditor $auditor = null,
     ): AlexaSignatureMiddleware {
         return new AlexaSignatureMiddleware(
             $fetcher,
@@ -968,7 +1050,7 @@ final class AlexaSignatureMiddlewareTest extends TestCase
             // calls, no file I/O and no LoggerFactory global state.
             new StructuredLogger('alexa-test', []),
             self::generousLimiter(),
-            new RecordingAlexaRejectionAuditor(),
+            $auditor ?? new RecordingAlexaRejectionAuditor(),
             AlexaCertificateFixture::shared()->trustedCaBundle(),
             AlexaSignatureMiddleware::CACHE_TTL_SECONDS,
             // SH-050 arms: the defaults here mirror the constructor's, so

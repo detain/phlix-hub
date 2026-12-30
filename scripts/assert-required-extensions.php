@@ -101,9 +101,11 @@ const REQUIRED_EXTENSIONS = [
     ],
     'json' => [
         'symbol' => 'json_decode',
-        'source' => 'src/Http/Middleware/AlexaSignatureMiddleware.php',
-        'why' => 'Parsing the already-signature-verified body to enforce the replay window, and '
-            . 'every API request/response body in the hub.',
+        'source' => 'src/SyncPlay/SyncPlayRelayWorker.php',
+        'why' => 'Parsing the untrusted inbound wire frames of the resident SyncPlay worker (and '
+            . 'the stored-JSON / manifest reads across the hub). The Alexa gate\'s own body parse '
+            . 'moved onto the shared depth-capped Json::decodeInbound seam in S-identity-017, but '
+            . 'the seam itself is json_decode — ext/json is load-bearing either way.',
     ],
     'hash' => [
         'symbol' => 'hash',
