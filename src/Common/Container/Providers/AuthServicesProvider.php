@@ -141,6 +141,16 @@ final class AuthServicesProvider implements ServiceProviderInterface
         // "env var reaches the minted token" regression tests.
         $accessTtl = self::intOr($authConfig, 'access_ttl', 3600);
         $refreshTtl = self::intOr($authConfig, 'refresh_ttl', 604800);
+        // S-identity-015: dated retirement cutoff for the legacy silent-accept
+        // refresh arms (hub-identity-017/018). intOr falls back to the
+        // AuthManager constant — the SAME single source LegacyRefreshCutoffTest
+        // pins against config/auth.php, so the provider carries no third
+        // literal to drift. ⚠ load-bearing key name, same caveat as the TTLs.
+        $legacyRefreshCutoff = self::intOr(
+            $authConfig,
+            'legacy_refresh_cutoff',
+            AuthManager::LEGACY_REFRESH_CUTOFF_DEFAULT,
+        );
         $issuer = self::stringOr($authConfig, 'issuer', 'phlix-hub');
         $audience = self::stringOr($authConfig, 'audience', 'hub');
         // ⚠ Same load-bearing-name caveat as the TTL keys: absent key defaults
@@ -239,7 +249,10 @@ final class AuthServicesProvider implements ServiceProviderInterface
                 ?EventDispatcherInterface $dispatcher,
                 RateLimiterInterface $signupRateLimiter,
                 TokenSessionRepository $tokenSessions,
-            ) use ($signupsEnabled): AuthManager {
+            ) use (
+                $signupsEnabled,
+                $legacyRefreshCutoff,
+            ): AuthManager {
                 // Dedicated 'txn' connection: AuthManager wraps login/register in
                 // an explicit transaction (and now the first-admin election guard
                 // insert), so isolate it from the cid<0 maintenance reapers on
@@ -284,6 +297,12 @@ final class AuthServicesProvider implements ServiceProviderInterface
                     new RefreshTokenRevocationService($txn),
                     self::makeSignupsDisabledResolver(),
                     $tokenSessions,
+                    // S-identity-015: the dated retirement cutoff travels from
+                    // config/auth.php (env HUB_JWT_LEGACY_REFRESH_CUTOFF) to
+                    // the refresh() guard — the named argument skips the
+                    // passwordResets slot (the manager's lazy same-connection
+                    // fallback is the documented production shape).
+                    legacyRefreshCutoff: $legacyRefreshCutoff,
                 );
             })->parameter('logger', get('logger.' . LogChannels::AUTH))
                 ->parameter('dispatcher', null)

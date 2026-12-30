@@ -33,6 +33,19 @@ require_once __DIR__ . '/../src/Common/Env/EnvConfig.php';
  *                          byte-identical to the pre-rotation shape.
  *   HUB_JWT_ACCESS_TTL   — access token TTL in seconds (default 3600).
  *   HUB_JWT_REFRESH_TTL  — refresh token TTL in seconds (default 604800).
+ *   HUB_JWT_LEGACY_REFRESH_CUTOFF — wall-clock unix instant retiring the
+ *                          legacy silent-accept refresh arms
+ *                          (S-identity-015, hub-identity-017/018): past it,
+ *                          a refresh token carrying neither `jti` nor `sid`
+ *                          is refused instead of skipping the revocation
+ *                          registry / minting an untracked family. Default
+ *                          1811808000 (2027-06-01T00:00:00Z) — later than
+ *                          one full refresh-TTL after BOTH migrations that
+ *                          stamp the claims (047 jti 2026-09-28, 055 sid
+ *                          2026-11-10), so every pre-migration credential
+ *                          has expired naturally before the retirement
+ *                          executes anyone; same horizon law the key-
+ *                          rotation note above already cites.
  *   HUB_SIGNUPS_ENABLED  — "false"/"0"/"no"/"off" closes self-service
  *                          registration (auth audit fix 3); default true.
  *                          When false, POST /api/v1/auth/{register,signup}
@@ -137,6 +150,18 @@ return [
     // defaults (HUB-2.1); 0 now forwards — a dial the operator set.
     'access_ttl'  => EnvConfig::integer('HUB_JWT_ACCESS_TTL', 3600),
     'refresh_ttl' => EnvConfig::integer('HUB_JWT_REFRESH_TTL', 604800),
+    // Dated retirement of the legacy silent-accept refresh arms
+    // (S-identity-015, hub-identity-017/018): wall-clock unix instant past
+    // which a refresh token carrying neither `jti` nor `sid` is refused.
+    // Load-bearing name, same caveat as the TTL keys above:
+    // AuthServicesProvider::register() reads this verbatim and its intOr
+    // falls back to the AuthManager constant when absent — a rename here
+    // silently pins the default, never fails loudly. The default literal is
+    // AuthManager::LEGACY_REFRESH_CUTOFF_DEFAULT (2027-06-01T00:00:00Z);
+    // LegacyRefreshCutoffTest::
+    // testConfigSuppliesTheCutoffKeyMatchingTheManagerDefault convicts any
+    // drift between the two.
+    'legacy_refresh_cutoff' => EnvConfig::integer('HUB_JWT_LEGACY_REFRESH_CUTOFF', 1811808000),
     // Load-bearing for the same reason as the TTL keys above:
     // AuthServicesProvider reads this key verbatim and defaults to TRUE when
     // absent — a rename here silently disables HUB_SIGNUPS_ENABLED.

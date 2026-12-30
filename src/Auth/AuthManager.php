@@ -84,6 +84,47 @@ class AuthManager
     private const int ROTATION_GRACE_SECONDS = SessionFamily::ROTATION_GRACE_SECONDS;
 
     /**
+     * Dated retirement cutoff for the two legacy silent-accept refresh arms
+     * (S-identity-015, findings hub-identity-017 / hub-identity-018): a
+     * wall-clock unix instant, NOT a duration — the comparison is
+     * `time() > cutoff` against an absolute calendar date, so the estate's
+     * monotonic-clock law for measured intervals does not apply here (and
+     * hrtime, being monotonic from an arbitrary origin, could not express
+     * "is it past 2027-06-01" in the first place).
+     *
+     * 1811808000 = 2027-06-01T00:00:00Z. Rationale: refresh `jti` stamping
+     * shipped with migration 047 (bcbad51c, 2026-09-28) and `sid` session
+     * families with 055 (c0ed2c28, 2026-11-10); every pre-047/pre-055
+     * token's life is bounded by one refresh TTL (default 604800s, the
+     * same horizon the key-rotation law in {@see JwtHandler} already
+     * cites for retiring pre-rotation grants). A hub that shipped either
+     * migration more than a TTL before this date holds no live claim-less
+     * credential, so the retirement executes nobody — it only closes the
+     * written end hub-identity-018 asked for. Operators move the instant
+     * via `config/auth.php` `legacy_refresh_cutoff` /
+     * HUB_JWT_LEGACY_REFRESH_CUTOFF.
+     *
+     * ⚠ TRIPWIRE: once the wall clock passes this date, the suite's
+     * default-constructed legacy pins (AuthManagerTest::
+     * testRefreshIssuesNewAccessToken, TokenSessionFamilyTest's genesis
+     * legs) start seeing the refusal — that is the retirement WORKING, and
+     * the fix then is to delete the legacy arms and their pins in one
+     * booked step, never to quietly move the constant back.
+     */
+    public const int LEGACY_REFRESH_CUTOFF_DEFAULT = 1811808000;
+
+    /**
+     * Audit-vocabulary reason for the sid-less retirement arm
+     * (hub-identity-018). Deliberately a hub-side literal, not a new
+     * {@see FamilyRefusalReason} case: that enum is the shared audit
+     * vocabulary in phlix-shared and adding members to it is an
+     * owner-gated queue row, not a side effect of this seat. The literal
+     * stays in the same `refresh_*` snake as the cases beside it; the wire
+     * text remains the collapsed one either way (no-probe law).
+     */
+    private const string LEGACY_SID_RETIREMENT_REASON = 'refresh_legacy_sid_missing';
+
+    /**
      * Primary key of the one-row first-admin election guard
      * (`auth_signup_guard`, migration 047).
      */
@@ -164,6 +205,19 @@ class AuthManager
      *                                                          to be silently unwired),
      *                                                          so the provider pin-set
      *                                                          is unchanged.
+     * @param int                           $legacyRefreshCutoff Dated retirement
+     *                                                          cutoff for the legacy
+     *                                                          silent-accept refresh
+     *                                                          arms — wall-clock unix
+     *                                                          instant, see
+     *                                                          {@see self::LEGACY_REFRESH_CUTOFF_DEFAULT}.
+     *                                                          Production reads it
+     *                                                          from config/auth.php
+     *                                                          through the provider;
+     *                                                          the parameter exists so
+     *                                                          tests drive both sides
+     *                                                          of the date without
+     *                                                          waiting or sleeping.
      */
     public function __construct(
         private readonly UserRepository $userRepository,
@@ -179,6 +233,7 @@ class AuthManager
         ?callable $signupsDisabledResolver = null,
         private readonly ?TokenSessionRepository $tokenSessions = null,
         ?PasswordResetService $passwordResets = null,
+        private readonly int $legacyRefreshCutoff = self::LEGACY_REFRESH_CUTOFF_DEFAULT,
     ) {
         // `callable` is not a legal property type in PHP — the seam is stored
         // as a native \Closure, coerced at this boundary (review hub Major 34
@@ -1199,6 +1254,11 @@ class AuthManager
      *                    text as the other gates — the no-probe law the hub
      *                    already ships outranks the server's richer literal;
      *                    the audit reasons carry the distinction.
+     *  5. retirement   — S-identity-015: past the dated cutoff
+     *                    ({@see self::LEGACY_REFRESH_CUTOFF_DEFAULT}) a token
+     *                    carrying NEITHER `jti` NOR `sid` is refused outright;
+     *                    inside the window both legacy shapes keep the
+     *                    historical skip-and-accept, byte-identical.
      *
      * @param string $refreshToken Encoded refresh JWT.
      *
@@ -1223,11 +1283,61 @@ class AuthManager
         }
 
         $sessionId = $lineage['session_id'];
+
+        // S-identity-015 dated retirement (hub-identity-017 / hub-identity-018):
+        // past the cutoff the two silent-accept arms — a token with NO `jti`
+        // (the registry above cannot name it, so it can never be revoked) and
+        // a token with NO `sid` (family adjudication below cannot track it,
+        // and the mint would open an untracked genesis family) — are refused
+        // instead of skipped. INSIDE the window behavior is byte-identical to
+        // every historical pin: both arms still skip-and-accept. A jti-less
+        // token that DOES carry a sid is arm (b)'s population and is untouched
+        // here: it falls through to adjudicateRefreshFamily exactly as before,
+        // before and after the cutoff alike.
+        if ($sessionId === null && $this->legacyRefreshCutoffIsPast()) {
+            $this->refuseLegacyRefresh(
+                $claims->sub,
+                $claims->jti === null
+                    ? FamilyRefusalReason::GrantJtiMissing->value
+                    : self::LEGACY_SID_RETIREMENT_REASON,
+            );
+        }
+
         if ($sessionId !== null) {
             $this->adjudicateRefreshFamily($claims->sub, $sessionId, $claims->jti);
         }
 
         return $this->createAuthResponse($claims->sub, $sessionId);
+    }
+
+    /**
+     * Has the dated retirement cutoff passed? Wall-clock by contract: the
+     * cutoff is an absolute calendar instant, not a measured duration (the
+     * estate's hrtime law governs intervals; a monotonic reading cannot
+     * express "past 2027-06-01"). Exactly at the cutoff the window is still
+     * OPEN — the retirement executes the instant AFTER it.
+     */
+    private function legacyRefreshCutoffIsPast(): bool
+    {
+        return time() > $this->legacyRefreshCutoff;
+    }
+
+    /**
+     * One refusal exit for both retirement arms, mirroring {@see
+     * refuseFamily()}'s fail-closed discipline: the audit names the precise
+     * missing claim, the wire throws the hub's historical collapsed text —
+     * the endpoint must stay unprobeable for WHICH legacy shape a holder
+     * still carries.
+     */
+    private function refuseLegacyRefresh(string $userId, string $reason): never
+    {
+        $this->auditLogger->logFailedAuth($reason, [
+            'user_id' => $userId,
+            'context' => 'refresh',
+            'cutoff'  => $this->legacyRefreshCutoff,
+        ]);
+
+        throw new InvalidArgumentException('Invalid or expired refresh token');
     }
 
     /**
