@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Http;
 
 use BadMethodCallException;
+use InvalidArgumentException;
 use Phlix\Hub\Http\CorsPolicy;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
@@ -863,6 +864,214 @@ final class RouterTest extends TestCase
         }
 
         return null;
+    }
+
+    /**
+     * Law pin (S-hub-edge-22, finding hub-edge-026): a route pattern PCRE
+     * rejects must die AT REGISTRATION, not live on as a permanently dead
+     * route. Pre-fix, `{name:[unclosed}` compiled to a broken pattern that
+     * `preg_match()` answered FALSE to on every dispatch — the route silently
+     * never answered, with no boot error and no log.
+     *
+     * BOOT-TIME, NOT DISPATCH-TIME: the `self::fail()` sits INSIDE the try,
+     * around the registration call itself. If the compile check were deferred
+     * to dispatch, `$router->get(...)` would return normally, the fail() line
+     * would run, and this test is red even though a later request "fails".
+     * The empty route table after the caught throw is the second half of that
+     * pin: a boot error leaves nothing in the dispatch table to fail later.
+     *
+     * DISCRIMINATING (red-first, /tmp/px-d30edg22-S-edge-022/redfirst.log):
+     * against pre-fix src this test is red at the fail() line — registration
+     * happily returns and the broken route is stored.
+     */
+    public function testAPatternThatFailsPcreCompilationThrowsAtRegistration(): void
+    {
+        $ok = static fn (): Response => (new Response())->status(200);
+
+        $router = new Router();
+        $caught = null;
+        try {
+            $router->get('/bad/{name:[unclosed}', $ok);
+            self::fail('addRoute() must throw on a pattern PCRE rejects, at registration');
+        } catch (InvalidArgumentException $e) {
+            $caught = $e->getMessage();
+        }
+
+        self::assertStringContainsString('compiles to a pattern PCRE rejects', $caught);
+        self::assertStringContainsString('/bad/{name:[unclosed}', $caught, 'the message must name the offending route');
+        self::assertStringContainsString('missing terminating ]', $caught, 'the PCRE reason must ride the message');
+
+        // The boot error happened BEFORE any table write: there is no dead
+        // route left in the table, and dispatching the router cannot be the
+        // place this pattern first shows up as broken.
+        self::assertSame([], $router->getRoutes()['GET'] ?? []);
+        self::assertSame(404, $router->dispatch($this->request('GET', '/bad/anything'))->statusCode);
+    }
+
+    /**
+     * Second compile-reject shape (unbalanced group, not a character class):
+     * the check probes the FINISHED pattern, so any PCRE failure — whatever
+     * its reason — must throw at registration. Pinned separately so mutating
+     * the check to special-case one PCRE error text goes red on the other.
+     */
+    public function testAnUnbalancedGroupPatternAlsoThrowsAtRegistration(): void
+    {
+        $ok = static fn (): Response => (new Response())->status(200);
+
+        $router = new Router();
+        $caught = null;
+        try {
+            $router->post('/oops/{p:(unclosed}', $ok);
+            self::fail('addRoute() must throw on any pattern PCRE rejects, at registration');
+        } catch (InvalidArgumentException $e) {
+            $caught = $e->getMessage();
+        }
+
+        self::assertStringContainsString('compiles to a pattern PCRE rejects', $caught);
+        self::assertStringContainsString('/oops/{p:(unclosed}', $caught);
+        self::assertSame([], $router->getRoutes()['POST'] ?? []);
+    }
+
+    /**
+     * Law pin (S-hub-edge-22, finding hub-edge-043): re-registering a pattern
+     * whose middleware chain DIFFERS convicts at boot. The pre-fix router
+     * overwrote the stored entry wholesale — an ungated re-declaration of a
+     * protected path silently stripped its gate with zero signal.
+     *
+     * The refusal must be BEFORE the write, so the test also pins the stored
+     * entry after the caught throw: chain intact (same gate instance), first
+     * handler still the one that answers, gate still runs.
+     *
+     * DISCRIMINATING (red-first): against pre-fix src the second registration
+     * silently replaces [gate] with [] and this test is red at the fail() line.
+     */
+    public function testReRegisteringWithADifferentMiddlewareSetThrowsAndKeepsTheStoredEntry(): void
+    {
+        $gateState = new class {
+            public int $hits = 0;
+        };
+        $gate = static function (Request $r) use ($gateState): ?Response {
+            $gateState->hits++;
+            return null;
+        };
+
+        $router = new Router();
+        $router->group(
+            '/api',
+            static function (Router $r): void {
+                $r->get('/dup', static fn (): Response => (new Response())->status(200)->json(['who' => 'first']));
+            },
+            [$gate]
+        );
+
+        // The exact incident class from the finding: a later, UNGATED
+        // re-declaration of the same path.
+        $stripped = static fn (): Response => (new Response())->status(200)->json(['who' => 'stripped']);
+        $caught = null;
+        try {
+            $router->get('/api/dup', $stripped);
+            self::fail('re-registering with a different middleware set must throw at boot');
+        } catch (InvalidArgumentException $e) {
+            $caught = $e->getMessage();
+        }
+
+        self::assertStringContainsString('different middleware chain', $caught);
+        self::assertStringContainsString('refused at boot', $caught);
+
+        // The refusal happened BEFORE the write: the stored chain is intact...
+        $stored = $router->getRoutes()['GET']['#^/api/dup$#'];
+        self::assertSame([$gate], $stored['middleware'], 'the gate must still be bound');
+        // ...and the FIRST handler still answers, gate included — the stripped
+        // replacement never entered the table.
+        $res = $router->dispatch($this->request('GET', '/api/dup'));
+        $decoded = json_decode((string) $res->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertSame('first', $decoded['who'], 'the rejected re-registration must not replace the handler');
+        self::assertSame(1, $gateState->hits, 'the gate still runs on the protected path');
+    }
+
+    /**
+     * Both-ways arm (S-hub-edge-22): reordering the SAME middleware objects is
+     * a different chain — gate order is security semantics (auth-before-log is
+     * not log-before-auth), so it convicts too. Pinned separately from the
+     * add/remove arm so a mutation that only compares array COUNTS goes red.
+     */
+    public function testReRegisteringWithTheSameMiddlewareReorderedThrows(): void
+    {
+        $g1 = static fn (Request $r): ?Response => null;
+        $g2 = static fn (Request $r): ?Response => null;
+
+        $router = new Router();
+        $router->group(
+            '/api',
+            static function (Router $r): void {
+                $r->get('/order', static fn (): Response => (new Response())->status(200));
+            },
+            [$g1, $g2]
+        );
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('different middleware chain');
+        $router->group(
+            '/api',
+            static function (Router $r): void {
+                $r->get('/order', static fn (): Response => (new Response())->status(204));
+            },
+            [$g2, $g1]
+        );
+    }
+
+    /**
+     * THE REGRESSION RISK OF THIS CHANGE, pinned explicitly: an IDENTICAL
+     * middleware set must keep the documented S-hub-edge-09 behavior — the
+     * LATER handler wins, at the FIRST position, index untouched. If the new
+     * conflict check over-fits (e.g. rejects every re-registration), this is
+     * the test that says so.
+     *
+     * Green before AND after the fix by design: it pins preserved behavior,
+     * not the new throw. (The pre-fix red-first evidence lives on the
+     * convicting arms; see redfirst.log.)
+     */
+    public function testReRegisteringWithTheIdenticalMiddlewareSetKeepsLaterHandlerWins(): void
+    {
+        $gateState = new class {
+            public int $hits = 0;
+        };
+        $gate = static function (Request $r) use ($gateState): ?Response {
+            $gateState->hits++;
+            return null;
+        };
+
+        $router = new Router();
+        $router->group(
+            '/api',
+            static function (Router $r): void {
+                $r->get('/dup', static fn (): Response => (new Response())->status(200)->json(['who' => 'first']));
+            },
+            [$gate]
+        );
+        $router->get('/between', static fn (): Response => (new Response())->status(200));
+        // Same path, same verb, SAME gate instance — the identical set.
+        $router->group(
+            '/api',
+            static function (Router $r): void {
+                $r->get('/dup', static fn (): Response => (new Response())->status(200)->json(['who' => 'again']));
+            },
+            [$gate]
+        );
+
+        $res = $router->dispatch($this->request('GET', '/api/dup'));
+        $decoded = json_decode((string) $res->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($decoded);
+        self::assertSame('again', $decoded['who'], 'identical-set re-registration keeps the LATER handler winning');
+        self::assertSame(1, $gateState->hits, 'the shared gate still runs once');
+
+        // And it still sits at its ORIGINAL index position (S-hub-edge-09 law,
+        // restated here under the new check): the bucket list order is the
+        // table's insertion order, untouched by the in-place overwrite.
+        $routeKeys = array_keys($router->getRoutes()['GET']);
+        self::assertSame(['#^/api/dup$#', '#^/between$#'], $routeKeys);
+        self::assertSame([$gate], $router->getRoutes()['GET']['#^/api/dup$#']['middleware']);
     }
 
     /**

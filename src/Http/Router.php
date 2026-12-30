@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Http;
 
 use BadMethodCallException;
+use InvalidArgumentException;
 
 /**
  * Lightweight regex-based HTTP router for `phlix-hub`.
@@ -190,6 +191,12 @@ final class Router
      * @param callable(Request, array<string,string>): Response|array{0: class-string|object, 1: string} $handler
      *
      * @return self
+     *
+     * @throws InvalidArgumentException When the compiled pattern fails PCRE compilation
+     *                                  (S-hub-edge-22, finding hub-edge-026), or when an
+     *                                  existing pattern is re-registered under a different
+     *                                  middleware chain (S-hub-edge-22, finding hub-edge-043).
+     *                                  Both are boot errors raised at registration time.
      */
     private function addRoute(string $method, string $path, callable|array $handler): self
     {
@@ -209,6 +216,14 @@ final class Router
         );
         $pattern = '#^' . ($pattern ?? $fullPath) . '$#';
 
+        // S-hub-edge-22 (finding hub-edge-026): a `{name:regex}` segment PCRE
+        // rejects used to survive registration and make preg_match() return
+        // FALSE on every dispatch — the route silently never answered, with
+        // no boot error and no log. The finished pattern is compile-checked
+        // HERE, at registration: a broken pattern is a boot error, not a
+        // permanently dead route.
+        self::assertPatternCompiles($pattern, $method, $fullPath);
+
         // S-hub-edge-24 (finding hub-edge-029): the metrics route template is
         // derived ONCE HERE, at registration, instead of re-collapsing every
         // live path through Application::routeTemplate()'s segment scan on
@@ -221,7 +236,28 @@ final class Router
         // array semantics) and must not touch the index — the scan below reads
         // the current value at the kept position, so the old behavior of the
         // LATER handler winning (at the FIRST position) is preserved.
+        // S-hub-edge-22 (finding hub-edge-043) narrows that licence: the
+        // overwrite may replace the HANDLER only under a strictly identical,
+        // order-sensitive middleware chain. A re-declaration that would strip,
+        // add, or reorder the chain — e.g. an ungated re-register of a
+        // protected path silently dropping its [Auth,Admin] binding — throws
+        // at boot BEFORE the write, leaving the stored entry untouched.
         $isNew = !isset($this->routes[$method][$pattern]);
+
+        if (!$isNew) {
+            $existingMiddleware = $this->routes[$method][$pattern]['middleware'];
+            if ($existingMiddleware !== $this->groupMiddleware) {
+                throw new InvalidArgumentException(sprintf(
+                    'Re-registering %s %s with a different middleware chain is refused at boot: '
+                    . 'existing [%s], new [%s]. A duplicate registration may replace the handler '
+                    . 'only under the identical middleware set.',
+                    $method,
+                    $fullPath,
+                    self::describeMiddlewareChain($existingMiddleware),
+                    self::describeMiddlewareChain($this->groupMiddleware)
+                ));
+            }
+        }
 
         $this->routes[$method][$pattern] = [
             'handler' => $handler,
@@ -235,6 +271,74 @@ final class Router
         }
 
         return $this;
+    }
+
+    /**
+     * Compile-check a finished route pattern at registration (S-hub-edge-22,
+     * finding hub-edge-026).
+     *
+     * `preg_match()` reports a PCRE compile failure as `false` plus a warning,
+     * and a dispatched broken pattern simply never matches — so an author
+     * typo inside a `{name:regex}` segment used to produce a permanently dead
+     * route with no boot error and no log. Probing the pattern at registration
+     * turns that into an exception naming the route and carrying the PCRE
+     * reason. The probe subject is irrelevant to compilation, so a fixed `/`
+     * is used. The warning is captured through a temporary error handler
+     * rather than `@` because `preg_last_error_msg()` only says "Internal
+     * error" for compile failures — the useful text ("missing terminating ]
+     * for character class…") lives in the diagnostic.
+     *
+     * @param non-empty-string $pattern   finished, delimiter-wrapped pattern
+     * @param string           $method    HTTP method, named in the message
+     * @param string           $fullPath  registered path, named in the message
+     */
+    private static function assertPatternCompiles(string $pattern, string $method, string $fullPath): void
+    {
+        $reason = null;
+        set_error_handler(
+            static function (int $severity, string $message) use (&$reason): bool {
+                $reason = $message;
+                return true;
+            }
+        );
+        try {
+            $compiled = preg_match($pattern, '/');
+        } finally {
+            restore_error_handler();
+        }
+
+        if ($compiled === false) {
+            throw new InvalidArgumentException(sprintf(
+                'Route %s %s compiles to a pattern PCRE rejects (%s): %s — broken {name:regex} '
+                . 'segments fail at registration, not silently at dispatch.',
+                $method,
+                $fullPath,
+                $pattern,
+                $reason ?? preg_last_error_msg()
+            ));
+        }
+    }
+
+    /**
+     * Human-readable summary of a middleware chain for the re-registration
+     * boot error (S-hub-edge-22, finding hub-edge-043). Objects carry their
+     * spl_object_id, so two same-shaped closures with different identities
+     * are distinguishable in the message.
+     *
+     * @param array<int, callable> $chain
+     */
+    private static function describeMiddlewareChain(array $chain): string
+    {
+        return implode(', ', array_map(
+            static function (callable $middleware): string {
+                if (is_object($middleware)) {
+                    return get_debug_type($middleware) . '#' . spl_object_id($middleware);
+                }
+
+                return is_string($middleware) ? $middleware : get_debug_type($middleware);
+            },
+            $chain
+        ));
     }
 
     /**
