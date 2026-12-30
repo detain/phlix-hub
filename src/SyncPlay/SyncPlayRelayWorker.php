@@ -576,9 +576,13 @@ final class SyncPlayRelayWorker
      * Bind-time TLS posture for the :8804 listener (SH-064, M21 pattern —
      * identical tri-state to {@see \Phlix\Hub\Relay\ClientRelayWorker::tlsBootPosture()},
      * kept per-class like every shipped surface so each suite pins its own).
+     * S-tunnel-003 flipped the mandate's shipped default false->true: a fresh
+     * config arms it (refused without TLS material); warn-only is the pinned-
+     * false opt-out and speaks once per boot on the dated
+     * [phlix-hub] TLS-MANDATE-OPT-OUT line (src/Runtime/BootPosture.php).
      *
      * @param bool $useTls     TLS configured on this listener (syncplay_tls).
-     * @param bool $requireTls Operator mandate (syncplay_require_tls).
+     * @param bool $requireTls Operator mandate (syncplay_require_tls, default ON).
      *
      * @return 'secure'|'advisory'|'refused'
      */
@@ -627,12 +631,13 @@ final class SyncPlayRelayWorker
     public static function plaintextRefusal(int $port): string
     {
         return 'Refusing to bind SyncPlay relay listener :' . $port . ' as PLAINTEXT ws:// '
-            . 'because syncplay_require_tls is enabled (HUB_SYNCPLAY_REQUIRE_TLS=1). '
+            . 'because syncplay_require_tls is enabled (HUB_SYNCPLAY_REQUIRE_TLS=1; the shipped '
+            . 'default since S-tunnel-003). '
             . 'The :8804 surface carries member auth tokens and watch-party state '
             . 'in the clear; under the mandate the hub will not start a credential-'
             . 'bearing cleartext listener. Enable TLS (HUB_SYNCPLAY_TLS=true + '
-            . 'HUB_SYNCPLAY_TLS_CERT/KEY) or unset HUB_SYNCPLAY_REQUIRE_TLS to '
-            . 'return to warn-only behaviour.';
+            . 'HUB_SYNCPLAY_TLS_CERT/KEY) or pin HUB_SYNCPLAY_REQUIRE_TLS=0 to '
+            . 'return to warn-only behaviour (the opt-out says so on the dated TLS-MANDATE-OPT-OUT line).';
     }
 
 

@@ -431,12 +431,22 @@ if [ "$BOOT_NETWORK" = "default" ]; then
 fi
 RUN_RC=0
 # shellcheck disable=SC2086
+# S-tunnel-003 flipped the four *_require_tls mandates to ship TRUE, so a bare
+# `docker run` of this image would now REFUSE every plaintext WS bind and the
+# container would die before /health ever answers. This gate's bind probes
+# below (:8802-:8805) are about the PLAINTEXT socket behavior, which post-flip
+# is the conscious opt-out shape — so the gate pins the opt-out explicitly.
+# (The mandate's fail-closed refusal is pinned in the phpunit posture suites.)
 RUN_OUT="$($DOCKER run -d --name "$APP_NAME" $NET_ARG $PUBLISH_ARGS \
     -e HUB_DB_HOST="$DB_HOST_FOR_APP" \
     -e HUB_DB_PORT=3306 \
     -e HUB_DB_NAME="$DB_NAME" \
     -e HUB_DB_USER=phlix_hub \
     -e HUB_DB_PASSWORD="$MYSQL_PASSWORD" \
+    -e HUB_RELAY_REQUIRE_TLS=0 \
+    -e HUB_CLIENT_RELAY_REQUIRE_TLS=0 \
+    -e HUB_SYNCPLAY_REQUIRE_TLS=0 \
+    -e HUB_FEDERATION_REQUIRE_TLS=0 \
     "$IMAGE_TAG" 2>&1)" || RUN_RC=$?
 if [ "$RUN_RC" -ne 0 ]; then
     printf '   \033[31mFAIL\033[0m docker run exited %s — the container never started\n' "$RUN_RC"

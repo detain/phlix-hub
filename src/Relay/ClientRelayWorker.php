@@ -261,16 +261,20 @@ final class ClientRelayWorker
      * Bind-time TLS posture for the :8803 listener (SH-064, M21 pattern).
      *
      *  - `secure`   — TLS configured; bind wss:// (opt-in path).
-     *  - `advisory` — plaintext default; bind ws:// after ONE loud boot
-     *    warning (the shipped bind behavior plus the missing announcement).
-     *  - `refused`  — `require_tls` set without TLS; never bind.
+     *  - `advisory` — mandate pinned false; bind ws:// after ONE loud boot
+     *    warning (the opt-out path plus the announcement).
+     *  - `refused`  — `require_tls` armed (the shipped default) without TLS;
+     *    never bind.
      *
-     * The default stays warn-only by estate law: the sibling :8802 shipped
-     * the same tri-state default-off, and a mandate flip moves both sides of
-     * a link (docs, proxy topology, consumers) in one coordinated wave.
+     * The mandate default flipped false->true at S-tunnel-003: a FRESH config
+     * arms it, so :8803 never binds a bearer-bearing cleartext listener by
+     * accident. Warn-only is now the conscious OPT-OUT (HUB_CLIENT_RELAY_REQUIRE_TLS=0
+     * or the key false; pre-flip operator files keep working untouched) and
+     * speaks once per boot on the dated [phlix-hub] TLS-MANDATE-OPT-OUT line
+     * (src/Runtime/BootPosture.php).
      *
      * @param bool $useTls     TLS configured on this listener (client_relay_tls).
-     * @param bool $requireTls Operator mandate (client_relay_require_tls).
+     * @param bool $requireTls Operator mandate (client_relay_require_tls, default ON).
      *
      * @return 'secure'|'advisory'|'refused'
      */
@@ -321,12 +325,13 @@ final class ClientRelayWorker
     public static function plaintextRefusal(int $port): string
     {
         return 'Refusing to bind client relay listener :' . $port . ' as PLAINTEXT ws:// '
-            . 'because client_relay_require_tls is enabled (HUB_CLIENT_RELAY_REQUIRE_TLS=1). '
+            . 'because client_relay_require_tls is enabled (HUB_CLIENT_RELAY_REQUIRE_TLS=1; the '
+            . 'shipped default since S-tunnel-003). '
             . 'The :8803 surface carries client relay bearer tokens and relayed HTTP '
             . 'in the clear; under the mandate the hub will not start a credential-'
             . 'bearing cleartext listener. Enable TLS (HUB_CLIENT_RELAY_TLS=true + '
-            . 'HUB_CLIENT_RELAY_TLS_CERT/KEY) or unset HUB_CLIENT_RELAY_REQUIRE_TLS to '
-            . 'return to warn-only behaviour.';
+            . 'HUB_CLIENT_RELAY_TLS_CERT/KEY) or pin HUB_CLIENT_RELAY_REQUIRE_TLS=0 to '
+            . 'return to warn-only behaviour (the opt-out says so on the dated TLS-MANDATE-OPT-OUT line).';
     }
 
 

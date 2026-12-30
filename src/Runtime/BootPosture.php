@@ -18,11 +18,13 @@ namespace Phlix\Hub\Runtime;
  * ## Why this exists
  *
  * Every insecure default in this repo is individually documented — the
- * `0.0.0.0` binds in `config/server.php`, the four plaintext WS surfaces
- * (:8802 relay, :8803 client-relay, :8804 syncplay, :8805 federation, each
- * with its own `*_tls` knob and per-listener advisory in the worker that
- * owns it), and the open-by-design `HUB_SIGNUPS_ENABLED` first-boot flow in
- * `config/auth.php`. Individually they are defensible; stacked silently they
+ * `0.0.0.0` binds in `config/server.php`, the four WS surfaces (:8802 relay,
+ * :8803 client-relay, :8804 syncplay, :8805 federation — each with its own
+ * `*_tls` knob and per-listener advisory in the worker that owns it; since
+ * S-tunnel-003 their `*_require_tls` mandates ship ARMED, so the warn-only
+ * plaintext posture is a pinned opt-out rather than a default), and the
+ * open-by-design `HUB_SIGNUPS_ENABLED` first-boot flow in `config/auth.php`.
+ * Individually they are defensible; stacked silently they
  * are how a hub ends up publicly reachable, unencrypted, and joinable by
  * strangers without the operator ever having read a single docblock. The
  * per-listener advisories also fire from four different workers at four
@@ -50,14 +52,76 @@ final class BootPosture
     public const WARNING_TOKEN = 'BOOT-POSTURE';
 
     /**
+     * The single literal marking the LOUD OPT-OUT line emitted when an
+     * operator has pinned one of the four `*_require_tls` mandates false
+     * (S-tunnel-003: the mandates now ship default-ON, so a false value is a
+     * decision, and a decision must be visible). One line per boot, naming
+     * every disabled setting and what it exposes. Pinned by BootPostureTest.
+     */
+    public const MANDATE_OPT_OUT_TOKEN = 'TLS-MANDATE-OPT-OUT';
+
+    /**
+     * The four mandate-governed WS surfaces, shared by {@see openItems()} and
+     * {@see mandateOptOut()} so the two readings of the same knobs can never
+     * drift.
+     *
+     * @var list<array{string, string, string, string, string, string}>
+     *      [human surface, `*_tls` key, `*_require_tls` key, TLS env key,
+     *       mandate env key, what plaintext on that surface exposes]
+     */
+    private const MANDATE_SURFACES = [
+        [
+            'relay :8802',
+            'relay_tls',
+            'relay_require_tls',
+            'HUB_RELAY_TLS',
+            'HUB_RELAY_REQUIRE_TLS',
+            'the :8802 tunnel carries each server\'s Ed25519 '
+            . 'enrollment JWT (a durable bearer credential) '
+            . 'and all relayed HTTP in the clear, '
+            . 'and is not proxy-fronted',
+        ],
+        [
+            'client-relay :8803',
+            'client_relay_tls',
+            'client_relay_require_tls',
+            'HUB_CLIENT_RELAY_TLS',
+            'HUB_CLIENT_RELAY_REQUIRE_TLS',
+            'browsers present their client relay bearer token '
+            . 'on :8803 and every relayed request/response '
+            . 'rides it in the clear',
+        ],
+        [
+            'syncplay :8804',
+            'syncplay_tls',
+            'syncplay_require_tls',
+            'HUB_SYNCPLAY_TLS',
+            'HUB_SYNCPLAY_REQUIRE_TLS',
+            'SyncPlay join frames carry member auth tokens over :8804 and all group state rides it in the clear',
+        ],
+        [
+            'federation :8805',
+            'federation_tls',
+            'federation_require_tls',
+            'HUB_FEDERATION_TLS',
+            'HUB_FEDERATION_REQUIRE_TLS',
+            'the H-4 ceremony and every federation payload '
+            . 'rides :8805 in the clear (the ceremony binds '
+            . 'nothing to the TLS channel, so an active '
+            . 'on-path adversary completes it for both hubs)',
+        ],
+    ];
+
+    /**
      * Which hardening knobs are still at their insecure default?
      *
      * Each entry names the observable risk AND the exact env key that closes
      * it, so the one-line warning is actionable without opening a doc first.
      * Missing config keys are treated as their shipped defaults (0.0.0.0
-     * bind, plaintext off, signups open) — the same defaults `config/*.php`
-     * themselves apply, so an `include` that never happened still reads as
-     * fully-open posture, never as falsely-safe.
+     * bind, signups open; since S-tunnel-003 the four `*_require_tls`
+     * mandates ship TRUE) — the same defaults `config/*.php` themselves
+     * apply, so an `include` that never happened still reads the same way a
+     * fresh config resolves, never as a falsely-safe posture.
      *
      * A surface whose `*_require_tls` mandate is armed but whose `*_tls` is
      * off is NOT listed: that listener refuses to bind plaintext at all, so
@@ -92,18 +156,15 @@ final class BootPosture
         }
 
         // --- plaintext WS surfaces (warn-only: TLS off AND no mandate) ----
-        $surfaces = [
-            ['relay :8802', 'relay_tls', 'relay_require_tls', 'HUB_RELAY_TLS'],
-            ['client-relay :8803', 'client_relay_tls', 'client_relay_require_tls', 'HUB_CLIENT_RELAY_TLS'],
-            ['syncplay :8804', 'syncplay_tls', 'syncplay_require_tls', 'HUB_SYNCPLAY_TLS'],
-            ['federation :8805', 'federation_tls', 'federation_require_tls', 'HUB_FEDERATION_TLS'],
-        ];
+        // The mandate fallback mirrors the flipped template default (S-tunnel-
+        // 003): an absent key reads ARMED, exactly as config/server.php now
+        // resolves it, so a never-included config is never falsely-safe here.
         $plaintext = [];
-        foreach ($surfaces as [$surface, $tlsKey, $requireKey, $envKey]) {
+        foreach (self::MANDATE_SURFACES as [$surface, $tlsKey, $requireKey, $envKey]) {
             /** @var mixed $tlsOn */
             $tlsOn = $serverConfig[$tlsKey] ?? false;
             /** @var mixed $mandate */
-            $mandate = $serverConfig[$requireKey] ?? false;
+            $mandate = $serverConfig[$requireKey] ?? true;
             if ($tlsOn !== true && $mandate !== true) {
                 $plaintext[] = $surface . ' (' . $envKey . '=1)';
             }
@@ -142,6 +203,49 @@ final class BootPosture
 
         $line = '[phlix-hub] ' . self::WARNING_TOKEN . ': ' . implode('; ', $items)
             . ' — harden per docs/operator-hardening.md';
+
+        return str_replace(["\r", "\n"], ' ', $line);
+    }
+
+    /**
+     * The LOUD OPT-OUT line for the S-tunnel-003 default flip (findings
+     * hub-tunnel-003 / hub-tunnel-021), or null when every mandate is armed.
+     *
+     * The four `*_require_tls` mandates now SHIP TRUE, so a false value is no
+     * longer a default anyone falls into — it is a decision. A decision that
+     * re-opens a credential-bearing plaintext listener must be visible on
+     * every boot: exactly ONE dated line naming each disabled setting (config
+     * key + env name) and what it exposes, emitted once in the master process
+     * at boot ({@see \Phlix\Hub\Application::boot()}) — never once per
+     * consumer, because the syncplay/tunnel workers each resolve the same
+     * knob and four voices would dilute this one to wallpaper.
+     *
+     * Only an explicit `false` counts: an absent key is the ARMED shipped
+     * default, and a fresh install must be silent.
+     *
+     * @param array<string, mixed> $serverConfig the parsed `config/server.php` return
+     *
+     * @return string|null the single-line dated warning, or null when armed
+     */
+    public static function mandateOptOut(array $serverConfig): ?string
+    {
+        $disabled = [];
+        foreach (self::MANDATE_SURFACES as [$surface, , $requireKey, , $requireEnvKey, $exposure]) {
+            /** @var mixed $mandate */
+            $mandate = $serverConfig[$requireKey] ?? true;
+            if ($mandate === false) {
+                $disabled[] = $surface . ': ' . $requireKey . ' DISABLED (' . $requireEnvKey
+                    . '=0) — ' . $exposure . '; the listener falls back to warn-only plaintext';
+            }
+        }
+
+        if ($disabled === []) {
+            return null;
+        }
+
+        $line = '[phlix-hub] [' . gmdate('c') . '] ' . self::MANDATE_OPT_OUT_TOKEN . ': '
+            . implode('; ', $disabled)
+            . ' — opt-out is a security decision; re-enable by removing the false pin (docs/operator-hardening.md)';
 
         return str_replace(["\r", "\n"], ' ', $line);
     }

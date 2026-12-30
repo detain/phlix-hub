@@ -2723,6 +2723,18 @@ final class Application
             fwrite(STDERR, $postureWarning . PHP_EOL);
         }
 
+        // S-tunnel-003 (hub-tunnel-003/021): the four *_require_tls mandates
+        // ship TRUE, so an operator who pinned one false made a decision — and
+        // the decision speaks exactly once per boot here, in the master
+        // process, naming each disabled setting and its exposure. One emission
+        // point on purpose: the relay/client-relay/syncplay/federation workers
+        // each resolve the same knob, and a per-consumer warning would dilute
+        // the one line an operator (or a journald grep) must be able to count.
+        $optOutWarning = BootPosture::mandateOptOut($this->config);
+        if ($optOutWarning !== null) {
+            fwrite(STDERR, $optOutWarning . PHP_EOL);
+        }
+
         // S-tunnel-045 (hub-tunnel-035): one WARN line when TRUSTED_PROXIES
         // covers non-loopback space AND a listener still binds a wildcard
         // address — that stack silently makes every IP-keyed rate-limit
@@ -3222,9 +3234,13 @@ final class Application
         // M21: listener-side mirror of the server's PHLIX_RELAY_REQUIRE_TLS
         // (config/relay.php require_tls). true + plaintext => start() throws
         // before binding (loud boot failure, never a silent cleartext
-        // listener); default false keeps warn-only with the boot advisory.
+        // listener). S-tunnel-003 flipped the shipped default false->true:
+        // the mandate is armed unless the operator pins it false (env
+        // HUB_RELAY_REQUIRE_TLS=0 or the key false); an absent key resolves
+        // the same true the template ships. The opt-out says so once per boot
+        // on the dated [phlix-hub] TLS-MANDATE-OPT-OUT line (BootPosture).
         /** @var bool $relayRequireTls */
-        $relayRequireTls = (bool) ($this->config['relay_require_tls'] ?? false);
+        $relayRequireTls = (bool) ($this->config['relay_require_tls'] ?? true);
         // HOST-3 (H3-3): one shared TCP-accept → WS-upgrade deadline for the
         // governed trio (:8802/:8803/:8804), parsed once at boot by the
         // guard's own boundary parser (env slop → default, `0` → off).
@@ -3244,9 +3260,12 @@ final class Application
         $relayAllowedOriginsRaw = is_array($relayConfig) ? ($relayConfig['allowed_origins'] ?? null) : null;
         $relayOriginGate = RelayOriginGate::fromConfigValue($relayAllowedOriginsRaw);
         // SH-064 (hub__secnet#1): the bind-time TLS posture trio + listen host
-        // for the two client-facing surfaces. All default off/0.0.0.0 in
-        // config/server.php — today's bind behavior plus the new knobs; the
-        // workers themselves enforce the loud/refused posture at start().
+        // for the two client-facing surfaces. S-tunnel-003 flipped the two
+        // mandates' shipped defaults false->true (an absent key resolves the
+        // template's true); TLS flags + cert/key still default off, and the
+        // bind host defaults 0.0.0.0 — the workers themselves enforce the
+        // loud/refused posture at start(), and a pinned-false opt-out says so
+        // once per boot on the dated TLS-MANDATE-OPT-OUT line (BootPosture).
         /** @var bool $clientRelayTls */
         $clientRelayTls = (bool) ($this->config['client_relay_tls'] ?? false);
         /** @var string|null $clientRelayTlsCert */
@@ -3254,7 +3273,7 @@ final class Application
         /** @var string|null $clientRelayTlsKey */
         $clientRelayTlsKey = $this->config['client_relay_tls_key'] ?? null;
         /** @var bool $clientRelayRequireTls */
-        $clientRelayRequireTls = (bool) ($this->config['client_relay_require_tls'] ?? false);
+        $clientRelayRequireTls = (bool) ($this->config['client_relay_require_tls'] ?? true);
         /** @var bool $syncplayTls */
         $syncplayTls = (bool) ($this->config['syncplay_tls'] ?? false);
         /** @var string|null $syncplayTlsCert */
@@ -3262,7 +3281,7 @@ final class Application
         /** @var string|null $syncplayTlsKey */
         $syncplayTlsKey = $this->config['syncplay_tls_key'] ?? null;
         /** @var bool $syncplayRequireTls */
-        $syncplayRequireTls = (bool) ($this->config['syncplay_require_tls'] ?? false);
+        $syncplayRequireTls = (bool) ($this->config['syncplay_require_tls'] ?? true);
         // Boundary parse, not a blind cast: env slop falls back to the
         // historical default rather than binding a garbage host.
         /** @var mixed $wsBindHostRaw */

@@ -1101,9 +1101,11 @@ class FederationPeerManager
     /**
      * Read the dial-side mandate with the EXACT truth table
      * `config/server.php` uses for `federation_require_tls` (S-tunnel-08):
-     * unset/empty = false; filter_var truthiness otherwise. The SAME env
-     * governs both ends — setting it is a statement that federation must
-     * ride TLS wherever this hub touches the link. Read directly via getenv,
+     * since S-tunnel-003 the shipped default is ARMED — unset/empty = true;
+     * filter_var truthiness otherwise. The SAME env governs both ends —
+     * setting it is a statement that federation must ride TLS wherever this
+     * hub touches the link, and the flip means the default statement is now
+     * "TLS, unless the operator pins it false". Read directly via getenv,
      * like every other dial-side knob in this file
      * (PHLIX_FEDERATION_CA_BUNDLE, PHLIX_FEDERATION_ALLOWED_HOSTS): the dial
      * plan runs on three different call paths that all lack a config array.
@@ -1112,7 +1114,7 @@ class FederationPeerManager
     {
         $value = getenv('HUB_FEDERATION_REQUIRE_TLS');
 
-        return filter_var($value !== false && $value !== '' ? $value : 'false', FILTER_VALIDATE_BOOLEAN);
+        return filter_var($value !== false && $value !== '' ? $value : 'true', FILTER_VALIDATE_BOOLEAN);
     }
 
     /**
@@ -1145,12 +1147,14 @@ class FederationPeerManager
     public static function plaintextDialRefusal(string $masterUrl): string
     {
         return 'Refusing to dial federation master "' . $masterUrl . '" as PLAINTEXT ws:// because '
-            . 'HUB_FEDERATION_REQUIRE_TLS is enabled — the mandate the :8805 listener already honours '
+            . 'HUB_FEDERATION_REQUIRE_TLS is enabled (the shipped default since S-tunnel-003) — the '
+            . 'mandate the :8805 listener already honours '
             . 'now covers the leaf side too (one mandate, both ends of the link). Federation outbound '
             . 'is NOT started for this peer; the backoff chain re-arms. Point the peer URL at https:// '
             . '(native TLS, strict verification) or — only if this master is proxy-fronted with TLS '
-            . 'terminated upstream, which this dial cannot verify from inside — unset '
-            . 'HUB_FEDERATION_REQUIRE_TLS to return to warn-only behaviour.';
+            . 'terminated upstream, which this dial cannot verify from inside — pin '
+            . 'HUB_FEDERATION_REQUIRE_TLS=0 to return to warn-only behaviour (the opt-out says so on '
+            . 'the dated TLS-MANDATE-OPT-OUT line).';
     }
 
     /**

@@ -114,6 +114,8 @@ final class FederationPeerManagerTest extends TestCase
 
     private string|false $origCaBundle = false;
 
+    private string|false $origRequireTls = false;
+
     #[\Override]
     protected function setUp(): void
     {
@@ -125,6 +127,14 @@ final class FederationPeerManagerTest extends TestCase
         // another test can never flip them.
         $this->origCaBundle = getenv('PHLIX_FEDERATION_CA_BUNDLE');
         putenv('PHLIX_FEDERATION_CA_BUNDLE');
+
+        // S-tunnel-003 flip (honest hardening): unset now resolves the ARMED
+        // shipped default, and this suite's law is the plaintext dial-plan
+        // legs (byte-preserved ws://, no-openssl proceed) — i.e. the opt-out
+        // shape a pre-flip operator file pins. The armed-default refusal law
+        // is pinned in FederationMasterTlsDialTest, not weakened here.
+        $this->origRequireTls = getenv('HUB_FEDERATION_REQUIRE_TLS');
+        putenv('HUB_FEDERATION_REQUIRE_TLS=0');
 
         $this->hubRepo = $this->createMock(FederationHubRepository::class);
         $this->sessions = $this->createMock(FederationSessionManager::class);
@@ -176,6 +186,11 @@ final class FederationPeerManagerTest extends TestCase
             putenv('PHLIX_FEDERATION_CA_BUNDLE');
         } else {
             putenv('PHLIX_FEDERATION_CA_BUNDLE=' . $this->origCaBundle);
+        }
+        if ($this->origRequireTls === false) {
+            putenv('HUB_FEDERATION_REQUIRE_TLS');
+        } else {
+            putenv('HUB_FEDERATION_REQUIRE_TLS=' . $this->origRequireTls);
         }
         LoggerFactory::reset();
         if ($this->loggerTmp !== null && is_file($this->loggerTmp . '/logger.php')) {

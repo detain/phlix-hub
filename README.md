@@ -1261,23 +1261,27 @@ docker run -d --name phlix-hub \
 under your mounted volume; that file is baked into the image, so the bind-mount form above is the
 no-source-edit route.)
 
-⚠ **The quick run above publishes all five surfaces in the clear.** With the TLS envs at their
-documented defaults, `-p 8802:8802` exposes a plaintext listener that carries the **enrollment
-JWT** in its `HELLO` frame, `:8804`/`:8805` are pre-auth token-bearing sockets, and `:8800` is
-plain HTTP — and Docker publishes them on every host interface. Two honest postures:
+⚠ **The quick run above cannot boot as-is since S-tunnel-003.** The four `*_REQUIRE_TLS` bind
+mandates (`:8802`/`:8803`/`:8804`/`:8805`) now ship **true**, so with no TLS material the hub
+REFUSES the cleartext binds instead of publishing them: `:8802` throws before binding,
+`:8803`/`:8804` refuse the process, and federation inbound on `:8805` stays down (the rest of the
+hub serves). `:8800` plain HTTP is unaffected. Two honest postures:
 
-- **Proxy-fronted (recommended):** bind publishes to loopback — `-p 127.0.0.1:8800:8800`, `-p
-  127.0.0.1:8803:8803`, … — and let the host's reverse proxy be the only thing that reaches the
-  hub, TLS included (see *[8. Reverse proxy & TLS](#8-reverse-proxy--tls)*). Do not publish
-  `:8804` at all on a TLS-served hub: browsers cannot dial it from an HTTPS page anyway.
-- **Direct-dialed:** if media servers must reach the container without a TLS-terminating proxy,
-  set `HUB_RELAY_TLS=1` with `HUB_RELAY_TLS_CERT`/`HUB_RELAY_TLS_KEY` before pairing anything,
-  and `HUB_RELAY_REQUIRE_TLS=1` so a misconfigured plaintext `:8802` refuses to boot instead of
-  leaking enrollment credentials. Federation peers want the same treatment on `:8805`
-  (`HUB_FEDERATION_TLS*` / `HUB_FEDERATION_REQUIRE_TLS`). The client-facing
-  pair carries the family too — `HUB_CLIENT_RELAY_TLS*` / `HUB_SYNCPLAY_TLS*` with their
-  `*_REQUIRE_TLS` siblings — and `HUB_WS_BIND` can pin those two listeners to loopback
-  outright. The family is tabulated in the
+- **Proxy-fronted (the managed shape):** HAProxy terminates TLS upstream, so consciously opt the
+  four mandates out — `-e HUB_RELAY_REQUIRE_TLS=0 -e HUB_CLIENT_RELAY_REQUIRE_TLS=0
+  -e HUB_SYNCPLAY_REQUIRE_TLS=0 -e HUB_FEDERATION_REQUIRE_TLS=0` — publish to loopback (`-p
+  127.0.0.1:8800:8800`, `-p 127.0.0.1:8803:8803`, …), and let the host's reverse proxy be the
+  only thing that reaches the hub (see *[8. Reverse proxy & TLS](#8-reverse-proxy--tls)*). The
+  boot then prints exactly one dated `TLS-MANDATE-OPT-OUT` line naming every disabled surface.
+  Do not publish `:8804` at all on a TLS-served hub: browsers cannot dial it from an HTTPS page
+  anyway.
+- **Direct-dialed:** give the listeners real TLS material instead of opting out — set
+  `HUB_RELAY_TLS=1` with `HUB_RELAY_TLS_CERT`/`HUB_RELAY_TLS_KEY` before pairing anything (the
+  mandate is already armed, so a misconfigured plaintext `:8802` refuses to boot instead of
+  leaking enrollment credentials). Federation peers want the same treatment on `:8805`
+  (`HUB_FEDERATION_TLS*`). The client-facing pair carries the family too —
+  `HUB_CLIENT_RELAY_TLS*` / `HUB_SYNCPLAY_TLS*` — and `HUB_WS_BIND` can pin those two listeners
+  to loopback outright. The family is tabulated in the
   [configuration reference](#configuration-reference).
 
 Migrations run automatically from the entrypoint on every boot (look for the
@@ -1362,7 +1366,9 @@ frontend fe_https
 
 #### Security & posture envs
 
-Verified against `config/` and the consuming classes; each default preserves shipped behavior.
+Verified against `config/` and the consuming classes; each default preserves shipped behavior —
+the four `*_REQUIRE_TLS` mandates being the deliberate exception, since S-tunnel-003 flipped
+their shipped defaults false→true (see their rows).
 Where a live `hub_settings` twin exists (admin-console override), it is named. Exactly two
 twin'd keys carry `restart: true` in the vendored schema (`@phlix/shared` `hub-settings.schema.json`):
 `server.metrics.enabled` and `server.rate_limit` — for those, the admin-console value is read at
@@ -1377,16 +1383,16 @@ the `PHLIX_HUB_RATELIMIT_*` envs below, so when it is set the env defaults are N
 | `HUB_MAINTENANCE_MODE` | `false` | `true` answers **503** `provider_unavailable` for API traffic. Exempt by design: `/health`, `/api/v1/auth/*`, hub-settings + admin-settings GET/PUT (the off-switch), `/api/v1/admin/restart`; the SPA shell and hashed assets still serve. Live twin: `hub.maintenance_mode` |
 | `HUB_RELAY_TLS` | `false` | Terminates TLS on the `:8802` server-tunnel listener (`wss://`) — what you must enable to pair servers over untrusted networks. Needs `HUB_RELAY_TLS_CERT` / `HUB_RELAY_TLS_KEY` (both default `null`) |
 | `HUB_RELAY_TLS_CERT` / `HUB_RELAY_TLS_KEY` | `null` | PEM paths for the `:8802` TLS context above. A missing path aborts boot (fail-fast); an unreadable one warns loudly and is guarded per connection (`TlsMaterialWatch`) — managed installs keep the key group-readable via the `phlix-tls` / mode `640` perms legs |
-| `HUB_RELAY_REQUIRE_TLS` | `false` | Fail-closed `:8802` bind mandate — the listen-side mirror of the server's `PHLIX_RELAY_REQUIRE_TLS`: `true` makes the relay worker REFUSE to boot when TLS is off, instead of binding a cleartext listener that carries enrollment JWTs. `false` = warn-only — a plaintext bind logs one loud `SECURITY` advisory on the relay channel at boot |
+| `HUB_RELAY_REQUIRE_TLS` | `true` | Fail-closed `:8802` bind mandate — the listen-side mirror of the server's `PHLIX_RELAY_REQUIRE_TLS`: `true` makes the relay worker REFUSE to boot when TLS is off, instead of binding a cleartext listener that carries enrollment JWTs. **Ships `true` since S-tunnel-003** (was `false`): a fresh config never binds the cleartext listener. A pre-existing file/env that pins `false` keeps the old warn-only behavior — a plaintext bind logs one loud `SECURITY` advisory on the relay channel at boot — and the decision says so once per boot on the dated `TLS-MANDATE-OPT-OUT` line |
 | `HUB_FEDERATION_TLS` | `false` | Terminates TLS natively on the `:8805` hub-to-hub federation listener (`wss://`) — for masters reached WITHOUT a TLS-terminating upstream proxy. Needs `HUB_FEDERATION_TLS_CERT` / `HUB_FEDERATION_TLS_KEY` (both default `null`). A plaintext bind logs one loud `SECURITY` advisory on the relay channel at boot |
 | `HUB_FEDERATION_TLS_CERT` / `HUB_FEDERATION_TLS_KEY` | `null` | PEM paths for the `:8805` TLS context above |
-| `HUB_FEDERATION_REQUIRE_TLS` | `false` | Fail-closed `:8805` bind mandate, the federation sibling of `HUB_RELAY_REQUIRE_TLS` above: `true` makes `FederationWorker::start()` throw before constructing the listener when TLS is off — no cleartext federation socket is ever bound (federation inbound stays down, the hub serves the rest). `false` = warn-only. Keep unset on managed installs, where HAProxy fronts `:8805` and terminates TLS upstream |
+| `HUB_FEDERATION_REQUIRE_TLS` | `true` | Fail-closed `:8805` bind mandate, the federation sibling of `HUB_RELAY_REQUIRE_TLS` above: `true` makes `FederationWorker::start()` throw before constructing the listener when TLS is off — no cleartext federation socket is ever bound (federation inbound stays down, the hub serves the rest). **Ships `true` since S-tunnel-003** (was `false`); pin `=0` on managed installs, where HAProxy fronts `:8805` and terminates TLS upstream — warn-only then, announced once on the dated `TLS-MANDATE-OPT-OUT` line. The leaf-side DIAL honors the same flip (`FederationPeerManager` refuses a cleartext dial to a `ws://` peer) |
 | `HUB_CLIENT_RELAY_TLS` | `false` | Terminates TLS natively on the `:8803` client-mount listener (`wss://`). Needs `HUB_CLIENT_RELAY_TLS_CERT` / `HUB_CLIENT_RELAY_TLS_KEY` (both default `null`). A plaintext bind logs one loud `SECURITY` advisory on the relay channel at boot (same posture as the `HUB_FEDERATION_TLS` advisory above) — on managed installs the shared frontend's `/client/` route is the supported shape, so leave this off there |
 | `HUB_CLIENT_RELAY_TLS_CERT` / `HUB_CLIENT_RELAY_TLS_KEY` | `null` | PEM paths for the `:8803` TLS context above. A missing path aborts boot (fail-fast); an unreadable one warns loudly and is guarded per connection (`TlsMaterialWatch`) |
-| `HUB_CLIENT_RELAY_REQUIRE_TLS` | `false` | Fail-closed `:8803` bind mandate: `true` makes `ClientRelayWorker::start()` throw before constructing the listener when TLS is off. Unlike the federation worker — whose refusal the boot supervisor catches and skips — this listener has no supervisor catch: the hub process refuses to boot at all (fail-closed; the mandate means "never run me with a credential-bearing cleartext listener up"). `false` = warn-only |
+| `HUB_CLIENT_RELAY_REQUIRE_TLS` | `true` | Fail-closed `:8803` bind mandate: `true` makes `ClientRelayWorker::start()` throw before constructing the listener when TLS is off. Unlike the federation worker — whose refusal the boot supervisor catches and skips — this listener has no supervisor catch: the hub process refuses to boot at all (fail-closed; the mandate means "never run me with a credential-bearing cleartext listener up"). **Ships `true` since S-tunnel-003** (was `false`); pin `=0` for the proxy-fronted shape — warn-only then, announced once on the dated `TLS-MANDATE-OPT-OUT` line |
 | `HUB_SYNCPLAY_TLS` | `false` | Terminates TLS natively on the `:8804` SyncPlay watch-party listener (`wss://`), the sibling posture of `HUB_CLIENT_RELAY_TLS` above. Needs `HUB_SYNCPLAY_TLS_CERT` / `HUB_SYNCPLAY_TLS_KEY` (both default `null`); plaintext bind logs one loud `SECURITY` advisory at boot. The managed `/syncplay/` route stays the supported browser path; this knob is for direct-dial topologies |
 | `HUB_SYNCPLAY_TLS_CERT` / `HUB_SYNCPLAY_TLS_KEY` | `null` | PEM paths for the `:8804` TLS context above. Missing path aborts boot (fail-fast); unreadable warns loudly, guarded per connection (`TlsMaterialWatch`) |
-| `HUB_SYNCPLAY_REQUIRE_TLS` | `false` | Fail-closed `:8804` bind mandate: `true` refuses the plaintext bind before the socket is constructed — the hub process refuses to boot (same supervisorless fail-closed shape as `:8803` above), so group tokens are never carried in the clear. `false` = warn-only |
+| `HUB_SYNCPLAY_REQUIRE_TLS` | `true` | Fail-closed `:8804` bind mandate: `true` refuses the plaintext bind before the socket is constructed — the hub process refuses to boot (same supervisorless fail-closed shape as `:8803` above), so group tokens are never carried in the clear. **Ships `true` since S-tunnel-003** (was `false`); pin `=0` for the proxy-fronted shape — warn-only then, announced once on the dated `TLS-MANDATE-OPT-OUT` line |
 | `HUB_WS_BIND` | `0.0.0.0` | Bind address for the `:8803` and `:8804` listeners ONLY — pin them to `127.0.0.1` on proxy-fronted installs, where HAProxy's `/client/` and `/syncplay/` routes are the real entrypoints. `:8802` and `:8805` take their own knobs below (the direct-dial pairing law keeps those defaults on all interfaces); `:8800` is governed by `HUB_HOST`. Bare IPv6 literals are bracketed for the transport automatically |
 | `HUB_RELAY_BIND` | `0.0.0.0` | Bind address for the `:8802` relay listener (`WsTlsContext::listenString()` at `RelayWorker.php:331`). The direct-dial law — enrolled phlix-servers dial this port across the network — is why the default stays all-interfaces; pin to loopback only when every server reaches the hub through a local proxy. `:8802` also carries each server's durable enrollment JWT, so restrict via firewall before pinning |
 | `HUB_FEDERATION_BIND` | `0.0.0.0` | Bind address for the `:8805` federation listener (`WsTlsContext::listenString()` at `FederationWorker.php:329`), the master-side sibling of `HUB_RELAY_BIND` above: leaf hubs dial it across the network, so the default stays all-interfaces; pin only for a proxied topology |
@@ -2084,9 +2090,9 @@ means that tunnel is down — check the server side first:
    and note the relay listeners bind `0.0.0.0` regardless of `HUB_HOST`
    (`HUB_WS_BIND` can pin only `:8803`/`:8804`; see *Firewall the exposure*
    in the manual install).
-3. If the hub runs with `HUB_RELAY_TLS`/`HUB_RELAY_REQUIRE_TLS`, the server
-   must present TLS-compatible dialing — a `wss://` hub refuses plaintext
-   tunnels when `REQUIRE_TLS` is on.
+3. `HUB_RELAY_REQUIRE_TLS` ships ON since S-tunnel-003: unless it was pinned
+   `=0`, the hub refuses plaintext tunnels — the server must dial `wss://`
+   (hub running with `HUB_RELAY_TLS=1` + cert/key material).
 4. Watch the hub log for `HELLO`/enrollment-key rejections: an unregistered
    or re-keyed server is refused, and **audit-logged** — check Admin →
    Audit Logs for the reason.
@@ -2108,7 +2114,10 @@ the bucket is per-worker, so the true ceiling is 60 × workers per IP.
 
 ### Watch Party won't join — "relay on port 8804 is unreachable"
 
-**:8804 is a plaintext listener.** If the portal page itself was served over
+**:8804 is a plaintext listener** — and since S-tunnel-003 the
+`HUB_SYNCPLAY_REQUIRE_TLS` mandate ships ON, so a fresh config refuses that
+plaintext bind outright (pin it `=0` behind a TLS-terminating proxy, or give
+`:8804` its own cert/key). If the portal page itself was served over
 HTTPS, the browser refuses the direct `wss://…:8804` dial (mixed content) —
 opening 8804 in the firewall changes nothing on a TLS hub. Two working shapes:
 

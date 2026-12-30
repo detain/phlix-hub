@@ -81,10 +81,23 @@ final class FederationWorkerBootBootstrapTest extends TestCase
     /** Temp file the RELAY log writes to — read back to pin log lines. */
     private string $logFile = '';
 
+    private string|false $origRequireTls = false;
+
     #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
+
+        // S-tunnel-003 flip (honest hardening): unset now resolves the ARMED
+        // shipped default, and this suite's law is the enabled-boot DIAL
+        // FAILURE path (backoff chain survives in the child) — a plaintext
+        // ws:// dial that must reach the connect() failure, so it runs the
+        // pinned-false OPT-OUT shape a pre-flip operator file pins. The
+        // armed-default refusal law is pinned in FederationMasterTlsDialTest;
+        // the dial-refusal keeps the chain alive too, but the log-line counts
+        // this suite reads back are the warn+connect-failure shape.
+        $this->origRequireTls = getenv('HUB_FEDERATION_REQUIRE_TLS');
+        putenv('HUB_FEDERATION_REQUIRE_TLS=0');
 
         $this->hubRepo = $this->createMock(FederationHubRepository::class);
         $this->keyDir  = sys_get_temp_dir() . '/phlix-hub-fedboot-keys-' . bin2hex(random_bytes(6));
@@ -106,6 +119,11 @@ final class FederationWorkerBootBootstrapTest extends TestCase
     #[\Override]
     protected function tearDown(): void
     {
+        if ($this->origRequireTls === false) {
+            putenv('HUB_FEDERATION_REQUIRE_TLS');
+        } else {
+            putenv('HUB_FEDERATION_REQUIRE_TLS=' . $this->origRequireTls);
+        }
         LoggerFactory::reset();
         if ($this->logFile !== '' && is_file($this->logFile)) {
             unlink($this->logFile);

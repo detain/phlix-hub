@@ -55,11 +55,20 @@ final class FederationMasterDialConstructionTest extends TestCase
 
     private string|false $origAllowlist = false;
 
+    private string|false $origRequireTls = false;
+
     #[\Override]
     protected function setUp(): void
     {
         $this->origCaBundle = getenv('PHLIX_FEDERATION_CA_BUNDLE');
         $this->origAllowlist = getenv('PHLIX_FEDERATION_ALLOWED_HOSTS');
+        // S-tunnel-003 flip (honest hardening): unset now resolves the ARMED
+        // shipped default; this suite's law is the dial-plan CONSTRUCTION
+        // (mapped shapes, no wss-gap touch) on the plaintext legs — the
+        // pinned-false OPT-OUT shape. The armed-default refusal is pinned in
+        // FederationMasterTlsDialTest.
+        $this->origRequireTls = getenv('HUB_FEDERATION_REQUIRE_TLS');
+        putenv('HUB_FEDERATION_REQUIRE_TLS=0');
         putenv('PHLIX_FEDERATION_CA_BUNDLE');
         putenv('PHLIX_FEDERATION_ALLOWED_HOSTS');
     }
@@ -77,6 +86,12 @@ final class FederationMasterDialConstructionTest extends TestCase
             putenv('PHLIX_FEDERATION_ALLOWED_HOSTS');
         } else {
             putenv('PHLIX_FEDERATION_ALLOWED_HOSTS=' . $this->origAllowlist);
+        }
+
+        if ($this->origRequireTls === false) {
+            putenv('HUB_FEDERATION_REQUIRE_TLS');
+        } else {
+            putenv('HUB_FEDERATION_REQUIRE_TLS=' . $this->origRequireTls);
         }
     }
 

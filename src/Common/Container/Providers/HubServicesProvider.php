@@ -1951,10 +1951,12 @@ final class HubServicesProvider implements ServiceProviderInterface
 
             // M22 (review hub__secnet M-3): the :8805 listener's TLS trio +
             // fail-closed mandate, read with the same idiom Application::boot()
-            // uses for the :8802 relay keys. Defaults are the constructor's own
-            // (false/null/null/false), so with the config keys unset the bind
-            // behavior is byte-identical to today's — plus the advisory it
-            // never had.
+            // uses for the :8802 relay keys. TLS flag/cert/key default to the
+            // constructor's own off values; the mandate's absent-key fallback
+            // is TRUE since S-tunnel-003 — the shipped template default is
+            // armed, so a config that never carries the key still refuses the
+            // plaintext bind. The opt-out (key/env false) says so once per
+            // boot on the dated [phlix-hub] TLS-MANDATE-OPT-OUT line.
             /** @var bool $federationTls */
             $federationTls = (bool) (is_array($appConfig) ? ($appConfig['federation_tls'] ?? false) : false);
             /** @var string|null $federationTlsCert */
@@ -1963,8 +1965,8 @@ final class HubServicesProvider implements ServiceProviderInterface
             $federationTlsKey = is_array($appConfig) ? ($appConfig['federation_tls_key'] ?? null) : null;
             /** @var bool $federationRequireTls */
             $federationRequireTls = (bool) (is_array($appConfig)
-                ? ($appConfig['federation_require_tls'] ?? false)
-                : false);
+                ? ($appConfig['federation_require_tls'] ?? true)
+                : true);
 
             // Listen host (HUB_FEDERATION_BIND); default 0.0.0.0 = historical literal.
             /** @var mixed $federationBindRaw */

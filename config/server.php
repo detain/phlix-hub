@@ -359,15 +359,22 @@ return [
             : $hubOrigin($hubBaseUrl),
     ],
 
-    // ── TLS posture family (S-hub-edge-34 / phlix-hub-edge-043) ──────────
+    // ── TLS posture family (S-hub-edge-34 / phlix-hub-edge-043; defaults
+    //    flipped ON by S-tunnel-003 / hub-tunnel-003 + hub-tunnel-021) ─────
     // The four WS listeners below share one shape: an opt-in `*_tls` wss://
     // trio (flag + cert + key), plus a `*_require_tls` mandate that refuses a
-    // plaintext bind outright. Each defaults OFF = warn-only (loud per-listener
-    // boot advisory, unchanged bind behavior). docs/operator-hardening.md is
-    // the operator checklist: which knob closes which surface, and the exact
-    // env lines to harden. While any surface sits at its open default, boot
-    // also folds the whole set into one consolidated [phlix-hub] BOOT-POSTURE
-    // line (src/Runtime/BootPosture.php — advisory only, enforces nothing).
+    // plaintext bind outright. S-tunnel-003 flipped the four mandates to
+    // default ON: a FRESH config carries no plaintext listener — without TLS
+    // material the worker refuses the bind (loud, before any socket). The
+    // conscious opt-out is pinning the mandate false (env `=0` or the key
+    // false, which is what every pre-flip operator file already holds): bind
+    // behavior returns to warn-only, and boot says so exactly once per boot on
+    // one dated [phlix-hub] TLS-MANDATE-OPT-OUT line naming each disabled
+    // setting and what it exposes (src/Runtime/BootPosture::mandateOptOut()).
+    // docs/operator-hardening.md is the operator checklist AND the upgrade
+    // runbook for this flip. While any knob sits at an open default, boot also
+    // folds the whole set into one consolidated [phlix-hub] BOOT-POSTURE line
+    // (advisory only, enforces nothing).
     // Relay worker TLS (wss://) settings.
     // Enable TLS on port 8802 for secure WebSocket connections.
     'relay_tls' => filter_var(($v = getenv('HUB_RELAY_TLS')) !== false && $v !== '' ? $v : 'false', FILTER_VALIDATE_BOOLEAN),
@@ -375,13 +382,19 @@ return [
     'relay_tls_key' => ($v = getenv('HUB_RELAY_TLS_KEY')) !== false && $v !== '' ? $v : null,
     // M21: listener-side mirror of the server's fail-closed knob
     // (phlix-server config/relay.php `require_tls` / PHLIX_RELAY_REQUIRE_TLS,
-    // R17-01). When true (HUB_RELAY_REQUIRE_TLS=1), RelayWorker::start()
+    // R17-01). When true (the shipped default since S-tunnel-003), and also
+    // when HUB_RELAY_REQUIRE_TLS=1 is set explicitly, RelayWorker::start()
     // REFUSES to bind :8802 plaintext — the tunnel carries each server's
     // Ed25519 enrollment JWT (a durable tunnel bearer) and all relayed HTTP
     // in the clear, and, unlike :8803, is not fronted by HAProxy.
-    // Default false = warn-only: one loud boot advisory when the socket comes
-    // up ws://, byte-for-byte today's bind behavior plus the announcement.
-    'relay_require_tls' => filter_var(($v = getenv('HUB_RELAY_REQUIRE_TLS')) !== false && $v !== '' ? $v : 'false', FILTER_VALIDATE_BOOLEAN),
+    // S-tunnel-003 flipped the default false->true: a FRESH config never
+    // stands up a credential-bearing cleartext :8802. The conscious opt-out
+    // is HUB_RELAY_REQUIRE_TLS=0 (or the key false in an operator file, which
+    // is what every pre-flip install already holds — existing files are
+    // untouched); the opt-out path returns to warn-only (one loud per-listener
+    // boot advisory) PLUS one dated [phlix-hub] TLS-MANDATE-OPT-OUT line per
+    // boot naming the disabled mandate (BootPosture::mandateOptOut()).
+    'relay_require_tls' => filter_var(($v = getenv('HUB_RELAY_REQUIRE_TLS')) !== false && $v !== '' ? $v : 'true', FILTER_VALIDATE_BOOLEAN),
 
     // Federation worker (hub-to-hub :8805) TLS (wss://) settings — M22, the
     // listen-side sibling of the relay block above (review hub__secnet M-3).
@@ -390,10 +403,17 @@ return [
     // the repo verifies. These keys give it the same tri-state as :8802:
     // opt-in native wss:// (federation_tls + cert/key) and a fail-closed
     // mandate (federation_require_tls) that refuses a plaintext bind outright;
-    // default false keeps warn-only with the boot advisory (estate law: a
-    // mandate flip moves both sides of a link in one wave, never one alone —
-    // and the managed install's proxy-terminated :8805 is the documented
-    // common production shape a default-on mandate would break).
+    // S-tunnel-003 flipped the default false->true: the hub-to-hub link rides
+    // TLS by default on BOTH ends (the :8805 listener refuses the plaintext
+    // bind without material, and the leaf's own dial of an http:// or ws://
+    // master refuses before the socket opens — see the S-tunnel-08 note below,
+    // one env both ends). The managed install's proxy-terminated :8805 is the
+    // documented common production shape the flip disrupts: opt out with
+    // HUB_FEDERATION_REQUIRE_TLS=0 (or the key false in an operator file,
+    // which is what every pre-flip install already holds — existing files are
+    // untouched) and boot says so once, loudly, on the dated
+    // [phlix-hub] TLS-MANDATE-OPT-OUT line. docs/operator-hardening.md carries
+    // the upgrade runbook for the flip.
     // S-tunnel-08 (findings phlix-hub-tunnel-042/-028): HUB_FEDERATION_REQUIRE_TLS
     // is now that single both-ends mandate — the leaf's own dial of an
     // http:// or ws:// master refuses before the socket opens under it
@@ -405,15 +425,19 @@ return [
     'federation_tls' => filter_var(($v = getenv('HUB_FEDERATION_TLS')) !== false && $v !== '' ? $v : 'false', FILTER_VALIDATE_BOOLEAN),
     'federation_tls_cert' => ($v = getenv('HUB_FEDERATION_TLS_CERT')) !== false && $v !== '' ? $v : null,
     'federation_tls_key' => ($v = getenv('HUB_FEDERATION_TLS_KEY')) !== false && $v !== '' ? $v : null,
-    'federation_require_tls' => filter_var(($v = getenv('HUB_FEDERATION_REQUIRE_TLS')) !== false && $v !== '' ? $v : 'false', FILTER_VALIDATE_BOOLEAN),
+    'federation_require_tls' => filter_var(($v = getenv('HUB_FEDERATION_REQUIRE_TLS')) !== false && $v !== '' ? $v : 'true', FILTER_VALIDATE_BOOLEAN),
 
     // SH-064 (review hub__secnet#1): the M21/M22 posture family extended to the
     // two CLIENT-facing WS surfaces that never got it — :8803 (client relay;
     // browsers present their relay bearer token on it) and :8804 (SyncPlay
     // relay; join frames carry member auth tokens). Same tri-state as :8802/
-    // :8805: opt-in native wss:// (+ cert/key), fail-closed mandate, default
-    // false = warn-only boot advisory (estate default-off law — a mandate
-    // flip moves topology docs and both tunnel sides in one owner wave).
+    // :8805: opt-in native wss:// (+ cert/key), fail-closed mandate.
+    // S-tunnel-003 flipped the two mandates' defaults false->true: a fresh
+    // config refuses both plaintext binds without TLS material. The conscious
+    // opt-out is HUB_CLIENT_RELAY_REQUIRE_TLS=0 / HUB_SYNCPLAY_REQUIRE_TLS=0
+    // (or the keys false in an operator file — pre-flip installs keep working
+    // untouched); the opt-out path returns to warn-only plus the one dated
+    // [phlix-hub] TLS-MANDATE-OPT-OUT boot line naming each disabled setting.
     'client_relay_tls' => filter_var(
         ($v = getenv('HUB_CLIENT_RELAY_TLS')) !== false && $v !== '' ? $v : 'false',
         FILTER_VALIDATE_BOOLEAN,
@@ -421,7 +445,7 @@ return [
     'client_relay_tls_cert' => ($v = getenv('HUB_CLIENT_RELAY_TLS_CERT')) !== false && $v !== '' ? $v : null,
     'client_relay_tls_key' => ($v = getenv('HUB_CLIENT_RELAY_TLS_KEY')) !== false && $v !== '' ? $v : null,
     'client_relay_require_tls' => filter_var(
-        ($v = getenv('HUB_CLIENT_RELAY_REQUIRE_TLS')) !== false && $v !== '' ? $v : 'false',
+        ($v = getenv('HUB_CLIENT_RELAY_REQUIRE_TLS')) !== false && $v !== '' ? $v : 'true',
         FILTER_VALIDATE_BOOLEAN,
     ),
     'syncplay_tls' => filter_var(
@@ -431,7 +455,7 @@ return [
     'syncplay_tls_cert' => ($v = getenv('HUB_SYNCPLAY_TLS_CERT')) !== false && $v !== '' ? $v : null,
     'syncplay_tls_key' => ($v = getenv('HUB_SYNCPLAY_TLS_KEY')) !== false && $v !== '' ? $v : null,
     'syncplay_require_tls' => filter_var(
-        ($v = getenv('HUB_SYNCPLAY_REQUIRE_TLS')) !== false && $v !== '' ? $v : 'false',
+        ($v = getenv('HUB_SYNCPLAY_REQUIRE_TLS')) !== false && $v !== '' ? $v : 'true',
         FILTER_VALIDATE_BOOLEAN,
     ),
     // Listen hosts for :8802 (relay) and :8805 (federation) — same shape and

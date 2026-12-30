@@ -32,6 +32,12 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * hardcoded 0.0.0.0 with no native wss:// path, no mandate knob and no boot
  * announcement, while join frames carry each member's auth token.
  *
+ * S-tunnel-003 flipped the shipped default of `syncplay_require_tls`
+ * false->true (the TLS flag itself stays opt-in): a fresh config refuses the
+ * plaintext :8804 bind. The worker's CONSTRUCTOR default stays false, so the
+ * direct-construction tests below now pin the pinned-false OPT-OUT shape, and
+ * the config test pins the armed shipped default.
+ *
  * @package Phlix\Hub\Tests\Unit\SyncPlay
  */
 final class SyncPlayRelayWorkerTlsPostureTest extends TestCase
@@ -187,7 +193,13 @@ final class SyncPlayRelayWorkerTlsPostureTest extends TestCase
     {
         $this->seedRecordingLogger();
 
-        // Default-off estate law; a bind/TLS default flip is an owner call.
+        // The constructor default stays false (direct construction = the
+        // pinned-false OPT-OUT shape); the S-tunnel-003 flip lives one layer
+        // up, in config/server.php + the boot seams' absent-key fallback, so
+        // a fresh CONFIG never builds this worker without the mandate armed
+        // (see the config test). This is the managed install's proxy-terminated
+        // :8804 — the topology the opt-out exists for, and it must keep
+        // binding warn-only, not refuse.
         $worker = new SyncPlayRelayWorker(self::PORT, 1, $this->container);
         self::assertInstanceOf(Worker::class, $worker->start());
     }
@@ -279,16 +291,31 @@ final class SyncPlayRelayWorkerTlsPostureTest extends TestCase
         self::assertSame('websocket://[::1]:0', $socketName->getValue($v6));
     }
 
-    public function testConfigShipsTheSyncplayKnobsDefaultingOff(): void
+    public function testConfigShipsTheSyncplayKnobs(): void
     {
         /** @var array<string, mixed> $config */
         $config = require __DIR__ . '/../../../config/server.php';
 
-        foreach (['syncplay_tls', 'syncplay_require_tls'] as $key) {
-            self::assertArrayHasKey($key, $config, "$key must be config-visible");
-            self::assertIsBool($config[$key]);
-            self::assertFalse($config[$key], "$key must default false (default-off estate law)");
-        }
+        // S-tunnel-003 split: the TLS FLAG still ships off (native wss:// stays
+        // an opt-in trio), while the mandate now ships ARMED — the flip moved
+        // the default false->true so a fresh config refuses the plaintext
+        // :8804 bind. (Renamed from ...DefaultingOff: the off-half of that
+        // name is what the flip changed, not the key-visibility law it pins.)
+        self::assertArrayHasKey('syncplay_tls', $config, 'syncplay_tls must be config-visible');
+        self::assertIsBool($config['syncplay_tls']);
+        self::assertFalse($config['syncplay_tls'], 'the TLS flag itself stays opt-in (default off)');
+
+        self::assertArrayHasKey(
+            'syncplay_require_tls',
+            $config,
+            'syncplay_require_tls must be config-visible',
+        );
+        self::assertIsBool($config['syncplay_require_tls']);
+        self::assertTrue(
+            $config['syncplay_require_tls'],
+            'the mandate ships ARMED since S-tunnel-003 (fresh-config TLS default)',
+        );
+
         foreach (['syncplay_tls_cert', 'syncplay_tls_key'] as $key) {
             self::assertArrayHasKey($key, $config);
             self::assertNull($config[$key]);

@@ -62,10 +62,20 @@ final class FederationLeafLinkOwnershipTest extends TestCase
     private string $keyDir;
     private string $loggerTmp;
 
+    private string|false $origRequireTls = false;
+
     #[\Override]
     protected function setUp(): void
     {
         parent::setUp();
+
+        // S-tunnel-003 flip (honest hardening): unset now resolves the ARMED
+        // shipped default, and this suite's law is link OWNERSHIP — the dial
+        // must proceed far enough to reach the ownership gate, so it runs the
+        // pinned-false OPT-OUT shape a pre-flip operator file pins. The
+        // armed-default refusal law is pinned in FederationMasterTlsDialTest.
+        $this->origRequireTls = getenv('HUB_FEDERATION_REQUIRE_TLS');
+        putenv('HUB_FEDERATION_REQUIRE_TLS=0');
 
         $this->hubRepo = $this->createMock(FederationHubRepository::class);
         $this->sessions = $this->createMock(FederationSessionManager::class);
@@ -91,6 +101,11 @@ final class FederationLeafLinkOwnershipTest extends TestCase
     #[\Override]
     protected function tearDown(): void
     {
+        if ($this->origRequireTls === false) {
+            putenv('HUB_FEDERATION_REQUIRE_TLS');
+        } else {
+            putenv('HUB_FEDERATION_REQUIRE_TLS=' . $this->origRequireTls);
+        }
         LoggerFactory::reset();
         $this->rrmdir($this->keyDir);
         $this->rrmdir($this->loggerTmp);

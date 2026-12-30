@@ -248,13 +248,18 @@ final class FederationWorker
      *    (share offers' library metadata included). A mandated-secure
      *    posture must not stand that listener up at all.
      *
-     * The default stays warn-only by estate law — c32bb524 shipped the
-     * :8802 side exactly this way ("flip both sides in one wave, never one
-     * alone"), and a default-on mandate here would break the safe
-     * proxy-terminated topology the installer documents.
+     * The shipped default flipped false->true at S-tunnel-003 (findings
+     * hub-tunnel-003/hub-tunnel-021 — the 021 residual: the ceremony rides TLS
+     * by default now): a FRESH config arms the mandate on BOTH ends of the
+     * link (this listener plus the leaf dial, one env). The managed install's
+     * proxy-terminated :8805 remains the documented supported topology — opt
+     * out with HUB_FEDERATION_REQUIRE_TLS=0 (or the key false; pre-flip
+     * operator files keep working untouched) and boot says so once per boot
+     * on the dated [phlix-hub] TLS-MANDATE-OPT-OUT line
+     * (src/Runtime/BootPosture.php).
      *
      * @param bool $useTls     TLS configured on this listener (`federation_tls`).
-     * @param bool $requireTls Operator mandate (`federation_require_tls`).
+     * @param bool $requireTls Operator mandate (`federation_require_tls`, default ON).
      *
      * @return 'secure'|'advisory'|'refused'
      */
@@ -316,13 +321,14 @@ final class FederationWorker
     public static function plaintextRefusal(int $port): string
     {
         return 'Refusing to bind federation listener :' . $port . ' as PLAINTEXT ws:// because '
-            . 'federation_require_tls is enabled (HUB_FEDERATION_REQUIRE_TLS=1): the hub-to-hub '
+            . 'federation_require_tls is enabled (HUB_FEDERATION_REQUIRE_TLS=1; the shipped default '
+            . 'since S-tunnel-003): the hub-to-hub '
             . 'link would carry the H-4 ceremony and every federation payload in the clear, and '
             . 'nothing in the ceremony binds the TLS channel. Federation inbound is NOT started. '
             . 'Enable federation TLS (HUB_FEDERATION_TLS=true + HUB_FEDERATION_TLS_CERT/KEY), '
             . 'or — only if this master is proxy-fronted with TLS terminated upstream, which '
-            . 'this listener cannot verify from inside — unset HUB_FEDERATION_REQUIRE_TLS to '
-            . 'return to warn-only behaviour.';
+            . 'this listener cannot verify from inside — pin HUB_FEDERATION_REQUIRE_TLS=0 to '
+            . 'return to warn-only behaviour (the opt-out says so on the dated TLS-MANDATE-OPT-OUT line).';
     }
 
     /**

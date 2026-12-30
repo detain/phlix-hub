@@ -46,15 +46,17 @@ use PHPUnit\Framework\Attributes\DataProvider;
  *   3. `require_tls` + plaintext THROWS before any bind (red on the parent:
  *      the parent happily returned a cleartext Worker — worse than :8802's
  *      pre-M21 parent, which at least had a TLS path to enable);
- *   4. the DEFAULT is not flipped: plaintext + no mandate still boots
- *      (estate default-off law — c32bb524's own rationale; the managed
- *      install's proxy-terminated :8805 is the documented common shape and a
- *      default-on mandate would break it);
- *   5. the plaintext default now logs the advisory EXACTLY ONCE (red on the
+ *   4. the mandate-OFF bind shape: plaintext + no mandate still boots (the
+ *      constructor default stays false; the S-tunnel-003 flip lives in the
+ *      config template + the boot seams' absent-key fallback, so this direct
+ *      construction is the pinned-false OPT-OUT the managed install's
+ *      proxy-terminated :8805 resolves to);
+ *   5. the plaintext opt-out path logs the advisory EXACTLY ONCE (red on the
  *      parent: silence was the reviewed defect);
  *   6. the secure path logs no advisory and sets transport ssl;
  *   7. config/server.php ships federation_tls / federation_require_tls with
- *      the relay-block shapes and env truthiness (unset MUST stay warn-only);
+ *      the relay-block shapes and env truthiness (unset now reads the ARMED
+ *      shipped default — the S-tunnel-003 flip; explicit =0 stays warn-only);
  *   8. the construction site (HubServicesProvider::boot()) actually READS the
  *      keys and hands them to the constructor (wiring, not theater).
  *
@@ -240,7 +242,7 @@ final class FederationWorkerTlsPostureTest extends TestCase
         }
     }
 
-    // ---- 4. the default is NOT flipped (estate default-off law) ------------
+    // ---- 4. the mandate-OFF (opt-out) bind shape ---------------------------
 
     public function testPlaintextDefaultStillBootsWarnOnly(): void
     {
@@ -251,16 +253,17 @@ final class FederationWorkerTlsPostureTest extends TestCase
 
         $worker = new FederationWorker($this->container, self::PORT);
 
-        // Parent shipped exactly this construction bound SILENTLY cleartext;
-        // the cure adds the announcement, not a refusal. A default flip would
-        // make this red — that flip is an estate-wide owner call (c32bb524's
-        // own law: both ends of a link move in one wave, never one alone; the
-        // managed install's proxy-terminated :8805 is the shape a mandate-by-
-        // default would punish).
+        // The constructor default stays false (direct construction = the
+        // pinned-false OPT-OUT shape); the S-tunnel-003 flip lives one layer
+        // up, in config/server.php + HubServicesProvider's absent-key fallback
+        // (§7/§8), so a fresh CONFIG never builds this worker without the
+        // mandate armed. This construction is the managed install's
+        // proxy-terminated :8805 — the topology the opt-out exists for, and
+        // it must keep binding warn-only, not refuse.
         self::assertInstanceOf(Worker::class, $worker->start());
     }
 
-    // ---- 5. the plaintext default announces itself --------------------------
+    // ---- 5. the plaintext opt-out path announces itself ---------------------
 
     public function testPlaintextDefaultLogsTheAdvisoryExactlyOnce(): void
     {
@@ -374,15 +377,29 @@ final class FederationWorkerTlsPostureTest extends TestCase
         putenv('HUB_FEDERATION_REQUIRE_TLS');
 
         try {
+            // S-tunnel-003 fresh-config pin: the SHIPPED default flipped
+            // false->true, so an env-less boot ARMS the mandate (a fresh hub
+            // never binds a cleartext :8805). The conscious opt-out is the
+            // explicit false pin, tested below.
             /** @var array<string, mixed> $config */
             $config = require __DIR__ . '/../../../config/server.php';
-            self::assertFalse(
+            self::assertTrue(
                 $config['federation_require_tls'],
-                'unset env MUST keep warn-only default (never fail closed by accident)',
+                'unset env MUST read the ARMED shipped default (S-tunnel-003 flip)',
+            );
+
+            putenv('HUB_FEDERATION_REQUIRE_TLS=0');
+            /** @var array<string, mixed> $optOut */
+            $optOut = require __DIR__ . '/../../../config/server.php';
+            self::assertFalse(
+                $optOut['federation_require_tls'],
+                'an explicit false pin MUST keep working — existing operator files are untouched',
             );
         } finally {
             if (is_string($restore)) {
                 putenv('HUB_FEDERATION_REQUIRE_TLS=' . $restore);
+            } else {
+                putenv('HUB_FEDERATION_REQUIRE_TLS');
             }
         }
     }
@@ -400,7 +417,7 @@ final class FederationWorkerTlsPostureTest extends TestCase
                 '$appConfig[\'federation_tls\'] ?? false',
                 '$appConfig[\'federation_tls_cert\'] ?? null',
                 '$appConfig[\'federation_tls_key\'] ?? null',
-                '$appConfig[\'federation_require_tls\'] ?? false',
+                '$appConfig[\'federation_require_tls\'] ?? true',
             ] as $read
         ) {
             self::assertStringContainsString(

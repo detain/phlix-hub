@@ -510,9 +510,11 @@ final class FederationMasterTlsDialTest extends TestCase
     /**
      * The mandate env must parse EXACTLY like config/server.php's
      * federation_require_tls — one env, both ends, no truth-table drift.
-     * (Also pins the estate default-off law: unset/empty/falsey MUST stay
-     * warn-only — the managed install's proxy-terminated master would break
-     * on a default-on mandate.)
+     * S-tunnel-003 flipped the SHIPPED DEFAULT: unset/empty now reads ARMED
+     * (true) on both sides — the config template and this dial-side getenv
+     * mirror must move together. An explicit falsey pin ('false'/'0'/'' —
+     * the opt-out shape, and what every pre-flip operator env file already
+     * carries) still resolves warn-only.
      */
     public function testRequireTlsForDialMirrorsTheConfigTruthTable(): void
     {
@@ -525,7 +527,11 @@ final class FederationMasterTlsDialTest extends TestCase
             ['on', true],
             ['false', false],
             ['0', false],
-            ['', false],
+            // Set-but-empty folds into the shipped default (the estate
+            // empty-means-unset semantics this key keeps on purpose): since
+            // S-tunnel-003 the default is ARMED, so blanking the var must not
+            // silently disarm the mandate.
+            ['', true],
         ];
 
         foreach ($table as [$raw, $expected]) {
@@ -545,9 +551,16 @@ final class FederationMasterTlsDialTest extends TestCase
         }
 
         putenv('HUB_FEDERATION_REQUIRE_TLS');
-        self::assertFalse(
+        self::assertTrue(
             FederationPeerManager::requireTlsForDial(),
-            'the unset mandate default MUST stay warn-only (default-off estate law)',
+            'the unset mandate default is ARMED since S-tunnel-003 (fresh-config TLS default; '
+                . 'the opt-out is an explicit false pin, not silence)',
+        );
+        /** @var array<string, mixed> $fresh */
+        $fresh = require dirname(__DIR__, 3) . '/config/server.php';
+        self::assertTrue(
+            $fresh['federation_require_tls'],
+            'the config template must resolve the same ARMED default the dial side reads',
         );
     }
 
@@ -580,11 +593,16 @@ final class FederationMasterTlsDialTest extends TestCase
 
     public function testDefaultWarnsExactlyOncePerWindowAndStillBuildsThePlaintextPlan(): void
     {
-        putenv('HUB_FEDERATION_REQUIRE_TLS');
+        // S-tunnel-003 flip: unset now means ARMED (refused), so the warn-only
+        // window law this test pins lives on the explicit-false OPT-OUT path —
+        // exactly what a pre-flip operator file holds. The pinned law is
+        // unchanged: a plaintext dial under the opt-out says itself once per
+        // window and still builds.
+        putenv('HUB_FEDERATION_REQUIRE_TLS=0');
         $this->seedRecordingLogger();
 
         $plan = $this->buildPlan('http://master.example:8805');
-        self::assertSame('', $plan['transport'], 'warn-only default still dials — the mandate owns refusal');
+        self::assertSame('', $plan['transport'], 'the warn-only opt-out still dials — the mandate owns refusal');
         self::assertSame([], $plan['socket_context']);
         self::assertCount(1, $this->recordedWarnings, 'the silent-downgrade defect: a plaintext plan spoke nothing');
         self::assertStringContainsString(

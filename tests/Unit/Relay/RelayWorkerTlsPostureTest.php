@@ -40,13 +40,15 @@ use PHPUnit\Framework\Attributes\DataProvider;
  *   2. the wording duty of both messages (risk + every escape hatch named);
  *   3. `require_tls` + plaintext THROWS before any bind (red on the parent:
  *      the parent happily returned a cleartext Worker);
- *   4. the DEFAULT is not flipped: plaintext + no mandate still boots
- *      (estate default-off law — server config/relay.php ships warn-only);
- *   5. the plaintext default now logs the advisory EXACTLY ONCE (red on the
+ *   4. the mandate-OFF bind shape: plaintext + no mandate still boots
+ *      (the constructor default stays false — the S-tunnel-003 flip lives in
+ *      the config template + the boot seams' absent-key fallback, so this
+ *      direct-construction path now pins the OPT-OUT shape, not the default);
+ *   5. the plaintext opt-out path logs the advisory EXACTLY ONCE (red on the
  *      parent: silence was the defect);
  *   6. the secure path logs no advisory and sets transport ssl;
- *   7. config/server.php ships `relay_require_tls` defaulting false and
- *      honoring the env truthiness idiom.
+ *   7. config/server.php ships `relay_require_tls` defaulting TRUE (the
+ *      S-tunnel-003 flip) and honoring the env truthiness idiom.
  *
  * @package Phlix\Hub\Tests\Unit\Relay
  */
@@ -239,17 +241,22 @@ final class RelayWorkerTlsPostureTest extends TestCase
 
         $worker = new RelayWorker($this->container, self::PORT);
 
-        // Parent shipped exactly this construction bound SILENTLY cleartext;
-        // the cure adds the announcement, not a refusal. A default flip would
-        // make this red — that flip is an estate-wide owner call (both sides
-        // of the tunnel move together or neither does).
+        // The mandate-OFF bind shape (the constructor default is still false;
+        // the S-tunnel-003 flip lives one layer up, in config/server.php + the
+        // boot seams' absent-key fallback, so a fresh CONFIG never constructs
+        // this worker without the mandate — see §7). This direct construction
+        // is what an operator's pinned-false opt-out resolves to: bind ws://
+        // warn-only, announced once. The flip must NOT make the worker class
+        // itself refuse — a mandated-secure default with no opt-out path is
+        // not the shipped law.
         self::assertInstanceOf(Worker::class, $worker->start());
     }
 
-    // ---- 5. the plaintext default announces itself --------------------------
+    // ---- 5. the plaintext opt-out path announces itself ----------------------
 
     public function testPlaintextDefaultLogsTheAdvisoryExactlyOnce(): void
     {
+        // Mandate-OFF (opt-out) shape — see §4's note on where the flip lives.
         $this->seedRecordingLogger();
 
         $worker = new RelayWorker($this->container, self::PORT);
@@ -319,7 +326,7 @@ final class RelayWorkerTlsPostureTest extends TestCase
 
     // ---- 7. config law -------------------------------------------------------
 
-    public function testConfigShipsRelayRequireTlsDefaultingFalse(): void
+    public function testConfigShipsRelayRequireTlsAsABoolKnob(): void
     {
         /** @var array<string, mixed> $config */
         $config = require __DIR__ . '/../../../config/server.php';
@@ -338,15 +345,29 @@ final class RelayWorkerTlsPostureTest extends TestCase
         putenv('HUB_RELAY_REQUIRE_TLS');
 
         try {
+            // S-tunnel-003 fresh-config pin: the SHIPPED default flipped
+            // false->true, so an env-less boot ARMS the mandate (a fresh hub
+            // never binds a credential-bearing cleartext :8802). The
+            // conscious opt-out is the explicit false pin, tested below.
             /** @var array<string, mixed> $config */
             $config = require __DIR__ . '/../../../config/server.php';
-            self::assertFalse(
+            self::assertTrue(
                 $config['relay_require_tls'],
-                'unset env MUST keep warn-only default (never fail closed by accident)',
+                'unset env MUST read the ARMED shipped default (S-tunnel-003 flip)',
+            );
+
+            putenv('HUB_RELAY_REQUIRE_TLS=0');
+            /** @var array<string, mixed> $optOut */
+            $optOut = require __DIR__ . '/../../../config/server.php';
+            self::assertFalse(
+                $optOut['relay_require_tls'],
+                'an explicit false pin MUST keep working — existing operator files are untouched',
             );
         } finally {
             if (is_string($restore)) {
                 putenv('HUB_RELAY_REQUIRE_TLS=' . $restore);
+            } else {
+                putenv('HUB_RELAY_REQUIRE_TLS');
             }
         }
     }

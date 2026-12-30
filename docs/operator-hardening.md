@@ -54,7 +54,9 @@ sudo systemctl restart phlix-hub
 Each WS listener shares one shape: an opt-in `*_tls` trio (flag + cert + key)
 and a `*_require_tls` mandate. Flag off + mandate off = **warn-only
 plaintext** (a loud per-listener boot advisory, unchanged bind). Mandate on +
-flag off = the listener **refuses to bind plaintext** — fail-closed.
+flag off = the listener **refuses to bind plaintext** — fail-closed. Since
+S-tunnel-003 the four mandates **ship ON** (§2.1): a fresh config fail-closes,
+and warn-only is now the conscious opt-out rather than the default.
 
 | Surface | TLS trio (env) | Mandate (env) |
 |---|---|---|
@@ -85,8 +87,82 @@ sudo systemctl restart phlix-hub   # repeat per surface you front or wrap native
 
 - [ ] Every surface you do **not** front with a TLS proxy has `*_tls` + cert/key.
 - [ ] `*_require_tls` armed (both tunnel ends) so a misconfigured restart can
-      never silently fall back to plaintext.
+      never silently fall back to plaintext. (Armed by default since
+      S-tunnel-003 — see §2.1; the checklist item is about the *other* end.)
 - [ ] `HUB_BASE_URL=https://…`.
+
+### 2.1 Upgrade runbook: the S-tunnel-003 TLS-default flip
+
+**What flipped.** The shipped default of the four bind mandates moved
+`false`→`true`:
+
+| Config key | Env name | Surface | Was | Now |
+|---|---|---|---|---|
+| `relay_require_tls` | `HUB_RELAY_REQUIRE_TLS` | `:8802` server tunnel | `false` | **`true`** |
+| `client_relay_require_tls` | `HUB_CLIENT_RELAY_REQUIRE_TLS` | `:8803` client mount | `false` | **`true`** |
+| `syncplay_require_tls` | `HUB_SYNCPLAY_REQUIRE_TLS` | `:8804` SyncPlay relay | `false` | **`true`** |
+| `federation_require_tls` | `HUB_FEDERATION_REQUIRE_TLS` | `:8805` hub-to-hub | `false` | **`true`** |
+
+The flip is **both ends of the federation link**: the `:8805` listener refuses
+the cleartext bind, and the leaf-side dial
+(`FederationPeerManager::requireTlsForDial()`, same env name) refuses to dial
+a `ws://` peer. The `*_tls` flags themselves stay opt-in — arming a mandate
+without TLS material is the refuse-to-bind case below, not a silent TLS
+enablement.
+
+**Behavior on upgrade.**
+
+- *Fresh install / fresh `config/server.php`*: the mandates are ARMED. With
+  no `*_tls` trio on a surface, that listener **refuses its plaintext bind**
+  instead of starting warn-only: `:8802`/`:8803`/`:8804` throw before the
+  socket is constructed (the hub process does not boot), and `:8805`
+  federation inbound stays down while the rest of the hub serves. Boot is
+  otherwise **silent** — no opt-out line, nothing to read.
+- *Existing install that already pins a mandate `false`* (a modified
+  `config/server.php` value or an `HUB_*_REQUIRE_TLS=0` line in
+  `/etc/phlix-hub.env`): **unaffected behaviorally** — env and file values
+  always win over the shipped template, so warn-only plaintext keeps binding.
+  What is new is the noise: the decision now announces itself (§below).
+- *Existing install that never touched the keys*: this is the fresh case —
+  the absent key now resolves `true`. **Plan the restart**: a hub that booted
+  cleartext before the upgrade refuses to come back after it until you either
+  give the listeners TLS material or consciously pin the opt-out.
+
+**Conscious opt-out (the proxy-fronted shape).** Where HAProxy terminates TLS
+upstream, pin the false values explicitly — that is the managed-install
+topology the warn-only path exists for:
+
+```bash
+printf '%s\n' 'HUB_RELAY_REQUIRE_TLS=0' 'HUB_CLIENT_RELAY_REQUIRE_TLS=0' \
+  'HUB_SYNCPLAY_REQUIRE_TLS=0' 'HUB_FEDERATION_REQUIRE_TLS=0' \
+  | sudo tee -a /etc/phlix-hub.env
+sudo systemctl restart phlix-hub
+```
+
+The boot then prints **exactly one dated line** (master process, once — not
+per listener, not per worker) naming every disabled setting, its env, and
+what plaintext exposes on that surface:
+
+```text
+[phlix-hub] [2026-12-30T12:00:00+00:00] TLS-MANDATE-OPT-OUT: client-relay :8803: client_relay_require_tls DISABLED (HUB_CLIENT_RELAY_REQUIRE_TLS=0) — browsers present their client relay bearer token on :8803 and every relayed request/response rides it in the clear; the listener falls back to warn-only plaintext — opt-out is a security decision; re-enable by removing the false pin (docs/operator-hardening.md)
+```
+
+(One line folds every disabled surface, `; `-separated; the per-listener
+`SECURITY` plaintext advisories M21/SH-064 shipped still ride the relay log
+channel as before.) Grep it back:
+
+```bash
+journalctl -u phlix-hub -b | grep -c TLS-MANDATE-OPT-OUT   # 1 = opted out (and once), 0 = armed
+```
+
+**Re-enable path.** Remove the `=0` pins (delete the lines from
+`/etc/phlix-hub.env`, or restore the untouched `config/server.php` defaults)
+and restart — the opt-out line disappears and the mandates are armed again.
+Give each surface you want up its `*_tls` trio first, or expect the refuse-
+to-bind above.
+
+- [ ] Upgrade restart planned: TLS material or explicit `=0` pins on every
+      cleartext surface, and the dated `TLS-MANDATE-OPT-OUT` line read once.
 
 ## 3. Signups: close the first-boot door
 
@@ -151,6 +227,7 @@ sudo systemctl restart phlix-hub
 ```bash
 journalctl -u phlix-hub -b | grep -c BOOT-POSTURE   # 1 = still open items, 0 = hardened
 journalctl -u phlix-hub -b | grep BOOT-POSTURE       # the exact still-open list
+journalctl -u phlix-hub -b | grep TLS-MANDATE-OPT-OUT  # the §2.1 opt-out, once per boot
 ```
 
 The line is rebuilt from the parsed config at every boot, so it reflects what

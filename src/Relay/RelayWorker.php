@@ -178,13 +178,16 @@ final class RelayWorker
      *    rides the same socket, so a mandated-secure posture must not stand
      *    up a credential-bearing cleartext listener at all.
      *
-     * The default stays warn-only by estate law: the server sibling shipped
-     * `PHLIX_RELAY_REQUIRE_TLS` default-off ("today's warn-only behavior",
-     * phlix-server config/relay.php), so the hub listener does not
-     * unilaterally flip majors-tier defaults here.
+     * The shipped default flipped false->true at S-tunnel-003 (findings
+     * hub-tunnel-003/hub-tunnel-021): a FRESH config arms the mandate, so a
+     * hub without TLS material never binds a credential-bearing cleartext
+     * :8802. Warn-only remains the OPT-OUT path — HUB_RELAY_REQUIRE_TLS=0, or
+     * the key pinned false in an operator file (every pre-flip install keeps
+     * working untouched) — and the opt-out speaks once per boot on the dated
+     * [phlix-hub] TLS-MANDATE-OPT-OUT line (src/Runtime/BootPosture.php).
      *
      * @param bool $useTls     TLS configured on this listener (`relay_tls`).
-     * @param bool $requireTls Operator mandate (`relay_require_tls`).
+     * @param bool $requireTls Operator mandate (`relay_require_tls`, default ON).
      *
      * @return 'secure'|'advisory'|'refused'
      */
@@ -233,12 +236,13 @@ final class RelayWorker
     public static function plaintextRefusal(int $port): string
     {
         return 'Refusing to bind relay listener :' . $port . ' as PLAINTEXT ws:// because '
-            . 'relay_require_tls is enabled (HUB_RELAY_REQUIRE_TLS=1). The :8802 tunnel '
+            . 'relay_require_tls is enabled (HUB_RELAY_REQUIRE_TLS=1; the shipped default since '
+            . 'S-tunnel-003). The :8802 tunnel '
             . 'carries enrollment JWTs and relayed HTTP in the clear and is not '
             . 'proxy-fronted; under require_tls the hub will not start a '
             . 'credential-bearing cleartext listener. Enable TLS (HUB_RELAY_TLS=true + '
-            . 'HUB_RELAY_TLS_CERT/KEY) or unset HUB_RELAY_REQUIRE_TLS to return to '
-            . 'warn-only behaviour.';
+            . 'HUB_RELAY_TLS_CERT/KEY) or pin HUB_RELAY_REQUIRE_TLS=0 to return to '
+            . 'warn-only behaviour (the opt-out says so on the dated TLS-MANDATE-OPT-OUT line).';
     }
 
     /**

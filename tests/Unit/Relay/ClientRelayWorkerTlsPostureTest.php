@@ -39,15 +39,17 @@ use PHPUnit\Framework\Attributes\DataProvider;
  *      including the new HUB_WS_BIND bind-host cure);
  *   3. `require_tls` + plaintext THROWS before any bind (red on the parent:
  *      the parent happily returned a cleartext Worker);
- *   4. the DEFAULT is not flipped: plaintext + no mandate still boots
- *      (estate default-off law — same posture as :8802's warn-only);
- *   5. the plaintext default logs the advisory EXACTLY ONCE (red on the
+ *   4. the mandate-OFF bind shape: plaintext + no mandate still boots (the
+ *      constructor default stays false; the S-tunnel-003 flip lives in the
+ *      config template + boot seams, so this path is the pinned-false OPT-OUT);
+ *   5. the plaintext opt-out path logs the advisory EXACTLY ONCE (red on the
  *      parent: silence was the defect);
  *   6. the secure path logs no advisory, rides transport ssl, carries the
  *      hardened context, and fails fast LOUD on missing material;
  *   7. the bind host honors HUB_WS_BIND (default 0.0.0.0 unchanged — the
  *      bind-default flip is an estate owner call, not this lane's);
- *   8. config/server.php ships the knobs defaulting off.
+ *   8. config/server.php ships the mandate knobs defaulting TRUE (the
+ *      S-tunnel-003 flip) and the TLS knobs off.
  *
  * @package Phlix\Hub\Tests\Unit\Relay
  */
@@ -213,20 +215,24 @@ final class ClientRelayWorkerTlsPostureTest extends TestCase
         }
     }
 
-    // ---- 4. the default is NOT flipped (estate default-off law) ---------------
+    // ---- 4. the mandate-OFF (opt-out) bind shape ------------------------------
 
     public function testPlaintextDefaultStillBootsWarnOnly(): void
     {
         $this->seedRecordingLogger();
 
-        // A default flip would make this red — that flip is an estate-wide
-        // owner call (the managed install fronts :8803 through HAProxy; docs
-        // and proxy topology move together or neither does).
+        // The constructor default stays false (direct construction = the
+        // pinned-false OPT-OUT shape); the S-tunnel-003 flip lives one layer
+        // up, in config/server.php + the boot seams' absent-key fallback, so
+        // a fresh CONFIG never builds this worker without the mandate armed
+        // (§8). The flip must NOT make the worker class itself refuse — the
+        // opt-out path (managed installs fronting :8803 through HAProxy) is
+        // exactly what this construction speaks.
         $worker = new ClientRelayWorker($this->container, self::PORT);
         self::assertInstanceOf(Worker::class, $worker->start());
     }
 
-    // ---- 5. the plaintext default announces itself -----------------------------
+    // ---- 5. the plaintext opt-out path announces itself -----------------------
 
     public function testPlaintextDefaultLogsTheAdvisoryExactlyOnce(): void
     {
@@ -321,16 +327,31 @@ final class ClientRelayWorkerTlsPostureTest extends TestCase
 
     // ---- 8. config law -----------------------------------------------------------
 
-    public function testConfigShipsTheClientRelayKnobsDefaultingOff(): void
+    public function testConfigShipsTheClientRelayKnobs(): void
     {
         /** @var array<string, mixed> $config */
         $config = require __DIR__ . '/../../../config/server.php';
 
-        foreach (['client_relay_tls', 'client_relay_require_tls'] as $key) {
-            self::assertArrayHasKey($key, $config, "$key must be config-visible");
-            self::assertIsBool($config[$key]);
-            self::assertFalse($config[$key], "$key must default false (default-off estate law)");
-        }
+        // S-tunnel-003 split: the TLS FLAG still ships off (native wss:// stays
+        // an opt-in trio), while the mandate now ships ARMED — the flip moved
+        // the default false->true so a fresh config refuses the plaintext
+        // bind. (Renamed from ...DefaultingOff: the off-half of that name is
+        // what the flip changed, not the key-visibility law it pins.)
+        self::assertArrayHasKey('client_relay_tls', $config, 'client_relay_tls must be config-visible');
+        self::assertIsBool($config['client_relay_tls']);
+        self::assertFalse($config['client_relay_tls'], 'the TLS flag itself stays opt-in (default off)');
+
+        self::assertArrayHasKey(
+            'client_relay_require_tls',
+            $config,
+            'client_relay_require_tls must be config-visible',
+        );
+        self::assertIsBool($config['client_relay_require_tls']);
+        self::assertTrue(
+            $config['client_relay_require_tls'],
+            'the mandate ships ARMED since S-tunnel-003 (fresh-config TLS default)',
+        );
+
         foreach (['client_relay_tls_cert', 'client_relay_tls_key'] as $key) {
             self::assertArrayHasKey($key, $config);
             self::assertNull($config[$key]);
@@ -355,12 +376,26 @@ final class ClientRelayWorkerTlsPostureTest extends TestCase
         try {
             /** @var array<string, mixed> $config */
             $config = require __DIR__ . '/../../../config/server.php';
-            self::assertFalse($config['client_relay_require_tls']);
+            // S-tunnel-003: unset now resolves the ARMED shipped default on
+            // both client-facing mandates (was the warn-only false).
+            self::assertTrue($config['client_relay_require_tls']);
+            self::assertTrue($config['syncplay_require_tls']);
             self::assertSame('0.0.0.0', $config['ws_bind_host']);
+
+            // And the explicit-false opt-out (what a pre-flip operator env
+            // file already carries) keeps resolving warn-only.
+            putenv('HUB_CLIENT_RELAY_REQUIRE_TLS=0');
+            putenv('HUB_SYNCPLAY_REQUIRE_TLS=0');
+            /** @var array<string, mixed> $optOut */
+            $optOut = require __DIR__ . '/../../../config/server.php';
+            self::assertFalse($optOut['client_relay_require_tls']);
+            self::assertFalse($optOut['syncplay_require_tls']);
         } finally {
             foreach ($restore as $name => $value) {
                 if (is_string($value)) {
                     putenv($name . '=' . $value);
+                } else {
+                    putenv($name);
                 }
             }
         }

@@ -156,16 +156,16 @@ Mounted at the bare root; there is no path to parse. The media server dials
 `config/server.php` can enable TLS on this listener (`relay_tls`,
 `relay_tls_cert`, `relay_tls_key`), in which case it is `wss://`. Unlike `:8803`,
 this listener is **not** fronted by HAProxy, so `TrustedProxyResolver` sees the
-real peer address directly — and nothing else fronts it either: with `relay_tls`
-unset the socket comes up **plaintext `ws://` by default**, which means the HELLO
-(enrollment JWT) and every relayed byte travel unencrypted. At boot the relay
-worker therefore logs a loud `SECURITY` advisory on the relay channel once per
-start when it binds cleartext, and `HUB_RELAY_REQUIRE_TLS=true`
-(`relay_require_tls`) turns that into a **fail-closed refusal**: the hub will not
-stand up a credential-bearing cleartext listener when the operator has mandated
-TLS. This is the listen-side mirror of the server's `PHLIX_RELAY_REQUIRE_TLS`
-dial-side knob (phlix-server `config/relay.php`); the warn-only default is
-deliberate estate posture — flip both sides in one wave, never one alone.
+real peer address directly — and nothing else fronts it either: since the
+S-tunnel-003 default flip, `relay_require_tls` ships **true**, so with `relay_tls`
+unset the worker **refuses the plaintext bind outright** — the hub will not
+stand up a credential-bearing cleartext listener. Warn-only (bind `ws://` after
+one loud `SECURITY` advisory on the relay channel) is now the conscious opt-out:
+pin `HUB_RELAY_REQUIRE_TLS=0` and boot says so once on the dated
+`[phlix-hub] TLS-MANDATE-OPT-OUT` line. This is the listen-side mirror of the
+server's `PHLIX_RELAY_REQUIRE_TLS`
+dial-side knob (phlix-server `config/relay.php`); the server-side default is
+unchanged — flip both sides in one wave, never one alone.
 Configured material gets a pre-bind boot decision (audit §3.2,
 wildcard-rotation cure). A **missing** PEM still fails fast: boot aborts
 loudly, naming the failing env var and both ways out — supply a readable PEM
@@ -322,11 +322,14 @@ ws://hub.example.com:8803/client/{server_id}
 Parsed by `ClientRelayWorker::parseServerId()` with the anchored pattern
 `~^/client/([^/?#]+)/?(?:[?#].*)?$~`.
 
-**TLS/bind posture (SH-064).** The form above is the DEFAULT: plaintext `ws://`
-bound to all interfaces, with one loud `SECURITY` advisory on the relay channel
-at boot (the M22 pattern applied to this surface). `HUB_CLIENT_RELAY_TLS*`
-serves the same listener natively as `wss://`; `HUB_CLIENT_RELAY_REQUIRE_TLS`
-turns the plaintext bind into a boot-refusing mandate; `HUB_WS_BIND` pins the
+**TLS/bind posture (SH-064).** Since the S-tunnel-003 default flip the DEFAULT
+is fail-closed: `HUB_CLIENT_RELAY_REQUIRE_TLS` ships true, so a plaintext
+`ws://` bind is **refused** without TLS material. The warn-only shape —
+plaintext bound to all interfaces with one loud `SECURITY` advisory on the
+relay channel at boot (the M22 pattern applied to this surface), announced
+once per boot on the dated `[phlix-hub] TLS-MANDATE-OPT-OUT` line — is the
+pinned-false opt-out. `HUB_CLIENT_RELAY_TLS*`
+serves the same listener natively as `wss://`; `HUB_WS_BIND` pins the
 bind address (`127.0.0.1` is the proxy-fronted shape, which remains the
 supported topology even though the mount itself is declared-unavailable above —
 the listener exists and carries the posture machinery regardless).
@@ -468,10 +471,12 @@ ANY browser path.
 **Entry route — direct dial (`:8804`).** Wherever the bootstrap is absent, both
 the portal bundle and `@phlix/ui` fall back to the legacy hub-relay law: the
 direct form `ws(s)://<page-host>:8804/…` with the port fixed by
-`SyncPlayRelayWorker::DEFAULT_PORT`, never the origin's port. `8804` is a
-plaintext listener by default (SH-064 added the opt-in family named in the
-table above), so on the default shape an HTTPS-served page cannot complete a
-direct dial at all, and its only viable path — the same-origin
+`SyncPlayRelayWorker::DEFAULT_PORT`, never the origin's port. Since the
+S-tunnel-003 flip `HUB_SYNCPLAY_REQUIRE_TLS` ships true, so a fresh config
+REFUSES the plaintext `:8804` bind unless TLS material is configured (SH-064
+added the opt-in family named in the table above) — the direct `ws://` form
+below is what the pinned-false opt-out shape speaks, and an HTTPS-served page
+cannot complete a plaintext direct dial at all; its only viable path — the same-origin
 `wss://<hub-domain>/syncplay/…` route — is live for portal and ui clients
 alike. On a TLS-served hub with a plaintext listener the direct form never
 becomes viable, so `ufw allow 8804/tcp` is pure downside — do NOT open it.
@@ -841,12 +846,14 @@ which is why the plaintext bind announces its posture at boot (see
 **Dial-side TLS posture (leaf end, S-tunnel-08, findings phlix-hub-tunnel-042/-028).** The leaf's
 own dial of a `http://` / `ws://` master used to walk into cleartext
 *silently* while the bind announced the same posture. Now the leaf end
-decides it explicitly: with `HUB_FEDERATION_REQUIRE_TLS` set, a plaintext
-dial is **refused before the socket opens** — the same mandate the listener
+decides it explicitly, and since S-tunnel-003 the mandate is the SHIPPED
+default: `HUB_FEDERATION_REQUIRE_TLS` is true unless pinned false, so a
+plaintext dial is **refused before the socket opens** — the same mandate the listener
 honours now moves BOTH ends of the link (one mandate, both ends, never one
 alone; the throw rides the boot log and every reconnect tick, and the
-backoff chain re-arms — the peer simply never dials cleartext). Without the
-mandate the default stays warn-only — the proxy-terminated master is the
+backoff chain re-arms — the peer simply never dials cleartext). Under the
+pinned-false opt-out (announced once per boot on the dated
+`[phlix-hub] TLS-MANDATE-OPT-OUT` line) the posture is warn-only — the proxy-terminated master is the
 documented common shape — and each cleartext dial posture then logs a
 rate-limited `SECURITY` advisory on the relay channel at most once every
 300 seconds (the reconnect ladder re-plans every 5..60s; the advisory says
@@ -867,14 +874,15 @@ payloads (share offers' library metadata), the ceremony is signature-based yet
 nothing in its canonical strings binds the TLS channel. So an active on-path
 adversary on a raw-exposed `:8805` (a `--no-proxy` install is exactly that)
 relays both ceremony legs untouched, gets both hubs to mark VERIFIED, and
-reads/mutates everything after. `HUB_FEDERATION_REQUIRE_TLS=true`
-(`federation_require_tls`) turns the advisory into a **fail-closed refusal**:
-`FederationWorker::start()` throws before constructing the listener, so a
-mandated-secure hub never binds a cleartext federation socket (the skip is
-loud — the refusal text names the consequence and the exits). The warn-only
-default is deliberate estate posture: a mandate flip moves both ends of the
-link in one wave, never one alone, and the proxy-terminated topology must not
-be punished by default. Since audit §3.2 the federation boot also carries the
+reads/mutates everything after. `federation_require_tls`
+(`HUB_FEDERATION_REQUIRE_TLS`) ships **true** since the S-tunnel-003 default
+flip, so by default `FederationWorker::start()` throws before constructing the
+listener and a hub without TLS material never binds a cleartext federation
+socket (the skip is loud — the refusal text names the consequence and the
+exits). The warn-only posture is the pinned-false opt-out — the proxy-terminated
+topology is the shape it exists for — announced once per boot on the dated
+`[phlix-hub] TLS-MANDATE-OPT-OUT` line, and the flip moved both ends of the
+link in one wave, never one alone. Since audit §3.2 the federation boot also carries the
 :8802 material decision above (it previously had none): missing/unreadable
 PEMs behave exactly per that boot rule, and enable_crypto failures on either
 hub listener reach an ERROR log line instead of closing silently.
