@@ -18,6 +18,36 @@ namespace Phlix\Hub\Hub\Dns;
  * This is a pluggable interface - Cloudflare/Route53 implementations can
  * be added later without changing the calling code.
  *
+ * ## The write law (phlix-hub-once-037)
+ *
+ * 🔴 EVERY filesystem operation in this class — every write AND every read
+ * that feeds a write — checks its result and throws. No syscall result in
+ * here is ever discarded, coerced or branched-over silently.
+ *
+ * This is not a style rule, it is the load-bearing half of a contract held
+ * two classes away. `DnsAliasManager::allocateSubdomain()` writes the
+ * `servers.subdomain` row FIRST and only then calls {@see addRecord()} /
+ * {@see updateSoa()}, wrapped in a `try` whose `catch` reverts that row and
+ * rethrows. That revert is reachable ONLY through an exception. The native
+ * `file_put_contents()` / `mkdir()` / `file_get_contents()` calls report
+ * failure by returning `false` and raising an `E_WARNING` — they never throw
+ * on their own — so an unchecked call under a full write path returned
+ * normally, the `catch` never ran, and the row was left permanently
+ * claiming a subdomain whose zone data was never written. The allocation
+ * looked like a success to its caller and to the server that asked for it.
+ *
+ * `@`-suppression is deliberate and load-bearing at each call: the write
+ * still has to be *checked*, and letting the raw warning escape would make
+ * the failure a PHPUnit warning (phpunit.xml sets `failOnWarning="true"`)
+ * instead of the exception the revert contract consumes. Silencing without
+ * checking would be the original bug wearing a hat, so every `@` here is
+ * paired with an immediate `=== false` / `=== null` test that throws.
+ *
+ * Disclosed consequence: a failed write now surfaces as an exception on the
+ * HTTP allocate path (`SubdomainController` catches only
+ * `InvalidArgumentException`), where before it produced a 200 with a phantom
+ * FQDN. Refusing the allocation is the point.
+ *
  * @package Phlix\Hub\Hub\Dns
   *
  * @api Test seam: substituted by createMock()/hand-written subclasses in tests/.
@@ -42,7 +72,9 @@ class StaticZoneManager
      *
      * @return void
      *
-     * @throws \RuntimeException When $name, $type, or $value fails validation.
+     * @throws \RuntimeException When $name, $type, or $value fails validation,
+     *                           or when the zone directory / zone file cannot be
+     *                           created, read or written (the write law above).
      */
     public function addRecord(string $zone, string $name, string $type, string $value): void
     {
@@ -58,14 +90,22 @@ class StaticZoneManager
 
         $content = '';
         if (file_exists($zoneFile)) {
-            $content = (string) file_get_contents($zoneFile);
+            $existing = @file_get_contents($zoneFile);
+            if ($existing === false) {
+                throw new \RuntimeException(
+                    'Failed to read existing zone file before adding a record: ' . $zoneFile
+                );
+            }
+            $content = $existing;
         }
 
         if (str_contains($content, $line)) {
             return;
         }
 
-        file_put_contents($zoneFile, $content . $line . "\n", LOCK_EX);
+        if (@file_put_contents($zoneFile, $content . $line . "\n", LOCK_EX) === false) {
+            throw new \RuntimeException('Failed to write DNS record to zone file: ' . $zoneFile);
+        }
     }
 
     /**
@@ -147,6 +187,8 @@ class StaticZoneManager
      *
      * @return void
      *
+     * @throws \RuntimeException When the zone file cannot be read, the rewrite
+     *                           cannot be pattern-matched, or the write fails.
      */
     public function removeRecord(string $zone, string $name, string $type): void
     {
@@ -156,15 +198,30 @@ class StaticZoneManager
             return;
         }
 
-        $content = (string) file_get_contents($zoneFile);
+        $content = @file_get_contents($zoneFile);
+        if ($content === false) {
+            throw new \RuntimeException('Failed to read zone file to remove a record from: ' . $zoneFile);
+        }
+
         $nameQuoted = preg_quote($name, '/');
         $zoneQuoted = preg_quote($zone, '/');
         $typeQuoted = preg_quote($type, '/');
         $pattern = sprintf('/^%s\.%s\..*%s.*/m', $nameQuoted, $zoneQuoted, $typeQuoted);
         $newContent = preg_replace($pattern, '', $content);
 
-        if ($newContent !== null) {
-            file_put_contents($zoneFile, $newContent, LOCK_EX);
+        // `null` is a PCRE failure (backtrack/recursion limit), NOT "no
+        // match" — an empty result is a legitimate ''. Branching on it used to
+        // skip the rewrite and return normally, so a revoke reported success
+        // with the record still in the zone file.
+        if ($newContent === null) {
+            throw new \RuntimeException(
+                'Failed to pattern-match zone file while removing a record: '
+                . $zoneFile . ' (' . preg_last_error_msg() . ')'
+            );
+        }
+
+        if (@file_put_contents($zoneFile, $newContent, LOCK_EX) === false) {
+            throw new \RuntimeException('Failed to write zone file after removing a record: ' . $zoneFile);
         }
     }
 
@@ -175,6 +232,8 @@ class StaticZoneManager
      *
      * @return void
      *
+     * @throws \RuntimeException When the zone file cannot be read, the SOA
+     *                           serial cannot be matched, or the write fails.
      */
     public function updateSoa(string $zone): void
     {
@@ -184,12 +243,34 @@ class StaticZoneManager
             return;
         }
 
-        $content = (string) file_get_contents($zoneFile);
+        $content = @file_get_contents($zoneFile);
+        if ($content === false) {
+            throw new \RuntimeException('Failed to read zone file to refresh its SOA: ' . $zoneFile);
+        }
+
         $serial = date('YmdHis');
 
-        if (preg_match('/(\d+\s+IN\s+SOA\s+.+?\s+)([0-9]+)/s', $content, $matches)) {
-            $content = str_replace($matches[2], $serial, $content);
-            file_put_contents($zoneFile, $content, LOCK_EX);
+        // `false` is a PCRE failure and `0` is "this zone has no SOA line" —
+        // the truthy test used to route BOTH into a silent return, so a
+        // pattern-engine failure refreshed nothing while reporting success.
+        // The 0 arm stays a legitimate no-op (see the existing-zone-without-
+        // SOA case in the tests).
+        $matched = preg_match('/(\d+\s+IN\s+SOA\s+.+?\s+)([0-9]+)/s', $content, $matches);
+        if ($matched === false) {
+            throw new \RuntimeException(
+                'Failed to pattern-match zone file while refreshing its SOA: '
+                . $zoneFile . ' (' . preg_last_error_msg() . ')'
+            );
+        }
+
+        if ($matched === 0) {
+            return;
+        }
+
+        $content = str_replace($matches[2], $serial, $content);
+
+        if (@file_put_contents($zoneFile, $content, LOCK_EX) === false) {
+            throw new \RuntimeException('Failed to write zone file after refreshing its SOA: ' . $zoneFile);
         }
     }
 
@@ -211,12 +292,25 @@ class StaticZoneManager
      * @param string $zone Zone name.
      *
      * @return void
+     *
+     * @throws \RuntimeException When the directory does not exist and cannot be
+     *                           created (unwritable parent, disk full, ...).
      */
     private function ensureZoneDirExists(string $zone): void
     {
         $dir = dirname($this->getZonePath($zone));
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        if (is_dir($dir)) {
+            return;
+        }
+
+        // The second is_dir() is the mkdir race, not a redundancy: a parallel
+        // allocation for the same zone can create it between the probe above
+        // and this call, which makes mkdir return false for a reason that is
+        // not a failure. Anything that leaves no directory is a failure and
+        // must throw — an unchecked mkdir(false) used to let the very next
+        // file_put_contents() fail too, and BOTH faults were swallowed.
+        if (@mkdir($dir, 0755, true) === false && !is_dir($dir)) {
+            throw new \RuntimeException('Failed to create zone directory: ' . $dir);
         }
     }
 }

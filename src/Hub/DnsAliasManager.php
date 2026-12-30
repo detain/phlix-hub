@@ -96,6 +96,17 @@ class DnsAliasManager
         // idempotent (skips a byte-ident existing line), so a clean revert
         // lets the next allocation redo the whole step.
         //
+        // ⚠ This `catch` is the ONLY door to that revert, and a door is worth
+        // exactly what can open it (phlix-hub-once-037): `addRecord()` and
+        // `updateSoa()` are STATIC-zone writers whose natives
+        // (`file_put_contents()`, `mkdir()`, `file_get_contents()`) report
+        // failure by returning false and never throw on their own, so an
+        // unchecked write returned normally and this revert was UNREACHABLE
+        // for precisely the unwritable-disk case it was written for. Both now
+        // check every filesystem result and throw — see the write law in
+        // src/Hub/Dns/StaticZoneManager.php. A provider whose writes are
+        // unchecked silently disables this whole branch.
+        //
         // Disclosed residual window: if addRecord() SUCCEEDS but updateSoa()
         // throws, the revert removes the DB row while the zone file keeps the
         // orphan A-record line. The next attempt re-adds the identical line

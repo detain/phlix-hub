@@ -264,11 +264,116 @@ class DnsAliasManagerTest extends TestCase
         ], $sqlSequence);
     }
 
+    // --- phlix-hub-once-037: the revert is reachable through a REAL provider -
+    //
+    // The two Minor-43 pins above drive the revert with a MOCKED provider that
+    // is told to throw. That proves DnsAliasManager reacts to a throw, but it
+    // cannot prove a filesystem failure PRODUCES one — the exact gap that let
+    // file_put_contents()/mkdir() return false, skip the catch, and leave the
+    // row pointing at zone data never written. These cases use the real
+    // file-backed StaticZoneManager from setUp() and force the underlying
+    // syscall to fail with an unwritable directory, so the whole DB-then-DNS
+    // path is exercised end to end: throw -> revert -> rethrow -> no orphan.
+
+    /**
+     * Mode-bit fixtures do not bind root, so a 0500 dir would let these pass
+     * vacuously when run as uid 0 — refuse instead (the estate root-only-skip
+     * law, mirroring StaticZoneManagerTest).
+     */
+    private function skipWhenRoot(string $why): void
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            $this->markTestSkipped($why);
+        }
+    }
+
+    public function testUnwritableZoneDirRevertsTheRowThroughTheRealProvider(): void
+    {
+        // Site: ensureZoneDirExists() mkdir. The zones dir does not exist and
+        // its parent (tmpDir) refuses the create, so the real provider throws
+        // at the very first filesystem step.
+        $this->skipWhenRoot('a 0500 parent dir does not refuse mkdir to root');
+
+        $serverId = 'server-real-mkdir-fail';
+
+        /** @var list<string> $sqlSequence */
+        $sqlSequence = [];
+        $this->db->method('query')
+            ->willReturnCallback(function (string $sql) use (&$sqlSequence): array {
+                $sqlSequence[] = $sql;
+                return [];
+            });
+
+        self::assertTrue(chmod($this->tmpDir, 0500), 'tmpDir must refuse the zones/ create');
+
+        try {
+            $this->manager->allocateSubdomain($serverId);
+            $this->fail('a real unwritable zone dir must surface as a throw, not a phantom success');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('Failed to create zone directory', $e->getMessage());
+        }
+
+        // The load-bearing claim: the row is reverted, not left claiming an
+        // alias whose zone file was never created.
+        $this->assertSame([
+            'SELECT subdomain FROM servers WHERE id = :id AND subdomain IS NOT NULL LIMIT 1',
+            'SELECT id FROM servers WHERE subdomain = :subdomain LIMIT 1',
+            'UPDATE servers SET subdomain = :subdomain WHERE id = :id',
+            'UPDATE servers SET subdomain = NULL WHERE id = :id',
+        ], $sqlSequence);
+        $this->assertFileDoesNotExist($this->tmpDir . '/zones/phlix.media.zone');
+    }
+
+    public function testUnwritableZoneFileRevertsTheRowThroughTheRealProvider(): void
+    {
+        // Site: addRecord() file_put_contents. The zones dir EXISTS (mkdir
+        // guard passes) but is unwritable, so the provider fails at the write
+        // itself — the shape the acceptance names.
+        $this->skipWhenRoot('a 0500 zone dir does not refuse writes to root');
+
+        $serverId = 'server-real-write-fail';
+
+        /** @var list<string> $sqlSequence */
+        $sqlSequence = [];
+        $this->db->method('query')
+            ->willReturnCallback(function (string $sql) use (&$sqlSequence): array {
+                $sqlSequence[] = $sql;
+                return [];
+            });
+
+        $zonesDir = $this->tmpDir . '/zones';
+        self::assertTrue(mkdir($zonesDir, 0700), 'the zone dir must exist so only the write can fail');
+        self::assertTrue(chmod($zonesDir, 0500), 'the zone dir must refuse the record write');
+
+        try {
+            $this->manager->allocateSubdomain($serverId);
+            $this->fail('a refused zone write must throw so the revert fires');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('Failed to write DNS record to zone file', $e->getMessage());
+        }
+
+        $this->assertSame([
+            'SELECT subdomain FROM servers WHERE id = :id AND subdomain IS NOT NULL LIMIT 1',
+            'SELECT id FROM servers WHERE subdomain = :subdomain LIMIT 1',
+            'UPDATE servers SET subdomain = :subdomain WHERE id = :id',
+            'UPDATE servers SET subdomain = NULL WHERE id = :id',
+        ], $sqlSequence);
+        $this->assertFileDoesNotExist($zonesDir . '/phlix.media.zone');
+    }
+
     private function recursiveDelete(string $dir): void
     {
         if (!is_dir($dir)) {
             return;
         }
+
+        // The phlix-hub-once-037 cases below stage deliberately UNWRITABLE
+        // directories (0500) to force the provider failure, and a directory
+        // that refuses writes also refuses the unlink of its children. Open the
+        // mode on the way down so no forced-failure fixture can leak an
+        // unwritable temp into a later suite run.
+        @chmod($dir, 0700);
+
         $files = glob($dir . '/*');
         if ($files === false) {
             $files = [];
@@ -277,6 +382,7 @@ class DnsAliasManagerTest extends TestCase
             if (is_dir($file)) {
                 $this->recursiveDelete($file);
             } else {
+                @chmod($file, 0600);
                 // Suppression intentionally avoided: production code
                 // removed `@unlink` for shell-safety, and reintroducing
                 // the silenced form here would undermine that fix.
