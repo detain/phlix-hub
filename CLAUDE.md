@@ -1,23 +1,27 @@
 # CLAUDE.md — phlix-hub
 
-Multi-server cloud directory + reverse-tunnel relay for Phlix media servers. This repo is **not** the media server — keep scanning/transcoding/FFmpeg/HLS/DLNA out. PHP 8.3 on Workerman 5.1 + Swoole coroutines.
+Agent brief for `phlix-hub`: the multi-server cloud directory + reverse-tunnel relay. It is **not** the media server — keep library scanning, transcoding, FFmpeg, HLS, DLNA, and Live TV out of this repo. PHP 8.3 on Workerman 5.1 + Swoole coroutines.
+
+Single source: `AGENTS.md` and `CLAUDE.md` are byte-identical except for the title line above. Edit one, mirror it into the other (or let `caliber refresh` regenerate both); never let the two tours drift.
 
 ## Commands
 
 ```bash
 composer install                              # deps
-php start.php start                           # HTTP :8800 + relay :8802/:8803 + SyncPlay :8804 + federation :8805
-php bin/phlix migrate                         # apply migrations/*.sql
-php bin/phlix smoke:jwt                        # JwtHandler<->JwtClaims roundtrip
-php bin/phlix oauth:client:register             # OAuth client admin (also oauth:client:list / oauth:client:disable)
-./vendor/bin/phpunit                           # tests — PHPUnit 12.5 (see composer.json); testsuites Unit, Integration, E2E
-./vendor/bin/phpstan analyze --no-progress     # level 9, no baseline
-./vendor/bin/psalm --no-progress               # psalm.xml: src+scripts @ errorLevel 1, no baseline (S444)
+php start.php start                           # HTTP :8800 + relay :8802 (servers) / :8803 (clients) + SyncPlay :8804 + federation :8805
+php bin/phlix migrate                         # apply migrations/*.sql via MigrationRunner
+php bin/phlix smoke:jwt                       # JwtHandler<->JwtClaims roundtrip
+php bin/phlix oauth:client:register           # OAuth client admin (also oauth:client:list / oauth:client:disable)
+./vendor/bin/phpunit                          # tests — PHPUnit 12.5 (see composer.json); testsuites Unit, Integration, E2E
+./vendor/bin/phpstan analyze --no-progress    # level 9, no baseline
+./vendor/bin/psalm --no-progress              # psalm.xml: src+scripts @ errorLevel 1, no baseline (S444)
 ./vendor/bin/psalm --no-progress --config=psalm-tests.xml  # psalm-tests.xml: tests/ @ measured errorLevel 5
-php scripts/assert-phpcs-corpus.php            # S299: PSR-12 over src+scripts+tests, with an asserted file count
+php scripts/assert-phpcs-corpus.php           # S299: PSR-12 over src+scripts+tests, with an asserted file count
+composer validate --strict
+php scripts/security-audit-check.php          # S246: audits runtime AND require-dev, prints the corpus
 ```
 
-SPA: `cd web-ui && NPM_CONFIG_USERCONFIG=/dev/null npm ci && npm run build` → emits to `public/assets/app/` (read via `src/Http/ViteAssets.php`).
+SPA: `cd web-ui && NPM_CONFIG_USERCONFIG=/dev/null npm ci && npm run build` → emits to `public/assets/app/` (read via `src/Http/ViteAssets.php`; the committed bundle is pinned by the S253 CI gate).
 
 Container + provisioning (outside Workerman):
 
@@ -45,28 +49,38 @@ npx --yes @redocly/cli lint openapi.yaml       # HTTP surface description (confi
 
 **Entry**: `start.php` (sets Swoole event loop) → `src/Application.php` (`boot()` registers routes + workers). **Container**: PHP-DI 7 `src/Common/Container/ContainerFactory.php` — register via `ServiceProviderInterface`, never `set()`.
 
-**HTTP** (`src/Http/`): `Request.php` · `Response.php` · `BodylessResponse.php` · `Router.php` (regex `{id}` params) · `ConnectionResponseSink.php` (chunked relay→HTTP streaming with the per-user throttle) · controllers in `Http/Controllers/` · middleware `AuthMiddleware`/`AdminMiddleware`/`EnrollmentJwtMiddleware`/`HubProtocolMiddleware`/`OAuthResourceMiddleware`/`AlexaSignatureMiddleware`. Per-request user id travels on `Request::$userId` (hydrated by the auth middlewares) — no cross-request state.
+**HTTP** (`src/Http/`): `Request.php` · `Response.php` · `BodylessResponse.php` · `Router.php` (regex `{id}` params) · `ConnectionResponseSink.php` (chunked relay→HTTP streaming with the per-user throttle) · controllers in `Http/Controllers/` · middleware in `Http/Middleware/`: `AuthMiddleware` · `AdminMiddleware` · `EnrollmentJwtMiddleware` · `HubProtocolMiddleware` · `OAuthResourceMiddleware` · `AlexaSignatureMiddleware` · `CsrfOriginGuard`. Per-request user id travels on `Request::$userId` (hydrated by the auth middlewares) — no cross-request state.
 
 **Domain** (`src/Hub/`): claim/enroll/heartbeat/relay/sharing handlers + `EnrollmentJwtService` (Ed25519), `Ed25519KeyManager`, `RelaySessionManager` (per-user `throttle_bps`), `DnsAliasManager`, `TlsCertificateManager`, DTOs (`LibraryShare`, `InviteLink`, `SharedLibraryDto`). **Relay** (`src/Relay/`): `RelayWorker` (:8802 servers) · `ClientRelayWorker` (:8803 clients) · `Tunnel`/`TunnelManager` · `RelayProxyManager`/`RelayProxyBridge`/`IdleReaper` · `ClientConnection` · `TokenBucket` (per-user byte-rate throttle) · `Frame{Encoder,Decoder}`. **Federation** (`src/Federation/` + `Relay/FederationWorker` :8805). **SyncPlay** (`src/SyncPlay/`): `SyncPlayRelayWorker` (:8804) · `PendingCommandDispatcher`/`ChannelPendingCommandPusher`/`PendingCommandProtocol`. **Auth** (`src/Auth/`): `AuthManager` · `JwtHandler` (HS256) · `UserRepository` · `RateLimitException` (429).
 
-**MCP** (`src/Mcp/`): `McpController` serves JSON-RPC on `POST /mcp` and SSE on `GET /mcp`; `McpToolRegistry` + `Mcp/Tools/` (`ListServersTool`, `SearchMediaTool`, `PlaybackControlTool`, …); PAT auth via `McpTokenService` (`/api/v1/me/mcp-tokens`, migration `044_mcp_tokens`, sha256 `token_hash`) and `McpScopes`. **OAuth** (`src/OAuth/`): the shared authorization server — `OAuthClientRegistry`, `AuthorizationCodeService`, `Pkce` (**S256 only**), `ConsentScreen`/`ConsentTicketService`, `OAuthTokenService`, `OAuthScopes` (`profile:read` + every `McpScopes` value), migration `045_oauth_authorization_server`; `/oauth/authorize` + `/oauth/token`, resource surface `/oauth/userinfo` behind `OAuthResourceMiddleware`. **Alexa** (`src/Alexa/`): `AlexaSkillController` behind `AlexaSignatureMiddleware` (`ChainVerification`, `CurlCertChainFetcher`), `AlexaMediaGateway`/`AlexaSpeech`/`AlexaPhrases`. **Updates** (`src/Hub/Updates/`): `CoreUpdateCheckWorker`/`CoreUpdateCheckService` (`config/updates.php`). **CLI** (`src/Console/Commands/`) behind `bin/phlix`.
+**MCP** (`src/Mcp/`): `McpController` serves JSON-RPC on `POST /mcp` and SSE on `GET /mcp`; `McpToolRegistry` + `Mcp/Tools/` (`ListServersTool`, `SearchMediaTool`, `PlaybackControlTool`, …); PAT auth via `McpTokenService` (`/api/v1/me/mcp-tokens`, migration `044_mcp_tokens`, sha256 `token_hash`) and `McpScopes`. **OAuth** (`src/OAuth/`): the shared authorization server — `OAuthClientRegistry`, `AuthorizationCodeService`, `Pkce` (**S256 only**), `ConsentScreen`/`ConsentTicketService`, `OAuthTokenService`, `OAuthScopes` (`phlix:profile:read` + every `McpScopes` value), migration `045_oauth_authorization_server`; `/oauth/authorize` + `/oauth/token`, resource surface `/oauth/userinfo` behind `OAuthResourceMiddleware`. **Alexa** (`src/Alexa/`): `AlexaSkillController` behind `AlexaSignatureMiddleware` (`ChainVerification`, `CurlCertChainFetcher`), `AlexaMediaGateway`/`AlexaSpeech`/`AlexaPhrases`. **Updates** (`src/Hub/Updates/`): `CoreUpdateCheckWorker`/`CoreUpdateCheckService` (`config/updates.php`). **CLI** (`src/Console/Commands/`) behind `bin/phlix`.
 
 **DB**: `src/Common/Database/` — `PhlixMySQLConnection`, `ConnectionPool`, `PooledMySQLConnection`, `MigrationRunner`. **Rate limiting** (`src/Common/RateLimit/`): per-surface `RateLimiter` + shared DB-backed `DbRateLimiter` (login), `RateLimitProfiles`; IP-keyed surfaces resolve the real client address through `src/Common/Http/TrustedProxyResolver.php` (`TRUSTED_PROXIES`). **Relay metrics** (`src/Stats/Metrics/`): `MetricsRegistry`/`MetricsCollector`/`MetricsFlushService`. Logging: `src/Common/Logger/LoggerFactory::get(LogChannels::*)`. **Web UI**: the `/app` Vue SPA (`@phlix/hub-web-ui` consuming `@phlix/ui`, built to `public/assets/app/`, shell served via `src/Http/ViteAssets.php`) is the **only** UI. The legacy Smarty stack (`src/Common/WebPortal/PageRenderer.php`, `PageController`, `CsrfMiddleware`, `public/templates/`, `public/assets/js|css/`) and the `smarty/smarty` dependency were **removed**; legacy page paths 302-redirect to `/app` in `src/Application.php`.
 
 **Ops & tooling**: `docker/` holds `docker-entrypoint.sh` and `php.ini` for the container image (the image boots the Workerman daemon directly — the old `nginx.conf`/`supervisord.conf` were dead weight and deleted); `scripts/` holds `install.sh` (provisioning), `run-migrations.php` (standalone migrator outside the app loop), `add-headers.php` (idempotent file-level `@copyright`/`@license` docblocks) and the CI gate scripts (`assert-*.php`, `security-audit-check.php`, `docker-boot-smoke.sh`, `mcp-e2e-seed.php`); `.github/workflows/` runs the twelve `ci.yml` gates enumerated under "CI gates" above plus the `docker.yml` container gates. Agent context lives in `.opencode/` (`memory`, `skills`, `package.json`) and `.remember/`.
 
-**Config**: `config/{server,database,logger,auth,updates}.php`. **API description**: `openapi.yaml` (linted with `redocly.yaml`) covers the `:8800` HTTP surface; `docs/websockets.md` covers the `:8802`/`:8803`/`:8804`/`:8805` WebSocket surfaces. **Shared types**: cross-repo DTOs live in the `Phlix\Shared\*` namespace (the shared composer package) — do not duplicate.
+**Config**: `config/` holds one file per surface — `auth.php`, `database.php`, `federation.php`, `hub.php`, `invite.php`, `logger.php`, `metrics.php`, `process.php`, `requests.php`, `server.php`, `updates.php` (11 files). **API description**: `openapi.yaml` (linted with `redocly.yaml`) covers the `:8800` HTTP surface; `docs/websockets.md` covers the `:8802`/`:8803`/`:8804`/`:8805` WebSocket surfaces. **Shared types**: cross-repo DTOs live in the `Phlix\Shared\*` namespace (the shared composer package) — do not duplicate.
 
 ## Conventions
 
 - `declare(strict_types=1);` top of every file; PSR-4 `Phlix\Hub\`→`src/`, `Phlix\Hub\Tests\`→`tests/`.
-- DB: only `Workerman\MySQL\Connection`, **named `:param` placeholders** (positional `?` breaks `bindMore()`). No PDO/mysqli. See `src/Common/Database/MigrationRunner.php`.
-- Controllers return `(new Response())->json([...])` with `error`/`code`; gate on `$request->userId`, 401 `auth.required`.
-- IDs: 8-4-4-4-12 hex UUID helper; tables use `CHAR(36)` PK.
-- PHPStan 9 + Psalm 1 green, no baselines; PHPDoc on public API.
-- Bump `src/Version.php` with the git tag and `CHANGELOG.md`.
+- **DB**: only `Workerman\MySQL\Connection`, **named `:param` placeholders** (positional `?` breaks `bindMore()`); no PDO/mysqli; no string interpolation. See `src/Common/Database/MigrationRunner.php`.
+- **Logging**: `LoggerFactory::get(LogChannels::*)` (`src/Common/Logger/LogChannels.php`).
+- **Controllers**: `final`, return `(new Response())->json([...])` with `error`/`code`; gate on `$request->userId`, 401 `auth.required`; map handler exception codes to HTTP.
+- **IDs**: 8-4-4-4-12 hex UUID helper; tables use `CHAR(36)` PK.
+- **Migrations**: `-- migration: NNN_name` header, `CREATE TABLE IF NOT EXISTS`, `ENGINE=InnoDB` utf8mb4, `CHAR(36)` PK — enforced by `tests/Unit/Migrations/MigrationFileTest.php`. Column/index DDL must be **plain** (`ADD COLUMN …`, `CREATE INDEX …`); **never** write `IF [NOT] EXISTS` on a column/index/key — that is MariaDB-only and the MySQL 8 deploy target rejects it (1064). Idempotency comes from the `MigrationRunner` tracking table (each file applied once), not from `IF NOT EXISTS` guards. Editing an already-applied file changes its stored `checksum` (migration `041_migrations_checksum`) and the runner warns + re-applies it, so keep DDL re-run-safe.
+- **Shared types**: cross-repo DTOs live in the `Phlix\Shared\*` namespace (the shared composer package); do not duplicate.
+- PHPStan 9 + Psalm 1 green, **no baselines**; PHPDoc on public API.
 
-@./AGENTS.md
+## Before committing
+
+`composer install` clean → `phpunit` green → `phpstan` green → `phpcs` clean → `psalm` clean → `composer validate --strict` → `php scripts/security-audit-check.php` green → `npx --yes @redocly/cli lint openapi.yaml` clean → `php scripts/check-route-snapshot-currency.php ../phlix-server` and `php scripts/assert-cross-repo-hub-paths.php ../phlix-server` green (each needs a depth-1 clone of phlix-server at `../phlix-server`) → if anything under `web-ui/` changed: rebuild the SPA (`cd web-ui && NPM_CONFIG_USERCONFIG=/dev/null npm ci && npm run build`) and assert `git diff --exit-code -- public/assets/app/` (the S253 gate: the committed bundle must equal a fresh build). Fix code, never add a baseline.
+
+⚠ **Never audit with a development-dependency exclusion.** That flag hid CVE-2026-67434 (HIGH) in `squizlabs/php_codesniffer` from CI for as long as the advisory existed — the job reported SUCCESS against a vulnerable lock. `scripts/security-audit-check.php` audits the whole lock, labels each finding `[require]`/`[require-dev]`, and prints the number of packages it examined. An advisory that genuinely cannot be actioned goes under `config.audit.ignore` in `composer.json` with a written reason, where the gate reports it as IGNORED — there is no baseline file.
+
+## Versioning
+
+SemVer. Bump `Phlix\Hub\Version::VERSION` in lockstep with the git tag and the `CHANGELOG.md` heading. `tests/Unit/VersionLockstepGuardTest.php` pins the `VERSION` constant, the root `VERSION` marker file, and the newest released CHANGELOG heading to one value. Tag ritual (drift measured 2026-12-02): the sole release tag `v1.0.0` (c3450faa-era) carries `Version::VERSION = '0.1.0'` and the 0.2.0/0.4.0/0.5.0 releases were never tagged — cut the tag at the next release in the same ritual as the version+heading bump; reconciling the v1.0.0-vs-0.x series naming stays an owner call, never a fix-lane tag move.
 
 <!-- caliber:managed:pre-commit -->
 ## Caliber pre-commit sync
@@ -81,14 +95,14 @@ grep -q "caliber" .git/hooks/pre-commit 2>/dev/null && echo "hook-active" || ech
 - If **hook-active**: the hook handles sync automatically — just commit normally. Tell the user: "Caliber will sync your agent configs automatically via the pre-commit hook."
 - If **no-hook**: run Caliber manually before committing:
   1. Tell the user: "Caliber: Syncing agent configs with your latest changes..."
-  2. Run: `caliber refresh && git add CALIBER_LEARNINGS.md CLAUDE.md .claude/ AGENTS.md .agents/ .opencode/ 2>/dev/null`
+  2. Run: `caliber refresh && git add CLAUDE.md .claude/ .cursor/ .cursorrules .github/copilot-instructions.md .github/instructions/ AGENTS.md CALIBER_LEARNINGS.md .agents/ .opencode/ 2>/dev/null`
   3. After it completes, briefly tell the user what Caliber updated. Then proceed with the commit.
 
 **Valid `caliber refresh` options:** `--quiet` (suppress output) and `--dry-run` (preview without writing). Do not pass any other flags — options like `--auto-approve`, `--debug`, or `--force` do not exist and will cause errors.
 
 **`caliber config`** takes no flags — it runs an interactive provider setup. Do not pass `--provider`, `--api-key`, or `--endpoint`.
 
-If `caliber` is not found, tell the user: "This project uses Caliber for agent config sync. Run /setup-caliber to get set up."
+If `caliber` is not found, read `.agents/skills/setup-caliber/SKILL.md` and follow its instructions to install Caliber.
 <!-- /caliber:managed:pre-commit -->
 
 <!-- caliber:managed:learnings -->
@@ -112,5 +126,5 @@ Pin your choice (`/model` in Claude Code, or `CALIBER_MODEL` when using Caliber 
 
 This project uses [Caliber](https://github.com/caliber-ai-org/ai-setup) to keep AI agent configs in sync across Claude Code, Cursor, Copilot, and Codex.
 Configs update automatically before each commit via `caliber refresh`.
-If the pre-commit hook is not set up, run `/setup-caliber` to configure everything automatically.
+If the pre-commit hook is not set up, read `.agents/skills/setup-caliber/SKILL.md` and follow the setup instructions.
 <!-- /caliber:managed:sync -->
