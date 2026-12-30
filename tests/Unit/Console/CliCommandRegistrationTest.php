@@ -147,7 +147,13 @@ final class CliCommandRegistrationTest extends TestCase
             $exitCode,
             "expected the honest FAILURE render (exit 1), got {$exitCode}:\n" . $output,
         );
-        self::assertStringContainsString('Availability sweep failed:', $output);
+        // S-edge-038 moved the first store contact: the sweep's advisory lock
+        // is evaluated before the manager is resolved, so on a host with no
+        // reachable store the honest FAILURE render is now the lock-evaluation
+        // refusal (fail-closed — the sweep never runs unguarded). The contract
+        // this leg exists to pin is unchanged: the exit travels through the
+        // command's own error path, never a 255 fatal.
+        self::assertStringContainsString('Could not evaluate GET_LOCK', $output);
     }
 
     /**

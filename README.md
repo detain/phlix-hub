@@ -1625,7 +1625,7 @@ A deployment running a non-default sql_mode must re-verify both paths.
 | `metrics_rollup` | Time-bucketed hub metrics incl. relay gauges/counters (`relay_pending_requests`, `relay_reply_drops`, `relay_error_503`/`504`, `relay_cancels`, latency histogram) |
 | `metrics_route_rollup` | Per-route traffic rollups from the same in-RAM flush |
 | `metrics_connections` | Live snapshot of currently active relay connections |
-| `webhooks` | User-defined HTTP callbacks for `phlix.*` event aliases |
+| `webhooks` | User-defined HTTP callbacks for `phlix.*` event aliases. **SERVER-ONLY LEGACY (migration `005_webhooks.sql`):** the hub has zero readers of this table (`grep -rli webhook src/` → no files) — the webhook feature lives server-side. The table is kept as a historical record; annotation only, no drop is sanctioned (S-edge-038, 2026-12-30) |
 | `hub_settings` | Hub-wide typed key/value configuration |
 | `audit_logs` | Audit trail of administrative actions |
 | **Runner** | |
