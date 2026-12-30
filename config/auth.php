@@ -40,10 +40,13 @@ require_once __DIR__ . '/../src/Common/Env/EnvConfig.php';
  *                          is refused instead of skipping the revocation
  *                          registry / minting an untracked family. Default
  *                          1811808000 (2027-06-01T00:00:00Z) — later than
- *                          one full refresh-TTL after BOTH migrations that
- *                          stamp the claims (047 jti 2026-09-28, 055 sid
- *                          2026-11-10), so every pre-migration credential
- *                          has expired naturally before the retirement
+ *                          one full refresh-TTL after BOTH claims entered
+ *                          the mint (`jti` on every hub mint since the
+ *                          auth MVP 9d242e5e, 2026-05-17 — migration 047
+ *                          2026-09-28 shipped the revocation registry,
+ *                          not the stamp — `sid` at 055, 2026-11-10), so
+ *                          every pre-claim credential has expired
+ *                          naturally before the retirement
  *                          executes anyone; same horizon law the key-
  *                          rotation note above already cites.
  *   HUB_SIGNUPS_ENABLED  — "false"/"0"/"no"/"off" closes self-service

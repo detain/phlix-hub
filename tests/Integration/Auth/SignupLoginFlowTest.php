@@ -40,6 +40,17 @@ final class SignupLoginFlowTest extends RealDatabaseTestCase
 
     private const SECRET = 'integration-test-secret-32-bytes-minimum';
 
+    /**
+     * S-identity-015 r1 cure: the refresh legs here assert rotation and
+     * revocation law — the dated legacy-retirement cutoff is incidental, so
+     * the seam is pinned to a far-future value instead of riding on
+     * AuthManager::LEGACY_REFRESH_CUTOFF_DEFAULT staying in the future (a
+     * register()-minted token is jti-present but sid-less, which is exactly
+     * the shape the past-cutoff guard refuses). The cutoff boundary itself
+     * is pinned by LegacyRefreshCutoffTest.
+     */
+    private const FUTURE_LEGACY_CUTOFF = PHP_INT_MAX;
+
     private AuthManager $auth;
     private JwtHandler $jwt;
     private UserRepository $users;
@@ -66,6 +77,7 @@ final class SignupLoginFlowTest extends RealDatabaseTestCase
             new RateLimiter(windowSeconds: 900, maxAttempts: 5, cap: 1000),
             null,
             $this->db,
+            legacyRefreshCutoff: self::FUTURE_LEGACY_CUTOFF,
         );
     }
 
@@ -274,6 +286,7 @@ final class SignupLoginFlowTest extends RealDatabaseTestCase
             null,
             true,
             new RefreshTokenRevocationService($this->db),
+            legacyRefreshCutoff: self::FUTURE_LEGACY_CUTOFF,
         );
     }
 }

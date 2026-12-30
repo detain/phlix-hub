@@ -93,23 +93,27 @@ class AuthManager
      * "is it past 2027-06-01" in the first place).
      *
      * 1811808000 = 2027-06-01T00:00:00Z. Rationale: refresh `jti` stamping
-     * shipped with migration 047 (bcbad51c, 2026-09-28) and `sid` session
-     * families with 055 (c0ed2c28, 2026-11-10); every pre-047/pre-055
-     * token's life is bounded by one refresh TTL (default 604800s, the
+     * has shipped on every hub mint since the auth MVP (9d242e5e,
+     * 2026-05-17) — migration 047 (bcbad51c, 2026-09-28) added the
+     * REVOCATION REGISTRY that consumes the jti, not the stamp itself —
+     * and `sid` session families with 055 (c0ed2c28, 2026-11-10); every
+     * pre-MVP/pre-055 token's life is bounded by one refresh TTL (default
+     * 604800s, the
      * same horizon the key-rotation law in {@see JwtHandler} already
      * cites for retiring pre-rotation grants). A hub that shipped either
-     * migration more than a TTL before this date holds no live claim-less
-     * credential, so the retirement executes nobody — it only closes the
-     * written end hub-identity-018 asked for. Operators move the instant
-     * via `config/auth.php` `legacy_refresh_cutoff` /
+     * claim-stamp more than a TTL before this date holds no live
+     * claim-less credential, so the retirement executes nobody — it only
+     * closes the written end hub-identity-018 asked for. Operators move
+     * the instant via `config/auth.php` `legacy_refresh_cutoff` /
      * HUB_JWT_LEGACY_REFRESH_CUTOFF.
      *
-     * ⚠ TRIPWIRE: once the wall clock passes this date, the suite's
-     * default-constructed legacy pins (AuthManagerTest::
-     * testRefreshIssuesNewAccessToken, TokenSessionFamilyTest's genesis
-     * legs) start seeing the refusal — that is the retirement WORKING, and
-     * the fix then is to delete the legacy arms and their pins in one
-     * booked step, never to quietly move the constant back.
+     * ⚠ TRIPWIRE: once the wall clock passes this date, the retirement
+     * fires. The estate's incidental legacy pins no longer ride on this
+     * default being in the future (S-identity-015 r1: they pass an
+     * explicit far-future cutoff through the seam), so the alarm lives in
+     * LegacyRefreshCutoffTest's default-cutoff boundary pin — when THAT
+     * pin reddens, the fix is to delete the legacy arms and their pins in
+     * one booked step, never to quietly move the constant back.
      */
     public const int LEGACY_REFRESH_CUTOFF_DEFAULT = 1811808000;
 

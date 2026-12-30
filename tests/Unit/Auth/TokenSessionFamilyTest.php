@@ -57,6 +57,15 @@ final class TokenSessionFamilyTest extends TestCase
     private const SECRET = 'an-extra-long-test-secret-with-32-bytes-min';
     private const USER_ID = 'u-1';
 
+    /**
+     * S-identity-015 r1 cure: the family pins here assert genesis/rotation
+     * law — the dated legacy-retirement cutoff is incidental to them, so the
+     * seam is pinned to a far-future value instead of riding on
+     * AuthManager::LEGACY_REFRESH_CUTOFF_DEFAULT staying in the future. The
+     * cutoff boundary itself is pinned by LegacyRefreshCutoffTest.
+     */
+    private const FUTURE_LEGACY_CUTOFF = PHP_INT_MAX;
+
     #[\Override]
     protected function setUp(): void
     {
@@ -1031,6 +1040,7 @@ final class TokenSessionFamilyTest extends TestCase
             $carrier,
             null,
             $store,
+            legacyRefreshCutoff: self::FUTURE_LEGACY_CUTOFF,
         );
     }
 

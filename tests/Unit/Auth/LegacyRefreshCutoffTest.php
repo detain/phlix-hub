@@ -5,7 +5,7 @@
  * arms (findings hub-identity-017 / hub-identity-018).
  *
  * Pins the contract in both directions:
- *  - INSIDE the window the pre-047 jti-less and pre-055 sid-less arms stay
+ *  - INSIDE the window the jti-less and pre-055 sid-less arms stay
  *    byte-identical skip-and-accept (the registry is still skipped, the
  *    genesis family is still minted) — these legs are green at the parent
  *    commit and must stay green;
@@ -17,7 +17,11 @@
  * The cutoff is driven by construction (the AuthManager seam), never by
  * sleeping: the comparison is wall-clock time() against a dated calendar
  * cutoff — the correct tool for an absolute date (the estate's hrtime law
- * governs durations; nothing here measures one).
+ * governs durations; nothing here measures one). The one exception is the
+ * default-cutoff boundary pin below, which IS the disclosed 2027-06-01
+ * retirement alarm: the suite's incidental legacy pins no longer ride on
+ * the default's future-ness (S-identity-015 r1), so this suite alone owns
+ * the date.
  *
  * Phlix hub test: Auth.
  *
@@ -137,7 +141,8 @@ final class LegacyRefreshCutoffTest extends TestCase
 
         $mgr = $this->manager($store, self::PAST_CUTOFF, $audited);
 
-        // A REAL pre-055-shape token: jti stamped (post-047 builder), no sid.
+        // A REAL pre-055-shape token: jti stamped (every builder mint has
+        // carried one since the auth MVP), no sid.
         $token = $this->mintLegacyPair()['refresh_token'];
 
         try {
@@ -165,6 +170,38 @@ final class LegacyRefreshCutoffTest extends TestCase
         $store = $this->statefulStore($sessions, $grants);
 
         $mgr = $this->manager($store, self::INSIDE_CUTOFF, $audited);
+        $token = $this->mintLegacyPair()['refresh_token'];
+
+        $result = $mgr->refresh($token);
+
+        self::assertArrayHasKey('refresh_token', $result);
+        self::assertSame([], $audited);
+        self::assertSame(['fam-1'], array_keys($sessions));
+        self::assertCount(1, $grants);
+    }
+
+    // ------------------------------------------------------------------
+    // The default itself: the suite's one deliberate clock dependency
+    // ------------------------------------------------------------------
+
+    public function testDefaultCutoffKeepsTheWindowOpenUntilTheRetirementDate(): void
+    {
+        // The relocated teeth (S-identity-015 r1): the estate's incidental
+        // legacy pins no longer ride on the default being in the future —
+        // they pass an explicit far-future cutoff through the seam — so
+        // THIS pin is the suite's only clock-dependent leg, and it is the
+        // disclosed retirement alarm: a manager built on production's own
+        // default must still accept the sid-less legacy shape until the
+        // dated cutoff fires. On 2027-06-01T00:00:01Z this pin reddens —
+        // that is the alarm WORKING, and the booked fix is to delete the
+        // legacy arms, their pins and this control together, never to
+        // quietly move the constant.
+        $audited = [];
+        $grants = [];
+        $sessions = [];
+        $store = $this->statefulStore($sessions, $grants);
+
+        $mgr = $this->manager($store, AuthManager::LEGACY_REFRESH_CUTOFF_DEFAULT, $audited);
         $token = $this->mintLegacyPair()['refresh_token'];
 
         $result = $mgr->refresh($token);
@@ -293,8 +330,9 @@ final class LegacyRefreshCutoffTest extends TestCase
     }
 
     /**
-     * The pre-055 mint shape produced by a real builder: jti stamped (post-
-     * 047), NO sid claim (store unwired). Minted through an inside-window
+     * The pre-055 mint shape produced by a real builder: jti stamped (as
+     * every builder mint has been since the auth MVP), NO sid claim (store
+     * unwired). Minted through an inside-window
      * manager — the artifact a legacy holder would present.
      *
      * @return array{access_token:string,refresh_token:string,token_type:string,expires_in:int,user:array<string,mixed>,claims:array<string,mixed>}

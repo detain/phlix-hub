@@ -35,6 +35,15 @@ final class AuthManagerTest extends TestCase
     private const SECRET = 'an-extra-long-test-secret-with-32-bytes-min';
 
     /**
+     * S-identity-015 r1 cure: refresh pins here assert that a refresh MINTS —
+     * the dated legacy-retirement cutoff is incidental to that law, so the
+     * seam is pinned to a far-future value instead of riding on
+     * AuthManager::LEGACY_REFRESH_CUTOFF_DEFAULT staying in the future. The
+     * cutoff boundary itself is pinned by LegacyRefreshCutoffTest.
+     */
+    private const FUTURE_LEGACY_CUTOFF = PHP_INT_MAX;
+
+    /**
      * @return array{
      *     0: UserRepository&\PHPUnit\Framework\MockObject\MockObject,
      *     1: JwtHandler,
@@ -541,7 +550,14 @@ final class AuthManagerTest extends TestCase
         $repo->method('findById')->willReturn(['id' => 'u-3', 'username' => 'carol']);
 
         $refresh = $jwt->createRefreshToken('u-3');
-        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
+        $mgr = new AuthManager(
+            $repo,
+            $jwt,
+            $audit,
+            $logger,
+            $rl,
+            legacyRefreshCutoff: self::FUTURE_LEGACY_CUTOFF,
+        );
 
         $result = $mgr->refresh($refresh);
         $claims = $jwt->validateAccessToken($result['access_token']);
