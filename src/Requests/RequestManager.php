@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Requests;
 
+use Phlix\Hub\Common\Http\CoroutineArrTransport;
 use Phlix\Hub\Common\Support\Ids;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
@@ -295,6 +296,29 @@ class RequestManager
     }
 
     /**
+     * Finding phlix-hub-edge-060: an arr failure frame whose message embeds
+     * the FULL base URL must reach the log as origin only. The vendored
+     * client's throw sites are outside this repo, so every `$e->getMessage()`
+     * this manager logs about an arr dial passes through here first: each
+     * scheme'd URL in the text is projected onto `scheme://host[:port]` by
+     * {@see CoroutineArrTransport::maskUrlOrigin()}, dropping userinfo
+     * (`user:pass@`), path and query — the legs that carry credentials and
+     * identifying data. Fail-closed: if the scrub itself cannot run (a PCRE
+     * engine limit), the whole message collapses to a suppression notice
+     * rather than passing through unscrubbed.
+     */
+    private static function scrubUrlsFromLogMessage(string $message): string
+    {
+        $scrubbed = preg_replace_callback(
+            '~[a-z][a-z0-9+.-]*://[^\s"\'<>]+~i',
+            static fn (array $m): string => CoroutineArrTransport::maskUrlOrigin($m[0]),
+            $message,
+        );
+
+        return is_string($scrubbed) ? $scrubbed : '(URL-bearing message suppressed)';
+    }
+
+    /**
      * Whether freshly-created requests should be approved immediately
      * (`requests.auto_approve`, live). No resolver → false (the pre-setting
      * queue behavior).
@@ -490,7 +514,7 @@ class RequestManager
             } catch (\Throwable $e) {
                 $this->logger->warning('Auto-approve failed; request stays pending', [
                     'request_id' => $request['id'],
-                    'error'      => $e->getMessage(),
+                    'error'      => self::scrubUrlsFromLogMessage($e->getMessage()),
                 ]);
             }
         }
@@ -653,7 +677,7 @@ class RequestManager
             if (str_contains($message, $needle)) {
                 $this->logger->warning($vendor . ' ' . $operation . ' failed', [
                     'request_id' => $requestId,
-                    'error'      => $message,
+                    'error'      => self::scrubUrlsFromLogMessage($message),
                 ]);
 
                 return self::ADD_FAILED;
@@ -675,7 +699,7 @@ class RequestManager
             if (str_contains($message, $needle)) {
                 $this->logger->warning($vendor . ' ' . $operation . ' failed', [
                     'request_id' => $requestId,
-                    'error'      => $message,
+                    'error'      => self::scrubUrlsFromLogMessage($message),
                 ]);
 
                 return self::ADD_FAILED;
@@ -685,7 +709,7 @@ class RequestManager
         // No HTTP status anywhere: the client never saw an answer.
         $this->logger->error($vendor . ' ' . $operation . ' transport-uncertain; request banked as unknown', [
             'request_id' => $requestId,
-            'error'      => $message,
+            'error'      => self::scrubUrlsFromLogMessage($message),
         ]);
 
         return self::ADD_UNCERTAIN;
@@ -1063,7 +1087,7 @@ class RequestManager
             $movies = $client->getMovies();
         } catch (Throwable $e) {
             $this->logger->warning('Availability sweep could not read Radarr', [
-                'exception' => $e->getMessage(),
+                'exception' => self::scrubUrlsFromLogMessage($e->getMessage()),
             ]);
             return null;
         }
@@ -1109,7 +1133,7 @@ class RequestManager
             $series = $client->getSeries();
         } catch (Throwable $e) {
             $this->logger->warning('Availability sweep could not read Sonarr', [
-                'exception' => $e->getMessage(),
+                'exception' => self::scrubUrlsFromLogMessage($e->getMessage()),
             ]);
             return null;
         }
@@ -1209,7 +1233,7 @@ class RequestManager
         } catch (\Throwable $e) {
             $this->logger->warning('Radarr addMovie failed', [
                 'request_id' => $request['id'],
-                'error'      => $e->getMessage(),
+                'error'      => self::scrubUrlsFromLogMessage($e->getMessage()),
             ]);
             return self::ADD_FAILED;
         }
@@ -1282,7 +1306,7 @@ class RequestManager
         } catch (\Throwable $e) {
             $this->logger->warning('Sonarr addSeries failed', [
                 'request_id' => $request['id'],
-                'error'      => $e->getMessage(),
+                'error'      => self::scrubUrlsFromLogMessage($e->getMessage()),
             ]);
             return self::ADD_FAILED;
         }

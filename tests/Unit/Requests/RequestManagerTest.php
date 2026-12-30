@@ -11,8 +11,10 @@ use Phlix\Hub\Requests\RequestTransitionResult;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
 use Phlix\Hub\Tests\Support\EmptyProfileArrTransport;
+use Phlix\Hub\Tests\Support\Narrow;
 use Phlix\Hub\Tests\Support\StubArrTransport;
 use Phlix\Shared\Arr\ArrClientFactory;
+use Phlix\Shared\Arr\Transport\ArrTransportInterface;
 use Phlix\Shared\Database\WriteResult;
 use Workerman\MySQL\Connection;
 
@@ -1009,6 +1011,68 @@ final class RequestManagerTest extends TestCase
         );
         self::assertFalse($inner->addSeriesCalled(), 'The series add must never fire without a profile.');
         self::assertSame([], $this->warnings, 'The series twin of the silent refusal stays silent.');
+    }
+
+    /**
+     * S-edge-007 (finding phlix-hub-edge-060): a transport/vendor throw whose
+     * message embeds the FULL arr URL must reach the hub log as origin only.
+     * The vendor client lives in phlix-shared and is out of this repo's reach,
+     * so the hub scrubs what it logs: userinfo credentials and an identifying
+     * path can never persist into a log channel through an arr failure frame.
+     */
+    public function testArrFailureLogMasksFullUrlToOriginOnly(): void
+    {
+        $leaky = 'Radarr API request to '
+            . 'https://svc:SECURED-SECRET@arr.example.com:8989/api/v1/private?apiKey=LEAKQUERY'
+            . ' failed';
+
+        $transport = new class ($leaky) implements ArrTransportInterface {
+            public function __construct(private readonly string $throwMessage)
+            {
+            }
+
+            /**
+             * @param array<string> $headers
+             *
+             * @return array{status: int, body: string}
+             */
+            #[\Override]
+            public function request(string $method, string $url, array $headers, ?string $body): array
+            {
+                throw new \RuntimeException($this->throwMessage);
+            }
+        };
+
+        $factory = new ArrClientFactory(
+            ['radarr' => ['enabled' => true, 'url' => 'https://arr.example.com:8989', 'api_key' => 'k']],
+            $transport,
+        );
+        $manager = new RequestManager($this->db, $factory, $this->capturingLogger());
+
+        $this->scriptPendingRow('movie');
+
+        self::assertSame(RequestTransitionResult::Failed, $manager->approveRequest('test-id'));
+        self::assertCount(1, $this->warnings, 'the probe death logs exactly one warning');
+
+        [$warning] = $this->warnings;
+
+        // Positive shape: the origin SURVIVES the scrub, so an operator can
+        // still tell which backend failed.
+        $errorMessage = Narrow::string($warning['context']['error']);
+        self::assertStringContainsString(
+            'https://arr.example.com:8989',
+            $errorMessage,
+            'masking must reduce the URL to scheme://host:port, never delete the target',
+        );
+
+        // Absence law, read off the RECORDED LOG LINE (message + full context)
+        // so no leaking leg can hide in a field the test never inspected.
+        $contextJson  = json_encode($warning['context']);
+        $recordedLine = $warning['message'] . ' ' . (is_string($contextJson) ? $contextJson : '');
+        self::assertStringNotContainsString('SECURED-SECRET', $recordedLine, 'userinfo credential must not persist');
+        self::assertStringNotContainsString('svc:', $recordedLine, 'the userinfo user leg must not persist');
+        self::assertStringNotContainsString('/api/v1/private', $recordedLine, 'the path must not persist');
+        self::assertStringNotContainsString('LEAKQUERY', $recordedLine, 'the query value must not persist');
     }
 
     /**

@@ -132,6 +132,68 @@ final class HubSettingsControllerTest extends TestCase
         );
     }
 
+    /**
+     * S-edge-007 (finding phlix-hub-edge-060): a `server.arr.*.url` write must
+     * be DISTINGUISHABLE in the trail from any other setting change — the
+     * finding's whole vector is that pointing an arr URL at an attacker host
+     * shipped the env API key with zero signal an operator could spot. The
+     * cure names the URL change with its OWN action and a dedicated key list,
+     * so the row reads "the arr backend moved" without parsing the generic
+     * keys context.
+     */
+    public function testPutNamingAnArrUrlKeyRecordsTheDedicatedUrlChangeAction(): void
+    {
+        $response = $this->controller->putSettings($this->putRequest([
+            'server.arr.sonarr.url' => 'https://arr.example.com:8989',
+            'auth.access_ttl' => 1800,
+        ]));
+
+        self::assertSame(200, $response->statusCode);
+        self::assertCount(1, $this->audits);
+
+        [$userId, $action, $resource, $context] = $this->audits[0];
+        self::assertSame('admin-uuid-1', $userId);
+        self::assertSame(
+            'hub.settings_updated.arr_url',
+            $action,
+            'a change that touches an arr URL gets its own action name, not the generic one',
+        );
+        self::assertSame('hub-settings', $resource);
+        self::assertSame(
+            ['server.arr.sonarr.url'],
+            $context['url_keys'] ?? null,
+            'the row names exactly which URL keys moved',
+        );
+        self::assertSame(
+            ['server.arr.sonarr.url', 'auth.access_ttl'],
+            $context['keys'] ?? null,
+            'the full changed-key list still rides the row',
+        );
+    }
+
+    /**
+     * A PUT that changes NO arr URL must keep the generic action — the
+     * dedicated name is the discriminator, so an ordinary settings write can
+     * never be mistaken for the credential-bearing URL move (and vice versa).
+     */
+    public function testPutWithoutAnArrUrlKeyKeepsTheGenericAction(): void
+    {
+        $response = $this->controller->putSettings($this->putRequest([
+            'server.enrollment_ttl' => 7200,
+        ]));
+
+        self::assertSame(200, $response->statusCode);
+        self::assertCount(1, $this->audits);
+
+        [, $action, , $context] = $this->audits[0];
+        self::assertSame('hub.settings_updated', $action);
+        self::assertArrayNotHasKey(
+            'url_keys',
+            $context,
+            'no URL keys means no url_keys field — the generic row is untouched',
+        );
+    }
+
     public function testPutWithUnknownKeyRecordsNoAuditRow(): void
     {
         $response = $this->controller->putSettings($this->putRequest([

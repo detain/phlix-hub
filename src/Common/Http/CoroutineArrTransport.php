@@ -121,13 +121,23 @@ final class CoroutineArrTransport implements ArrTransportInterface
 
         $parts = parse_url($url);
         if ($parts === false || !isset($parts['host'])) {
-            throw new RuntimeException('CoroutineArrTransport: malformed request URL: ' . $url);
+            // Finding phlix-hub-edge-060: the raw value is never echoed here.
+            // An arr base URL is operator-supplied and can carry `user:pass`
+            // userinfo plus an identifying path, and this message reaches the
+            // hub log channels verbatim. With no host derivable there is no
+            // origin to name either, so the value is suppressed outright.
+            throw new RuntimeException(
+                'CoroutineArrTransport: malformed request URL (value suppressed: it may carry credentials)'
+            );
         }
 
         $scheme = isset($parts['scheme']) ? strtolower($parts['scheme']) : '';
         if ($scheme === '') {
+            // Origin only (same finding): which backend was misconfigured stays
+            // answerable, the credential and route material does not travel.
             throw new RuntimeException(
-                'CoroutineArrTransport: missing URL scheme (only http and https are allowed): ' . $url
+                'CoroutineArrTransport: missing URL scheme (only http and https are allowed): '
+                    . self::maskUrlOrigin($url)
             );
         }
 
@@ -249,6 +259,35 @@ final class CoroutineArrTransport implements ArrTransportInterface
 
         return filter_var($lower, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
             && str_starts_with($lower, '127.');
+    }
+
+    /**
+     * Origin-only projection of a URL: `scheme://host[:port]`, with userinfo,
+     * path and query dropped (finding phlix-hub-edge-060).
+     *
+     * An arr base URL is operator-supplied and can carry `user:pass`
+     * credentials and identifying path material; every hub log line that
+     * quotes a URL must quote only its origin, so the misconfigured backend
+     * stays identifiable while the secret legs never persist into a log
+     * channel. A URL with no derivable host has no origin to name and
+     * collapses to the suppression notice instead — the value itself is the
+     * leak there.
+     */
+    public static function maskUrlOrigin(string $url): string
+    {
+        $parts = parse_url($url);
+        if ($parts === false || !isset($parts['host'])) {
+            return '(unparseable URL suppressed)';
+        }
+
+        $host = strtolower($parts['host']);
+        if (!isset($parts['scheme']) || strtolower($parts['scheme']) === '') {
+            $origin = $host;
+        } else {
+            $origin = strtolower($parts['scheme']) . '://' . $host;
+        }
+
+        return isset($parts['port']) ? $origin . ':' . $parts['port'] : $origin;
     }
 
     /**

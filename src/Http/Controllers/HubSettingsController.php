@@ -400,16 +400,36 @@ final class HubSettingsController
             $this->settings->set($key, $entry['value'], $entry['type']);
         }
 
-        // Audit trail (finding phlix-hub-edge-007): one `hub.settings_updated`
-        // row per SUCCESSFUL PUT, naming the keys that changed. A rejected PUT
-        // (invalid payload or validation failure) returned above and leaves no
-        // row — the trail records the state change, not the attempt (the
-        // events-not-attempts law AuditLogger::logServerClaim() states).
+        // Audit trail (finding phlix-hub-edge-007): one row per SUCCESSFUL
+        // PUT, naming the keys that changed. A rejected PUT (invalid payload
+        // or validation failure) returned above and leaves no row — the trail
+        // records the state change, not the attempt (the events-not-attempts
+        // law AuditLogger::logServerClaim() states).
+        //
+        // Discrimination (finding phlix-hub-edge-060, S-edge-007): a PUT that
+        // moves an arr BASE URL gets its OWN action name plus a dedicated
+        // `url_keys` list. The vector the finding names is exactly this write:
+        // pointing `server.arr.*.url` at an attacker host ships the X-Api-Key
+        // on the next request, so an operator scanning the trail must be able
+        // to tell a URL move from an ordinary settings write without parsing
+        // the generic keys context. The key list is derived from
+        // HubSettingsRepository::ARR_URL_SETTING_KEYS — the same admission
+        // law's source of truth — never a duplicated literal.
+        $urlKeys = array_values(array_intersect(
+            array_keys($validated),
+            HubSettingsRepository::ARR_URL_SETTING_KEYS,
+        ));
+
+        $auditContext = ['keys' => array_keys($validated)];
+        if ($urlKeys !== []) {
+            $auditContext['url_keys'] = $urlKeys;
+        }
+
         $this->audit->logAdminAction(
             $request->userId ?? '',
-            'hub.settings_updated',
+            $urlKeys === [] ? 'hub.settings_updated' : 'hub.settings_updated.arr_url',
             'hub-settings',
-            ['keys' => array_keys($validated)],
+            $auditContext,
         );
 
         // Re-resolve the full effective set so the response can echo the new

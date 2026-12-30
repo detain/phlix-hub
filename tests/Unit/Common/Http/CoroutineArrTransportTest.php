@@ -90,6 +90,62 @@ final class CoroutineArrTransportTest extends TestCase
         $transport->request('GET', '//example.com/api', [], null);
     }
 
+    /**
+     * S-edge-007 (finding phlix-hub-edge-060): the missing-scheme throw must
+     * name the target as its origin only — a scheme-relative URL can carry
+     * `user:pass` userinfo and an identifying path, and the full echo used
+     * to persist both into every log the message reaches.
+     */
+    public function testMissingSchemeThrowMasksUrlToOriginOnly(): void
+    {
+        $transport = new CoroutineArrTransport();
+
+        try {
+            $transport->request(
+                'GET',
+                '//svc:SECURED-SECRET@arr.example.com:8989/api/v1/private?apiKey=LEAKQUERY',
+                [],
+                null,
+            );
+            self::fail('expected the missing-scheme refusal');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('missing URL scheme', $e->getMessage());
+            // Positive shape: host:port survives, so the operator can still
+            // tell WHICH backend was misconfigured.
+            self::assertStringContainsString('arr.example.com:8989', $e->getMessage());
+            // Absence law: no userinfo leg, no path, no query value.
+            self::assertStringNotContainsString('SECURED-SECRET', $e->getMessage());
+            self::assertStringNotContainsString('svc:', $e->getMessage());
+            self::assertStringNotContainsString('/api/v1/private', $e->getMessage());
+            self::assertStringNotContainsString('LEAKQUERY', $e->getMessage());
+        }
+    }
+
+    /**
+     * S-edge-007 twin: the malformed-URL throw — when the URL cannot even
+     * yield a host — must suppress the value entirely rather than echo it.
+     */
+    public function testMalformedUrlThrowSuppressesUnparseableUrl(): void
+    {
+        $transport = new CoroutineArrTransport();
+
+        try {
+            $transport->request(
+                'GET',
+                'https://svc:SECURED-SECRET@arr.example.com:notaport/api/v1/private?apiKey=LEAKQUERY',
+                [],
+                null,
+            );
+            self::fail('expected the malformed-URL refusal');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('malformed request URL', $e->getMessage());
+            self::assertStringNotContainsString('SECURED-SECRET', $e->getMessage());
+            self::assertStringNotContainsString('arr.example.com', $e->getMessage());
+            self::assertStringNotContainsString('/api/v1/private', $e->getMessage());
+            self::assertStringNotContainsString('LEAKQUERY', $e->getMessage());
+        }
+    }
+
     public function testForeignSchemeIsRefused(): void
     {
         $transport = new CoroutineArrTransport();
