@@ -1570,9 +1570,13 @@ final class ClientRelayWorkerTest extends TestCase
     {
         $source = (string) file_get_contents(dirname(__DIR__, 3) . '/src/Relay/ClientRelayWorker.php');
 
+        // S-tunnel-043: the close hook's one-shot drop now carries the
+        // per-listener cap map too ($liveSockets) beside the sweep state —
+        // the pin's law is unchanged: sweep state dies with the socket, in
+        // ONE unset.
         self::assertSame(1, substr_count(
             $source,
-            'unset(self::$connServerIds[$connId], self::$authMounts[$connId]);',
+            'unset(self::$connServerIds[$connId], self::$authMounts[$connId], self::$liveSockets[$connId]);',
         ));
         self::assertSame(1, substr_count($source, 'self::$authMounts = [];'));
     }

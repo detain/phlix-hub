@@ -459,9 +459,15 @@ final class FederationWorkerTlsPostureTest extends TestCase
                 \$federationRequireTls,
                 \$federationBindHost,
                 \$federationHandshakeTimeout,
+                // S-tunnel-043: named trailing params (per-listener cap + the
+                // process-global budget the ctor installs).
+                maxConnections: \$federationMaxConnections,
+                inFlightByteBudget: \$federationInFlightByteBudget,
             );",
             $provider,
             'the parsed TLS values must be what is actually constructed'
+            . ' (S-tunnel-043 extended the tail with the cap/budget args —'
+            . ' the TLS legs above the tail are what this pin convicts)'
         );
     }
 }

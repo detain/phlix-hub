@@ -133,6 +133,20 @@ final class FederationWorker
     public const CLOSE_INTERNAL = 1011;
 
     /**
+     * Per-listener max-connections default for :8805
+     * (phlix-hub__tunnel::S-tunnel-043, finding hub-tunnel-033; config
+     * `federation.max_connections` / HUB_FEDERATION_MAX_CONNECTIONS).
+     * Honest against the shipped shape: federation links are hub-to-hub —
+     * a master realistically pairs with dozens of leaf hubs, and every
+     * accepted connect already pays a `federation_peers` SELECT plus the
+     * HELLO ceremony's signature work, so this surface wants the TIGHTEST
+     * cap of the four listeners: 64 concurrent peer sockets is far above
+     * any real hub's peer count while bounding the DB-amplified flood
+     * surface the 10/60s connect limiter only rate-limits.
+     */
+    public const DEFAULT_MAX_CONNECTIONS = 64;
+
+    /**
      * Map of connection ID => hub ID, set at WS-connect time so later
      * message/close callbacks know which hub the connection belongs to.
      *
@@ -165,6 +179,22 @@ final class FederationWorker
      * @var array<int, string>
      */
     private static array $connPeerIds = [];
+
+    /**
+     * Per-listener live-socket map backing the max-connections cap
+     * (phlix-hub__tunnel::S-tunnel-043, finding hub-tunnel-033): every
+     * socket that PASSED the cap + budget admission in
+     * {@see onWebSocketConnect()}, keyed by `spl_object_id`.
+     *
+     * Deliberately NOT {@see $connHubIds} — that map only fills AFTER the
+     * peer DB read succeeds, so a cap counted on it would miss every
+     * socket parked mid-verification, which is exactly the flood shape this
+     * cap exists to bound. Released in {@see onClose()} and
+     * {@see reset()}.
+     *
+     * @var array<int, TcpConnection>
+     */
+    private static array $liveSockets = [];
 
     /**
      * Inbound-connect limiter (master role), lazily resolved; null = the
@@ -225,6 +255,21 @@ final class FederationWorker
      *                                         historical literal (no wire change).
      * @param float              $handshakeTimeoutSeconds Pre-upgrade deadline
      *                                         ({@see InboundHandshakeGuard}); <= 0 disables.
+     * @param int                $maxConnections S-tunnel-043 per-listener cap
+     *                                         on concurrently upgraded peer
+     *                                         sockets (config
+     *                                         `federation.max_connections` /
+     *                                         HUB_FEDERATION_MAX_CONNECTIONS).
+     *                                         The worker is count=1, so this
+     *                                         per-process limit is a true
+     *                                         global limit for :8805.
+     * @param int                $inFlightByteBudget S-tunnel-043 aggregate
+     *                                         outbound queued-bytes budget
+     *                                         (config `relay.inflight_byte_budget`
+     *                                         / HUB_RELAY_INFLIGHT_BYTE_BUDGET),
+     *                                         installed process-globally via
+     *                                         {@see InFlightByteBudget}; all
+     *                                         four listeners pass the one dial.
      */
     public function __construct(
         private readonly ContainerInterface $container,
@@ -238,8 +283,11 @@ final class FederationWorker
         private readonly bool $requireTls = false,
         private readonly string $bindHost = '0.0.0.0',
         private readonly float $handshakeTimeoutSeconds = InboundHandshakeGuard::DEFAULT_TIMEOUT_SECONDS,
+        private readonly int $maxConnections = self::DEFAULT_MAX_CONNECTIONS,
+        private readonly int $inFlightByteBudget = InFlightByteBudget::DEFAULT_BUDGET_BYTES,
     ) {
         ProcessLocalTopology::assertSingleProcess($count, 'phlix-hub-federation-ws (:8805)');
+        InFlightByteBudget::setBudgetBytes($this->inFlightByteBudget);
     }
 
     /**
@@ -704,6 +752,47 @@ final class FederationWorker
             }
         }
 
+        // S-tunnel-043 (hub-tunnel-033): per-listener max-connections cap.
+        // Checked AFTER the connect rate limiter and BEFORE the peer DB read
+        // below: a socket refused here pays no `federation_peers` SELECT,
+        // enters no map, and never registers with the in-flight byte budget
+        // — the same no-DB-read law the limiter branch states. Workerman
+        // must accept-then-close, so the refusal is a real WS close frame
+        // with 1013 — the N+1-th peer OBSERVES the code and is NOT counted
+        // as active. LOUD by seat law: names the listener and the cap.
+        if (count(self::$liveSockets) >= $this->maxConnections) {
+            $logger->warning('Federation: inbound connect refused at max-connections cap', [
+                'listener' => 'federation-ws :' . $this->port,
+                'max_connections' => $this->maxConnections,
+                'live' => count(self::$liveSockets),
+                'remote_addr' => $connection->getRemoteAddress() ?: 'unknown',
+            ]);
+            WebSocketCloseFrame::reject($connection, self::CLOSE_TRY_AGAIN_LATER);
+
+            return;
+        }
+
+        // S-tunnel-043: aggregate in-flight byte admission — a connect
+        // arriving while the process-wide unflushed-send total is over
+        // budget is refused and the worst offender is shed to relieve the
+        // pressure ({@see InFlightByteBudget} for the shedding law).
+        // register() runs only after BOTH gates pass.
+        if (InFlightByteBudget::overBudget()) {
+            $logger->warning('Federation: inbound connect refused, aggregate in-flight byte budget exceeded', [
+                'listener' => 'federation-ws :' . $this->port,
+                'in_flight_bytes' => InFlightByteBudget::inFlightBytes(),
+                'budget_bytes' => InFlightByteBudget::budgetBytes(),
+                'remote_addr' => $connection->getRemoteAddress() ?: 'unknown',
+            ]);
+            InFlightByteBudget::shedIfOverBudget('federation-ws :' . $this->port);
+            WebSocketCloseFrame::reject($connection, self::CLOSE_TRY_AGAIN_LATER);
+
+            return;
+        }
+
+        self::$liveSockets[$connId] = $connection;
+        InFlightByteBudget::register($connection);
+
         // Validate hubId is a known peer
         try {
             $hubRepo = $this->container->get(FederationHubRepository::class);
@@ -750,9 +839,10 @@ final class FederationWorker
             $controller = $this->resolveController();
             if ($controller === null) {
                 WebSocketCloseFrame::reject($connection, self::CLOSE_INTERNAL);
-                unset(self::$connHubIds[$connId]);
+                unset(self::$connHubIds[$connId], self::$liveSockets[$connId]);
                 unset(self::$connClientIps[$connId]);
                 unset(self::$connPeerIds[$connId]);
+                InFlightByteBudget::unregister($connection);
                 return;
             }
 
@@ -762,9 +852,10 @@ final class FederationWorker
                 'hub_id' => $hubId,
                 'error' => $e->getMessage(),
             ]);
-            unset(self::$connHubIds[$connId]);
+            unset(self::$connHubIds[$connId], self::$liveSockets[$connId]);
             unset(self::$connClientIps[$connId]);
             unset(self::$connPeerIds[$connId]);
+            InFlightByteBudget::unregister($connection);
             WebSocketCloseFrame::reject($connection, self::CLOSE_INTERNAL);
         }
     }
@@ -779,6 +870,16 @@ final class FederationWorker
      */
     public function onMessage(TcpConnection $connection, string $data): void
     {
+        // S-tunnel-043: budget shed sample — inbound traffic is when the
+        // hub is actively reading to write, so it is when pressure gets
+        // checked. O(registered connections), and the registry is bounded by
+        // the four listener caps. The sender may itself be the shed victim:
+        // reject() puts it on its closing path and onClose releases the
+        // maps; this frame is already paid for, so it is still dispatched —
+        // in particular the S-tunnel-009 inbound byte charge below is NOT
+        // skipped by the sample. Arrived bytes stay accounted.
+        InFlightByteBudget::shedIfOverBudget('federation-ws :' . $this->port);
+
         // M-HUB-14 (review hub__exploiter M3, legs 1+3): per-PEER frame
         // budget at the master-side choke point, BEFORE dispatch. The
         // controller's H-4 gate refuses pre-verification DATA with a warning
@@ -901,6 +1002,11 @@ final class FederationWorker
         unset(self::$connHubIds[$connId]);
         unset(self::$connClientIps[$connId]);
         unset(self::$connPeerIds[$connId]);
+        // S-tunnel-043: give the cap slot + budget registration back. Both
+        // releases are idempotent — a socket refused before admission was
+        // never in either.
+        unset(self::$liveSockets[$connId]);
+        InFlightByteBudget::unregister($connection);
 
         if (is_string($peerRowId) && $peerRowId !== '') {
             $this->flushTailOnClose($peerRowId);
@@ -991,6 +1097,17 @@ final class FederationWorker
     public static function getActiveConnectionCount(): int
     {
         return count(self::$connHubIds);
+    }
+
+    /**
+     * Get the count of upgraded-but-unclosed peer sockets — the number the
+     * max-connections cap compares against (S-tunnel-043). Includes
+     * pre-verification connections {@see getActiveConnectionCount()} cannot
+     * see.
+     */
+    public static function getLiveConnectionCount(): int
+    {
+        return count(self::$liveSockets);
     }
 
     /**
@@ -1260,6 +1377,13 @@ final class FederationWorker
      */
     public static function reset(): void
     {
+        // S-tunnel-043: hand back every cap slot AND its registration in the
+        // process-global in-flight byte registry before clearing the maps.
+        foreach (self::$liveSockets as $connection) {
+            InFlightByteBudget::unregister($connection);
+        }
+
+        self::$liveSockets = [];
         self::$connHubIds = [];
         self::$connClientIps = [];
         self::$connPeerIds = [];

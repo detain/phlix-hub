@@ -27,6 +27,7 @@ use Phlix\Hub\Federation\FederationPushBridge;
 use Phlix\Hub\Health\HealthController;
 use Phlix\Hub\Relay\ClientRelayWorker;
 use Phlix\Hub\Relay\InboundHandshakeGuard;
+use Phlix\Hub\Relay\InFlightByteBudget;
 use Phlix\Hub\Relay\RelayOriginGate;
 use Phlix\Hub\Relay\RelayProxyBridge;
 use Phlix\Hub\Relay\RelayProxyProtocol;
@@ -3279,6 +3280,33 @@ final class Application
         /** @var mixed $relayAllowedOriginsRaw */
         $relayAllowedOriginsRaw = is_array($relayConfig) ? ($relayConfig['allowed_origins'] ?? null) : null;
         $relayOriginGate = RelayOriginGate::fromConfigValue($relayAllowedOriginsRaw);
+        // S-tunnel-043 (hub-tunnel-033): per-listener max-connections caps +
+        // the one aggregate in-flight byte budget. Read with the same
+        // boundary-parse law as the port dials beside them (env slop / absent
+        // key → the worker's own shipped default, never a garbage cap). The
+        // budget is process-global, so every listener's constructor installs
+        // the same value via InFlightByteBudget::setBudgetBytes(); the caps
+        // are per-listener and passed as the trailing ctor parameters.
+        /** @var mixed $relayMaxConnRaw */
+        $relayMaxConnRaw = is_array($relayConfig) ? ($relayConfig['max_connections'] ?? null) : null;
+        $relayMaxConnections = is_int($relayMaxConnRaw) && $relayMaxConnRaw > 0
+            ? $relayMaxConnRaw
+            : RelayWorker::DEFAULT_MAX_CONNECTIONS;
+        /** @var mixed $inFlightBudgetRaw */
+        $inFlightBudgetRaw = is_array($relayConfig) ? ($relayConfig['inflight_byte_budget'] ?? null) : null;
+        $inFlightByteBudget = is_int($inFlightBudgetRaw)
+            ? $inFlightBudgetRaw
+            : InFlightByteBudget::DEFAULT_BUDGET_BYTES;
+        /** @var mixed $clientRelayMaxConnRaw */
+        $clientRelayMaxConnRaw = $this->config['client_relay_max_connections'] ?? null;
+        $clientRelayMaxConnections = is_int($clientRelayMaxConnRaw) && $clientRelayMaxConnRaw > 0
+            ? $clientRelayMaxConnRaw
+            : ClientRelayWorker::DEFAULT_MAX_CONNECTIONS;
+        /** @var mixed $syncplayMaxConnRaw */
+        $syncplayMaxConnRaw = $this->config['syncplay_max_connections'] ?? null;
+        $syncplayMaxConnections = is_int($syncplayMaxConnRaw) && $syncplayMaxConnRaw > 0
+            ? $syncplayMaxConnRaw
+            : SyncPlayRelayWorker::DEFAULT_MAX_CONNECTIONS;
         // SH-064 (hub__secnet#1): the bind-time TLS posture trio + listen host
         // for the two client-facing surfaces. S-tunnel-003 flipped the two
         // mandates' shipped defaults false->true (an absent key resolves the
@@ -3329,6 +3357,11 @@ final class Application
             $relayBindHost,
             // S-tunnel-044: pre-auth Origin gate for the :8802 door.
             originGate: $relayOriginGate,
+            // S-tunnel-043: per-listener max-connections cap + the shared
+            // aggregate in-flight byte budget (installed process-globally by
+            // the ctor).
+            maxConnections: $relayMaxConnections,
+            inFlightByteBudget: $inFlightByteBudget,
         );
         // R14-01/R16-01: the relay worker's own onWorkerStart is set inside
         // RelayWorker::start() (a file outside this lane), so prepend the
@@ -3356,6 +3389,10 @@ final class Application
             requireTls: $clientRelayRequireTls,
             // S-tunnel-044: pre-auth Origin gate for the :8803 door.
             originGate: $relayOriginGate,
+            // S-tunnel-043: per-listener max-connections cap + the shared
+            // aggregate in-flight byte budget.
+            maxConnections: $clientRelayMaxConnections,
+            inFlightByteBudget: $inFlightByteBudget,
         );
         // R14-01/R16-01: prepend the curated-hook step to this worker's
         // class-owned onWorkerStart (same wrap law as the relay worker).
@@ -3388,6 +3425,10 @@ final class Application
             tlsCert: $syncplayTlsCert,
             tlsKey: $syncplayTlsKey,
             requireTls: $syncplayRequireTls,
+            // S-tunnel-043: per-listener max-connections cap + the shared
+            // aggregate in-flight byte budget.
+            maxConnections: $syncplayMaxConnections,
+            inFlightByteBudget: $inFlightByteBudget,
         );
         // R14-01/R16-01: prepend the curated-hook step to this worker's
         // class-owned onWorkerStart (same wrap law as the relay worker).

@@ -25,6 +25,7 @@ use Phlix\Hub\Hub\ServerInfoHandler;
 use Phlix\Hub\Relay\ClientRelayWorker;
 use Phlix\Hub\Relay\InboundHandshakeGuard;
 use Phlix\Hub\Relay\InboundPackageCap;
+use Phlix\Hub\Relay\InFlightByteBudget;
 use Phlix\Hub\Relay\RelayProxyProtocol;
 use Phlix\Hub\Relay\TokenBucket;
 use Phlix\Hub\Relay\WebSocketCloseFrame;
@@ -272,6 +273,18 @@ final class SyncPlayRelayWorker
     public const CLOSE_POLICY = 1008;
 
     /**
+     * Per-listener max-connections default for :8804
+     * (phlix-hub__tunnel::S-tunnel-043, finding hub-tunnel-033; config
+     * `syncplay.max_connections` / HUB_SYNCPLAY_MAX_CONNECTIONS).
+     * Honest against the shipped shape: this is the device-facing sync
+     * surface — every TV/phone in every household watching together mounts
+     * here — so it shares :8803's sizing (512 concurrent upgraded sockets,
+     * ~25 devices per server across the :8802 default's 256 servers), and
+     * the 30/60s mount limiter already starves any flood well below it.
+     */
+    public const DEFAULT_MAX_CONNECTIONS = 512;
+
+    /**
      * The liveness probe itself: a FIN-only server→client WebSocket ping
      * (opcode 0x9, empty payload, unmasked per RFC 6455 as required on the
      * server side). Sent raw ({@see TcpConnection::send()} second arg) because
@@ -459,6 +472,22 @@ final class SyncPlayRelayWorker
     private static array $connTokenHashes = [];
 
     /**
+     * Per-listener live-socket map backing the max-connections cap
+     * (phlix-hub__tunnel::S-tunnel-043, finding hub-tunnel-033): every
+     * socket that PASSED the cap + budget admission in
+     * {@see self::onWebSocketConnect()}, keyed by `spl_object_id`.
+     *
+     * Deliberately NOT {@see self::$clients} — that map only fills AFTER
+     * token auth passes, so a cap counted on it would miss every socket
+     * parked in (or refused by) the auth leg, which is exactly the flood
+     * shape this cap exists to bound. Released in {@see self::onClose()}
+     * and {@see self::reset()}.
+     *
+     * @var array<int, TcpConnection>
+     */
+    private static array $liveSockets = [];
+
+    /**
      * Last playback anchor per scoped room — the distilled, bounded snapshot of
      * the most recent `playback_*` frame the room relayed (see
      * {@see self::playbackAnchor()}), or absent when the room has never played
@@ -544,6 +573,15 @@ final class SyncPlayRelayWorker
      * @param string|null        $tlsKey    local_pk PEM (HUB_SYNCPLAY_TLS_KEY).
      * @param bool               $requireTls Fail-closed mandate (HUB_SYNCPLAY_REQUIRE_TLS):
      *        plaintext + mandate = start() throws before any socket exists.
+     * @param int                $maxConnections S-tunnel-043 per-listener cap
+     *        on concurrently upgraded sockets (config
+     *        `syncplay.max_connections` / HUB_SYNCPLAY_MAX_CONNECTIONS).
+     *        The worker is count=1, so this per-process limit is a true
+     *        global limit for :8804.
+     * @param int                $inFlightByteBudget S-tunnel-043 aggregate
+     *        outbound queued-bytes budget (config `relay.inflight_byte_budget`
+     *        / HUB_RELAY_INFLIGHT_BYTE_BUDGET), installed process-globally via
+     *        {@see InFlightByteBudget}; all four listeners pass the one dial.
      *
      * The channel and inbound-budget parameters are TRAILING and DEFAULTED on
      * purpose: every existing call site (`Application::run()`, the unit suite)
@@ -568,8 +606,11 @@ final class SyncPlayRelayWorker
         private readonly ?string $tlsCert = null,
         private readonly ?string $tlsKey = null,
         private readonly bool $requireTls = false,
+        private readonly int $maxConnections = self::DEFAULT_MAX_CONNECTIONS,
+        private readonly int $inFlightByteBudget = InFlightByteBudget::DEFAULT_BUDGET_BYTES,
     ) {
         ProcessLocalTopology::assertSingleProcess($count, 'phlix-hub-syncplay-relay-ws (:8804)');
+        InFlightByteBudget::setBudgetBytes($this->inFlightByteBudget);
     }
 
     /**
@@ -1006,7 +1047,53 @@ final class SyncPlayRelayWorker
             }
         }
 
+        // S-tunnel-043 (hub-tunnel-033): per-listener max-connections cap.
+        // Checked AFTER the mount rate limiter and BEFORE the token
+        // extraction / auth DB work below: a socket refused here burns no
+        // auth round-trip, enters no map, and never registers with the
+        // in-flight byte budget — the same pre-DB law the limiter branch
+        // states. Workerman must accept-then-close, so the refusal is a
+        // real WS close frame with 1013 — the N+1-th peer OBSERVES the code
+        // and is NOT counted as active. LOUD by seat law: names the
+        // listener and the cap.
+        if (count(self::$liveSockets) >= $this->maxConnections) {
+            $logger->warning('SyncPlay: connection refused at max-connections cap', [
+                'listener' => 'syncplay-relay-ws :' . $this->port,
+                'max_connections' => $this->maxConnections,
+                'live' => count(self::$liveSockets),
+                'remote_addr' => $connection->getRemoteAddress() ?: 'unknown',
+            ]);
+            WebSocketCloseFrame::reject($connection, self::CLOSE_TRY_AGAIN_LATER);
+
+            return;
+        }
+
+        // S-tunnel-043: aggregate in-flight byte admission — a connect
+        // arriving while the process-wide unflushed-send total is over
+        // budget is refused and the worst offender is shed to relieve the
+        // pressure ({@see InFlightByteBudget} for the shedding law).
+        // register() runs only after BOTH gates pass.
+        if (InFlightByteBudget::overBudget()) {
+            $logger->warning('SyncPlay: connection refused, aggregate in-flight byte budget exceeded', [
+                'listener' => 'syncplay-relay-ws :' . $this->port,
+                'in_flight_bytes' => InFlightByteBudget::inFlightBytes(),
+                'budget_bytes' => InFlightByteBudget::budgetBytes(),
+                'remote_addr' => $connection->getRemoteAddress() ?: 'unknown',
+            ]);
+            InFlightByteBudget::shedIfOverBudget('syncplay-relay-ws :' . $this->port);
+            WebSocketCloseFrame::reject($connection, self::CLOSE_TRY_AGAIN_LATER);
+
+            return;
+        }
+
         $connId = spl_object_id($connection);
+        // S-tunnel-043: take the cap slot + budget registration at
+        // ADMISSION, ahead of auth — a socket parked in (or refused by) the
+        // auth leg still holds its socket and its buffers, and that is what
+        // the cap bounds. onClose releases it on every path.
+        self::$liveSockets[$connId] = $connection;
+        InFlightByteBudget::register($connection);
+
         $clientId = Ids::uuidV4();
 
         // SV-4.7 / S237: Authenticate via relay token, using the SAME CARRIER as
@@ -1571,6 +1658,14 @@ final class SyncPlayRelayWorker
      */
     public function onMessage(TcpConnection $connection, string $data): void
     {
+        // S-tunnel-043: budget shed sample. Sampling every inbound frame is
+        // O(registered connections), and the registry is bounded by the four
+        // listener caps; the close only fires when the aggregate is over
+        // budget. The sender may itself be the shed victim — reject() puts
+        // it on its closing path and onClose releases the maps; this frame
+        // is already paid for, so it is still relayed.
+        InFlightByteBudget::shedIfOverBudget('syncplay-relay-ws :' . $this->port);
+
         $connId = spl_object_id($connection);
         $client = self::$clients[$connId] ?? null;
 
@@ -1949,6 +2044,13 @@ final class SyncPlayRelayWorker
         InboundHandshakeGuard::cancel($connection);
 
         $connId = spl_object_id($connection);
+        // S-tunnel-043: give the cap slot back FIRST — the client-null
+        // early return below is exactly the socket that auth refused, and it
+        // still holds one. Both releases are idempotent (refused sockets
+        // were never registered).
+        unset(self::$liveSockets[$connId]);
+        InFlightByteBudget::unregister($connection);
+
         $client = self::$clients[$connId] ?? null;
 
         if ($client === null) {
@@ -3302,6 +3404,16 @@ final class SyncPlayRelayWorker
     }
 
     /**
+     * Get the count of upgraded-but-unclosed sockets — the number the
+     * max-connections cap compares against (S-tunnel-043). Includes
+     * pre-auth connections {@see getActiveConnectionCount()} cannot see.
+     */
+    public static function getLiveConnectionCount(): int
+    {
+        return count(self::$liveSockets);
+    }
+
+    /**
      * Get room count (diagnostics).
      *
      * @return int Active room count.
@@ -3318,6 +3430,13 @@ final class SyncPlayRelayWorker
      */
     public static function reset(): void
     {
+        // S-tunnel-043: hand back every cap slot AND its registration in the
+        // process-global in-flight byte registry before clearing the state.
+        foreach (self::$liveSockets as $connection) {
+            InFlightByteBudget::unregister($connection);
+        }
+
+        self::$liveSockets = [];
         self::$clients = [];
         self::$connTokenHashes = [];
         self::$rooms = [];

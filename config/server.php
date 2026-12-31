@@ -393,6 +393,32 @@ return [
         'allowed_origins' => ($v = getenv('HUB_RELAY_ALLOWED_ORIGINS')) !== false
             ? $v
             : $hubOrigin($hubBaseUrl),
+        // S-tunnel-043 (hub-tunnel-033): per-listener max-connections cap for
+        // the :8802 server-tunnel WS surface. The count of UPGRADED sockets
+        // this listener holds at once; past it a new connect is refused with a
+        // real WS close frame 1013 (try again later) and a loud RELAY-channel
+        // warning, and the refused socket is never counted as active. Default
+        // 256 is honest against the shipped shape: every media server holds ONE
+        // tunnel and the 10/60s connect limiter already starves any flood, so
+        // 256 is far above any real hub's server count while bounding the
+        // per-socket memory (10 MiB inbound package + send queue) this listener
+        // can pin at once. The worker is count=1, so this is a true global.
+        // Consumer: \Phlix\Hub\Relay\RelayWorker via Application::boot().
+        'max_connections' => $envInt('HUB_RELAY_MAX_CONNECTIONS', 256),
+        // S-tunnel-043 (hub-tunnel-033): AGGREGATE in-flight byte budget across
+        // ALL FOUR WS listeners (:8802/:8803/:8804/:8805) — one process-global
+        // dial, read once and installed via InFlightByteBudget::setBudgetBytes()
+        // by every listener's constructor (all four pass this same value). It
+        // counts bytes QUEUED-BUT-UNFLUSHED on the outbound side
+        // (TcpConnection::getSendBufferQueueSize summed over live sockets). At
+        // budget the hub SHEDS: it closes the worst offender (largest send
+        // queue) with a real 1013 close + a loud warning, and refuses new
+        // connects until pressure clears. Default 64 MiB is honest against the
+        // shipped per-socket bounds: ~6 full 10 MiB inbound packages plus
+        // headroom, half of ONE tunnel's 32 MiB pending cap. A value <= 0
+        // DISABLES the budget ("`0` = off" law, same as the handshake deadline
+        // beside it). Consumer: \Phlix\Hub\Relay\InFlightByteBudget.
+        'inflight_byte_budget' => $envInt('HUB_RELAY_INFLIGHT_BYTE_BUDGET', 67108864),
     ],
 
     // ── TLS posture family (S-hub-edge-34 / phlix-hub-edge-043; defaults
@@ -507,6 +533,27 @@ return [
     // default (0.0.0.0, no wire-behavior change) as ws_bind_host below.
     'relay_bind_host' => ($v = getenv('HUB_RELAY_BIND')) !== false && $v !== '' ? $v : '0.0.0.0',
     'federation_bind_host' => ($v = getenv('HUB_FEDERATION_BIND')) !== false && $v !== '' ? $v : '0.0.0.0',
+    // S-tunnel-043 (hub-tunnel-033): per-listener max-connections caps for the
+    // three listeners whose :8802 twin reads its cap from the nested `relay`
+    // block above. Same law on each: past the cap a new upgrade is refused with
+    // a real WS close frame 1013 + a loud RELAY-channel warning naming the
+    // listener and the cap, and the refused socket is never counted as active.
+    // Each worker is count=1, so each is a true per-process global. The three
+    // defaults are honest against each surface's shipped shape:
+    //   - client_relay (:8803) 512 — client-facing mounts, ~25 devices per
+    //     server across :8802's 256 servers; the 30/60s mount limiter already
+    //     starves any flood well below it.
+    //   - syncplay (:8804) 512 — device-facing sync surface, same sizing as
+    //     :8803 (every TV/phone in a watch-together household mounts here).
+    //   - federation (:8805) 64 — hub-to-hub links only; a master pairs with
+    //     dozens of leaves at most, and every accepted connect already pays a
+    //     `federation_peers` SELECT + the HELLO signature ceremony, so this
+    //     surface wants the TIGHTEST cap of the four.
+    // Consumers: ClientRelayWorker / SyncPlayRelayWorker / FederationWorker
+    // via Application::boot() and HubServicesProvider::register().
+    'client_relay_max_connections' => $envInt('HUB_CLIENT_RELAY_MAX_CONNECTIONS', 512),
+    'syncplay_max_connections' => $envInt('HUB_SYNCPLAY_MAX_CONNECTIONS', 512),
+    'federation_max_connections' => $envInt('HUB_FEDERATION_MAX_CONNECTIONS', 64),
     // SH-064: listen host for the client-facing pair (:8803/:8804). Default
     // '0.0.0.0' is the historical hardcoded literal — NOT flipped (an estate-
     // wide bind default change is an owner call; this key makes the documented

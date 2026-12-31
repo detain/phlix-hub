@@ -2056,6 +2056,29 @@ final class HubServicesProvider implements ServiceProviderInterface
                 is_array($federationRelayCfg) ? ($federationRelayCfg['ws_handshake_timeout_seconds'] ?? null) : null,
             );
 
+            // S-tunnel-043 (hub-tunnel-033): the :8805 per-listener max-
+            // connections cap (federation_max_connections / HUB_FEDERATION_-
+            // MAX_CONNECTIONS) + the shared aggregate in-flight byte budget
+            // (relay.inflight_byte_budget). Read with the same boundary-parse
+            // law as the port dial above: an absent/garbage cap falls back to
+            // FederationWorker::DEFAULT_MAX_CONNECTIONS (64 — the tightest of
+            // the four, since every accepted connect pays a peers SELECT +
+            // HELLO ceremony); the budget falls back to the seam's default
+            // and a <= 0 value legitimately DISABLES it (off-switch), so it
+            // is passed through as-is once it is an int.
+            /** @var mixed $federationMaxConnRaw */
+            $federationMaxConnRaw = is_array($appConfig) ? ($appConfig['federation_max_connections'] ?? null) : null;
+            $federationMaxConnections = is_int($federationMaxConnRaw) && $federationMaxConnRaw > 0
+                ? $federationMaxConnRaw
+                : FederationWorker::DEFAULT_MAX_CONNECTIONS;
+            /** @var mixed $federationInFlightBudgetRaw */
+            $federationInFlightBudgetRaw = is_array($federationRelayCfg)
+                ? ($federationRelayCfg['inflight_byte_budget'] ?? null)
+                : null;
+            $federationInFlightByteBudget = is_int($federationInFlightBudgetRaw)
+                ? $federationInFlightBudgetRaw
+                : \Phlix\Hub\Relay\InFlightByteBudget::DEFAULT_BUDGET_BYTES;
+
             $federationWorker = new FederationWorker(
                 $container,
                 $federationPort,
@@ -2068,6 +2091,10 @@ final class HubServicesProvider implements ServiceProviderInterface
                 $federationRequireTls,
                 $federationBindHost,
                 $federationHandshakeTimeout,
+                // S-tunnel-043: named trailing params (per-listener cap + the
+                // process-global budget the ctor installs).
+                maxConnections: $federationMaxConnections,
+                inFlightByteBudget: $federationInFlightByteBudget,
             );
             // R14-01/R16-01: prepend the curated coroutine-hook step to this
             // worker's class-owned onWorkerStart. The wrap itself is master-

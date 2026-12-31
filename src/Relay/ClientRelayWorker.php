@@ -110,6 +110,17 @@ final class ClientRelayWorker
     public const CLOSE_TRY_AGAIN_LATER = 1013;
 
     /**
+     * Per-listener max-connections default for :8803
+     * (phlix-hub__tunnel::S-tunnel-043, finding hub-tunnel-033; config
+     * `client_relay.max_connections` / HUB_CLIENT_RELAY_MAX_CONNECTIONS).
+     * Honest against the shipped shape: this is the client-facing mount
+     * surface, so it is sized above the server-tunnel listener — 512 is
+     * ~25 devices per server across the :8802 default's 256 servers, and
+     * the 30/60s mount limiter already starves any flood well below it.
+     */
+    public const DEFAULT_MAX_CONNECTIONS = 512;
+
+    /**
      * Live-mount revalidation cadence on :8803, in seconds (S-tunnel-16,
      * finding phlix-hub-tunnel-009).
      *
@@ -185,6 +196,22 @@ final class ClientRelayWorker
     private static array $authMounts = [];
 
     /**
+     * Per-listener live-socket map backing the max-connections cap
+     * (phlix-hub__tunnel::S-tunnel-043, finding hub-tunnel-033): every
+     * socket that PASSED the cap + budget admission in
+     * {@see onWebSocketConnect()}, keyed by `spl_object_id`.
+     *
+     * Deliberately NOT {@see $liveConnections} — that map exists only while
+     * metrics is enabled (its own docblock's law, which the S-tunnel-16
+     * revalidation sweep cites for the same reason) — and a cap that
+     * disappears when metrics is off is no cap. Released in
+     * {@see onClose()} and {@see reset()}.
+     *
+     * @var array<int, TcpConnection>
+     */
+    private static array $liveSockets = [];
+
+    /**
      * This worker's metrics collector, resolved in {@see onWorkerStart()} when
      * metrics is enabled. Null keeps every connection hook a no-op (so a
      * disabled subsystem carries zero per-connection bookkeeping).
@@ -237,6 +264,15 @@ final class ClientRelayWorker
      *        same gate instance the :8802 door gets. The refuse-every-present-
      *        origin default is deliberate: a forgotten gate fails CLOSED for
      *        browsers, never open.
+     * @param int $maxConnections S-tunnel-043 per-listener cap on
+     *        concurrently upgraded sockets (config
+     *        `client_relay.max_connections` / HUB_CLIENT_RELAY_MAX_CONNECTIONS).
+     *        The worker is count=1, so this per-process limit is a true
+     *        global limit for :8803.
+     * @param int $inFlightByteBudget S-tunnel-043 aggregate outbound
+     *        queued-bytes budget (config `relay.inflight_byte_budget` /
+     *        HUB_RELAY_INFLIGHT_BYTE_BUDGET), installed process-globally via
+     *        {@see InFlightByteBudget}; all four listeners pass the one dial.
      */
     public function __construct(
         private readonly ContainerInterface $container,
@@ -253,8 +289,11 @@ final class ClientRelayWorker
         private readonly ?string $tlsKey = null,
         private readonly bool $requireTls = false,
         private readonly RelayOriginGate $originGate = new RelayOriginGate([]),
+        private readonly int $maxConnections = self::DEFAULT_MAX_CONNECTIONS,
+        private readonly int $inFlightByteBudget = InFlightByteBudget::DEFAULT_BUDGET_BYTES,
     ) {
         ProcessLocalTopology::assertSingleProcess($count, 'phlix-hub-client-relay-ws (:8803)');
+        InFlightByteBudget::setBudgetBytes($this->inFlightByteBudget);
     }
 
     /**
@@ -651,6 +690,47 @@ final class ClientRelayWorker
             }
         }
 
+        // S-tunnel-043 (hub-tunnel-033): per-listener max-connections cap.
+        // Checked AFTER the origin gate + rate limiter and BEFORE the token
+        // extraction / auth DB read below: a socket refused here burns no
+        // auth round-trip, enters no map, and never registers with the
+        // in-flight byte budget. Workerman must accept-then-close, so the
+        // refusal is a real WS close frame with 1013 — the N+1-th peer
+        // OBSERVES the code and is NOT counted as active. LOUD by seat law:
+        // names the listener and the cap.
+        if (count(self::$liveSockets) >= $this->maxConnections) {
+            $logger->warning('Relay: client WS upgrade refused at max-connections cap', [
+                'listener' => 'client-relay-ws :' . $this->port,
+                'max_connections' => $this->maxConnections,
+                'live' => count(self::$liveSockets),
+                'remote_addr' => $connection->getRemoteAddress() ?: 'unknown',
+            ]);
+            WebSocketCloseFrame::reject($connection, self::CLOSE_TRY_AGAIN_LATER);
+
+            return;
+        }
+
+        // S-tunnel-043: aggregate in-flight byte admission — a connect
+        // arriving while the process-wide unflushed-send total is over
+        // budget is refused and the worst offender is shed to relieve the
+        // pressure ({@see InFlightByteBudget} for the shedding law).
+        // register() runs only after BOTH gates pass.
+        if (InFlightByteBudget::overBudget()) {
+            $logger->warning('Relay: client WS upgrade refused, aggregate in-flight byte budget exceeded', [
+                'listener' => 'client-relay-ws :' . $this->port,
+                'in_flight_bytes' => InFlightByteBudget::inFlightBytes(),
+                'budget_bytes' => InFlightByteBudget::budgetBytes(),
+                'remote_addr' => $connection->getRemoteAddress() ?: 'unknown',
+            ]);
+            InFlightByteBudget::shedIfOverBudget('client-relay-ws :' . $this->port);
+            WebSocketCloseFrame::reject($connection, self::CLOSE_TRY_AGAIN_LATER);
+
+            return;
+        }
+
+        self::$liveSockets[$connId] = $connection;
+        InFlightByteBudget::register($connection);
+
         $token = self::extractClientToken($request);
         if ($token === null) {
             $logger->warning('Relay: client WS rejected, missing relay token', [
@@ -744,6 +824,10 @@ final class ClientRelayWorker
                 self::$connMetricsIds[$connId],
                 self::$authMounts[$connId],
             );
+            // S-tunnel-043: the cap slot + budget registration are released
+            // here too, mirroring the maps above; onClose is the belt.
+            unset(self::$liveSockets[$connId]);
+            InFlightByteBudget::unregister($connection);
             $connection->close('', true);
         }
     }
@@ -758,6 +842,14 @@ final class ClientRelayWorker
      */
     public function onMessage(TcpConnection $connection, string $data): void
     {
+        // S-tunnel-043: budget shed sample — inbound traffic is when the
+        // hub is actively reading to write, so it is when pressure gets
+        // checked. O(registered connections), and the registry is bounded by
+        // the four listener caps. The sender may itself be the shed victim:
+        // reject() puts it on its closing path and onClose releases the
+        // maps; this frame is already paid for, so it is still dispatched.
+        InFlightByteBudget::shedIfOverBudget('client-relay-ws :' . $this->port);
+
         $controller = $this->resolveController();
         if ($controller === null) {
             $connection->close();
@@ -797,7 +889,12 @@ final class ClientRelayWorker
         InboundHandshakeGuard::cancel($connection);
 
         $connId = spl_object_id($connection);
-        unset(self::$connServerIds[$connId], self::$authMounts[$connId]);
+        // S-tunnel-043: give the cap slot back FIRST — every refusal above
+        // the admission point never took one, and every socket that took one
+        // must hand it back here regardless of how far auth got. Both
+        // releases are idempotent (refused sockets were never registered).
+        unset(self::$connServerIds[$connId], self::$authMounts[$connId], self::$liveSockets[$connId]);
+        InFlightByteBudget::unregister($connection);
 
         // S4 metrics: record the FINAL cumulative byte counts. Deliberately NOT
         // closeConnection() — that would drop the registry row before the next
@@ -966,6 +1063,16 @@ final class ClientRelayWorker
     }
 
     /**
+     * Get the count of upgraded-but-unclosed sockets — the number the
+     * max-connections cap compares against (S-tunnel-043). Includes
+     * pre-auth connections {@see getActiveConnectionCount()} cannot see.
+     */
+    public static function getLiveConnectionCount(): int
+    {
+        return count(self::$liveSockets);
+    }
+
+    /**
      * Clear all static per-worker connection maps.
      *
      * Intended for test isolation only — the maps are process-global, so tests
@@ -977,6 +1084,13 @@ final class ClientRelayWorker
      */
     public static function reset(): void
     {
+        // S-tunnel-043: hand back every cap slot AND its registration in the
+        // process-global in-flight byte registry before clearing the maps.
+        foreach (self::$liveSockets as $connection) {
+            InFlightByteBudget::unregister($connection);
+        }
+
+        self::$liveSockets = [];
         self::$connServerIds = [];
         self::$liveConnections = [];
         self::$connMetricsIds = [];
