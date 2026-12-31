@@ -524,6 +524,7 @@ final class FederationFrameHandler
             $masterHubId,
             $nonce,
             ['library_shares', 'relay', 'admin_delegation'],
+            $peerId,
         );
 
         // Session row, peer-status write, shares and the connect-audit all
@@ -982,6 +983,7 @@ final class FederationFrameHandler
      * @param string              $masterHubId   This hub's UUID ('' when unconfigured).
      * @param string              $nonce         Fresh single-use handshake nonce.
      * @param array<string>       $capabilities  Supported federation features.
+     * @param string              $peerId        Local peer row the ACK rides (egress key).
      *
      * @return void
      */
@@ -991,6 +993,7 @@ final class FederationFrameHandler
         string $masterHubId,
         string $nonce,
         array $capabilities,
+        string $peerId,
     ): void {
         $keyPair = $this->keyManager->getOrCreateKeyPair();
         $signature = FederationHandshake::sign(
@@ -1010,6 +1013,38 @@ final class FederationFrameHandler
         ], JSON_THROW_ON_ERROR);
 
         $conn->send($payload);
+
+        // hub-tunnel-022 (S-tunnel-009): the master's own egress is charged at
+        // the send site, strlen of the exact buffer handed to send() — the
+        // same law the leaf's trackAndRecordOutbound() follows (the WS-layer
+        // framing overhead Workerman adds below is outside both).
+        $this->chargeMasterEgress($peerId, strlen($payload));
+    }
+
+    /**
+     * Charge master egress against the peer's session accumulator.
+     *
+     * hub-tunnel-022 (S-tunnel-009): the finding is that the master's
+     * ACK/push send sites recorded nothing, so federation byte accounting
+     * under-reported master egress while the leaf mirror row counted its own
+     * sends. Bytes land in the in-memory per-peer accumulator
+     * ({@see FederationSessionManager::recordBytesOutByPeerId()}) — no
+     * per-frame DB round-trip, the S-tunnel-009 law.
+     *
+     * Fail-quiet by the S-tunnel-27 byte-accounting barrier law: a lost tally
+     * must never cost the resident :8805 worker a frame it already wrote.
+     */
+    private function chargeMasterEgress(string $peerId, int $bytes): void
+    {
+        if ($peerId === '') {
+            return;
+        }
+
+        try {
+            $this->sessions->recordBytesOutByPeerId($peerId, $bytes);
+        } catch (Throwable) {
+            // Accounting is best-effort; the frame already crossed the wire.
+        }
     }
 
     /**
@@ -1071,6 +1106,12 @@ final class FederationFrameHandler
             // plus the federation head-byte seq law at the sending site).
             $frame = $this->encoder->encodeFederation(RelayFrameType::DATA, 0, $sharePayload);
             $conn->send($frame);
+
+            // hub-tunnel-022 (S-tunnel-009): master egress charged at the push
+            // send site too — strlen of the exact buffer handed to send()
+            // (the encoded relay frame, which is what the leaf's own
+            // trackAndRecordOutbound measures on its mirror), per chunk.
+            $this->chargeMasterEgress($targetPeerId, strlen($frame));
         }
     }
 

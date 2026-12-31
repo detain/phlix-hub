@@ -152,6 +152,21 @@ final class FederationWorker
     private static array $connClientIps = [];
 
     /**
+     * Map of connection ID => LOCAL peer row id, captured at WS-connect time
+     * (S-tunnel-009). The route segment carries the leaf's OWN hub uuid, but
+     * `federation_sessions.peer_id` is the master's local row PK — the two
+     * are different ids for the same link (the H-2 dual-address law
+     * getPeerById() exists to bridge). Inbound byte accounting must key on
+     * the row id or the accumulator entry matches no flush; the connect
+     * handler already resolves the row once per socket, so caching its PK
+     * costs zero extra queries. Absent (never set) only on sockets rejected
+     * before this stamp, which carry no accounted traffic.
+     *
+     * @var array<int, string>
+     */
+    private static array $connPeerIds = [];
+
+    /**
      * Inbound-connect limiter (master role), lazily resolved; null = the
      * container could not provide one → connect limiting fails OPEN
      * (unlimited), the deliberate trade-off of both sibling workers: a
@@ -715,6 +730,15 @@ final class FederationWorker
         }
 
         self::$connHubIds[$connId] = $hubId;
+        // S-tunnel-009: cache the LOCAL peer row PK the same once-per-socket
+        // the route id is cached (the row was just resolved above — zero extra
+        // queries). Inbound byte accounting keys on this, not on the route
+        // hub id: `federation_sessions.peer_id` is the master's row PK.
+        /** @var mixed $peerRowId */
+        $peerRowId = $peer['id'] ?? null;
+        if (is_string($peerRowId) && $peerRowId !== '') {
+            self::$connPeerIds[$connId] = $peerRowId;
+        }
         if ($clientIp !== null) {
             // S-tunnel-07 (phlix-hub-tunnel-041): the same trusted-IP value
             // that keyed the connect bucket above also keys the socket's
@@ -728,6 +752,7 @@ final class FederationWorker
                 WebSocketCloseFrame::reject($connection, self::CLOSE_INTERNAL);
                 unset(self::$connHubIds[$connId]);
                 unset(self::$connClientIps[$connId]);
+                unset(self::$connPeerIds[$connId]);
                 return;
             }
 
@@ -739,6 +764,7 @@ final class FederationWorker
             ]);
             unset(self::$connHubIds[$connId]);
             unset(self::$connClientIps[$connId]);
+            unset(self::$connPeerIds[$connId]);
             WebSocketCloseFrame::reject($connection, self::CLOSE_INTERNAL);
         }
     }
@@ -785,7 +811,14 @@ final class FederationWorker
             // S-tunnel-27: byte accounting at the master-side funnel, before
             // the budget gate — arrived bytes are received volume whatever
             // policy does with the frame. Fail-quiet by design.
-            $this->recordInboundBytes($hubId, strlen($data));
+            // S-tunnel-009: charged against the LOCAL peer row PK (the
+            // accumulator key the flush statements address), not the route
+            // hub id — see $connPeerIds. A socket whose stamp is missing (a
+            // row created after the connect read) dispatches UNCHARGED.
+            $peerRowId = self::$connPeerIds[spl_object_id($connection)] ?? null;
+            if (is_string($peerRowId) && $peerRowId !== '') {
+                $this->recordInboundBytes($peerRowId, strlen($data));
+            }
 
             $limiter = $this->frameLimiter();
             if ($limiter !== null) {
@@ -858,6 +891,7 @@ final class FederationWorker
         $hubId = self::$connHubIds[$connId] ?? null;
         unset(self::$connHubIds[$connId]);
         unset(self::$connClientIps[$connId]);
+        unset(self::$connPeerIds[$connId]);
 
         $controller = $this->resolveController();
         if ($controller === null) {
@@ -1151,12 +1185,14 @@ final class FederationWorker
     }
 
     /**
-     * Attribute one inbound :8805 frame's real wire bytes to its hub's live
-     * session row (S-tunnel-27, phlix-hub-tunnel-032/045). Frames before the
-     * handshake registers a session (and anything without a live row) simply
-     * count nowhere — the alternative was the reaper's +1 tick fiction.
+     * Attribute one inbound :8805 frame's real wire bytes to its peer's live
+     * session row (S-tunnel-27, phlix-hub-tunnel-032/045; S-tunnel-009: the
+     * bytes land in the in-memory accumulator keyed by the LOCAL peer row PK,
+     * which the flush writes onto `peer_id`). Frames before the handshake
+     * registers a session (and anything without a live row) simply count
+     * nowhere — the alternative was the reaper's +1 tick fiction.
      */
-    private function recordInboundBytes(string $hubId, int $bytes): void
+    private function recordInboundBytes(string $peerRowId, int $bytes): void
     {
         $manager = $this->sessionManager();
         if ($manager === null) {
@@ -1164,7 +1200,7 @@ final class FederationWorker
         }
 
         try {
-            $manager->recordBytesInByPeerId($hubId, $bytes);
+            $manager->recordBytesInByPeerId($peerRowId, $bytes);
         } catch (Throwable) {
             // Byte accounting is best-effort; the link and the frame's policy
             // handling must never hinge on it.
@@ -1182,5 +1218,6 @@ final class FederationWorker
     {
         self::$connHubIds = [];
         self::$connClientIps = [];
+        self::$connPeerIds = [];
     }
 }

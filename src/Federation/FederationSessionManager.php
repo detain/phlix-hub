@@ -69,6 +69,40 @@ class FederationSessionManager
      */
     private array $pendingHandshakes = [];
 
+    /**
+     * hub-tunnel-009 (S-tunnel-009): in-memory per-peer byte accumulator.
+     *
+     * peer_id => wire bytes not yet written to the session row's byte
+     * columns. This mirrors the relay sibling's design (RelaySessionManager
+     * $pendingBytesIn/$pendingBytesOut) exactly: the finding's own fix text
+     * pointed at it ("the relay tunnels accumulate in memory and flush
+     * periodically"). Keyed by PEER because the frame-path callers address by
+     * peer (the H-2 law) — keying by session would force the very
+     * resolveLiveSessionId() SELECT this step retires from the hot path.
+     *
+     * Flush sites (the EXISTING periodic/close paths — no new timer):
+     *   - {@see reapDeadSessions()}: the 60-second maintenance sweep, first
+     *     statement;
+     *   - {@see closeSession()}: the peer's tail lands before the alive=0
+     *     flip, so a close never loses the tail;
+     *   - {@see registerSession()}: a re-hello supersedes the old live row,
+     *     so the old session's tail lands on the OLD row before it dies;
+     *   - the federation heartbeat arms on both roles
+     *     ({@see FederationFrameHandler::handleHeartbeat()} master side and
+     *     FederationPeerManager::sendHeartbeat()/handleHeartbeat() leaf side)
+     *     each flush their peer's pending tail on the beat's own cadence.
+     *
+     * Attribution honesty: a flush UPDATE is guarded `alive = 1`, so bytes
+     * whose peer has no live row at flush time match nothing and drop — the
+     * same honest-unattributed outcome the per-frame resolve produced when it
+     * found no live row. A peer's entry is bounded (one per peer that ever
+     * flowed through this process) and cleared on every flush, including a
+     * zero-match one, so the map cannot grow without limit.
+     *
+     * @var array<string, array{sent: int, received: int}>
+     */
+    private array $pendingBytes = [];
+
     public function __construct(
         private readonly Connection $db,
         private readonly StructuredLogger $logger,
@@ -94,6 +128,11 @@ class FederationSessionManager
         // older attempt for this peer (re-hello without the old conn having
         // been closed out yet).
         $this->abandonHandshakesForPeer($peerId);
+
+        // hub-tunnel-009 (S-tunnel-009): the peer's pending byte tail lands
+        // on the OLD live row BEFORE the supersede flips it dead — a
+        // re-hello must not strand the previous session's tail.
+        $this->flushPendingBytes($peerId);
 
         // hub-tunnel-048 (S-tunnel-031): the three statements below are ONE
         // unit of work. Uncommitted, a mid-sequence failure skewed the rows —
@@ -188,12 +227,24 @@ class FederationSessionManager
      * whose WHERE clause is `id = :id`, so every heartbeat updated 0 rows
      * and the reaper killed live links after 60s.
      *
+     * hub-tunnel-009 (S-tunnel-009): the heartbeat is ALSO the in-process
+     * periodic flush for the per-peer byte accumulator. This is not a new
+     * timer — it is the beat every live link already sends (leaf: 15 s
+     * cadence both arms; master: the same frames it already answers) and it
+     * is the only periodic path that runs in the process OWNING the counters
+     * (the :8805 federation worker). The 60 s maintenance sweep in
+     * {@see reapDeadSessions()} flushes too, but that timer arms in the
+     * maintenance worker, a different process with its own (always empty)
+     * accumulator — the beat is what keeps master-side tallies fresh.
+     *
      * @param string $peerId Peer UUID whose alive session should be refreshed.
      *
      * @return bool True when a live session row was refreshed.
      */
     public function touchHeartbeatByPeerId(string $peerId): bool
     {
+        $this->flushPendingBytes($peerId);
+
         $sessionId = $this->resolveLiveSessionId($peerId);
         if ($sessionId === null) {
             return false;
@@ -280,60 +331,154 @@ class FederationSessionManager
     }
 
     /**
-     * Accumulate bytes received on the peer's LIVE session, addressed by peer.
+     * Accumulate bytes received on the peer's session, addressed by peer.
      *
      * S-tunnel-27: the master-side funnel (FederationWorker::onMessage) knows
      * only the remote hub id — same H-2 addressing law as
-     * {@see touchHeartbeatByPeerId()}. Returns false (fail-quiet) when the
-     * link has no live row yet: pre-session frames (e.g. the very
-     * `hub_hello` a ceremony starts with) are honestly UNATTRIBUTED — no row
-     * exists to own them, and inventing counts onto a later row would be the
-     * fabrication this step removed.
+     * {@see touchHeartbeatByPeerId()}.
      *
-     * Cost law: one extra SELECT + UPDATE per inbound frame, bounded by the
-     * :8805 frame limiter (120/60 s per peer) — the same round-trip shape the
-     * heartbeat touch already pays on this table.
+     * hub-tunnel-009 (S-tunnel-009): this used to pay a SELECT (the live-row
+     * resolve) plus an UPDATE per inbound frame. The per-frame round-trips are
+     * gone: the bytes land in {@see self::$pendingBytes} and reach the row at
+     * the next flush boundary (see the property's docblock for the named
+     * sites). Frames charged while the peer has no live row ride the
+     * accumulator too — they land on the row the ceremony mints if one opens
+     * before the next flush, and drop (zero-match, entry cleared) otherwise;
+     * either way they never fabricate onto a foreign row, which was the law
+     * the per-frame resolve enforced by finding nothing.
      *
      * @param string $peerId Peer UUID.
      * @param int    $bytes  Wire payload bytes of one arrived frame.
      *
-     * @return bool True when a live session row accumulated the bytes.
+     * @return void
      */
-    public function recordBytesInByPeerId(string $peerId, int $bytes): bool
+    public function recordBytesInByPeerId(string $peerId, int $bytes): void
     {
-        $sessionId = $this->resolveLiveSessionId($peerId);
-        if ($sessionId === null) {
-            return false;
-        }
-
-        $this->recordBytesIn($sessionId, $bytes);
-
-        return true;
+        $this->pendingBytes[$peerId]['received'] =
+            ($this->pendingBytes[$peerId]['received'] ?? 0) + $bytes;
     }
 
     /**
-     * Accumulate bytes sent on the peer's LIVE session, addressed by peer.
+     * Accumulate bytes sent on the peer's session, addressed by peer.
      *
      * S-tunnel-27: the leaf's FederationPeerManager cannot key by session id
      * — the $sessionId it keeps is the MASTER's row id and matches nothing in
      * this database (the H-2 comment at handleHeartbeat documents exactly
      * that). By-peer addressing is the only honest local sink.
      *
+     * hub-tunnel-009 (S-tunnel-009): in-memory since this step, same law and
+     * flush sites as {@see recordBytesInByPeerId()}. This is also the sink the
+     * master's own ACK/share-push send sites now charge
+     * (hub-tunnel-022, see FederationFrameHandler).
+     *
      * @param string $peerId Peer UUID.
      * @param int    $bytes  Wire payload bytes of one taken frame.
      *
-     * @return bool True when a live session row accumulated the bytes.
+     * @return void
      */
-    public function recordBytesOutByPeerId(string $peerId, int $bytes): bool
+    public function recordBytesOutByPeerId(string $peerId, int $bytes): void
     {
-        $sessionId = $this->resolveLiveSessionId($peerId);
-        if ($sessionId === null) {
+        $this->pendingBytes[$peerId]['sent'] =
+            ($this->pendingBytes[$peerId]['sent'] ?? 0) + $bytes;
+    }
+
+    /**
+     * Write the accumulated per-peer byte totals to the live session rows.
+     *
+     * hub-tunnel-009 (S-tunnel-009): one `alive = 1`-guarded UPDATE per peer
+     * that has pending bytes, zero SELECTs — the composite predicate rides
+     * the idx_peer_alive(peer_id, alive) index (migration 028) the same way
+     * the old per-frame resolve did. The entry is cleared whether or not the
+     * UPDATE matched a row: a peer with no live session is the honest
+     * unattributed case, and clearing is what bounds the map.
+     *
+     * Fail-quiet by the byte-accounting barrier law (S-tunnel-27): a lost
+     * tally is cheaper than a dead resident process or a broken lifecycle
+     * write. A flush failure warns once per call with the peer count.
+     *
+     * @param string|null $peerId Peer to flush, or null to flush every peer
+     *                            with pending bytes.
+     *
+     * @return int Number of UPDATE statements issued (test seam + log detail).
+     */
+    public function flushPendingBytes(?string $peerId = null): int
+    {
+        if ($peerId === null) {
+            return $this->flushAllPendingBytes();
+        }
+
+        $pending = $this->pendingBytes[$peerId] ?? null;
+        if ($pending === null) {
+            return 0;
+        }
+
+        unset($this->pendingBytes[$peerId]);
+
+        return $this->writePeerByteTotals($peerId, $pending) ? 1 : 0;
+    }
+
+    /**
+     * Flush every peer with pending bytes. See {@see flushPendingBytes()}.
+     *
+     * @return int Number of UPDATE statements issued.
+     */
+    private function flushAllPendingBytes(): int
+    {
+        if ($this->pendingBytes === []) {
+            return 0;
+        }
+
+        $pending = $this->pendingBytes;
+        $this->pendingBytes = [];
+
+        $written = 0;
+        foreach ($pending as $peerId => $totals) {
+            if ($this->writePeerByteTotals($peerId, $totals)) {
+                ++$written;
+            }
+        }
+
+        return $written;
+    }
+
+    /**
+     * One peer's accumulated totals as a single guarded UPDATE.
+     *
+     * @param array{sent?: int, received?: int} $totals
+     *
+     * @return bool True when the statement ran (regardless of rows matched).
+     */
+    private function writePeerByteTotals(string $peerId, array $totals): bool
+    {
+        $sent    = $totals['sent'] ?? 0;
+        $received = $totals['received'] ?? 0;
+        if ($sent === 0 && $received === 0) {
             return false;
         }
 
-        $this->recordBytesOut($sessionId, $bytes);
+        try {
+            $this->db->query(
+                'UPDATE federation_sessions
+                 SET bytes_sent = bytes_sent + :sent, bytes_received = bytes_received + :received
+                 WHERE peer_id = :peer_id AND alive = 1',
+                [
+                    'sent'     => $sent,
+                    'received' => $received,
+                    'peer_id'  => $peerId,
+                ],
+            );
 
-        return true;
+            return true;
+        } catch (\Throwable $e) {
+            $this->logger->warning('Federation byte flush failed; tally for this window dropped', [
+                'peer_id' => $peerId,
+                'sent'    => $sent,
+                'received' => $received,
+                'error'   => $e->getMessage(),
+            ]);
+
+            return false;
+        }
     }
 
     /**
@@ -358,6 +503,16 @@ class FederationSessionManager
 
         /** @var mixed $peerId */
         $peerId = $rows[0]['peer_id'] ?? null;
+
+        // hub-tunnel-009 (S-tunnel-009) close path: the peer's pending byte
+        // tail lands on this row while it is still alive = 1 — a close that
+        // skipped the flush would lose the tail between the last heartbeat
+        // and teardown. Guarded on the live flip below: a losing double-close
+        // arm flushes nothing new because the winning arm already cleared
+        // this peer's entry (and the UPDATE is alive=1-guarded either way).
+        if (is_string($peerId) && $peerId !== '') {
+            $this->flushPendingBytes($peerId);
+        }
 
         // hub-tunnel-051 (S-tunnel-031): `alive = 1` makes the UPDATE a state
         // guard, and MySQL's rowCount reports CHANGED rows — so the second
@@ -546,11 +701,11 @@ class FederationSessionManager
      * payload accumulators from registration onward (fed by the byte sinks —
      * recordBytesOut/In and the by-peer forms). Zero now honestly means
      * "nothing attributed to this session yet": frames that crossed the wire
-     * before the row existed are unattributed, and MASTER-role rows still
-     * show bytes_sent = 0 because the master's outbound send sites live in
-     * FederationFrameHandler, outside the sink wiring this step funded.
-     * They were ALWAYS wrong before (one fabricated byte per heartbeat);
-     * they are now partial and truthful.
+     * before the row existed ride the in-memory accumulator (S-tunnel-009)
+     * and land at the next flush, or drop unattributed when the peer has no
+     * live row by then. The master-role gap hub-tunnel-022 charged — the
+     * master's own ACK/share-push send sites charged nothing — is closed:
+     * FederationFrameHandler feeds recordBytesOutByPeerId at both sites.
      *
      * @param string $peerId Peer UUID.
      *
@@ -604,6 +759,13 @@ class FederationSessionManager
      */
     public function reapDeadSessions(int $thresholdSeconds = 60): int
     {
+        // hub-tunnel-009 (S-tunnel-009): the existing 60 s periodic sweep is a
+        // named flush boundary — every peer's pending tail lands (alive-guarded
+        // UPDATEs, one per pending peer) before the reap SELECT decides which
+        // rows are dead. See the $pendingBytes docblock for why the heartbeat
+        // arm, not this timer, is the flush that runs where the counters live.
+        $this->flushPendingBytes();
+
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
             'SELECT id, peer_id FROM federation_sessions

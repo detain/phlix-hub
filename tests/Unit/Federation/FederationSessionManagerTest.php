@@ -739,54 +739,279 @@ final class FederationSessionManagerTest extends TestCase
     }
 
     /**
-     * S-tunnel-27 (phlix-hub-tunnel-045): the peer-id byte sink resolves the live
-     * session row first, then accumulates the REAL frame size — the two statements
-     * the leaf/master wiring depends on.
+     * hub-tunnel-009 (S-tunnel-009) — THE LOAD-BEARING QUERY-COUNT PIN.
+     *
+     * The finding was a SELECT (live-row resolve) + UPDATE PER inbound frame.
+     * A scripted N-frame exchange now touches the byte columns ZERO times in
+     * steady state: every charge lands in the in-memory accumulator. The
+     * first flush boundary (a heartbeat) writes the whole window in ONE
+     * guarded UPDATE — so the statement count is 0 across N frames and
+     * exactly 1 across the flush, never N. This is the real write path: the
+     * DB double counts every query() the manager issues.
      */
-    public function testRecordBytesOutByPeerIdResolvesLiveRowThenAccumulates(): void
+    public function testSteadyStateFrameExchangeIssuesZeroByteQueriesUntilFlush(): void
     {
-        $sqls = [];
-        $binds = [];
+        $queries = [];
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(
-            function (string $sql, array $params) use (&$sqls, &$binds): array {
-                $sqls[] = $sql;
-                $binds[] = $params;
-                if (str_contains($sql, 'SELECT')) {
+            /** @param array<string, mixed>|null $params */
+            function (string $sql, ?array $params = null) use (&$queries): array {
+                $queries[] = [$sql, $params];
+                if (str_contains($sql, 'SELECT id FROM federation_sessions')) {
                     return [['id' => 'sess-live-1']];
                 }
                 return [];
-            }
+            },
         );
-        $db->expects(self::exactly(2))->method('query');
 
         $manager = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
 
-        self::assertTrue($manager->recordBytesOutByPeerId('peer-1', 4820));
+        // 10 inbound frames + 10 outbound ACKs on the same peer: the OLD shape
+        // paid 20 SELECTs + 20 UPDATEs. The accumulator pays NOTHING here.
+        for ($i = 0; $i < 10; $i++) {
+            $manager->recordBytesInByPeerId('peer-1', 482);
+            $manager->recordBytesOutByPeerId('peer-1', 120);
+        }
 
-        self::assertStringContainsString('SELECT id FROM federation_sessions', $sqls[0]);
-        self::assertSame(['peer_id' => 'peer-1'], $binds[0]);
-        self::assertStringContainsString('bytes_sent = bytes_sent + :bytes', $sqls[1]);
-        self::assertSame(4820, $binds[1]['bytes'], 'the wire strlen is the bound volume — never a tick');
-        self::assertSame('sess-live-1', $binds[1]['id']);
+        $byteQueries = $this->byteColumnQueries($queries);
+        self::assertSame(
+            0,
+            $byteQueries,
+            'steady-state frames must not touch the byte columns once per frame',
+        );
+
+        // The heartbeat is the periodic flush boundary. It issues the resolve
+        // SELECT + touch UPDATE it always did, PLUS exactly one accumulator
+        // UPDATE carrying the WHOLE window's totals (in+out), not per-frame.
+        $beforeFlush = count($queries);
+        self::assertTrue($manager->touchHeartbeatByPeerId('peer-1'));
+
+        $flushWindow = array_slice($queries, $beforeFlush);
+        $accumUpdates = array_values(array_filter(
+            $flushWindow,
+            static fn (array $c): bool => str_contains($c[0], 'bytes_sent = bytes_sent + :sent')
+                && str_contains($c[0], 'bytes_received = bytes_received + :received'),
+        ));
+
+        self::assertCount(1, $accumUpdates, 'one flush UPDATE carries the entire window, never 20');
+        $flushParams = $accumUpdates[0][1];
+        self::assertIsArray($flushParams);
+        self::assertSame(1200, $flushParams['sent'], 'sum of the 10 outbound charges');
+        self::assertSame(4820, $flushParams['received'], 'sum of the 10 inbound charges');
+        self::assertSame('peer-1', $flushParams['peer_id']);
+        self::assertStringContainsString('AND alive = 1', $accumUpdates[0][0], 'flush is guarded on the live row');
     }
 
     /**
-     * Frames arriving before the handshake registers a session (and rows already
-     * marked dead) count nowhere: one SELECT, no UPDATE, honest false
-     * (S-tunnel-27 — the alternative was silent fabrication).
+     * hub-tunnel-009 (S-tunnel-009) — PER-PEER ISOLATION (the classic bug).
+     *
+     * Two peers charged different volumes must flush their OWN totals, not a
+     * global sum. A shared accumulator (or a flush that forgot the peer_id
+     * bind) is exactly the cross-contamination this pins against.
      */
-    public function testRecordBytesInByPeerIdFalseWithoutLiveSession(): void
+    public function testPerPeerTotalsAreIsolatedAcrossAFlush(): void
     {
+        /** @var list<array{0: string, 1: array<string, mixed>|null}> $queries */
+        $queries = [];
         $db = $this->createMock(Connection::class);
-        $db->expects(self::once())
-            ->method('query')
-            ->with(self::callback(fn (string $sql): bool => str_contains($sql, 'SELECT id FROM federation_sessions')))
-            ->willReturn([]);
+        $db->method('query')->willReturnCallback(
+            /** @param array<string, mixed>|null $params */
+            function (string $sql, ?array $params = null) use (&$queries): array {
+                $queries[] = [$sql, $params];
+                return [];
+            },
+        );
 
         $manager = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
 
-        self::assertFalse($manager->recordBytesInByPeerId('peer-1', 512));
+        $manager->recordBytesInByPeerId('peer-a', 1000);
+        $manager->recordBytesOutByPeerId('peer-a', 250);
+        $manager->recordBytesInByPeerId('peer-b', 77);
+        $manager->recordBytesOutByPeerId('peer-b', 9999);
+
+        // Flush everything (the reapDeadSessions sweep path does exactly this).
+        $written = $manager->flushPendingBytes();
+        self::assertSame(2, $written, 'one UPDATE per peer that had pending bytes');
+
+        $byPeer = [];
+        foreach ($queries as [$sql, $params]) {
+            if (str_contains($sql, 'bytes_sent = bytes_sent + :sent')) {
+                self::assertIsArray($params);
+                $byPeer[$params['peer_id']] = [$params['sent'], $params['received']];
+            }
+        }
+
+        self::assertSame(
+            ['peer-a' => [250, 1000], 'peer-b' => [9999, 77]],
+            $byPeer,
+            'each peer flushes its own totals — never a global sum',
+        );
+    }
+
+    /**
+     * hub-tunnel-009 (S-tunnel-009) — CLOSE-PATH FLUSH (the tail must not be
+     * lost). A close between the last heartbeat and teardown must write the
+     * pending tail onto the still-alive row before the alive=0 flip.
+     */
+    public function testCloseSessionFlushesPendingTailBeforeTheDeadFlip(): void
+    {
+        /** @var list<array{0: string, 1: array<string, mixed>|null}> $queries */
+        $queries = [];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param array<string, mixed>|null $params */
+            function (string $sql, ?array $params = null) use (&$queries): int|array {
+                $queries[] = [$sql, $params];
+                if (str_contains($sql, 'SELECT peer_id FROM federation_sessions')) {
+                    return [['peer_id' => 'peer-tail']];
+                }
+                if (str_contains($sql, 'UPDATE federation_sessions') && str_contains($sql, 'alive = 0')) {
+                    return 1; // guarded close flips the live row
+                }
+                return 0;
+            },
+        );
+
+        $logger = $this->createMock(StructuredLogger::class);
+        $manager = new FederationSessionManager($db, $logger);
+
+        $manager->recordBytesInByPeerId('peer-tail', 4096);
+        $manager->recordBytesOutByPeerId('peer-tail', 2048);
+
+        $manager->closeSession('sess-tail');
+
+        // The accumulator UPDATE must appear BEFORE the alive=0 flip, and must
+        // carry the tail totals.
+        $flushIndex = null;
+        $deadFlipIndex = null;
+        foreach ($queries as $i => [$sql, $params]) {
+            if (str_contains($sql, 'bytes_sent = bytes_sent + :sent')) {
+                $flushIndex = $i;
+                self::assertIsArray($params);
+                self::assertSame(2048, $params['sent']);
+                self::assertSame(4096, $params['received']);
+                self::assertSame('peer-tail', $params['peer_id']);
+            }
+            if (str_contains($sql, 'SET alive = 0 WHERE id = :id AND alive = 1')) {
+                $deadFlipIndex = $i;
+            }
+        }
+
+        self::assertNotNull($flushIndex, 'close must flush the pending tail');
+        self::assertNotNull($deadFlipIndex, 'close must still flip the row dead');
+        self::assertLessThan($deadFlipIndex, $flushIndex, 'the tail lands while the row is still alive');
+    }
+
+    /**
+     * hub-tunnel-009 (S-tunnel-009): a re-hello (registerSession) flushes the
+     * OLD session's pending tail before the supersede retires it, so the
+     * previous link's bytes are never stranded on a row about to go dead.
+     */
+    public function testRegisterSessionFlushesPriorTailBeforeSupersede(): void
+    {
+        /** @var list<array{0: string, 1: array<string, mixed>|null}> $queries */
+        $queries = [];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param array<string, mixed>|null $params */
+            function (string $sql, ?array $params = null) use (&$queries): array {
+                $queries[] = [$sql, $params];
+                return [];
+            },
+        );
+        $db->method('beginTrans')->willReturnSelf();
+        $db->method('commitTrans')->willReturnSelf();
+
+        $logger = $this->createMock(StructuredLogger::class);
+        $manager = new FederationSessionManager($db, $logger);
+
+        // Bytes accrued against the peer's (about-to-be-superseded) session.
+        $manager->recordBytesOutByPeerId('peer-123', 512);
+
+        $manager->registerSession('peer-123');
+
+        $supersedeIndex = null;
+        $flushIndex = null;
+        foreach ($queries as $i => [$sql, $params]) {
+            if (str_contains($sql, 'SET alive = 0 WHERE peer_id')) {
+                $supersedeIndex = $i;
+            }
+            if (str_contains($sql, 'bytes_sent = bytes_sent + :sent')) {
+                $flushIndex = $i;
+                self::assertIsArray($params);
+                self::assertSame(512, $params['sent']);
+            }
+        }
+
+        self::assertNotNull($flushIndex, 'registerSession flushes the prior tail');
+        self::assertNotNull($supersedeIndex, 'the supersede UPDATE still runs');
+        self::assertLessThan($supersedeIndex, $flushIndex, 'the tail lands before the old row is marked dead');
+    }
+
+    /**
+     * Regression pin (S-tunnel-27, phlix-hub-tunnel-045) reframed for the
+     * accumulator: the by-peer outbound sink no longer resolves a live row per
+     * frame — it only stages the bytes. The flush (exercised above) is what
+     * touches the row.
+     */
+    public function testRecordBytesOutByPeerIdStagesInMemoryWithoutQuery(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $db->expects(self::never())->method('query');
+
+        $manager = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
+
+        // void return, zero DB calls — the whole point of the step.
+        $manager->recordBytesOutByPeerId('peer-1', 4820);
+    }
+
+    /**
+     * Frames charged before any live row exists ride the accumulator and are
+     * dropped (entry cleared, no query) at the next flush when the peer still
+     * has no live session — the honest-unattributed outcome, now paid in
+     * memory rather than a per-frame SELECT that found nothing.
+     */
+    public function testUnattributedPeerBytesAreClearedOnFlushWithoutThrowing(): void
+    {
+        $queries = 0;
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param array<string, mixed>|null $params */
+            function (string $sql, ?array $params = null) use (&$queries): array {
+                $queries++;
+                return [];
+            },
+        );
+
+        $manager = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
+        $manager->recordBytesInByPeerId('peer-ghost', 512);
+
+        // A heartbeat flush for a peer with no live row: the flush UPDATE runs
+        // once (guarded alive=1, matches nothing) and the entry is cleared.
+        self::assertFalse($manager->touchHeartbeatByPeerId('peer-ghost'));
+
+        // The accumulator is empty now: a second flush issues nothing.
+        $afterFirst = $queries;
+        self::assertSame(0, $manager->flushPendingBytes('peer-ghost'), 'entry cleared even on a zero-match flush');
+        self::assertSame($afterFirst, $queries, 'a cleared peer must not re-flush');
+    }
+
+    /**
+     * Count only the statements that write the byte columns (the per-frame
+     * cost the finding is about), ignoring lifecycle/heartbeat reads.
+     *
+     * @param list<array{0: string, 1: array<string, mixed>|null}> $queries
+     */
+    private function byteColumnQueries(array $queries): int
+    {
+        $n = 0;
+        foreach ($queries as [$sql, $params]) {
+            if (str_contains($sql, 'bytes_sent') || str_contains($sql, 'bytes_received')) {
+                $n++;
+            }
+        }
+
+        return $n;
     }
 
     /**
@@ -803,13 +1028,13 @@ final class FederationSessionManagerTest extends TestCase
                 if (str_contains($sql, 'SELECT id FROM federation_sessions')) {
                     return [['id' => 'sess-1']];
                 }
-                if (str_contains($sql, 'bytes_sent = bytes_sent + :bytes')) {
-                    $row['bytes_sent'] += (int) $params['bytes'];
+                if (str_contains($sql, 'bytes_sent = bytes_sent + :sent')) {
+                    $row['bytes_sent'] += (int) $params['sent'];
                 }
-                if (str_contains($sql, 'bytes_received = bytes_received + :bytes')) {
-                    $row['bytes_received'] += (int) $params['bytes'];
+                if (str_contains($sql, 'bytes_received = bytes_received + :received')) {
+                    $row['bytes_received'] += (int) $params['received'];
                 }
-                if (str_contains($sql, 'UPDATE federation_sessions')) {
+                if (str_contains($sql, 'UPDATE federation_sessions') && !str_contains($sql, 'bytes_')) {
                     $row['last_heartbeat_at'] = 'NOW()';
                 }
                 return [];
@@ -828,9 +1053,11 @@ final class FederationSessionManagerTest extends TestCase
     }
 
     /**
-     * Acceptance ceremony (S-tunnel-27): a bounded pair of real handshake/share
-     * frames flows through the peer-id sinks and the recorded volumes equal the
-     * exact sum of strlen() on the wire — byte-for-byte, no approximations.
+     * Acceptance ceremony (S-tunnel-27 + S-tunnel-009): a bounded pair of real
+     * handshake/share frames flows through the peer-id sinks and, once the
+     * window flushes, the recorded volumes equal the exact sum of strlen() on
+     * the wire — byte-for-byte, no approximations. The accumulator is the
+     * staging ground; the flush is what lands it.
      */
     public function testCeremonyVolumesMatchRealWireBytesExactly(): void
     {
@@ -849,11 +1076,11 @@ final class FederationSessionManagerTest extends TestCase
                 if (str_contains($sql, 'SELECT id FROM federation_sessions')) {
                     return [['id' => 'sess-1']];
                 }
-                if (str_contains($sql, 'bytes_sent = bytes_sent + :bytes')) {
-                    $accumulated['bytes_sent'] += (int) $params['bytes'];
+                if (str_contains($sql, 'bytes_sent = bytes_sent + :sent')) {
+                    $accumulated['bytes_sent'] += (int) $params['sent'];
                 }
-                if (str_contains($sql, 'bytes_received = bytes_received + :bytes')) {
-                    $accumulated['bytes_received'] += (int) $params['bytes'];
+                if (str_contains($sql, 'bytes_received = bytes_received + :received')) {
+                    $accumulated['bytes_received'] += (int) $params['received'];
                 }
                 return [];
             }
@@ -865,9 +1092,15 @@ final class FederationSessionManagerTest extends TestCase
         self::assertNotSame('', $sessionId, 'the ceremony row must carry a real id');
 
         foreach ($outbound as $frame) {
-            self::assertTrue($manager->recordBytesOutByPeerId('peer-1', strlen($frame)));
+            $manager->recordBytesOutByPeerId('peer-1', strlen($frame));
         }
-        self::assertTrue($manager->recordBytesInByPeerId('peer-1', strlen($inbound)));
+        $manager->recordBytesInByPeerId('peer-1', strlen($inbound));
+
+        // Steady state: nothing on the byte columns yet.
+        self::assertSame(0, $accumulated['bytes_sent'], 'no per-frame write before the flush');
+
+        // The flush boundary lands the whole window.
+        $manager->flushPendingBytes('peer-1');
 
         self::assertSame(array_sum(array_map('strlen', $outbound)), $accumulated['bytes_sent']);
         self::assertSame(strlen($inbound), $accumulated['bytes_received']);

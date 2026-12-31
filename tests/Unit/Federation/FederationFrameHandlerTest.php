@@ -630,6 +630,88 @@ final class FederationFrameHandlerTest extends TestCase
     }
 
     /**
+     * hub-tunnel-022 (S-tunnel-009): the master's OWN egress is charged at
+     * BOTH send sites — the signed `hub_hello_ack` (HELLO leg) and the
+     * deferred share push (HELLO_AUTH leg). Pre-fix the master recorded
+     * nothing, so federation accounting under-reported master out-bytes while
+     * the leaf mirror row counted its own sends. The charged volume is strlen
+     * of the exact buffer handed to send(), keyed to the LOCAL peer row id
+     * ('peer-1'), and it lands in the in-memory sink (zero per-frame DB).
+     */
+    public function testMasterEgressIsChargedAtAckAndSharePushSendSites(): void
+    {
+        $leafKp = sodium_crypto_sign_keypair();
+        $peer = $this->ceremonyPeer(sodium_crypto_sign_publickey($leafKp));
+
+        /** @var array<string, array{peer_id:string,nonce:string}> $pending */
+        $pending = [];
+        $sessions = $this->sessionWithHandshakeState($pending);
+
+        /** @var list<array{0: string, 1: int}> $egressCharges peer => strlen */
+        $egressCharges = [];
+        $sessions->method('recordBytesOutByPeerId')->willReturnCallback(
+            static function (string $peerId, int $bytes) use (&$egressCharges): void {
+                $egressCharges[] = [$peerId, $bytes];
+            },
+        );
+
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerByPublicKey')->willReturn($peer);
+        $hubRepo->method('getPeerById')->willReturn($peer);
+        $hubRepo->method('getHubConfig')->willReturn(['id' => 'master-hub-1']);
+        $hubRepo->method('setPeerLeafHubId');
+        $hubRepo->method('updatePeerStatus');
+
+        $shares = $this->createMock(FederationLibraryShareRepository::class);
+        $shares->method('getActiveOutgoingSharesForPeer')->willReturn([[
+            'id' => 'share-1',
+            'peer_id' => 'LOCAL-MASTER-ROW-ID',
+            'library_id' => 'lib-1',
+            'library_name' => 'Movies',
+            'permission' => 'read',
+            'status' => 'active',
+        ]]);
+
+        $conn = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+
+        $handler = $this->handler($hubRepo, $sessions, $shares);
+
+        // HELLO → signed ACK. The ACK send must charge egress once.
+        self::assertNull($handler->handleTextFrame('leaf-hub-1', $this->helloText($peer), $conn));
+        self::assertCount(1, $egressCharges, 'the ACK send site charges master egress');
+        self::assertSame('peer-1', $egressCharges[0][0], 'egress keyed to the LOCAL peer row id');
+        $ackBytes = $egressCharges[0][1];
+        $ackFrames = $this->textFramesOf($conn);
+        self::assertNotSame([], $ackFrames);
+        self::assertSame(
+            strlen($ackFrames[count($ackFrames) - 1]),
+            $ackBytes,
+            'charged volume == strlen of the exact ACK buffer handed to send()',
+        );
+
+        // HELLO_AUTH → deferred share push. The push send site charges too.
+        $ack = $this->lastAckOf($conn);
+        $auth = $this->helloAuthJson(
+            self::frameStringField($ack, 'session_id'),
+            self::frameStringField($ack, 'nonce'),
+            'leaf-hub-1',
+            sodium_crypto_sign_secretkey($leafKp),
+        );
+        self::assertNull($handler->handleTextFrame('leaf-hub-1', $auth, $conn));
+
+        self::assertCount(2, $egressCharges, 'the share-push send site charges master egress as well');
+        self::assertSame('peer-1', $egressCharges[1][0]);
+        $pushed = $this->binaryFramesOf($conn);
+        self::assertCount(1, $pushed);
+        self::assertSame(
+            strlen($pushed[0]),
+            $egressCharges[1][1],
+            'charged volume == strlen of the encoded push frame, not the pre-framing payload',
+        );
+    }
+
+    /**
      * Multi-leaf misdelivery regression: an active share targeted at peer A
      * must never be pushed to leaf B. After B's ceremony completes, the repo
      * is consulted with B's LOCAL row id and returns nothing.
