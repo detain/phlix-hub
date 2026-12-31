@@ -1380,7 +1380,19 @@ final class HubServicesProvider implements ServiceProviderInterface
             // never blocking, no coroutine fork).
             VersionMarkerFetcherInterface::class => factory(
                 static function (): AsyncVersionMarkerFetcher {
-                    return new AsyncVersionMarkerFetcher(self::updatesInt('timeout_seconds', 10));
+                    // S-tunnel-046 (finding hub-tunnel-031): the marker dial
+                    // shares the federation leaf dial's shape — Workerman
+                    // dials only the first getaddrinfo answer, so a
+                    // black-holed AAAA poisons every fetch regardless of the
+                    // A record. Wire the SAME system resolver the federation
+                    // dial uses (one resolver implementation, two cure sites)
+                    // so a transport error rotates to the next family,
+                    // bounded, with the TLS identity pinned by peer_name.
+                    return new AsyncVersionMarkerFetcher(
+                        self::updatesInt('timeout_seconds', 10),
+                        null,
+                        [FederationPeerManager::class, 'systemDialAddresses'],
+                    );
                 },
             ),
 
@@ -1700,6 +1712,13 @@ final class HubServicesProvider implements ServiceProviderInterface
                     // consumer fails closed when unwired, so production must
                     // (and here does) wire it.
                     static fn (string $userId): bool => $users->userExists($userId),
+                    // S-tunnel-046 (finding hub-tunnel-031): the leaf dial
+                    // rotates to the NEXT ADDRESS FAMILY when the first
+                    // getaddrinfo answer fails or black-holes (bounded,
+                    // TLS posture pinned per-peer by the tunnel-003 mandate
+                    // across every leg). Production resolves through the
+                    // class's own system resolver.
+                    [FederationPeerManager::class, 'systemDialAddresses'],
                 );
             })->parameter('hubRepo', get(FederationHubRepository::class))
                 ->parameter('sessions', get(FederationSessionManager::class))

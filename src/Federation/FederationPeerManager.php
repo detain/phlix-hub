@@ -85,6 +85,19 @@ use Workerman\Timer;
  *      reset-or-replaced nowhere else, and onClose is not guaranteed on
  *      every teardown path, so the establish seam is the convergence
  *      point of all generation transitions)
+ *   9. Address-family fallback (S-tunnel-046, finding hub-tunnel-031):
+ *      Workerman's AsyncTcpConnection dials ONLY the first getaddrinfo
+ *      answer, so a black-holed AAAA (dead IPv6 route/POP) strands the
+ *      leaf link forever even though the A record is reachable. When a
+ *      dial resolver is wired, a hostname target resolves its answers
+ *      once per dial cycle, the FIRST answer is dialed as a pinned
+ *      literal, and every connect-stage failure rotates to the next
+ *      family — bounded by DIAL_FAMILY_ROTATION_MAX legs per cycle, then
+ *      the normal backoff ladder. The rotation NEVER re-decides the TLS
+ *      posture: every leg rides the transport + ssl stream context the
+ *      mandate-built plan chose (peer_name keeps naming the configured
+ *      host, so cert verification survives the address swap) — a
+ *      mandated-TLS dial can never be downgraded by a family fallback.
  *
  * ## The leaf link has exactly ONE owning process (review hub__asphp Critical)
  *
@@ -124,6 +137,34 @@ class FederationPeerManager
     private const int HELLO_ACK_TIMEOUT_SECONDS = 10;
 
     /**
+     * S-tunnel-046 (finding hub-tunnel-031): hard bound on the pinned-address
+     * legs ONE dial cycle may attempt before handing the failure to the
+     * normal backoff ladder. Rotation exists because Workerman's
+     * AsyncTcpConnection dials ONLY the first getaddrinfo answer — a
+     * black-holed AAAA would otherwise strand the link forever even though
+     * the A record answers. The bound is what keeps the cure from becoming
+     * an infinite retry loop when EVERY family is dead: at most this many
+     * legs per cycle, then the ladder (which already caps at
+     * {@see self::RECONNECT_DELAY_CAP_SECONDS}).
+     */
+    public const int DIAL_FAMILY_ROTATION_MAX_LEGS = 4;
+
+    /**
+     * S-tunnel-046: how long one pinned-address leg may sit un-connected
+     * before it is declared a black hole and the cycle rotates to the next
+     * family. A refused port fails faster than this (the vendor's own
+     * CONNECT_FAIL event); this timer exists for the SYN-dropped shape,
+     * which never answers at all (the OS would retry for ~2 minutes, so
+     * without this bound a dead first family strands the link). The gate
+     * closes at TCP establishment (markDialLegConnected fires from onConnect,
+     * BEFORE the TLS/WS handshake), so this bounds the connect RTT only —
+     * 5s is comfortably above a healthy master's TCP handshake (including
+     * one SYN retransmit) and far below the OS black-hole timeout.
+     * One-shot per leg, cancelled the moment onConnect fires.
+     */
+    public const float DIAL_CONNECT_TIMEOUT_SECONDS = 5.0;
+
+    /**
      * Upper bound of the reconnect backoff ladder (seconds) — 5, 10, 20, 40,
      * then held here. ALSO the parked cadence during a
      * `federation.enabled=false` window: the reconnect tick's disabled branch
@@ -142,6 +183,63 @@ class FederationPeerManager
      * @var AsyncTcpConnection|null
      */
     private ?AsyncTcpConnection $masterConnection = null;
+
+    /**
+     * S-tunnel-046: the pinned-address legs of the CURRENT dial cycle, in
+     * try order (leg 0 = the resolver's first answer, the same address
+     * today's unpinned dial reaches). Empty array = a single unpinned leg
+     * (no resolver wired, an IP-literal host, or a resolver miss) — exactly
+     * the pre-cure shape. Every leg carries the SAME transport and
+     * socket_context as the mandate-built plan: rotation swaps the ADDRESS,
+     * never the TLS posture (tunnel-003 law).
+     *
+     * @var list<array{uri: string, transport: string, socket_context: array<string, mixed>}>
+     */
+    private array $dialLegs = [];
+
+    /**
+     * S-tunnel-046: index of the leg currently in flight within
+     * {@see self::$dialLegs}. Reset to 0 by every new dial cycle.
+     */
+    private int $dialLegIndex = 0;
+
+    /**
+     * S-tunnel-046: cross-cycle rotation cursor. Each EXHAUSTED cycle (every
+     * pinned leg failed at CONNECT) advances it by one, so the next cycle
+     * starts at the NEXT candidate family instead of re-burning a full
+     * bounded ladder on the same black-holed first answer forever. Reset to
+     * 0 by a VERIFIED handshake (the cursor then points at a family that
+     * demonstrably works) and by a deliberate disconnect.
+     */
+    private int $dialFamilyOffset = 0;
+
+    /**
+     * S-tunnel-046: count of successful family rotations this process has
+     * performed (diagnostics — a rising count names a first answer that is
+     * chronically dead).
+     */
+    private int $dialFamilyRotations = 0;
+
+    /**
+     * S-tunnel-046: the hub config row the current dial cycle rides, kept
+     * so a rotated leg re-arms the same hello callback without re-reading.
+     *
+     * @var array<string, mixed>
+     */
+    private array $dialHubConfig = [];
+
+    /**
+     * S-tunnel-046: true once the CURRENT leg's onConnect fired. The
+     * rotation gate: only a CONNECT-stage failure (never a link that came
+     * up and later died, nor a HELLO_ACK zombie) may walk to the next
+     * family.
+     */
+    private bool $dialHandshakeStarted = false;
+
+    /**
+     * S-tunnel-046: one-shot black-hole timer id for the current leg.
+     */
+    private ?int $dialConnectTimerId = null;
 
     /**
      * Review hub__asphp (Critical): does THIS process own the leaf link?
@@ -537,6 +635,13 @@ class FederationPeerManager
     private readonly ?\Closure $localUserProbe;
 
     /**
+     * S-tunnel-046: the address-family resolver seam in stored form.
+     *
+     * @var (\Closure(string): list<string>)|null
+     */
+    private readonly ?\Closure $dialAddressResolver;
+
+    /**
      * @param FederationHubRepository            $hubRepo       Hub + peer repository.
      * @param FederationSessionManager           $sessions      Federation session manager.
      * @param FederationLibraryShareRepository $libraryShares Library shares repository.
@@ -564,6 +669,19 @@ class FederationPeerManager
      *        dangling-row write path (the column has no FK to catch it). Typed
      *        `?callable` rather than `mixed`: the engine validates callability
      *        once here and the seam is stored as a `?\Closure` (hub-tunnel-065).
+     * @param (callable(string): list<string>)|null $dialAddressResolver
+     *        S-tunnel-046 seam over the resolver the family fallback dials
+     *        through: given the configured peer HOST, it returns the address
+     *        candidates in try order (first element = the address today's
+     *        unpinned dial reaches; IPv6 addresses bare, without brackets).
+     *        Null (every pre-cure construction site and every unit test that
+     *        does not inject one) keeps the historical single-shot dial:
+     *        Workerman dials whatever its own getaddrinfo picks first and
+     *        nothing rotates. Production wires
+     *        {@see self::systemDialAddresses()} (HubServicesProvider). Typed
+     *        `?callable` rather than `mixed`: the engine validates callability
+     *        once here and the seam is stored as a `?\Closure`
+     *        (hub-tunnel-065).
      */
     public function __construct(
         private readonly FederationHubRepository $hubRepo,
@@ -600,6 +718,10 @@ class FederationPeerManager
         // R17-07: local-user resolution seam for admin-delegation payloads —
         // see the constructor @param and handleAdminDelegation()'s law.
         ?callable $localUserProbe = null,
+        // S-tunnel-046: address-family resolver for the dial fallback — see
+        // the constructor @param. Null keeps the historical first-answer-only
+        // dial; production wires systemDialAddresses().
+        ?callable $dialAddressResolver = null,
     ) {
         $this->decoder           = new FrameDecoder();
         $this->encoder           = new FrameEncoder();
@@ -612,6 +734,9 @@ class FederationPeerManager
         $this->localUserProbe    = $localUserProbe === null
             ? null
             : \Closure::fromCallable($localUserProbe);
+        $this->dialAddressResolver = $dialAddressResolver === null
+            ? null
+            : \Closure::fromCallable($dialAddressResolver);
     }
 
     /**
@@ -1452,6 +1577,17 @@ class FederationPeerManager
         $this->reconnectScheduled = false;
         $this->reconnectHoldAnnounced = false;
         $this->reconnectDelaySeconds = 5;
+
+        // S-tunnel-046: a deliberate drop abandons the dial cycle too — the
+        // watchdog must not fire on a torn-down leg, and the leg list must
+        // not survive into the next explicit connect. The cursor resets as
+        // well: an operator re-connect is a fresh statement that the target
+        // deserves first-answer priority again.
+        $this->cancelDialConnectTimer();
+        $this->dialLegs             = [];
+        $this->dialLegIndex         = 0;
+        $this->dialFamilyOffset     = 0;
+        $this->dialHandshakeStarted = false;
     }
 
     /**
@@ -1675,6 +1811,16 @@ class FederationPeerManager
     }
 
     /**
+     * S-tunnel-046: number of address-family rotations performed by this
+     * process's dial cycles (diagnostics — a chronically rising count names
+     * a first getaddrinfo answer that is dead).
+     */
+    public function getDialFamilyRotations(): int
+    {
+        return $this->dialFamilyRotations;
+    }
+
+    /**
      * Total outbound leaf pushes refused without a live verified link
      * (diagnostics; review hub__asphp).
      */
@@ -1835,12 +1981,16 @@ class FederationPeerManager
      * 2026-10-06). Plaintext plans never consult the extension.
      *
      * @param array{uri: string, transport: string, socket_context: array<string, mixed>} $dialPlan
-     *        Connection plan from {@see self::buildMasterDialPlan()}.
+     *        Connection plan from {@see self::buildMasterDialPlan()} (or, on a
+     *        S-tunnel-046 rotation re-entry, the NEXT LEG of the live cycle).
      * @param array<string, mixed> $hubConfig This hub's configuration row.
+     * @param bool $rotationReentry Internal S-tunnel-046 flag: attemptFamilyRotation()
+     *        re-enters this method with the next leg and MUST NOT rebuild the
+     *        cycle's leg list (that would reset the rotation).
      *
      * @return void
      */
-    private function establishConnection(array $dialPlan, array $hubConfig): void
+    private function establishConnection(array $dialPlan, array $hubConfig, bool $rotationReentry = false): void
     {
         // Prevent multiple simultaneous connection attempts
         if ($this->masterConnection !== null) {
@@ -1874,7 +2024,35 @@ class FederationPeerManager
             return;
         }
 
-        $this->masterConnection = new AsyncTcpConnection($dialPlan['uri'], $dialPlan['socket_context']);
+        // S-tunnel-046 (finding hub-tunnel-031): expand the mandate-built plan
+        // into its pinned-address legs BEFORE any socket exists. With no
+        // resolver wired (every pre-cure site) this is exactly one leg
+        // carrying the plan verbatim — the historical first-answer-only dial.
+        // A rotation re-entry keeps the live cycle's leg list (rebuilding it
+        // would reset the rotation). The TLS posture — transport and the
+        // whole ssl stream context, `peer_name` included — rides EVERY leg
+        // untouched: a family fallback may change which address the TCP dial
+        // targets, never whether the link is encrypted (tunnel-003 law: a
+        // mandated-TLS dial must not be downgraded by address rotation).
+        if (!$rotationReentry) {
+            $this->dialLegs     = $this->buildDialLegs($dialPlan);
+            $this->dialLegIndex = 0;
+        }
+        $this->dialHubConfig = $hubConfig;
+
+        /** @var array{uri: string, transport: string, socket_context: array<string, mixed>} $dialPlan */
+        $dialPlan = $this->dialLegs[$this->dialLegIndex];
+
+        $this->dialHandshakeStarted = false;
+
+        // S-tunnel-046: build the leg on a LOCAL handle as well as the slot.
+        // The slot is published immediately (every identity guard compares
+        // against $this->masterConnection, so the live socket must own it the
+        // moment its first callback can fire); the LOCAL stays non-null for
+        // the post-arm sites below — the watchdog/teardown closures null the
+        // property, which would otherwise widen it at connect()/ack-arming.
+        $connection = new AsyncTcpConnection($dialPlan['uri'], $dialPlan['socket_context']);
+        $this->masterConnection = $connection;
 
         // M-B (review hub__asphp): pin the BINARY opcode (0x82) on the leaf
         // dial immediately at the SOLE construction site (the same law the
@@ -1910,6 +2088,11 @@ class FederationPeerManager
             $hubConfigFinal,
             $self
         ): void {
+            // S-tunnel-046: the leg CONNECTED — the black-hole window for
+            // this address is over, and the rotation gate closes (a link
+            // that came up and later dies belongs to the backoff ladder,
+            // not to the family fallback).
+            $self->markDialLegConnected();
             try {
                 $self->sendHubHello($hubConfigFinal);
             } catch (Throwable $e) {
@@ -1946,14 +2129,50 @@ class FederationPeerManager
             $this->handleLeafError($conn, $code, $reason);
         };
 
+        // S-tunnel-046: the black-hole watchdog for THIS leg. A refused
+        // address reports through onError faster than this fires; the
+        // SYN-dropped shape (a dead IPv6 route) never reports at all, and
+        // without this timer the cycle would sit on leg 0 forever. One-shot,
+        // cancelled by markDialLegConnected(). Outside a Workerman timer
+        // runtime Timer::add throws — swallowed exactly like every other
+        // optional arming site here, so a plain CLI/unit dial keeps its
+        // historical shape (no watchdog, no rotation on a silent hang; an
+        // explicit connect failure still rotates when a resolver is wired).
         try {
-            $this->masterConnection->connect();
+            $selfRef = $this;
+            $this->dialConnectTimerId = Timer::add(
+                self::DIAL_CONNECT_TIMEOUT_SECONDS,
+                static function () use ($selfRef, $connection): void {
+                    $selfRef->clearDialConnectTimerId();
+                    try {
+                        $selfRef->handleDialConnectTimeout($connection);
+                    } catch (Throwable $e) {
+                        $selfRef->containLeafCallback($e, 'dial-watchdog tick');
+                    }
+                },
+                [],
+                false,
+            );
+        } catch (Throwable) {
+            $this->dialConnectTimerId = null;
+        }
+
+        try {
+            $connection->connect();
         } catch (Throwable $e) {
             $logger = LoggerFactory::get(LogChannels::RELAY);
             $logger->error('FederationPeerManager: failed to connect', [
                 'error' => $e->getMessage(),
             ]);
+            $this->cancelDialConnectTimer();
             $this->masterConnection = null;
+            // S-tunnel-046: a synchronous connect throw is a CONNECT-stage
+            // failure of the current leg — try the next family before the
+            // ladder takes it.
+            if ($this->attemptFamilyRotation('connect threw: ' . $e->getMessage())) {
+                return;
+            }
+
             $this->scheduleReconnect();
             return;
         }
@@ -1961,7 +2180,7 @@ class FederationPeerManager
         // M-6: TCP up ≠ handshake done. If no `hub_hello_ack` lands within the
         // timeout the link is a zombie (isConnected() true, session absent,
         // master already moved on) — drop it so onClose re-runs the handshake.
-        $connForTimeout = $this->masterConnection;
+        $connForTimeout = $connection;
         $selfRef = $this;
         $this->ackTimeoutTimerId = Timer::add(
             self::HELLO_ACK_TIMEOUT_SECONDS,
@@ -2014,6 +2233,385 @@ class FederationPeerManager
     public function clearAckTimeoutTimerId(): void
     {
         $this->ackTimeoutTimerId = null;
+    }
+
+    /**
+     * S-tunnel-046: mark the current leg CONNECTED (its onConnect fired).
+     *
+     * Closes the rotation gate for this cycle — from here any failure is a
+     * live-link failure owned by the backoff ladder, never a family problem
+     * — and cancels the leg's black-hole watchdog.
+     *
+     * @internal Public for the dial harness; not part of the dial API.
+     */
+    public function markDialLegConnected(): void
+    {
+        $this->dialHandshakeStarted = true;
+        $this->cancelDialConnectTimer();
+    }
+
+    /**
+     * S-tunnel-046: the current leg's black-hole watchdog tripped.
+     *
+     * A pinned address that neither connected nor refused within
+     * {@see self::DIAL_CONNECT_TIMEOUT_SECONDS} (the SYN-dropped shape) is
+     * declared dead so the cycle can rotate. Stale events (a superseded
+     * leg) and post-connect legs are refused exactly like the vendor-event
+     * arms: the ladder, not the fallback, owns those.
+     *
+     * @internal Public for the dial harness; not part of the dial API.
+     */
+    public function handleDialConnectTimeout(AsyncTcpConnection $conn): void
+    {
+        if ($conn !== $this->masterConnection || $this->dialHandshakeStarted) {
+            return;
+        }
+
+        LoggerFactory::get(LogChannels::RELAY)->warning(
+            'FederationPeerManager: dial leg black-holed — no connect within '
+            . number_format(self::DIAL_CONNECT_TIMEOUT_SECONDS, 1) . 's',
+            ['leg' => $this->dialLegIndex + 1, 'total_legs' => count($this->dialLegs)],
+        );
+
+        // Drop the slot BEFORE the close so the old socket's own onClose is
+        // stale-refused by the identity guard instead of double-rotating.
+        $this->masterConnection = null;
+
+        try {
+            $conn->close();
+        } catch (Throwable) {
+            // The socket is being abandoned either way.
+        }
+
+        if (!$this->attemptFamilyRotation('connect timeout (black-holed address)')) {
+            $this->scheduleReconnect();
+        }
+    }
+
+    /**
+     * Clear the dial-watchdog timer id slot once the one-shot fires.
+     *
+     * @internal
+     */
+    public function clearDialConnectTimerId(): void
+    {
+        $this->dialConnectTimerId = null;
+    }
+
+    /**
+     * Delete the current leg's watchdog timer, leaving no orphan.
+     */
+    private function cancelDialConnectTimer(): void
+    {
+        if ($this->dialConnectTimerId === null) {
+            return;
+        }
+
+        try {
+            Timer::del($this->dialConnectTimerId);
+        } catch (Throwable) {
+            // Already fired or no timer runtime.
+        }
+
+        $this->dialConnectTimerId = null;
+    }
+
+    /**
+     * S-tunnel-046: walk the dial cycle to the NEXT ADDRESS FAMILY.
+     *
+     * The bounded heart of the cure. Rotates only when ALL of:
+     *   - the current leg never reached onConnect (a connected-then-died
+     *     link is the ladder's job, and re-rotating it would mask a real
+     *     protocol failure behind address churn);
+     *   - at least one unpinned family remains, capped at
+     *     {@see self::DIAL_FAMILY_ROTATION_MAX_LEGS} legs per cycle by
+     *     {@see self::buildDialLegs()}.
+     *
+     * The next leg re-enters {@see self::establishConnection()} with the SAME
+     * transport and ssl stream context as the mandate-built plan — only the
+     * dial ADDRESS changes, so a fallback can never downgrade a mandated
+     * TLS link to plaintext (the tunnel-003 security shape, pinned by
+     * FederationDialFamilyFallbackTest).
+     *
+     * @param string $why failure attribution for the operator log line.
+     *
+     * @return bool true when another leg was dialed (the ladder must not
+     *              arm); false when the cycle is exhausted or the gate is
+     *              closed — caller falls through to scheduleReconnect().
+     */
+    private function attemptFamilyRotation(string $why): bool
+    {
+        if ($this->dialHandshakeStarted) {
+            return false;
+        }
+
+        if ($this->dialLegIndex + 1 >= count($this->dialLegs)) {
+            // The cycle is exhausted: every family it knew failed at
+            // CONNECT. Advance the cross-cycle cursor so the NEXT dial
+            // cycle starts one family further along instead of re-burning
+            // the whole bounded ladder on the same chronically dead first
+            // answer. This cannot pin the cursor onto a broken family
+            // forever: it walks modulo the candidate count, and the
+            // resolver re-runs each cycle (families heal; DNS changes).
+            $this->dialFamilyOffset = $this->dialFamilyOffset + 1;
+
+            return false;
+        }
+
+        ++$this->dialLegIndex;
+        ++$this->dialFamilyRotations;
+        $this->cancelDialConnectTimer();
+
+        LoggerFactory::get(LogChannels::RELAY)->warning(
+            'FederationPeerManager: dial leg failed (' . $why . ') — falling back to address family '
+            . ($this->dialLegIndex + 1) . ' of ' . count($this->dialLegs),
+        );
+
+        // The failed socket is already torn down by the vendor path that
+        // raised this failure (or by the caller); drop the handle so the
+        // successor owns the slot and every stale event of the dead leg
+        // meets the identity guard.
+        $this->masterConnection = null;
+        $this->establishConnection($this->dialLegs[$this->dialLegIndex], $this->dialHubConfig, true);
+
+        return true;
+    }
+
+    /**
+     * S-tunnel-046: expand one mandate-built plan into its pinned-leg list.
+     *
+     * Without a wired resolver, for an IP-literal host, or on a resolver
+     * miss/noise, this returns the plan as a SINGLE unpinned leg — the
+     * historical first-answer-only dial, byte-for-byte. With candidates,
+     * each leg is the plan with its URI host swapped for one pinned
+     * literal (bracketed for IPv6, port and path preserved); transport and
+     * socket_context ride every leg untouched, and the list is capped at
+     * {@see self::DIAL_FAMILY_ROTATION_MAX_LEGS}.
+     *
+     * @param array{uri: string, transport: string, socket_context: array<string, mixed>} $plan
+     *
+     * @return list<array{uri: string, transport: string, socket_context: array<string, mixed>}>
+     */
+    private function buildDialLegs(array $plan): array
+    {
+        $resolver = $this->dialAddressResolver;
+        if ($resolver === null) {
+            return [$plan];
+        }
+
+        $host = parse_url($plan['uri'], PHP_URL_HOST);
+        if (!is_string($host) || $host === '' || filter_var(trim($host, '[]'), FILTER_VALIDATE_IP) !== false) {
+            // An IP literal has no families to rotate through.
+            return [$plan];
+        }
+
+        try {
+            /** @var mixed $raw */
+            $raw = $resolver($host);
+        } catch (Throwable $e) {
+            // A dead resolver may not strand the dial itself: fall back to
+            // the unpinned single leg — Workerman's own getaddrinfo dials
+            // as it always did.
+            LoggerFactory::get(LogChannels::RELAY)->warning(
+                'FederationPeerManager: dial address resolver threw — dialing unpinned',
+                ['error' => $e->getMessage()],
+            );
+
+            return [$plan];
+        }
+
+        $addresses = [];
+        if (is_array($raw)) {
+            foreach ($raw as $address) {
+                if (
+                    !is_string($address) || $address === ''
+                    || filter_var($address, FILTER_VALIDATE_IP) === false
+                ) {
+                    continue;
+                }
+
+                $addresses[] = $address;
+            }
+        }
+
+        if ($addresses === []) {
+            return [$plan];
+        }
+
+        // Cross-cycle cursor: an exhausted previous cycle starts this one at
+        // the NEXT candidate, so a chronically dead first answer cannot pin
+        // every future dial on the same black hole.
+        $start = $this->dialFamilyOffset % count($addresses);
+        if ($start !== 0) {
+            $addresses = array_merge(
+                array_slice($addresses, $start),
+                array_slice($addresses, 0, $start),
+            );
+        }
+
+        $legs = [];
+        foreach ($addresses as $address) {
+            if (count($legs) >= self::DIAL_FAMILY_ROTATION_MAX_LEGS) {
+                break;
+            }
+
+            $legs[] = [
+                'uri'            => self::rebuildDialUri($plan['uri'], $host, $address),
+                'transport'      => $plan['transport'],
+                'socket_context' => $plan['socket_context'],
+            ];
+        }
+
+        return $legs;
+    }
+
+    /**
+     * Swap the host component of a dial URI for a pinned literal, keeping
+     * the port and the path (IPv6 literals are bracketed, as the URI
+     * grammar and the vendor's parse_url-based ctor require).
+     */
+    private static function rebuildDialUri(string $uri, string $configuredHost, string $address): string
+    {
+        $pinned = filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+            ? '[' . $address . ']'
+            : $address;
+
+        // The plan URI is always buildMasterDialPlan's own shape
+        // `ws://{host}[:port]/relay/federation/{id}` (SH-066 grammar-gated
+        // host), so the host component sits right after the scheme and the
+        // port suffix + path ride the swap verbatim.
+        $needle = 'ws://' . $configuredHost;
+        if (!str_starts_with($uri, $needle)) {
+            return $uri;
+        }
+
+        return 'ws://' . $pinned . substr($uri, strlen($needle));
+    }
+
+    /**
+     * S-tunnel-046: the production dial resolver.
+     *
+     * Answers the configured host with its address candidates in TRY ORDER —
+     * exactly the getaddrinfo sequence the vendor's own dial walks when it
+     * takes only the first answer, so the happy path (the first candidate
+     * dials) is unchanged and the fallback reaches the NEXT family. On this
+     * box the kernel returns IPv6 (::1) before IPv4 (127.0.0.1) for a
+     * dual-stack host, which is the posture the finding describes.
+     *
+     * Primary path is the real {@see socket_addrinfo_lookup()} (family
+     * AF_UNSPEC, SOCK_STREAM): it is the SAME resolver glibc hands
+     * `stream_socket_client`, so it reads /etc/hosts AND DNS and preserves
+     * the true try-order. ext-sockets is not a hard composer requirement,
+     * so when it is absent the resolver degrades to gethostbynamel (A) +
+     * dns_get_record(DNS_AAAA) — IPv6-first, same shape, weaker /etc/hosts
+     * coverage (dns_get_record does not read the hosts file). Every path
+     * fail-quiet by the {@see self::buildDialLegs()} law: an empty/failed
+     * read leaves the dial unpinned exactly as it was before this cure.
+     *
+     * @return list<string>
+     */
+    public static function systemDialAddresses(string $host): array
+    {
+        if (function_exists('socket_addrinfo_lookup')) {
+            $viaAddrinfo = self::addrinfoDialAddresses($host);
+            if ($viaAddrinfo !== []) {
+                return $viaAddrinfo;
+            }
+            // An empty addrinfo answer is a genuine miss (or a host with no
+            // resolvable family); fall through to the DNS readers, which may
+            // still see an A record addrinfo withheld under AI_ADDRCONFIG.
+        }
+
+        return self::dnsDialAddresses($host);
+    }
+
+    /**
+     * The getaddrinfo reader (S-tunnel-046). Candidates arrive in resolver
+     * order; each is read from its `ai_addr` (sin6_addr/sin_addr are already
+     * printable dotted/colon text in this build). Throws and malformed
+     * records are skipped, never fatal.
+     *
+     * @return list<string>
+     */
+    private static function addrinfoDialAddresses(string $host): array
+    {
+        $addresses = [];
+
+        try {
+            // Native return is array<AddressInfo>|false (false only on a
+            // suppressed socket failure) — the is_array gate below is the
+            // narrowing, no @var override needed.
+            $infos = @socket_addrinfo_lookup($host, '0', ['ai_family' => 0, 'ai_socktype' => SOCK_STREAM]);
+        } catch (Throwable) {
+            return [];
+        }
+
+        if (!is_array($infos)) {
+            return [];
+        }
+
+        foreach ($infos as $info) {
+            try {
+                // Native return is array (throws on a bad AddressInfo, which
+                // the catch above absorbs) — no @var override, no is_array.
+                $explained = socket_addrinfo_explain($info);
+            } catch (Throwable) {
+                continue;
+            }
+
+            /** @var mixed $addr */
+            $addr = $explained['ai_addr'] ?? null;
+            if (!is_array($addr)) {
+                continue;
+            }
+
+            /** @var mixed $text */
+            $text = $addr['sin6_addr'] ?? $addr['sin_addr'] ?? null;
+            if (is_string($text) && $text !== '' && filter_var($text, FILTER_VALIDATE_IP) !== false) {
+                $addresses[] = $text;
+            }
+        }
+
+        return array_values(array_unique($addresses));
+    }
+
+    /**
+     * The ext-sockets-less fallback reader (S-tunnel-046): AAAA before A so
+     * the family order matches the addrinfo path. gethostbynamel is the A
+     * reader (it refuses AAAA by contract); dns_get_record(DNS_AAAA) is the
+     * v6 reader.
+     *
+     * @return list<string>
+     */
+    private static function dnsDialAddresses(string $host): array
+    {
+        $addresses = [];
+
+        $aaaa = @dns_get_record($host, DNS_AAAA);
+        if (is_array($aaaa)) {
+            foreach ($aaaa as $record) {
+                // $record is array<string,mixed> per the stub — offset read
+                // straight, the mixed guard is the is_string below.
+                /** @var mixed $ipv6 */
+                $ipv6 = $record['ipv6'] ?? null;
+                if (is_string($ipv6) && filter_var($ipv6, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+                    $addresses[] = $ipv6;
+                }
+            }
+        }
+
+        $a = gethostbynamel($host);
+        if (is_array($a)) {
+            foreach ($a as $ipv4) {
+                // gethostbynamel is list<string>|false by contract, so after
+                // the is_array gate every element is already a string.
+                if (filter_var($ipv4, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+                    $addresses[] = $ipv4;
+                }
+            }
+        }
+
+        return array_values(array_unique($addresses));
     }
 
     /**
@@ -2254,6 +2852,13 @@ class FederationPeerManager
             return;
         }
 
+        // S-tunnel-046: close-only connect failures (no error event) rotate
+        // too; the handshake gate and the identity guard make the error-then-
+        // close double-event single-shot (the second event is stale-refused).
+        if ($this->attemptFamilyRotation('connect closed without establishing')) {
+            return;
+        }
+
         try {
             $this->scheduleReconnect();
         } catch (Throwable $e) {
@@ -2295,6 +2900,14 @@ class FederationPeerManager
             'code' => $code,
             'reason' => $reason,
         ]);
+
+        // S-tunnel-046: a CONNECT-stage failure of a leg that never reached
+        // onConnect rotates to the next address family (bounded) before the
+        // ladder is consulted. A link that had connected (or a cycle already
+        // on its last leg) keeps the historical ladder path untouched.
+        if ($this->attemptFamilyRotation($reason)) {
+            return;
+        }
 
         try {
             $this->scheduleReconnect();
@@ -2515,6 +3128,11 @@ class FederationPeerManager
         // over the same session nonce, then open the channel for payloads.
         $this->sendHelloAuth($hubId, $sessionId, $nonce);
         $this->channelVerified = true;
+
+        // S-tunnel-046: a VERIFIED link is proof the family cursor points at
+        // a live answer — reset it so the next genuine failure starts from
+        // the resolver's first answer again.
+        $this->dialFamilyOffset = 0;
 
         // SH-048 (review hub__asphp #2): THIS is where the M-6 ack-timeout
         // reaper is released — ceremony success, not handleHelloAck() entry.

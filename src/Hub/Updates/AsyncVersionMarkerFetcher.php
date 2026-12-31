@@ -58,6 +58,27 @@ use Workerman\Http\Client;
  * with both messages combined. The ref is taken from the primary URL, so a
  * dev-channel (master) marker stays a master marker.
  *
+ * ## Address-family fallback (S-tunnel-046, finding hub-tunnel-031)
+ *
+ * The Fastly story above is a HOST fallback. The same dead-POP symptom has a
+ * narrower shape the host fallback cannot cure: the host is fine, but its
+ * FIRST getaddrinfo answer is a black hole (a dead IPv6 route/POP while the A
+ * record answers) — and `AsyncTcpConnection`/`ConnectionPool` dial ONLY that
+ * first answer, so every fetch dies on every retry. The federation leaf dial
+ * ({@see \Phlix\Hub\Federation\FederationPeerManager}, same finding, shared
+ * shape) rotates families under a mandate-pinned TLS posture; this fetcher
+ * gets the same cure at its own level: when a wired address resolver returns
+ * more than one candidate for the URL's host, a transport error re-issues the
+ * SAME request against the next candidate pinned as a literal, with the
+ * original hostname preserved for TLS identity (`ssl.peer_name` on the
+ * rotation client, and the request's Host header) — so a family fallback can
+ * never silently downgrade or mis-verify a mandated-TLS fetch (the
+ * tunnel-003 security shape). Rotation is BOUNDED: at most
+ * {@see MAX_FAMILY_LEGS} pinned legs per URL; exhaustion falls through to the
+ * pre-existing host fallback / completion path unchanged. With no resolver
+ * wired (every pre-cure construction site) the behavior is byte-for-byte the
+ * historical one: first answer only, one host fallback leg.
+ *
  * @package Phlix\Hub\Hub\Updates
  * @since   S75 (core update check)
  */
@@ -106,18 +127,58 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
         ],
     ];
 
+    /**
+     * S-tunnel-046: hard bound on pinned-address family legs ONE marker URL
+     * may dial before the fetch falls through to the pre-existing completion
+     * path (host fallback / combined error). The cure exists because the
+     * vendored pool dials ONLY the first getaddrinfo answer; the bound
+     * exists so a host whose EVERY family is dead cannot spin forever.
+     */
+    public const MAX_FAMILY_LEGS = 4;
+
     /** Lazily-created shared HTTP client (one per process). */
     private ?Client $client = null;
 
     /**
-     * @param int          $timeoutSeconds Socket timeout handed to the client.
-     * @param Client|null  $client         Pre-built client (tests inject a double).
+     * S-tunnel-046: rotation clients keyed by the ORIGINAL hostname — each
+     * carries the same strict TLS context PLUS `ssl.peer_name` pinned to
+     * that host, because a leg dialed by literal address must still verify
+     * the certificate against the configured host (the tunnel-003 posture
+     * law, restated for the family fallback: rotating the ADDRESS never
+     * changes the TLS IDENTITY). When a client was injected (tests), it
+     * serves as the rotation client too, so every leg stays observable on
+     * the double.
+     *
+     * @var array<string, Client>
+     */
+    private array $rotationClients = [];
+
+    /**
+     * S-tunnel-046: the address-family resolver seam in stored form.
+     *
+     * @var (\Closure(string): mixed)|null
+     */
+    private readonly ?\Closure $addressResolver;
+
+    /**
+     * @param int               $timeoutSeconds   Socket timeout handed to the client.
+     * @param Client|null       $client           Pre-built client (tests inject a double).
+     * @param (callable(string): list<string>)|null $addressResolver
+     *        S-tunnel-046 seam over the resolver the family fallback dials
+     *        through: given a URL HOST, it returns the address candidates in
+     *        try order (IPv6 bare, no brackets). Null (every pre-cure site)
+     *        keeps the historical first-answer-only dial. Production wires
+     *        the shared federation dial resolver (HubServicesProvider).
      */
     public function __construct(
         private readonly int $timeoutSeconds = 10,
         ?Client $client = null,
+        ?callable $addressResolver = null,
     ) {
         $this->client = $client;
+        $this->addressResolver = $addressResolver === null
+            ? null
+            : \Closure::fromCallable($addressResolver);
     }
 
     /**
@@ -175,12 +236,62 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
      */
     private function requestMarker(Client $client, string $url, callable $complete): void
     {
+        // S-tunnel-046: the address-family legs this URL may rotate through,
+        // in try order AFTER the unpinned first-answer dial. Empty (no
+        // resolver, an IP-literal host, a resolver miss) keeps the
+        // historical single-shot primary leg byte-for-byte.
+        $families = $this->familyRotationAddresses($url);
+        $this->requestMarkerLeg($client, $url, $complete, $families, 0, null);
+    }
+
+    /**
+     * One primary leg of the family rotation (S-tunnel-046).
+     *
+     * Leg 0 is the historical unpinned dial (the vendor resolves and takes
+     * its own first getaddrinfo answer). Legs 1..N pin candidate address k
+     * as a URI literal — dialed through a rotation client whose ssl context
+     * keeps `peer_name` at the ORIGINAL host, and a Host header carrying
+     * the original authority — so the fallback changes the ADDRESS the TCP
+     * dial targets, never the TLS identity it verifies (tunnel-003 law).
+     * When the rotation is exhausted, the pre-existing api.github.com HOST
+     * fallback takes over exactly as before; the combined error names the
+     * FIRST leg's failure, the symptom the operator would have seen.
+     *
+     * @param Client                                        $client
+     * @param string                                        $url
+     * @param callable(string|null, string|null):void       $complete
+     * @param list<string>                                  $families
+     * @param int                                           $leg      0 = unpinned, k = families[k-1]
+     * @param string|null                                   $firstError
+     */
+    private function requestMarkerLeg(
+        Client $client,
+        string $url,
+        callable $complete,
+        array $families,
+        int $leg,
+        ?string $firstError,
+    ): void {
+        $host    = parse_url($url, PHP_URL_HOST);
+        $address = $leg > 0 ? ($families[$leg - 1] ?? null) : null;
+
+        if ($address !== null && is_string($host)) {
+            $legClient = $this->rotationClient($host);
+            $legUrl    = self::pinUrlHost($url, $host, $address);
+            $headers   = ['Host' => self::originalAuthority($url, $host)];
+        } else {
+            $legClient = $client;
+            $legUrl    = $url;
+            $headers   = [];
+        }
+
         // `request()` rather than `get()`: supplying BOTH callbacks is what
         // keeps Client::request() out of its coroutine-suspending branch
         // (vendor Client.php:78), and the options array carries them
         // without relying on `get()`'s `@param null` signature.
-        $client->request($url, [
+        $legClient->request($legUrl, [
             'method'  => 'GET',
+            'headers' => $headers,
             'success' => static function (mixed $response) use ($complete): void {
                 // Destructured rather than spread: an argument-unpack against
                 // a Closure-typed variable is opaque to static analysis (the
@@ -189,17 +300,131 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
                 [$body, $error] = self::readBody($response);
                 $complete($body, $error);
             },
-            'error'   => function (mixed $exception) use ($client, $url, $complete): void {
-                $fallback = self::apiContentsFallback($url);
-                if ($fallback === null) {
-                    $complete(null, self::describe($exception));
+            'error'   => function (mixed $exception) use (
+                $client,
+                $url,
+                $complete,
+                $families,
+                $leg,
+                $firstError,
+            ): void {
+                $message = self::describe($exception);
+                $carried = $firstError ?? $message;
+
+                // Rotate to the next family while one remains (bounded).
+                if ($leg < count($families)) {
+                    $this->requestMarkerLeg($client, $url, $complete, $families, $leg + 1, $carried);
                     return;
                 }
 
-                $primaryError = self::describe($exception);
-                $this->requestFallback($client, $fallback, $primaryError, $complete);
+                $fallback = self::apiContentsFallback($url);
+                if ($fallback === null) {
+                    $complete(null, $message);
+                    return;
+                }
+
+                $this->requestFallback($client, $fallback, $carried, $complete);
             },
         ]);
+    }
+
+    /**
+     * S-tunnel-046: candidate addresses for the URL's host, EXCLUDING the
+     * first answer (leg 0 already dials it unpinned), bounded to
+     * {@see MAX_FAMILY_LEGS} total legs including leg 0. Fail-quiet: a
+     * missing resolver, a non-hostname URL, an IP-literal host, a throw or
+     * noise from the resolver all answer [] — the historical single-leg
+     * behavior.
+     *
+     * @return list<string>
+     */
+    private function familyRotationAddresses(string $url): array
+    {
+        $resolver = $this->addressResolver;
+        if ($resolver === null) {
+            return [];
+        }
+
+        $host = parse_url($url, PHP_URL_HOST);
+        if (!is_string($host) || $host === '' || filter_var($host, FILTER_VALIDATE_IP) !== false) {
+            return [];
+        }
+
+        try {
+            /** @var mixed $raw */
+            $raw = $resolver($host);
+        } catch (Throwable) {
+            return [];
+        }
+
+        if (!is_array($raw)) {
+            return [];
+        }
+
+        $candidates = [];
+        /** @var mixed $address — narrowed by the guard below. */
+        foreach ($raw as $address) {
+            if (is_string($address) && filter_var($address, FILTER_VALIDATE_IP) !== false) {
+                $candidates[] = $address;
+            }
+        }
+
+        // Leg 0 is the unpinned first-answer dial; candidates[0] models the
+        // same address, so rotation starts at candidates[1]. The cap counts
+        // leg 0 too: at most MAX_FAMILY_LEGS legs per URL.
+        return array_slice($candidates, 1, self::MAX_FAMILY_LEGS - 1);
+    }
+
+    /**
+     * The rotation client for one original hostname: strict TLS context with
+     * `peer_name` pinned to the REAL host, so a literal-address dial still
+     * verifies the certificate against the configured identity. A test-
+     * injected client serves instead, keeping every leg observable on the
+     * double.
+     */
+    private function rotationClient(string $host): Client
+    {
+        if ($this->client !== null) {
+            return $this->client;
+        }
+
+        return $this->rotationClients[$host] ??= new Client([
+            'timeout' => $this->timeoutSeconds,
+            'context' => [
+                'ssl' => self::STRICT_TLS_CONTEXT['ssl'] + ['peer_name' => $host],
+            ],
+        ]);
+    }
+
+    /**
+     * Swap the host component of a marker URL for a pinned literal (IPv6
+     * bracketed per URI grammar); the scheme, port and path ride verbatim.
+     */
+    private static function pinUrlHost(string $url, string $host, string $address): string
+    {
+        $pinned = filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+            ? '[' . $address . ']'
+            : $address;
+
+        $needle = '://' . $host;
+        $pos    = strpos($url, $needle);
+        if ($pos === false) {
+            return $url;
+        }
+
+        return substr($url, 0, $pos + 3) . $pinned . substr($url, $pos + strlen($needle));
+    }
+
+    /**
+     * The original authority (host[:port]) a pinned leg must still present
+     * in its Host header — virtual hosting and any server-side identity law
+     * keep seeing the configured hostname, not the fallback address.
+     */
+    private static function originalAuthority(string $url, string $host): string
+    {
+        $port = parse_url($url, PHP_URL_PORT);
+
+        return is_int($port) ? $host . ':' . $port : $host;
     }
 
     /**
