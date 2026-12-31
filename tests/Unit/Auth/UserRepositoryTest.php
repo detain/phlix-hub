@@ -556,13 +556,14 @@ final class UserRepositoryTest extends TestCase
 
     public function testDeleteEmitsNamedPlaceholderDelete(): void
     {
-        // S-tunnel-25: the delete primitive is now a four-statement purge
-        // seam — the user's three relay-identity tables go first, the
+        // S-tunnel-25 + S-identity-027: the delete primitive is now a
+        // five-statement purge seam — the user's three relay-identity
+        // tables and any signup-guard election row she holds go first, the
         // users row last, every statement a named-placeholder DELETE.
         $statements = [];
         $params = [];
         $db = $this->createMock(Connection::class);
-        $db->expects(self::exactly(4))
+        $db->expects(self::exactly(5))
             ->method('query')
             ->willReturnCallback(
                 /** @param array<string,mixed> $bound */
@@ -582,6 +583,7 @@ final class UserRepositoryTest extends TestCase
                 'DELETE FROM client_relay_tokens WHERE user_id = :user_id',
                 'DELETE FROM relay_user_quotas WHERE user_id = :user_id',
                 'DELETE FROM federation_admin_delegations WHERE user_id = :user_id',
+                'DELETE FROM auth_signup_guard WHERE user_id = :user_id',
                 'DELETE FROM users WHERE id = :id',
             ],
             $statements,
@@ -589,6 +591,7 @@ final class UserRepositoryTest extends TestCase
         );
         self::assertSame(
             [
+                ['user_id' => 'u-9'],
                 ['user_id' => 'u-9'],
                 ['user_id' => 'u-9'],
                 ['user_id' => 'u-9'],

@@ -72,6 +72,10 @@ final class LastAdminAtomicGuardTest extends TestCase
     private const SQL_RELAY_PURGE = 'DELETE FROM client_relay_tokens WHERE user_id = :user_id';
     private const SQL_QUOTA_PURGE = 'DELETE FROM relay_user_quotas WHERE user_id = :user_id';
     private const SQL_DELEGATION_PURGE = 'DELETE FROM federation_admin_delegations WHERE user_id = :user_id';
+    // S-identity-027 (hub-identity-030): the signup-guard release leg emitted
+    // by UserRepository::delete(), verbatim — same tripwire law. A guard
+    // leg stripped from the src falls through to the unclassified throw.
+    private const SQL_GUARD_PURGE = 'DELETE FROM auth_signup_guard WHERE user_id = :user_id';
     private const SQL_COUNT = 'SELECT COUNT(*) AS c FROM users WHERE is_admin = 1';
     private const SQL_FIND_BY_ID = 'SELECT id, username, email, password_hash, display_name, is_admin'
         . ', created_at, updated_at FROM users WHERE id = :id';
@@ -135,10 +139,11 @@ final class LastAdminAtomicGuardTest extends TestCase
         // The advisory gate 1 is read-only; the authoritative guard is the
         // BEGIN → LOCK → REVOKE×3 → WRITE → COMMIT the delete itself now
         // runs under: all three credential legs go dark inside the same
-        // transaction, ordered before the row dies (S-hub-identity-03/03b).
+        // transaction, ordered before the row dies (S-hub-identity-03/03b),
+        // and the guard release rides the delete leg (S-identity-027).
         self::assertSame(
             ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE',
-                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'WRITE', 'COMMIT'],
+                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'GUARD_PURGE', 'WRITE', 'COMMIT'],
             $this->events
         );
         self::assertArrayNotHasKey('carol', $this->committed);
@@ -175,11 +180,11 @@ final class LastAdminAtomicGuardTest extends TestCase
 
         self::assertSame(200, $res->statusCode);
         // Same teardown transaction as the CLI arm — every delete surface
-        // revokes all three credential families before it removes
-        // (S-hub-identity-03/03b).
+        // revokes all three credential families and releases the election
+        // mutex before it removes (S-hub-identity-03/03b, S-identity-027).
         self::assertSame(
             ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE',
-                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'WRITE', 'COMMIT'],
+                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'GUARD_PURGE', 'WRITE', 'COMMIT'],
             $this->events
         );
         self::assertArrayNotHasKey('carol', $this->committed);
@@ -566,6 +571,20 @@ final class LastAdminAtomicGuardTest extends TestCase
             }
             self::paramString($params, 'user_id');
             $this->events[] = 'DELEGATION_PURGE';
+
+            return 0;
+        }
+
+        if ($sql === self::SQL_GUARD_PURGE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for signup-guard purge');
+            }
+            self::paramString($params, 'user_id');
+            // Users-only honesty as in the arms above: the EVENT and its
+            // order is this suite's law; the guard-store effects live in
+            // UserDeletionCredentialTeardownTest and the real DB in
+            // SignupGuardDeleteRealDbTest (S-identity-027).
+            $this->events[] = 'GUARD_PURGE';
 
             return 0;
         }

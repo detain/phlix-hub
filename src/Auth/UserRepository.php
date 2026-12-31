@@ -315,18 +315,31 @@ class UserRepository
 
     /**
      * Permanently delete a user row by primary key, plus the user's
-     * relay-identity rows.
+     * relay-identity rows and any first-admin election-guard row it holds.
      *
      * Primitive — but no longer plain: the user's rows in the three
      * relay-identity tables (client_relay_tokens 032, relay_user_quotas
      * 035, federation_admin_delegations 028) are purged first, so a
      * deleted user can never leave a live hashed bearer token behind
-     * (S-tunnel-25, review phlix-hub-tunnel-008). All four statements
+     * (S-tunnel-25, review phlix-hub-tunnel-008), and the signup-guard
+     * leg releases the election mutex when the deleted user was its
+     * holder (hub-identity-030, S-identity-027). All five statements
      * run in the caller's transaction, so a rollback restores the
      * children exactly as it restores the parent; migration
      * 063_relay_identity_fk.sql adds the ON DELETE CASCADE foreign keys
      * that make this purge the database's own floor for paths that
      * bypass this class.
+     *
+     * WHY THE GUARD LEG IS APP-SIDE AND ITS FK IS DELIBERATELY NOT ADDED
+     * (S-identity-027): a `auth_signup_guard.user_id -> users(id)` ON
+     * DELETE CASCADE cannot express this contract — the guard is a
+     * one-row ELECTION MUTEX keyed by guard_key, and its rows may
+     * legitimately name ids that are absent from `users`: the
+     * upgraded-install ancestor case pinned by SignupLoginFlowTest
+     * pre-seeds exactly such a row (`u-ancestor`), which an FK would
+     * reject at INSERT. The purge predicate `user_id = :id` therefore
+     * lives here, surgical: a non-holder delete sweeps no guard row and
+     * the live holder's election survives every unrelated teardown.
      *
      * It still does not revoke OAuth/MCP grants or token sessions —
      * every deletion surface must route through
@@ -338,6 +351,7 @@ class UserRepository
     public function delete(string $id): void
     {
         $this->purgeRelayIdentitiesFor($id);
+        $this->purgeSignupGuardFor($id);
         $this->db->query('DELETE FROM users WHERE id = :id', ['id' => $id]);
     }
 
@@ -364,6 +378,35 @@ class UserRepository
         );
         $this->db->query(
             'DELETE FROM federation_admin_delegations WHERE user_id = :user_id',
+            ['user_id' => $userId],
+        );
+    }
+
+    /**
+     * Release the first-admin election mutex when the deleted user was its
+     * holder (hub-identity-030, S-identity-027).
+     *
+     * `auth_signup_guard` (047) decides self-election by who holds its one
+     * `first-admin-election` row: a signup wins only when its INSERT IGNORE
+     * takes the row AND the read-back names it. A guard row that outlived
+     * its user therefore blocked the path PERMANENTLY — every later
+     * registrant loses the election to a holder that can never commit
+     * again, and the hub stays zero-admin with no self-service recovery.
+     * The delete paths are the only place a holder's row vanishes, so the
+     * release rides the same transaction as the DELETE that vanishes it.
+     *
+     * Surgical by predicate, not by table: `user_id = :id` sweeps ONLY a
+     * row naming this user, so deleting a non-holder leaves the live
+     * holder's election byte-intact. No FK was added to express this
+     * (see {@see self::delete()}'s WHY arm — the table legitimately holds
+     * ancestor rows absent from `users`). Runs inside the caller-open
+     * transaction, like the rest of the teardown seam: a rollback restores
+     * the guard exactly as it restores the user row.
+     */
+    private function purgeSignupGuardFor(string $userId): void
+    {
+        $this->db->query(
+            'DELETE FROM auth_signup_guard WHERE user_id = :user_id',
             ['user_id' => $userId],
         );
     }
@@ -513,7 +556,11 @@ class UserRepository
      * grants, MCP tokens, or login families still live
      * (S-hub-identity-03/03b, {@see self::revokeCredentialsFor()}).
      * Refusal by the guard writes nothing, including no revoke; a failing
-     * persist rolls the whole teardown back with the DELETE.
+     * persist rolls the whole teardown back with the DELETE. The DELETE
+     * leg carries the signup-guard release
+     * ({@see self::purgeSignupGuardFor()}, hub-identity-030), so the
+     * guarded paths — the seat's named delete surfaces — can never strand
+     * a vanished holder on the election mutex.
      *
      * @return bool false when the delete was refused (last admin).
      */

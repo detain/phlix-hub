@@ -1605,7 +1605,7 @@ A deployment running a non-default sql_mode must re-verify both paths.
 | `users` | Hub accounts (Argon2id passwords; unique email + username); migration 074 added `idx_users_is_admin` so the last-admin guard's locking read (`lockedAdminIds`, `WHERE is_admin = 1 FOR UPDATE`) confines its next-key locks to the admin key range instead of the whole table — signup INSERTs no longer queue behind an open admin-removal transaction |
 | `invite_links` | Invite links — opaque tokens stored as SHA-256 hashes, usable until `max_uses` (1 by default) is spent or the link expires |
 | `login_rate_limit` | Shared, cross-worker login rate-limit buckets (one row per key; the only DB-backed limiter) |
-| `auth_signup_guard` | First-admin election mutex — a single-row INSERT serializes concurrent registrations, so exactly one first user can ever self-elect |
+| `auth_signup_guard` | First-admin election mutex — a single-row INSERT serializes concurrent registrations, so exactly one first user can ever self-elect; the delete paths purge a vanished holder's row in the same transaction (S-identity-027, hub-identity-030), so deleting the elected first admin releases the mutex instead of stranding it, and a later signup can self-elect again |
 | `auth_revoked_refresh_tokens` | Revocation registry: logouts record the `jti` of a presented refresh JWT, and token refresh refuses anything recorded here |
 | `auth_password_resets` | Self-service password-recovery token store (migration 060) — single-use, expiry-bounded tokens that never touch the credential row until redeemed |
 | `mcp_tokens` | Personal Access Tokens for the MCP endpoint (`POST /mcp`) — user-scoped, space-delimited scopes, SHA-256 hash only at rest |
@@ -2189,6 +2189,13 @@ shell: `bin/phlix user:list` to find the account, `bin/phlix user:promote
 'username-or-email'` to restore admin (it toggles — `--revoke` demotes,
 refusing to remove the last admin). If the LAST admin disables themselves behind
 `auth.signups_disabled`, the CLI path remains open — it needs no web session.
+Zero-admin recovery after the elected first admin was DELETED (hub-identity-030,
+S-identity-027): the guarded delete purges the vanished holder's
+`auth_signup_guard` row in the same transaction, so the election mutex is
+released — with signups open, a fresh signup self-elects again exactly as on a
+virgin install; with signups closed, the CLI pair is `bin/phlix user:create
+<username> --email <addr>` (a plain account — the CLI create never self-elects)
+followed by `bin/phlix user:promote <username-or-email>` to crown it.
 
 ### Getting help
 

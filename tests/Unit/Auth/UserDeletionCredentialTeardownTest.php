@@ -60,6 +60,14 @@ use Workerman\MySQL\Connection;
  * recorder models those three stores so the ordering and the rollback
  * atomicity of the purge legs are pinned the same way the revoke legs are.
  *
+ * S-identity-027 (finding hub-identity-030) adds the fifth leg: the delete
+ * primitive also purges any `auth_signup_guard` election row naming the
+ * deleted user, so a vanished first-admin can never strand the mutex and
+ * block every future self-election. The recorder models that store too —
+ * the leg's ORDER, its surgical `user_id =` predicate (a non-holder delete
+ * sweeps nothing) and its rollback atomicity are pinned exactly as the
+ * other purge legs are.
+ *
  * @package Phlix\Hub\Tests\Unit\Auth
  */
 final class UserDeletionCredentialTeardownTest extends TestCase
@@ -104,6 +112,9 @@ final class UserDeletionCredentialTeardownTest extends TestCase
     private const SQL_QUOTA_PURGE = 'DELETE FROM relay_user_quotas WHERE user_id = :user_id';
     private const SQL_DELEGATION_PURGE = 'DELETE FROM federation_admin_delegations WHERE user_id = :user_id';
 
+    // --- auth_signup_guard SQL (verbatim src/Auth/UserRepository.php, S-identity-027) --
+    private const SQL_GUARD_PURGE = 'DELETE FROM auth_signup_guard WHERE user_id = :user_id';
+
     /** Marker `revoked_at` on a pre-revoked seed — must survive untouched. */
     private const PRE_REVOKED_AT = 123;
 
@@ -128,7 +139,10 @@ final class UserDeletionCredentialTeardownTest extends TestCase
     /** @var array<string, array<string, mixed>> federation_admin_delegations rows, keyed by row id */
     private array $delegations = [];
 
-    /** @var list<string> transaction-protocol events (BEGIN/LOCK/REVOKE/MCP_REVOKE/FAMILY_REVOKE/RELAY_PURGE/QUOTA_PURGE/DELEGATION_PURGE/WRITE/COMMIT/ROLLBACK) */
+    /** @var array<string, array<string, mixed>> auth_signup_guard rows, keyed by guard_key (the real PRIMARY KEY) */
+    private array $guardRows = [];
+
+    /** @var list<string> transaction-protocol events (BEGIN/LOCK/REVOKE/MCP_REVOKE/FAMILY_REVOKE/RELAY_PURGE/QUOTA_PURGE/DELEGATION_PURGE/GUARD_PURGE/WRITE/COMMIT/ROLLBACK) */
     private array $events = [];
 
     /** @var list<callable(): void> writes staged inside the open transaction */
@@ -159,6 +173,7 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         $this->relayTokens = [];
         $this->quotas = [];
         $this->delegations = [];
+        $this->guardRows = [];
         $this->events = [];
         $this->pending = [];
         $this->inTx = false;
@@ -202,7 +217,7 @@ final class UserDeletionCredentialTeardownTest extends TestCase
     /**
      * THE acceptance test: the CLI delete orders BEGIN → LOCK → REVOKE →
      * MCP_REVOKE → FAMILY_REVOKE → RELAY_PURGE → QUOTA_PURGE →
-     * DELEGATION_PURGE → WRITE → COMMIT and, afterwards, every
+     * DELEGATION_PURGE → GUARD_PURGE → WRITE → COMMIT and, afterwards, every
      * credential of the deleted user is dark — access validation and the
      * 30-day rotation chain refuse, the 90-day MCP personal access token
      * refuses, the whole login family reads revoked, and the user's three
@@ -232,6 +247,11 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         $this->seedQuota('u-9');
         $this->seedDelegation('u-3');
         $this->seedDelegation('u-9');
+        // carol IS the elected first admin (holds the mutex); dave holds an
+        // unrelated guard row under a different key — the table's PRIMARY
+        // KEY is guard_key, so two holders cannot share one key.
+        $this->seedGuardRow('u-3');
+        $this->seedGuardRow('u-9', 'unrelated-election');
 
         $service = new OAuthTokenService($this->db);
         $mcp = new McpTokenService($this->db);
@@ -248,6 +268,8 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         self::assertCount(2, $this->relayRowsOf('u-3'));
         self::assertCount(2, $this->quotaRowsOf('u-3'));
         self::assertCount(1, $this->delegationRowsOf('u-3'));
+        self::assertCount(1, $this->guardRowsOf('u-3'));
+        self::assertCount(1, $this->guardRowsOf('u-9'));
 
         $tester = $this->deleteTester();
         $exit = $tester->execute(['user' => 'carol', '--force' => true]);
@@ -260,7 +282,7 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         // post-delete refusals below).
         self::assertSame(
             ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE',
-                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'WRITE', 'COMMIT'],
+                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'GUARD_PURGE', 'WRITE', 'COMMIT'],
             $this->events
         );
 
@@ -301,10 +323,15 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         self::assertSame([], $this->relayRowsOf('u-3'), 'deleted user must leave no relay tokens');
         self::assertSame([], $this->quotaRowsOf('u-3'), 'deleted user must leave no quota rows');
         self::assertSame([], $this->delegationRowsOf('u-3'), 'deleted user must leave no delegations');
+        // S-identity-027 acceptance: the deleted holder leaves NO guard row
+        // — a stranded row is the permanent self-election block this finding
+        // is about (the store keeps no tombstones to hide behind).
+        self::assertSame([], $this->guardRowsOf('u-3'), 'deleted holder must leave no guard row');
         // Surgical across the new legs too: dave's rows in every store live on.
         self::assertCount(1, $this->relayRowsOf('u-9'));
         self::assertCount(1, $this->quotaRowsOf('u-9'));
         self::assertCount(1, $this->delegationRowsOf('u-9'));
+        self::assertCount(1, $this->guardRowsOf('u-9'), 'a non-holder delete must sweep no other user election');
     }
 
     /**
@@ -324,6 +351,7 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         $this->seedRelayToken('u-3');
         $this->seedQuota('u-3');
         $this->seedDelegation('u-3');
+        $this->seedGuardRow('u-3');
 
         $mcp = new McpTokenService($this->db);
         self::assertNotNull($mcp->validate($carolPat));
@@ -337,7 +365,7 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         self::assertSame('User deletion failed: db down', trim($tester->getDisplay()));
         self::assertSame(
             ['BEGIN', 'LOCK', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE',
-                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'WRITE', 'ROLLBACK'],
+                'RELAY_PURGE', 'QUOTA_PURGE', 'DELEGATION_PURGE', 'GUARD_PURGE', 'WRITE', 'ROLLBACK'],
             $this->events
         );
 
@@ -356,6 +384,10 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         self::assertCount(1, $this->relayRowsOf('u-3'));
         self::assertCount(1, $this->quotaRowsOf('u-3'));
         self::assertCount(1, $this->delegationRowsOf('u-3'));
+        // S-identity-027 atomicity pin: the staged guard purge rolls back
+        // with the DELETE — the user row and her election row survive (or
+        // vanish) together, never one without the other.
+        self::assertCount(1, $this->guardRowsOf('u-3'), 'rolled-back teardown must restore the guard row');
     }
 
     /**
@@ -685,6 +717,21 @@ final class UserDeletionCredentialTeardownTest extends TestCase
     }
 
     /**
+     * Seed one auth_signup_guard election row for a user (S-identity-027).
+     * Keyed by guard_key exactly like the real PRIMARY KEY; the default key
+     * is the literal AuthManager elects on ('first-admin-election').
+     */
+    private function seedGuardRow(string $userId, string $guardKey = 'first-admin-election'): string
+    {
+        $this->guardRows[$guardKey] = [
+            'guard_key' => $guardKey,
+            'user_id' => $userId,
+        ];
+
+        return $guardKey;
+    }
+
+    /**
      * @return list<string> ids of every client_relay_tokens row a user owns
      */
     private function relayRowsOf(string $userId): array
@@ -706,6 +753,14 @@ final class UserDeletionCredentialTeardownTest extends TestCase
     private function delegationRowsOf(string $userId): array
     {
         return $this->ownedRows($this->delegations, $userId);
+    }
+
+    /**
+     * @return list<string> guard_keys of every auth_signup_guard row naming a user
+     */
+    private function guardRowsOf(string $userId): array
+    {
+        return $this->ownedRows($this->guardRows, $userId);
     }
 
     /**
@@ -1009,6 +1064,31 @@ final class UserDeletionCredentialTeardownTest extends TestCase
             $this->applyWrite(function () use ($affected): void {
                 foreach ($affected as $id) {
                     unset($this->delegations[$id]);
+                }
+            });
+
+            return count($affected);
+        }
+
+        // --- auth_signup_guard table (S-identity-027) ---------------------
+        if ($sql === self::SQL_GUARD_PURGE) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for signup-guard purge');
+            }
+            $userId = self::paramString($params, 'user_id');
+            $this->events[] = 'GUARD_PURGE';
+            // Surgical by predicate: only rows NAMING this user go. The
+            // whole user span is swept (live election or not — the mutex
+            // has no liveness column), staged like every other in-txn leg.
+            $affected = [];
+            foreach ($this->guardRows as $key => $row) {
+                if (self::rowString($row, 'user_id') === $userId) {
+                    $affected[] = $key;
+                }
+            }
+            $this->applyWrite(function () use ($affected): void {
+                foreach ($affected as $key) {
+                    unset($this->guardRows[$key]);
                 }
             });
 
