@@ -19,9 +19,11 @@ declare(strict_types=1);
  * obtained inside the command's `execute()`.
  */
 
+use Phlix\Hub\Auth\PasswordResetService;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Database\ConnectionPool;
 use Phlix\Hub\Common\Database\MigrationRunner;
+use Phlix\Hub\Common\Env\EnvConfig;
 use Phlix\Hub\Common\Http\CoroutineArrTransport;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LogChannels;
@@ -30,6 +32,7 @@ use Phlix\Hub\Console\Commands\MigrateCommand;
 use Phlix\Hub\Console\Commands\OAuthClientDisableCommand;
 use Phlix\Hub\Console\Commands\OAuthClientListCommand;
 use Phlix\Hub\Console\Commands\OAuthClientRegisterCommand;
+use Phlix\Hub\Console\Commands\ResetPeekCommand;
 use Phlix\Hub\Console\Commands\RequestsCheckAvailabilityCommand;
 use Phlix\Hub\Console\Commands\SmokeJwtCommand;
 use Phlix\Hub\Console\Commands\UserCreateCommand;
@@ -110,6 +113,19 @@ $cli->add(new OAuthClientDisableCommand(
 $userRepositoryFactory = static fn(): UserRepository => new UserRepository(
     ConnectionPool::getConnection('mysql'),
 );
+
+// S-identity-009 — the operator door to a live reset token (finding
+// phlix-hub-identity-009): the auth log line carries only the fingerprint, so
+// the fetch that used to be "read the hand-off file" moves to a CLI. Same
+// lazy-factory shape as everything above: the store is resolved inside
+// execute(), so `php bin/phlix list` still opens no socket. The hand-off dir
+// resolver reads the SAME HUB_RESET_HANDOFF_DIR dial AuthManager's mint does,
+// per call, never memoised — the two doors must never disagree about where
+// the mint's files live.
+$cli->add(new ResetPeekCommand(
+    static fn(): PasswordResetService => new PasswordResetService(ConnectionPool::getConnection('mysql')),
+    static fn(): string => EnvConfig::text('HUB_RESET_HANDOFF_DIR', BASE_PATH . '/var/password-resets'),
+));
 
 $cli->add(new UserListCommand($userRepositoryFactory));
 $cli->add(new UserCreateCommand($userRepositoryFactory, $auditLoggerFactory));

@@ -12,6 +12,41 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-identity-009] — The reset log line is a correlation handle; the operator's fetch moves to `bin/phlix reset:peek` — 2026-12-31
+
+- Finding hub-identity-009. The delivery path of a self-service reset secret
+  is now stated the same way in all three places that carry it: the auth log
+  line, the store's class docblock, and the operator's actual door.
+- **Log line (already cured, now pinned by shape).** `AuthManager
+  ::requestPasswordReset()` announces its mint with `user_id`, `token_fp` (the
+  leading 16 hex chars of the SHA-256 the store persists as `token_hash`, so
+  the line pins the DB row), `handoff_file` and `ttl_seconds` — never the
+  spendable token (phlix-hub-once-009 stripped it; phlix-hub-edge-052 gave the
+  secret the 0600 hand-off file instead). What this step adds is the
+  executable law: `tests/Unit/Auth/PasswordResetIssuedLogShapeTest.php` drives
+  the real mint through the estate's recording-logger seam
+  (`tests/Support/RecordingStructuredLogger.php`) and asserts BOTH arms — the
+  handle is present with its exact values, and no 64-hex token value appears
+  anywhere in any recorded context (nor the raw secret as a substring), at any
+  level. A leg grown back to `'token' => $rawToken` reddens by name.
+- **Operator peek moves to the CLI.** `bin/phlix reset:peek {user-id}`
+  (`src/Console/Commands/ResetPeekCommand.php`) reads the account's reset rows
+  through the store's new read-only door `PasswordResetService::peekRowsFor()`
+  — MySQL-clock `live`/`consumed`/`expired` verdict, never a spend, never a
+  prune — recovers the value from the mint's 0600 hand-off file, and prints it
+  to the terminal ONLY after verifying it hashes to the stored `token_hash`.
+  Consumed, expired, no-record and unverifiable rows are refused with a
+  non-zero exit and nothing printed. No log write, no mail, no queue, no file:
+  the source-shape test convicts any write sink that is not the console
+  output. Registered on `bin/phlix` behind the same lazy factory as every
+  other command, and pinned in `CliCommandRegistrationTest`.
+- **No raw-token-to-log opt-in dial.** The seat forbids one and none was
+  added: the operator door is the CLI, which needs root on the hub host.
+- Tests: `PasswordResetIssuedLogShapeTest` (4 cases), `ResetPeekCommandTest`
+  (11 cases incl. the stdout-only source law and the consumed/expired
+  refusals); `test-durations.json` re-blessed from the serial after-gate junit
+  for the two new Unit files per the S468 DurationCacheTracksSuiteTest law.
+
 ### Fixed [S-tunnel-032] — Vestigial jwks_json/throttle_bps columns: projections dropped, migration 072 retires the columns — 2026-12-28
 
 - Finding hub-tunnel-049: three columns carried payload no live code read.

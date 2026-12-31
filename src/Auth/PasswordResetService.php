@@ -31,7 +31,18 @@ use Workerman\MySQL\Connection;
  * request — Phase-1 has no mail transport, and the value is never persisted,
  * never written into any response, and (since finding phlix-hub-once-009)
  * never logged: AuthManager's hand-off line carries only the token's SHA-256
- * fingerprint. The raw secret has no outlet.
+ * fingerprint.
+ *
+ * Delivery-path law (finding phlix-hub-identity-009, restated to match the
+ * code): the raw secret has exactly TWO outlets, and the store is neither.
+ * (1) The 0600 one-time hand-off file the mint writes under the data path
+ * (phlix-hub-edge-052) — the durable door. (2) The operator terminal:
+ * `bin/phlix reset:peek` reads the live row through {@see peekRowsFor()},
+ * verifies the hand-off value against the stored hash, and prints it to
+ * stdout only. What is banned is every AUTOMATIC sink: no log line, no mail
+ * or queue message, no response body, no column. A log shipper, backup or
+ * log-surface reader must never end up holding a spendable credential; a
+ * root shell on the hub host is the only thing that may.
  *
  * Expiry and single-use are SQL-side facts, not caller-trusted state:
  * {@see findByToken()} only ever matches rows unspent AND unexpired at the
@@ -151,6 +162,75 @@ class PasswordResetService
         }
 
         return ['id' => $id, 'user_id' => $userId];
+    }
+
+    /**
+     * Operator peek read (finding phlix-hub-identity-009): every reset row of
+     * the account, each classified by the MySQL clock at read time — the same
+     * live/consumed/expired verdict law {@see findByToken()} applies to a
+     * presented secret, stated per row instead of per match.
+     *
+     * This is a READ, never a spend: no flip, no prune, nothing a member's
+     * recovery flow could collide with. It projects the hashed receipt
+     * (`token_hash`) and never a raw secret — the store physically cannot
+     * produce one (rest-at-rest law), which is what makes the operator door
+     * below safe to build on top of it: `reset:peek` verifies the hand-off
+     * file's value against this column and prints only on a match.
+     *
+     * @return list<array{id: string, token_hash: string, expires_at: string, state: string}>
+     */
+    public function peekRowsFor(string $userId): array
+    {
+        /** @var mixed $rows */
+        $rows = $this->db->query(
+            'SELECT id, token_hash, expires_at,'
+                . ' CASE WHEN consumed_at IS NOT NULL THEN \'consumed\''
+                . ' WHEN expires_at <= NOW() THEN \'expired\''
+                . ' ELSE \'live\' END AS state'
+                . ' FROM auth_password_resets WHERE user_id = :user_id ORDER BY created_at DESC',
+            ['user_id' => $userId],
+        );
+
+        if (!is_array($rows)) {
+            return [];
+        }
+
+        // Per-field validation, not a blanket annotation: a malformed row is
+        // skipped rather than handed to the operator door as a shape it cannot
+        // vouch for (findByToken's idiom, stated per row).
+        $live = [];
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+
+            /** @var mixed $id */
+            $id = $row['id'] ?? null;
+            /** @var mixed $tokenHash */
+            $tokenHash = $row['token_hash'] ?? null;
+            /** @var mixed $expiresAt */
+            $expiresAt = $row['expires_at'] ?? null;
+            /** @var mixed $state */
+            $state = $row['state'] ?? null;
+
+            if (
+                !is_string($id) || $id === ''
+                || !is_string($tokenHash) || $tokenHash === ''
+                || !is_string($expiresAt)
+                || !is_string($state)
+            ) {
+                continue;
+            }
+
+            $live[] = [
+                'id' => $id,
+                'token_hash' => $tokenHash,
+                'expires_at' => $expiresAt,
+                'state' => $state,
+            ];
+        }
+
+        return $live;
     }
 
     /**

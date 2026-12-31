@@ -59,6 +59,8 @@ final class CliCommandRegistrationTest extends TestCase
         'user:delete',
         // S-hub-once-18 (pinned by r1 — the lane registered it but left it unpinned here).
         'requests:check-availability',
+        // S-identity-009 — the operator peek door (finding phlix-hub-identity-009).
+        'reset:peek',
     ];
 
     public function testBinPhlixRegistersEveryExpectedCommandWithoutADatabase(): void

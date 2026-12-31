@@ -1032,17 +1032,22 @@ class AuthManager
      * recovery for an email address.
      *
      * There is no mail transport on the hub, so there is no email link to
-     * send. The raw secret's ONE outlet is the 0600 one-time hand-off file
-     * under the data path ({@see writeResetHandoffFile()}, finding
-     * phlix-hub-edge-052); the auth log line ({@see StructuredLogger::warning()})
-     * carries only its SHA-256 fingerprint plus the path of that file, never
-     * the spendable value itself — var/logs is durable, tailable through the
-     * admin log surface and hoarded by every backup, which is exactly why the
-     * secret does not ride it (phlix-hub-once-009, phlix-hub-edge-052). An
-     * operator recovering a member either reads that file from a root shell or
-     * uses the admin door (AdminUserController::resetPassword, which returns a
-     * freshly generated password once — the README FAQ), never a copied log
-     * line. The CALLER learns nothing either way — the
+     * send. The raw secret's ONE automatic outlet is the 0600 one-time
+     * hand-off file under the data path ({@see writeResetHandoffFile()},
+     * finding phlix-hub-edge-052); the auth log line
+     * ({@see StructuredLogger::warning()}) carries only its SHA-256
+     * fingerprint plus the path of that file, never the spendable value
+     * itself — var/logs is durable, tailable through the admin log surface and
+     * hoarded by every backup, which is exactly why the secret does not ride
+     * it (phlix-hub-once-009, phlix-hub-edge-052). That line's shape is pinned
+     * leg by leg by `tests/Unit/Auth/PasswordResetIssuedLogShapeTest.php`
+     * (finding phlix-hub-identity-009): the correlation handle is present with
+     * exact values, and no 64-hex token value reaches any recorded context. An
+     * operator recovering a member reads that file from a root shell — by hand
+     * or through `bin/phlix reset:peek`, which prints the live unconsumed
+     * value to the terminal and nowhere else — or uses the admin door
+     * (AdminUserController::resetPassword, which returns a freshly generated
+     * password once — the README FAQ), never a copied log line. The CALLER learns nothing either way — the
      * controller emits the identical ack regardless of which arm ran, and
      * this method never throws for an unknown address (throwing on one arm
      * would be the enumeration oracle this whole surface exists to avoid).

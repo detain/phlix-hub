@@ -755,7 +755,18 @@ php bin/phlix user:list                        # list hub accounts
 php bin/phlix user:create <username> --email <addr> [--password …] [--admin] [--display-name …]
 php bin/phlix user:promote <user-or-email>     # grant admin; --revoke demotes
 php bin/phlix user:delete <user-or-email> [--force]   # last-admin is protected even with --force
+
+php bin/phlix reset:peek <user-id>   # print a live unconsumed password-reset token to this terminal only
 ```
+
+`reset:peek` is the operator door for the forgot-password flow (finding
+phlix-hub-identity-009): the auth log line carries only the token's SHA-256
+fingerprint, never the spendable secret, so recovering a member's reset from
+the log is impossible by design. The command reads the live row through the
+store (a peek — never a spend), verifies the value in the mint's 0600 hand-off
+file against the stored hash, and prints it to stdout only; consumed, expired
+and unverifiable rows are refused. Requires root on the hub host — the same
+posture as reading the hand-off file by hand.
 
 `user:*` is the **only recovery path when the last admin locks itself out** —
 signup can be closed (`auth.signups_disabled`) and the portal's admin controls
