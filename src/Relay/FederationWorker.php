@@ -889,9 +889,22 @@ final class FederationWorker
 
         $connId = spl_object_id($connection);
         $hubId = self::$connHubIds[$connId] ?? null;
+        // S-tunnel-009 r1 (verdict major): read the peer key BEFORE the maps
+        // drop it — the close net below is the ONLY flush that can still reach
+        // a row the maintenance reaper flipped alive=0 first (every other
+        // flush site is alive=1-guarded or lives in another process). Runs
+        // BEFORE the controller dispatch so a throwing or unresolvable
+        // teardown can never strand the staged tail; when the controller's
+        // closeSession path does run, this flush has already cleared the
+        // peer's entry and its own flush is the proven no-op.
+        $peerRowId = self::$connPeerIds[$connId] ?? null;
         unset(self::$connHubIds[$connId]);
         unset(self::$connClientIps[$connId]);
         unset(self::$connPeerIds[$connId]);
+
+        if (is_string($peerRowId) && $peerRowId !== '') {
+            $this->flushTailOnClose($peerRowId);
+        }
 
         $controller = $this->resolveController();
         if ($controller === null) {
@@ -1204,6 +1217,37 @@ final class FederationWorker
         } catch (Throwable) {
             // Byte accounting is best-effort; the link and the frame's policy
             // handling must never hinge on it.
+        }
+    }
+
+    /**
+     * Land this socket's staged byte tail on the peer's row as the connection
+     * closes (S-tunnel-009 r1, verdict major).
+     *
+     * The beats-stop-while-frames-flow window: the maintenance worker's 60 s
+     * reap flips the row `alive = 0` from a DIFFERENT process (its own
+     * container, an accumulator that never saw these bytes), after which
+     * every alive-guarded flush in this process zero-matches and the
+     * controller's close chain never reaches `closeSession` at all. The
+     * worker's own onClose is the last path that still holds the peer key, so
+     * it fires the close net here — one flush call, no new timer, no per-frame
+     * query (the accumulator write is one guarded UPDATE per closing peer).
+     *
+     * Fail-quiet by the S-tunnel-27 byte-accounting barrier law: a missing or
+     * throwing manager must never cost the resident :8805 worker its teardown
+     * dispatch — the controller chain below runs whatever this flush does.
+     */
+    private function flushTailOnClose(string $peerRowId): void
+    {
+        $manager = $this->sessionManager();
+        if ($manager === null) {
+            return;
+        }
+
+        try {
+            $manager->flushPendingBytesOnClose($peerRowId);
+        } catch (Throwable) {
+            // Accounting is best-effort; the close itself must proceed.
         }
     }
 

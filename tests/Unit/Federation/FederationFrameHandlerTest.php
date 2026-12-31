@@ -2306,6 +2306,47 @@ final class FederationFrameHandlerTest extends TestCase
     }
 
     /**
+     * hub-tunnel-022 (S-tunnel-009 r1, verdict minor 2): the heartbeat-teardown
+     * DISCONNECTED frame is master egress and is CHARGED at its send site.
+     * Pre-r1 the two charged sites (ACK, hello-time share replay) left this
+     * third FrameHandler sender uncounted while the docblock declared the gap
+     * closed; the charge is strlen of the exact encoded buffer handed to
+     * send(), keyed to the LOCAL peer row id. Deleting the charge line reddens
+     * this by name (zero charges recorded).
+     */
+    public function testZombieCloseSendSiteChargesMasterEgress(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturn($this->peerRow('connected'));
+
+        /** @var list<array{0: string, 1: int}> $charges */
+        $charges = [];
+        $sessions = $this->createMock(FederationSessionManager::class);
+        $sessions->method('isPendingHandshakeStale')->with('peer-1')->willReturn(true);
+        $sessions->method('recordBytesOutByPeerId')->willReturnCallback(
+            static function (string $peerId, int $bytes) use (&$charges): void {
+                $charges[] = [$peerId, $bytes];
+            },
+        );
+
+        $conn = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+
+        $handler = $this->handler($hubRepo, $sessions);
+        $handler->handleBinaryFrame('leaf-hub-1', '', 6, $conn); // HEARTBEAT = 0x06
+
+        $frames = $this->binaryFramesOf($conn);
+        self::assertCount(1, $frames);
+
+        self::assertSame(
+            [['peer-1', strlen($frames[0])]],
+            $charges,
+            'the zombie-close send site charges master egress: one charge, keyed to the '
+            . 'LOCAL peer row id, strlen of the exact buffer handed to send()',
+        );
+    }
+
+    /**
      * S-tunnel-15 r2 (verdict route a): the same frozen-wire pin for the
      * second converted sender — pushLibrarySharesToLeaf's binary DATA
      * {shares:[…]} frame, captured through a full ceremony on real keys.

@@ -39,6 +39,7 @@ use ReflectionProperty;
 use RuntimeException;
 use stdClass;
 use Workerman\Connection\TcpConnection;
+use Workerman\MySQL\Connection;
 use Workerman\Protocols\Http\Request as WorkermanRequest;
 
 /**
@@ -805,6 +806,308 @@ final class FederationWorkerRateLimitTest extends TestCase
         $worker->onWorkerStart();
 
         self::assertSame(['install', 'bootstrap'], $order);
+    }
+
+    // ------------------------------------------------- byte accounting (009)
+
+    /**
+     * S-tunnel-009 r1 (verdict minor 1): the ingress-key pin.
+     *
+     * FederationWorker::onMessage charges inbound bytes against the LOCAL
+     * federation_peers.id cached at WS-connect, NOT the route hub id. The
+     * route segment carries the LEAF's own hub uuid and getPeerById() matches
+     * `id = :id OR leaf_hub_id = :id`, so for every peer bound by leaf_hub_id
+     * (the normal case, not just the "late-bound" rows the landing's comment
+     * named) the parent's key resolved nothing in federation_sessions.peer_id
+     * and master inbound volume was silently dropped. This drives the REAL
+     * onMessage on a socket whose row resolves via the leaf-hub leg and
+     * asserts the accumulator key is the row PK. Reverting the key to the
+     * route id (or dropping the $connPeerIds stamp) reddens this by name.
+     */
+    public function testInboundBytesAreChargedAgainstTheLocalPeerRowIdNotTheRouteHubId(): void
+    {
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        // The bound-peer shape: the route id is the leaf's own hub uuid; the
+        // master's LOCAL row carries a different PK.
+        $hubRepo->method('getPeerById')->willReturn([
+            'id' => 'local-peer-row-9',
+            'leaf_hub_id' => self::HUB_ID,
+            'name' => 'Bound leaf',
+            'status' => 'connected',
+        ]);
+
+        $sessions = $this->createMock(FederationSessionManager::class);
+        /** @var list<array{0: string, 1: int}> $charges */
+        $charges = [];
+        $sessions->method('recordBytesInByPeerId')->willReturnCallback(
+            static function (string $peerId, int $bytes) use (&$charges): void {
+                $charges[] = [$peerId, $bytes];
+            }
+        );
+
+        $worker = $this->worker([
+            FederationHubRepository::class => $hubRepo,
+            FederationSessionManager::class => $sessions,
+        ]);
+
+        $leaf = $this->connection('198.51.100.40');
+        $worker->onWebSocketConnect($leaf, $this->upgradeRequest());
+        $leaf->context = $this->established();
+
+        $payload = '{"type":"hub_heartbeat"}';
+        $worker->onMessage($leaf, $payload);
+
+        self::assertSame(
+            [['local-peer-row-9', strlen($payload)]],
+            $charges,
+            'inbound bytes key on the LOCAL peer-row PK the connect resolved — the route '
+            . 'hub id matches no federation_sessions.peer_id for a bound peer',
+        );
+    }
+
+    /**
+     * S-tunnel-009 r1 (verdict MAJOR): the reaped-then-closed sequence.
+     *
+     * The reachable window the verdict names: beats stop while frames still
+     * flow → the maintenance worker's 60 s reap flips the row alive=0 (a
+     * DIFFERENT process whose flush-all sweeps an accumulator that never saw
+     * these bytes) → the socket closes → handleConnectionClosed gates on
+     * getActiveSession (`WHERE … alive = 1`), finds nothing, and closeSession
+     * — the only flush in the controller's close chain — never runs. Pre-cure
+     * the staged tail then rode until the peer's next registerSession, whose
+     * flush lands BEFORE the new row is minted and zero-matches: silent
+     * billing loss versus the parent's per-frame persistence.
+     *
+     * Drives the REAL worker sequence (connect → frames staged → row reaped →
+     * onClose) against a REAL FederationSessionManager on a Connection double
+     * that models the alive guard faithfully: the alive=1-guarded UPDATEs
+     * match nothing once the row is dead; only the close-net statement can
+     * still land the tail. Deleting the flushTailOnClose call from
+     * FederationWorker::onClose reddens this test BY NAME with both byte
+     * columns still 0.
+     */
+    public function testCloseAfterTheReaperFlippedTheRowDeadStillPersistsTheStagedTail(): void
+    {
+        $peerRowId = 'local-peer-row-9';
+        $sessionId = 'sess-reaped-1';
+
+        /**
+         * The DB row as the maintenance worker's flip leaves it: alive=0.
+         *
+         * @var array{bytes_sent: int, bytes_received: int, alive: int} $row
+         */
+        $row = ['bytes_sent' => 0, 'bytes_received' => 0, 'alive' => 1];
+
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $params) use (&$row, $sessionId): mixed {
+                if (str_contains($sql, 'SELECT id, peer_id, established_at')) {
+                    // getActiveSession: alive = 1 only — a reaped row reads as "no session".
+                    return $row['alive'] === 1 ? [['id' => $sessionId]] : [];
+                }
+                if (str_contains($sql, 'bytes_sent = bytes_sent + :sent')) {
+                    $aliveGuarded = str_contains($sql, 'AND alive = 1');
+                    if (!$aliveGuarded || $row['alive'] === 1) {
+                        $row['bytes_sent'] += (int) $params['sent'];
+                        $row['bytes_received'] += (int) $params['received'];
+                    }
+
+                    return 1;
+                }
+                if (str_contains($sql, 'SET alive = 0 WHERE id = :id')) {
+                    return 0; // the close CAS loses: the reaper won the flip
+                }
+
+                return [];
+            },
+        );
+        $db->method('beginTrans')->willReturnSelf();
+        $db->method('commitTrans')->willReturnSelf();
+
+        $sessions = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
+
+        // The ceremony completed IN THIS PROCESS: registerSession minted the
+        // row (and arms the close net's attribution gate — the net may write
+        // past the alive guard only into a row this container registered).
+        $sessions->registerSession($peerRowId);
+
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturn([
+            'id' => $peerRowId,
+            'leaf_hub_id' => self::HUB_ID,
+            'name' => 'Bound leaf',
+            'status' => 'connected',
+        ]);
+
+        // The REAL controller stack over the SAME manager instance — the
+        // production shape (PHP-DI memoises the factory, so worker and frame
+        // handler share one accumulator).
+        $keyDir = $this->tmpDir . '/keys';
+        if (!is_dir($keyDir)) {
+            mkdir($keyDir, 0700, true);
+        }
+        $connMgr = new FederationConnectionManager();
+        $handler = new FederationFrameHandler(
+            $hubRepo,
+            $sessions,
+            $this->createMock(FederationLibraryShareRepository::class),
+            $connMgr,
+            $this->createMock(AuditLogger::class),
+            new Ed25519KeyManager($keyDir . '/master-ed25519.pem'),
+        );
+        $controller = new FederationRelayController($handler, $connMgr);
+
+        $worker = $this->worker([
+            FederationHubRepository::class => $hubRepo,
+            FederationSessionManager::class => $sessions,
+            FederationRelayController::class => $controller,
+        ]);
+
+        $leaf = $this->connection('198.51.100.41');
+        $worker->onWebSocketConnect($leaf, $this->upgradeRequest());
+        $leaf->context = $this->established();
+
+        // Frames flow with the beats stopped: inbound bytes stage through the
+        // real worker funnel; outbound egress stages through the same shared
+        // accumulator the ACK/share-push charges feed.
+        // The byte charge fires at the top of onMessage, BEFORE policy gates
+        // and dispatch; '[1,2]' is the inert payload the sibling pins use —
+        // the controller refuses it with 'Missing frame type' and no DB work.
+        $inbound = '[1,2]';
+        $worker->onMessage($leaf, $inbound);
+        $sessions->recordBytesOutByPeerId($peerRowId, 321);
+
+        // The maintenance worker's 60 s reap flips the row dead — in ITS
+        // process, against ITS (empty) accumulator. The bytes above stay
+        // stranded here.
+        $row['alive'] = 0;
+        self::assertNull(
+            $sessions->getActiveSession($peerRowId),
+            'precondition: the reaped row is invisible to the alive-gated close chain',
+        );
+
+        // The socket now closes. Pre-cure: nothing flushes. Cured: the
+        // worker's onClose fires the close net and the tail lands.
+        $worker->onClose($leaf);
+
+        self::assertSame(
+            strlen($inbound),
+            $row['bytes_received'],
+            'the staged inbound tail must PERSIST on the reaped row, not drop',
+        );
+        self::assertSame(
+            321,
+            $row['bytes_sent'],
+            'the staged egress tail persists with it',
+        );
+        self::assertSame(0, $row['alive'], 'the net must not resurrect liveness while billing');
+    }
+
+    /**
+     * S-tunnel-009 r1 — the close net's ORDERING law.
+     *
+     * The flush fires before the controller dispatch, so the tail survives
+     * every way the teardown itself can fail: here the close chain's own DB
+     * read throws (the S312 barrier contains it), and the flush above it has
+     * ALREADY landed the tail. Pre-cure there was no flush at all; moving the
+     * call below the controller dispatch reddens this by name.
+     */
+    public function testCloseNetLandsTheTailEvenWhenTheTeardownChainThrows(): void
+    {
+        $peerRowId = 'local-peer-row-9';
+
+        /** @var array{bytes_sent: int, bytes_received: int, alive: int} $row */
+        $row = ['bytes_sent' => 0, 'bytes_received' => 0, 'alive' => 1];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $params) use (&$row): mixed {
+                if (str_contains($sql, 'bytes_sent = bytes_sent + :sent')) {
+                    $aliveGuarded = str_contains($sql, 'AND alive = 1');
+                    if (!$aliveGuarded || $row['alive'] === 1) {
+                        $row['bytes_sent'] += (int) $params['sent'];
+                        $row['bytes_received'] += (int) $params['received'];
+                    }
+
+                    return 1;
+                }
+
+                return [];
+            },
+        );
+        $db->method('beginTrans')->willReturnSelf();
+        $db->method('commitTrans')->willReturnSelf();
+
+        $sessions = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
+        $sessions->registerSession($peerRowId);
+        $row['alive'] = 0; // the maintenance worker's flip
+
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        /** @var array{closing: bool, reads: int} $state */
+        $state = ['closing' => false, 'reads' => 0];
+        // Connect and message legs resolve the row normally (the worker's
+        // probe, then the controller's registration stamp); once the socket
+        // is closing, the close chain's re-read THROWS — the dead-pool shape
+        // handleConnectionClosed meets in production.
+        $hubRepo->method('getPeerById')->willReturnCallback(
+            function (string $id) use (&$state, $peerRowId): array {
+                if ($state['closing']) {
+                    $state['reads']++;
+
+                    throw new RuntimeException('pool died mid-teardown');
+                }
+
+                return [
+                    'id' => $peerRowId,
+                    'leaf_hub_id' => self::HUB_ID,
+                    'name' => 'Bound leaf',
+                    'status' => 'connected',
+                ];
+            }
+        );
+
+        $keyDir = $this->tmpDir . '/keys';
+        if (!is_dir($keyDir)) {
+            mkdir($keyDir, 0700, true);
+        }
+        $connMgr = new FederationConnectionManager();
+        $handler = new FederationFrameHandler(
+            $hubRepo,
+            $sessions,
+            $this->createMock(FederationLibraryShareRepository::class),
+            $connMgr,
+            $this->createMock(AuditLogger::class),
+            new Ed25519KeyManager($keyDir . '/master-ed25519.pem'),
+        );
+        $controller = new FederationRelayController($handler, $connMgr);
+
+        $worker = $this->worker([
+            FederationHubRepository::class => $hubRepo,
+            FederationSessionManager::class => $sessions,
+            FederationRelayController::class => $controller,
+        ]);
+
+        $leaf = $this->connection('198.51.100.42');
+        $worker->onWebSocketConnect($leaf, $this->upgradeRequest());
+        $leaf->context = $this->established();
+
+        $payload = '[1,2]';
+        $worker->onMessage($leaf, $payload);
+
+        // The teardown chain throws INSIDE the worker's S312 barrier — onClose
+        // must neither escape nor lose the staged tail.
+        $state['closing'] = true;
+        $worker->onClose($leaf);
+
+        self::assertGreaterThan(
+            0,
+            $state['reads'],
+            'the close chain must have reached its throwing DB read or this pin is vacuous',
+        );
+        self::assertSame(
+            strlen($payload),
+            $row['bytes_received'],
+            'a throwing teardown chain must not strand the staged tail — the net runs before the dispatch',
+        );
     }
 
     // ---------------------------------------------------------------- helpers

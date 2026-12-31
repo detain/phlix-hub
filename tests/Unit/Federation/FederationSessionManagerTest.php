@@ -997,6 +997,104 @@ final class FederationSessionManagerTest extends TestCase
     }
 
     /**
+     * hub-tunnel-009 r1 (verdict MAJOR, manager half): the close net.
+     *
+     * registerSession() mints a row IN this container; the maintenance
+     * worker's reap then flips it alive=0 from a different process; the
+     * socket closes and flushPendingBytesOnClose() must land the staged tail
+     * on the DEAD row — the alive=1-guarded periodic flush can no longer
+     * match it, and pre-cure nothing in the close chain ran at all. The
+     * statement is the close-net shape: no `AND alive = 1`, one row, newest
+     * first, alive preferred.
+     */
+    public function testCloseNetLandsTheTailOnTheReapedDeadRowAfterRegistration(): void
+    {
+        /** @var list<array{0: string, 1: array<string, mixed>|null}> $queries */
+        $queries = [];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param array<string, mixed>|null $params */
+            function (string $sql, ?array $params = null) use (&$queries): array {
+                $queries[] = [$sql, $params];
+                return [];
+            },
+        );
+        $db->method('beginTrans')->willReturnSelf();
+        $db->method('commitTrans')->willReturnSelf();
+
+        $manager = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
+
+        // Ceremony completes here (arms the attribution gate), then the tail
+        // stages after the beats stop.
+        $manager->registerSession('peer-reaped');
+        $manager->recordBytesInByPeerId('peer-reaped', 4096);
+        $manager->recordBytesOutByPeerId('peer-reaped', 2048);
+
+        self::assertSame(1, $manager->flushPendingBytesOnClose('peer-reaped'));
+
+        $net = null;
+        foreach ($queries as [$sql, $params]) {
+            if (str_contains($sql, 'bytes_sent = bytes_sent + :sent')) {
+                $net = [$sql, $params];
+            }
+        }
+
+        self::assertNotNull($net, 'the close must issue exactly one byte UPDATE');
+        self::assertStringNotContainsString(
+            'AND alive = 1',
+            $net[0],
+            'the close net must NOT ride the alive guard — the reaper already flipped the row',
+        );
+        self::assertStringContainsString(
+            'ORDER BY alive DESC, established_at DESC',
+            $net[0],
+            'the live row first, else the newest dead one — the row that actually carried these bytes',
+        );
+        self::assertStringContainsString('LIMIT 1', $net[0], 'one row only: never bill a foreign session');
+        self::assertIsArray($net[1]);
+        self::assertSame('peer-reaped', $net[1]['peer_id']);
+        self::assertSame(2048, $net[1]['sent']);
+        self::assertSame(4096, $net[1]['received']);
+
+        // Entry cleared: the flush is once-per-tail, never a replay.
+        self::assertSame(0, $manager->flushPendingBytesOnClose('peer-reaped'), 'second close flushes nothing');
+    }
+
+    /**
+     * hub-tunnel-009 r1 — attribution honesty of the close net. A peer this
+     * process NEVER registered (pre-ceremony frames on a socket that dies)
+     * must NOT gain a dead-row write: the net degrades to the alive-guarded
+     * shape and drops unattributed, exactly as every other flush does.
+     * Deleting the peersWithMintedRow gate reddens this by name.
+     */
+    public function testCloseNetStaysAliveGuardedForAPeerThisProcessNeverRegistered(): void
+    {
+        /** @var list<array{0: string, 1: array<string, mixed>|null}> $queries */
+        $queries = [];
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            /** @param array<string, mixed>|null $params */
+            function (string $sql, ?array $params = null) use (&$queries): array {
+                $queries[] = [$sql, $params];
+                return [];
+            },
+        );
+
+        $manager = new FederationSessionManager($db, $this->createMock(StructuredLogger::class));
+        $manager->recordBytesInByPeerId('peer-stranger', 777);
+
+        self::assertSame(1, $manager->flushPendingBytesOnClose('peer-stranger'));
+
+        self::assertCount(1, $queries, 'no minted row means no extra statements');
+        self::assertStringContainsString(
+            'AND alive = 1',
+            $queries[0][0],
+            'an unregistered peer keeps the alive guard — the net must never fabricate onto a foreign row',
+        );
+        self::assertStringNotContainsString('ORDER BY alive DESC', $queries[0][0]);
+    }
+
+    /**
      * Count only the statements that write the byte columns (the per-frame
      * cost the finding is about), ignoring lifecycle/heartbeat reads.
      *

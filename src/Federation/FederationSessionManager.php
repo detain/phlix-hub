@@ -90,18 +90,38 @@ class FederationSessionManager
      *   - the federation heartbeat arms on both roles
      *     ({@see FederationFrameHandler::handleHeartbeat()} master side and
      *     FederationPeerManager::sendHeartbeat()/handleHeartbeat() leaf side)
-     *     each flush their peer's pending tail on the beat's own cadence.
+     *     each flush their peer's pending tail on the beat's own cadence;
+     *   - {@see flushPendingBytesOnClose()} (verdict r1 major): the socket-close
+     *     net FederationWorker fires for its own peer key — the only flush that
+     *     can still reach a row the maintenance reaper flipped dead first.
      *
-     * Attribution honesty: a flush UPDATE is guarded `alive = 1`, so bytes
-     * whose peer has no live row at flush time match nothing and drop — the
-     * same honest-unattributed outcome the per-frame resolve produced when it
-     * found no live row. A peer's entry is bounded (one per peer that ever
-     * flowed through this process) and cleared on every flush, including a
-     * zero-match one, so the map cannot grow without limit.
+     * Attribution honesty: a periodic/lifecycle flush UPDATE is guarded
+     * `alive = 1`, so bytes whose peer has no live row at flush time match
+     * nothing and drop — the same honest-unattributed outcome the per-frame
+     * resolve produced when it found no live row. The one exception is the
+     * close-path net, which may write a dead row and is gated on
+     * {@see self::$peersWithMintedRow} instead of on `alive` (see the method).
+     * A peer's entry is bounded (one per peer that ever flowed through this
+     * process) and cleared on every flush, including a zero-match one, so the
+     * map cannot grow without limit.
      *
      * @var array<string, array{sent: int, received: int}>
      */
     private array $pendingBytes = [];
+
+    /**
+     * Peers THIS process minted a live session row for (hub-tunnel-009 r1).
+     *
+     * The honesty gate behind {@see flushPendingBytesOnClose()}: only bytes
+     * that crossed a row this container registered may be written to a row the
+     * `alive = 1` guard has stopped matching. Set by {@see registerSession()}
+     * on a successful commit and never cleared — one bool per peer that ever
+     * completed a ceremony here, the same bounded-by-the-peer-count shape as
+     * the accumulator above.
+     *
+     * @var array<string, true>
+     */
+    private array $peersWithMintedRow = [];
 
     public function __construct(
         private readonly Connection $db,
@@ -183,6 +203,12 @@ class FederationSessionManager
 
             throw $e;
         }
+
+        // hub-tunnel-009 r1: this process now OWNS a registered row for the
+        // peer, which is what entitles the close-path net (flushPendingBytes-
+        // OnClose) to write past the alive guard. Set only after the commit —
+        // a rolled-back ceremony minted nothing and must not unlock the net.
+        $this->peersWithMintedRow[$peerId] = true;
 
         $this->logger->info('Federation session registered', [
             'session_id' => $sessionId,
@@ -342,10 +368,14 @@ class FederationSessionManager
      * gone: the bytes land in {@see self::$pendingBytes} and reach the row at
      * the next flush boundary (see the property's docblock for the named
      * sites). Frames charged while the peer has no live row ride the
-     * accumulator too — they land on the row the ceremony mints if one opens
-     * before the next flush, and drop (zero-match, entry cleared) otherwise;
-     * either way they never fabricate onto a foreign row, which was the law
-     * the per-frame resolve enforced by finding nothing.
+     * accumulator too, and drop (zero-match, entry cleared) at the next
+     * flush: {@see registerSession()} flushes BEFORE the new row is minted, so
+     * a pre-ceremony tail never lands on the row minted after it — the honest
+     * unattributed outcome S-tunnel-27 demanded, never fabrication onto a row
+     * that did not carry the bytes. The one survivor of that drop is the
+     * close net ({@see flushPendingBytesOnClose()}): bytes staged for a peer
+     * THIS process registered land on its newest row even after the reaper
+     * flipped it dead.
      *
      * @param string $peerId Peer UUID.
      * @param int    $bytes  Wire payload bytes of one arrived frame.
@@ -368,8 +398,10 @@ class FederationSessionManager
      *
      * hub-tunnel-009 (S-tunnel-009): in-memory since this step, same law and
      * flush sites as {@see recordBytesInByPeerId()}. This is also the sink the
-     * master's own ACK/share-push send sites now charge
-     * (hub-tunnel-022, see FederationFrameHandler).
+     * master's own ACK, hello-time share-push and heartbeat-teardown zombie
+     * close send sites now charge (hub-tunnel-022, see FederationFrameHandler;
+     * the steady-state FederationMasterPusher path remains uncharged — the gap
+     * is named in getActiveSession()'s docblock, not glossed).
      *
      * @param string $peerId Peer UUID.
      * @param int    $bytes  Wire payload bytes of one taken frame.
@@ -415,6 +447,53 @@ class FederationSessionManager
         unset($this->pendingBytes[$peerId]);
 
         return $this->writePeerByteTotals($peerId, $pending) ? 1 : 0;
+    }
+
+    /**
+     * Flush one peer's staged tail on the socket-CLOSE path (verdict r1 major).
+     *
+     * The periodic/lifecycle flushes above all ride the `alive = 1` guard, and
+     * that is correct for them — but the guard alone leaves a reachable hole:
+     * beats can stop while frames still flow, the maintenance worker's 60 s
+     * {@see reapDeadSessions()} then flips the row `alive = 0` from ITS process
+     * (a different container, an accumulator that never saw these bytes), and
+     * when the socket finally closes the close chain gated on
+     * `getActiveSession` (`WHERE … alive = 1`) finds no row and `closeSession`
+     * never runs — so nothing flushes, and the tail rides until the next
+     * {@see registerSession()}, whose flush lands BEFORE the new row is minted
+     * and zero-matches. On the parent those bytes were persisted per-frame;
+     * losing them here is a durability regression, so the worker's own
+     * onClose (which already caches the peer key) fires this net.
+     *
+     * Attribution stays honest: the guard bypass is gated on
+     * {@see self::$peersWithMintedRow} — bytes may be written past the alive
+     * guard ONLY into a row THIS process registered for THIS peer, so the tail
+     * can never fabricate onto a foreign or never-minted row. For a peer this
+     * process never registered (pre-ceremony frames), the flush degrades to
+     * the periodic alive-guarded shape and drops unattributed exactly as the
+     * per-frame resolve used to. The write targets the peer's LATEST row
+     * (`ORDER BY alive DESC, established_at DESC LIMIT 1`): the live row when
+     * one exists (identical outcome to the guarded flush), else the newest
+     * dead row — the one that actually carried these bytes.
+     *
+     * @param string $peerId Peer UUID whose socket just closed.
+     *
+     * @return int Number of UPDATE statements issued (test seam + log detail).
+     */
+    public function flushPendingBytesOnClose(string $peerId): int
+    {
+        $pending = $this->pendingBytes[$peerId] ?? null;
+        if ($pending === null) {
+            return 0;
+        }
+
+        unset($this->pendingBytes[$peerId]);
+
+        if (!isset($this->peersWithMintedRow[$peerId])) {
+            return $this->writePeerByteTotals($peerId, $pending) ? 1 : 0;
+        }
+
+        return $this->writePeerByteTotalsCloseNet($peerId, $pending) ? 1 : 0;
     }
 
     /**
@@ -475,6 +554,54 @@ class FederationSessionManager
                 'sent'    => $sent,
                 'received' => $received,
                 'error'   => $e->getMessage(),
+            ]);
+
+            return false;
+        }
+    }
+
+    /**
+     * One peer's accumulated totals as the close-net UPDATE (single row,
+     * newest first, alive preferred). See {@see flushPendingBytesOnClose()}.
+     *
+     * The statement is one round-trip like the periodic flush — no SELECT —
+     * and rides the same idx_peer_alive(peer_id, alive) composite (migration
+     * 028) for the peer_id equality. Fail-quiet by the same S-tunnel-27
+     * byte-accounting barrier law as {@see writePeerByteTotals()}.
+     *
+     * @param array{sent?: int, received?: int} $totals
+     *
+     * @return bool True when the statement ran (regardless of rows matched).
+     */
+    private function writePeerByteTotalsCloseNet(string $peerId, array $totals): bool
+    {
+        $sent     = $totals['sent'] ?? 0;
+        $received = $totals['received'] ?? 0;
+        if ($sent === 0 && $received === 0) {
+            return false;
+        }
+
+        try {
+            $this->db->query(
+                'UPDATE federation_sessions
+                 SET bytes_sent = bytes_sent + :sent, bytes_received = bytes_received + :received
+                 WHERE peer_id = :peer_id
+                 ORDER BY alive DESC, established_at DESC
+                 LIMIT 1',
+                [
+                    'sent'     => $sent,
+                    'received' => $received,
+                    'peer_id'  => $peerId,
+                ],
+            );
+
+            return true;
+        } catch (\Throwable $e) {
+            $this->logger->warning('Federation close-net byte flush failed; tally for this window dropped', [
+                'peer_id'  => $peerId,
+                'sent'     => $sent,
+                'received' => $received,
+                'error'    => $e->getMessage(),
             ]);
 
             return false;
@@ -704,8 +831,15 @@ class FederationSessionManager
      * before the row existed ride the in-memory accumulator (S-tunnel-009)
      * and land at the next flush, or drop unattributed when the peer has no
      * live row by then. The master-role gap hub-tunnel-022 charged — the
-     * master's own ACK/share-push send sites charged nothing — is closed:
-     * FederationFrameHandler feeds recordBytesOutByPeerId at both sites.
+     * master's own send sites recording nothing — is closed FOR THE SITES
+     * THIS STEP OWNS: the signed `hub_hello_ack` and the hello-time share
+     * replay in FederationFrameHandler, plus the heartbeat-teardown
+     * DISCONNECTED frame (closeZombieLink, r1 minor 2). The remaining known
+     * gap is named rather than glossed: FederationMasterPusher::send() — the
+     * steady-state offer/revocation pushes routed through the connection
+     * manager after the ceremony — still records nothing, so master egress
+     * under-reports by exactly those frames until a step wires the pusher to
+     * this sink.
      *
      * @param string $peerId Peer UUID.
      *

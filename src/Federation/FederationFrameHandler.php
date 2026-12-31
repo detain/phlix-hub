@@ -792,7 +792,7 @@ final class FederationFrameHandler
                 'route_hub_id' => $hubId,
             ]);
             $this->sessions->abandonHandshakesForPeer($peerId);
-            $this->closeZombieLink($conn, 'hello_auth_timeout');
+            $this->closeZombieLink($conn, 'hello_auth_timeout', $peerId);
 
             return;
         }
@@ -815,7 +815,7 @@ final class FederationFrameHandler
             'route_hub_id' => $hubId,
         ]);
 
-        $this->closeZombieLink($conn, 'session_expired');
+        $this->closeZombieLink($conn, 'session_expired', $peerId);
     }
 
     /**
@@ -825,12 +825,18 @@ final class FederationFrameHandler
      * session, stale half-open ceremony) converge here so the wire and the
      * unmap order can never drift between them.
      *
-     * @param ConnectionInterface $conn   The zombie WS connection.
-     * @param string              $reason Machine-readable disconnect reason.
+     * S-tunnel-009 r1 (verdict minor 2): the DISCONNECTED frame is master
+     * egress too — it is charged at the send site (strlen of the exact buffer
+     * handed to send()) like the ACK and the hello-time share replay, closing
+     * the third FrameHandler send path the r1 docblock named as a gap.
+     *
+     * @param ConnectionInterface $conn    The zombie WS connection.
+     * @param string              $reason  Machine-readable disconnect reason.
+     * @param string              $peerId  Local peer row the frame rides (egress key).
      *
      * @return void
      */
-    private function closeZombieLink(ConnectionInterface $conn, string $reason): void
+    private function closeZombieLink(ConnectionInterface $conn, string $reason, string $peerId): void
     {
         $frame = $this->encoder->encodeFederation(
             RelayFrameType::DISCONNECTED,
@@ -841,6 +847,11 @@ final class FederationFrameHandler
         $this->connMgr->removeConnectionByConn($conn);
         try {
             $conn->send($frame);
+
+            // hub-tunnel-022 (S-tunnel-009 r1): charged only when the write
+            // was attempted — a throw means the socket was already gone and
+            // the frame crossed no wire, so there is nothing to bill.
+            $this->chargeMasterEgress($peerId, strlen($frame));
         } catch (Throwable) {
             // Socket already gone — the close below is the authoritative step.
         }
@@ -1024,10 +1035,12 @@ final class FederationFrameHandler
     /**
      * Charge master egress against the peer's session accumulator.
      *
-     * hub-tunnel-022 (S-tunnel-009): the finding is that the master's
-     * ACK/push send sites recorded nothing, so federation byte accounting
-     * under-reported master egress while the leaf mirror row counted its own
-     * sends. Bytes land in the in-memory per-peer accumulator
+     * hub-tunnel-022 (S-tunnel-009): the finding is that the master's send
+     * sites recorded nothing, so federation byte accounting under-reported
+     * master egress while the leaf mirror row counted its own sends. Every
+     * send in THIS class now charges — the signed `hub_hello_ack`, the
+     * hello-time share replay, and (r1 minor 2) the heartbeat-teardown
+     * DISCONNECTED frame. Bytes land in the in-memory per-peer accumulator
      * ({@see FederationSessionManager::recordBytesOutByPeerId()}) — no
      * per-frame DB round-trip, the S-tunnel-009 law.
      *
