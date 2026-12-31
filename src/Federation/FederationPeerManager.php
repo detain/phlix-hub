@@ -1754,9 +1754,16 @@ class FederationPeerManager
                 return;
             }
 
-            $payload = json_encode(['shares' => $shares], JSON_THROW_ON_ERROR);
-            $frame = $this->encoder->encodeFederation(RelayFrameType::DATA, 0, $payload);
-            $this->trackAndRecordOutbound($connection->send($frame), $frame, 'library_share_replay');
+            // hub-tunnel-010 producer law: chunk the replay at the sink's
+            // entry cap (the same constant the master pusher chunks at), so
+            // a legitimate share set larger than one frame still converges
+            // and only oversized/hostile frames ever meet the sink drop.
+            foreach (array_chunk($shares, FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME) as $chunk) {
+                /** @var list<array<string, mixed>> $chunk */
+                $payload = json_encode(['shares' => $chunk], JSON_THROW_ON_ERROR);
+                $frame = $this->encoder->encodeFederation(RelayFrameType::DATA, 0, $payload);
+                $this->trackAndRecordOutbound($connection->send($frame), $frame, 'library_share_replay');
+            }
         } catch (Throwable $e) {
             // Fail-soft law above: the link stays up; the loss is loud.
             $this->refuseOutboundPush('library_share_replay', '', 'replay threw: ' . $e->getMessage());
@@ -3405,18 +3412,60 @@ class FederationPeerManager
 
         // Handle library share updates (incoming offers from master).
         if (isset($data['shares']) && is_array($data['shares'])) {
+            $shareEntries = array_values($data['shares']);
+
+            // hub-tunnel-010 leg 1 (leaf sink): the SAME entry cap the
+            // master sink enforces — over-cap frames are dropped WHOLE (the
+            // revocation and delegation legs below never run) and audited
+            // under the identical event name. The cap constant lives on
+            // FederationFrameHandler so the two directions cannot drift.
+            if (count($shareEntries) > FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME) {
+                LoggerFactory::get(LogChannels::RELAY)->warning(
+                    'FederationPeerManager: DATA frame dropped — shares[] over cap',
+                    [
+                        'peer_id' => $this->masterPeerId,
+                        'share_count' => count($shareEntries),
+                        'cap' => FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME,
+                    ],
+                );
+                $this->audit->logFailedAuth('federation_data_frame_shares_over_cap', [
+                    'peer_id' => $this->masterPeerId,
+                    'share_count' => count($shareEntries),
+                ]);
+
+                return;
+            }
+
+            // hub-tunnel-010 leg 2 (finding hub-tunnel-030): the dialed
+            // master peer row is loop-invariant — read it ONCE per frame and
+            // hand every entry the same row. Pre-fix this was one peer-row
+            // SELECT PER SHARE ENTRY (the master sink reads once).
+            $masterPeer = $this->masterPeerId === ''
+                ? null
+                : $this->hubRepo->getPeerById($this->masterPeerId);
+
+            /** @var list<array<array-key, mixed>> $offers */
+            $offers = [];
+
             /** @var mixed $share */
-            foreach ($data['shares'] as $share) {
+            foreach ($shareEntries as $share) {
                 if (!is_array($share)) {
                     continue;
                 }
 
-                $offer = $this->rebaseOfferIdentity($share);
+                $offer = $this->rebaseOfferIdentity($share, $masterPeer);
                 if ($offer === null) {
                     continue;
                 }
 
-                $this->libraryShares->handleIncomingOffer($offer);
+                $offers[] = $offer;
+            }
+
+            // hub-tunnel-010 leg 3 (leaf sink): ONE batched upsert per frame,
+            // not one INSERT per entry — the :8805 worker is a count=1 hot
+            // path.
+            if ($offers !== []) {
+                $this->libraryShares->handleIncomingOffers($offers);
             }
         }
 
@@ -3439,19 +3488,28 @@ class FederationPeerManager
      * cross-check against the bound identity from `hub_hello_ack`. A mismatch is
      * refused loudly instead of writing an offer against the wrong peer row.
      *
-     * @param array<array-key, mixed> $offer Offer as received (JSON-decoded,
-     *                                      so keys are array-key until the
-     *                                      repository re-parses each field).
+     * hub-tunnel-010 leg 2 (finding hub-tunnel-030): the peer row is NO
+     * LONGER read here — it is loop-invariant across a frame's share
+     * entries, so {@see self::handleDataFrame()} hoists the ONE lookup per
+     * frame and passes the row in. A null row (no dialed peer id, or the
+     * row vanished) refuses every entry exactly as the old per-share
+     * `getPeerById() === null` arm did.
+     *
+     * @param array<array-key, mixed> $offer      Offer as received (JSON-decoded,
+     *                                            so keys are array-key until the
+     *                                            repository re-parses each field).
+     * @param array<string, mixed>|null $masterPeer The dialed master peer row,
+     *                                            read ONCE per frame by the
+     *                                            caller (null = refuse).
      *
      * @return array<array-key, mixed>|null Rebasing offer, or null to drop it.
      */
-    private function rebaseOfferIdentity(array $offer): ?array
+    private function rebaseOfferIdentity(array $offer, ?array $masterPeer): ?array
     {
         if ($this->masterPeerId === '') {
             return null;
         }
 
-        $masterPeer = $this->hubRepo->getPeerById($this->masterPeerId);
         if ($masterPeer === null) {
             return null;
         }

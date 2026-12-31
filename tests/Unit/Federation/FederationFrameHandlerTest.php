@@ -11,6 +11,7 @@ use Phlix\Hub\Federation\FederationLibraryShareRepository;
 use Phlix\Hub\Federation\FederationSessionManager;
 use Phlix\Hub\Federation\FederationConnectionManager;
 use Phlix\Hub\Hub\Ed25519KeyManager;
+use Phlix\Hub\Relay\FrameDecoder;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Tests\Support\FederationFrameAssertions;
@@ -1015,7 +1016,7 @@ final class FederationFrameHandlerTest extends TestCase
         $hubRepo->expects(self::never())->method('getPeerById');
 
         $shares = $this->createMock(FederationLibraryShareRepository::class);
-        $shares->expects(self::never())->method('handleIncomingOffer');
+        $shares->expects(self::never())->method('handleIncomingOffers');
 
         $audit = $this->createMock(AuditLogger::class);
         $audit->expects(self::once())->method('logFailedAuth')
@@ -1034,7 +1035,7 @@ final class FederationFrameHandlerTest extends TestCase
         $hubRepo2 = $this->createMock(FederationHubRepository::class);
         $hubRepo2->method('getPeerById')->willReturn($this->peerRow('connected'));
         $shares2 = $this->createMock(FederationLibraryShareRepository::class);
-        $shares2->expects(self::once())->method('handleIncomingOffer');
+        $shares2->expects(self::once())->method('handleIncomingOffers');
         $this->handler($hubRepo2, libraryShares: $shares2)->handleBinaryFrame('leaf-hub-1', $payload, 5, $conn);
     }
 
@@ -1108,7 +1109,7 @@ final class FederationFrameHandlerTest extends TestCase
 
         $shares = $this->createMock(FederationLibraryShareRepository::class);
         $shares->method('getActiveOutgoingSharesForPeer')->willReturn([]);
-        $shares->expects(self::never())->method('handleIncomingOffer');
+        $shares->expects(self::never())->method('handleIncomingOffers');
 
         $stale = $this->recordingConnection();
         $this->realConnMgr->addConnection('leaf-hub-1', $stale);
@@ -1222,7 +1223,7 @@ final class FederationFrameHandlerTest extends TestCase
         $hubRepo->expects(self::never())->method('getPeerById');
 
         $shares = $this->createMock(FederationLibraryShareRepository::class);
-        $shares->expects(self::never())->method('handleIncomingOffer');
+        $shares->expects(self::never())->method('handleIncomingOffers');
         $shares->expects(self::never())->method('deleteIncomingOffer');
 
         $audit = $this->createMock(AuditLogger::class);
@@ -1252,7 +1253,7 @@ final class FederationFrameHandlerTest extends TestCase
 
         // Control: the SAME DATA payload over the live carrier reaches the sink.
         $shares2 = $this->createMock(FederationLibraryShareRepository::class);
-        $shares2->expects(self::once())->method('handleIncomingOffer');
+        $shares2->expects(self::once())->method('handleIncomingOffers');
         $hubRepo2 = $this->createMock(FederationHubRepository::class);
         $hubRepo2->method('getPeerById')->willReturn($this->peerRow('connected'));
         $this->handler($hubRepo2, libraryShares: $shares2)->handleBinaryFrame(
@@ -1304,7 +1305,7 @@ final class FederationFrameHandlerTest extends TestCase
         $hubRepo->method('getPeerById')->willReturn($this->peerRow('connected', 'leaf-hub-1'));
 
         $shares = $this->createMock(FederationLibraryShareRepository::class);
-        $shares->expects(self::never())->method('handleIncomingOffer');
+        $shares->expects(self::never())->method('handleIncomingOffers');
 
         $payload = json_encode(
             ['shares' => [['id' => 'offer-x', 'peer_id' => 123, 'library_id' => 'lib-1']]],
@@ -1317,7 +1318,7 @@ final class FederationFrameHandlerTest extends TestCase
 
         // Control: the same frame WITHOUT the discriminator still lands.
         $shares2 = $this->createMock(FederationLibraryShareRepository::class);
-        $shares2->expects(self::once())->method('handleIncomingOffer');
+        $shares2->expects(self::once())->method('handleIncomingOffers');
         $absent = json_encode(['shares' => [['id' => 'offer-y', 'library_id' => 'lib-1']]], JSON_THROW_ON_ERROR);
         $this->handler($hubRepo, libraryShares: $shares2)->handleBinaryFrame('leaf-hub-1', $absent, 5, $conn);
     }
@@ -1707,8 +1708,13 @@ final class FederationFrameHandlerTest extends TestCase
         $hubRepo->method('getPeerById')->willReturn($this->peerRow('connected', 'leaf-hub-1'));
 
         $shares = $this->createMock(FederationLibraryShareRepository::class);
-        $shares->expects(self::once())->method('handleIncomingOffer')->with(
-            self::callback(static fn (array $o): bool => $o['peer_id'] === 'peer-1' && $o['library_id'] === 'lib-1'),
+        // hub-tunnel-010 leg 3: the sink seam now takes the frame's WHOLE
+        // offer batch as a list; the M-5 local-FK law is asserted on the
+        // single entry it used to assert on.
+        $shares->expects(self::once())->method('handleIncomingOffers')->with(
+            self::callback(static fn (array $batch): bool => count($batch) === 1
+                && ($batch[0]['peer_id'] ?? null) === 'peer-1'
+                && ($batch[0]['library_id'] ?? null) === 'lib-1'),
         );
 
         $payload = json_encode([
@@ -1739,7 +1745,7 @@ final class FederationFrameHandlerTest extends TestCase
         $hubRepo->method('getPeerById')->willReturn($this->peerRow('connected', 'leaf-hub-1'));
 
         $shares = $this->createMock(FederationLibraryShareRepository::class);
-        $shares->expects(self::never())->method('handleIncomingOffer');
+        $shares->expects(self::never())->method('handleIncomingOffers');
 
         $payload = json_encode([
             'shares' => [['id' => 'offer-x', 'peer_id' => 'IMPOSTOR-hub', 'library_id' => 'lib-1']],
@@ -1747,6 +1753,225 @@ final class FederationFrameHandlerTest extends TestCase
 
         $handler = $this->handler($hubRepo, libraryShares: $shares);
         $handler->handleBinaryFrame('leaf-hub-1', $payload, 5, $conn);
+    }
+
+    // -------------------------------- hub-tunnel-010: DATA shares[] entry cap
+
+    /**
+     * Leg 1 (master sink): a frame is charged ONE token-bucket unit, so it
+     * may not buy unbounded per-entry work. Over the cap the frame is
+     * dropped WHOLE and audited — under the same event name the leaf sink
+     * emits. "Whole" is asserted, not assumed: the revocation riding the
+     * same payload must not run either, or the drop would be a lie.
+     */
+    public function testOverCapDataFrameIsDroppedAndAuditedOnTheMasterSide(): void
+    {
+        $conn = $this->createMock(ConnectionInterface::class);
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+        $this->realConnMgr->markVerified('leaf-hub-1', $conn);
+
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturn($this->peerRow('connected', 'leaf-hub-1'));
+
+        $shares = $this->createMock(FederationLibraryShareRepository::class);
+        $shares->expects(self::never())->method('handleIncomingOffers');
+        $shares->expects(self::never())->method('deleteIncomingOffer');
+
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->expects(self::once())->method('logFailedAuth')
+            ->with(
+                'federation_data_frame_shares_over_cap',
+                self::callback(static fn (array $c): bool => ($c['share_count'] ?? null) === 257
+                    && ($c['peer_id'] ?? null) === 'peer-1'),
+            );
+
+        $payload = json_encode([
+            'shares' => $this->wireShares(FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME + 1),
+            'share_id' => 'dddddddd-1111-4222-8333-444444444444',
+        ], JSON_THROW_ON_ERROR);
+
+        $handler = $this->handler($hubRepo, libraryShares: $shares, audit: $audit);
+        $handler->handleBinaryFrame('leaf-hub-1', $payload, 5, $conn);
+
+        self::assertStringContainsString(
+            'shares[] over cap',
+            $this->capturedFrameLog(),
+            'the drop is loud in the relay channel, not only in the audit row',
+        );
+    }
+
+    /**
+     * The cap boundary, master side: a frame AT the cap passes — the cap is
+     * a ceiling, not a target. Zero refusals, one accepted batch.
+     */
+    public function testAtCapDataFramePassesTheMasterGate(): void
+    {
+        $conn = $this->createMock(ConnectionInterface::class);
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+        $this->realConnMgr->markVerified('leaf-hub-1', $conn);
+
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturn($this->peerRow('connected', 'leaf-hub-1'));
+
+        $batches = [];
+        $shares = $this->createMock(FederationLibraryShareRepository::class);
+        $shares->expects(self::once())->method('handleIncomingOffers')
+            ->willReturnCallback(static function (array $batch) use (&$batches): void {
+                $batches[] = count($batch);
+            });
+
+        $audit = $this->createMock(AuditLogger::class);
+        $audit->expects(self::never())->method('logFailedAuth');
+
+        $payload = json_encode(
+            ['shares' => $this->wireShares(FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME)],
+            JSON_THROW_ON_ERROR,
+        );
+
+        $handler = $this->handler($hubRepo, libraryShares: $shares, audit: $audit);
+        $handler->handleBinaryFrame('leaf-hub-1', $payload, 5, $conn);
+
+        self::assertSame(
+            [FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME],
+            $batches,
+            'an at-cap frame must be accepted as ONE batch of exactly the cap',
+        );
+    }
+
+    /**
+     * Legs 2 + 3 (master sink): the peer row is read ONCE per frame however
+     * many entries ride it (the law hub-tunnel-030 states for the leaf), and
+     * the frame's offers reach the repository as ONE batched upsert — not
+     * one INSERT per entry on the count=1 worker.
+     */
+    public function testMultiShareFrameReadsPeerRowOnceAndUpsertsOneBatch(): void
+    {
+        $conn = $this->createMock(ConnectionInterface::class);
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+        $this->realConnMgr->markVerified('leaf-hub-1', $conn);
+
+        $peerReads = 0;
+        $hubRepo = $this->createMock(FederationHubRepository::class);
+        $hubRepo->method('getPeerById')->willReturnCallback(
+            function (string $id) use (&$peerReads): array {
+                $peerReads++;
+
+                return $this->peerRow('connected', 'leaf-hub-1');
+            },
+        );
+
+        $captured = null;
+        $shares = $this->createMock(FederationLibraryShareRepository::class);
+        $shares->expects(self::once())->method('handleIncomingOffers')
+            ->willReturnCallback(static function (array $batch) use (&$captured): void {
+                $captured = $batch;
+            });
+        // The singular seam must not be used for a multi-entry frame.
+        $shares->expects(self::never())->method('handleIncomingOffer');
+
+        $payload = json_encode(['shares' => $this->wireShares(5)], JSON_THROW_ON_ERROR);
+
+        $handler = $this->handler($hubRepo, libraryShares: $shares);
+        $handler->handleBinaryFrame('leaf-hub-1', $payload, 5, $conn);
+
+        self::assertSame(
+            1,
+            $peerReads,
+            'a 5-share frame must read the peer row exactly once',
+        );
+        self::assertIsArray($captured);
+        self::assertCount(5, $captured, 'all five entries ride the one batch');
+        foreach ($captured as $offer) {
+            // M-5 law survives the batching: local FK, never the wire id.
+            self::assertSame('peer-1', $offer['peer_id']);
+        }
+    }
+
+    /**
+     * The producer side of the same law: the master's post-ceremony share
+     * push CHUNKS at the cap, so a legitimate share set larger than one
+     * frame still converges instead of being dropped by the sink gate.
+     */
+    public function testCeremonySharePushChunksAnOverCapShareSetIntoTwoFrames(): void
+    {
+        $leafKp = sodium_crypto_sign_keypair();
+        $peer = $this->ceremonyPeer(sodium_crypto_sign_publickey($leafKp));
+
+        /** @var array<string, array{peer_id:string,nonce:string}> $pending */
+        $pending = [];
+
+        $total = FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME + 44;
+        $rows = [];
+        for ($i = 0; $i < $total; $i++) {
+            $rows[] = [
+                'id' => sprintf('aaaaaaaa-1111-4222-8333-%012d', $i),
+                'peer_id' => 'LOCAL-MASTER-ROW-ID',
+                'library_id' => sprintf('cccccccc-1111-4222-8333-%012d', $i),
+                'library_name' => 'Library ' . $i,
+                'permission' => 'read',
+                'status' => 'active',
+            ];
+        }
+
+        $shares = $this->createMock(FederationLibraryShareRepository::class);
+        $shares->method('getActiveOutgoingSharesForPeer')->with('peer-1')->willReturn($rows);
+
+        $conn = $this->recordingConnection();
+        $this->realConnMgr->addConnection('leaf-hub-1', $conn);
+
+        $handler = $this->handlerForPeer($peer, $pending, $shares);
+
+        // Drive the ceremony so the deferred push fires on the real path.
+        self::assertNull($handler->handleTextFrame('leaf-hub-1', $this->helloText($peer), $conn));
+        $ack = $this->lastAckOf($conn);
+        self::assertNull($handler->handleTextFrame('leaf-hub-1', $this->helloAuthJson(
+            self::frameStringField($ack, 'session_id'),
+            self::frameStringField($ack, 'nonce'),
+            'leaf-hub-1',
+            sodium_crypto_sign_secretkey($leafKp),
+        ), $conn));
+
+        $pushed = $this->binaryFramesOf($conn);
+        self::assertCount(2, $pushed, 'the over-cap share set must ride two chunked frames, not one doomed frame');
+
+        $decoder = new FrameDecoder();
+        $counts = [];
+        foreach ($pushed as $bytes) {
+            $frame = $decoder->decode($bytes);
+            self::assertNotNull($frame, 'every pushed chunk must decode as a frame');
+            /** @var array<string, mixed> $decoded */
+            $decoded = json_decode((string) $frame->payload, true, 4, JSON_THROW_ON_ERROR);
+            $shares = $decoded['shares'] ?? [];
+            self::assertIsArray($shares, 'every chunk payload must carry a shares[] array');
+            $entryCount = count($shares);
+            $counts[]  = $entryCount;
+            self::assertLessThanOrEqual(
+                FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME,
+                $entryCount,
+                'no chunk may exceed the sink cap — that is the whole point of chunking',
+            );
+        }
+
+        self::assertSame([256, 44], $counts, 'chunking must preserve every entry exactly once');
+    }
+
+    /**
+     * @return list<array<string, string>>
+     */
+    private function wireShares(int $count): array
+    {
+        $shares = [];
+        for ($i = 0; $i < $count; $i++) {
+            $shares[] = [
+                'id' => sprintf('aaaaaaaa-1111-4222-8333-%012d', $i),
+                'peer_id' => 'leaf-hub-1',
+                'library_id' => sprintf('cccccccc-1111-4222-8333-%012d', $i),
+                'library_name' => 'Library ' . $i,
+                'permission' => 'read',
+            ];
+        }
+
+        return $shares;
     }
 
     public function testHandleTextFrameHubHelloAckIsNoOpOnMaster(): void

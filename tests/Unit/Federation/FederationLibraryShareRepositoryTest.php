@@ -247,16 +247,19 @@ final class FederationLibraryShareRepositoryTest extends TestCase
     {
         $db = $this->createMock(Connection::class);
 
+        // hub-tunnel-010 leg 3: the frame sink upserts as a batch, so even a
+        // single offer rides the index-suffixed tuple form. Pin the suffix,
+        // not just the column name.
         $db->expects(self::once())
             ->method('query')
             ->with(
                 self::stringContains('INSERT INTO federation_incoming_share_offers'),
                 self::callback(function (array $params) {
-                    return $params['id'] === self::OFFER_UUID
-                        && $params['peer_id'] === self::PEER_UUID
-                        && $params['library_id'] === self::LIB_UUID
-                        && $params['library_name'] === 'Shared Library'
-                        && $params['permission'] === 'readwrite';
+                    return ($params['id_0'] ?? null) === self::OFFER_UUID
+                        && ($params['peer_id_0'] ?? null) === self::PEER_UUID
+                        && ($params['library_id_0'] ?? null) === self::LIB_UUID
+                        && ($params['library_name_0'] ?? null) === 'Shared Library'
+                        && ($params['permission_0'] ?? null) === 'readwrite';
                 })
             )
             ->willReturn([]);
@@ -321,9 +324,7 @@ final class FederationLibraryShareRepositoryTest extends TestCase
             ->method('query')
             ->with(
                 self::anything(),
-                self::callback(function (array $params) {
-                    return $params['permission'] === 'read';
-                })
+                self::callback(static fn (array $params): bool => ($params['permission_0'] ?? null) === 'read')
             )
             ->willReturn([]);
 
@@ -366,6 +367,8 @@ final class FederationLibraryShareRepositoryTest extends TestCase
 
         self::assertStringContainsString('ON DUPLICATE KEY UPDATE', $capturedSql);
         self::assertStringNotContainsString('status = VALUES(status)', $capturedSql);
+        // The batched statement (hub-tunnel-010) still never names `status`
+        // anywhere — the strictest form of the M-5 law survives unchanged.
         self::assertStringNotContainsString('status', $capturedSql);
     }
 
@@ -435,7 +438,7 @@ final class FederationLibraryShareRepositoryTest extends TestCase
             ->method('query')
             ->with(
                 self::anything(),
-                self::callback(static fn (array $p): bool => $p['library_name'] === 'Shared Library'),
+                self::callback(static fn (array $p): bool => ($p['library_name_0'] ?? null) === 'Shared Library'),
             )
             ->willReturn([]);
 

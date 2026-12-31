@@ -7,6 +7,7 @@ namespace Phlix\Hub\Tests\Unit\Federation;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Federation\FederationAdminDelegationRepository;
+use Phlix\Hub\Federation\FederationFrameHandler;
 use Phlix\Hub\Federation\FederationHandshake;
 use Phlix\Hub\Federation\FederationHubRepository;
 use Phlix\Hub\Federation\FederationLibraryShareRepository;
@@ -770,7 +771,7 @@ final class FederationPeerManagerTest extends TestCase
         ));
         self::assertFalse((bool) $this->readProperty('channelVerified'));
 
-        $this->libraryShares->expects(self::never())->method('handleIncomingOffer');
+        $this->libraryShares->expects(self::never())->method('handleIncomingOffers');
         $this->adminDel->expects(self::never())->method('grant');
         $this->adminDel->expects(self::never())->method('revoke');
         $this->audit->expects(self::once())
@@ -985,7 +986,7 @@ final class FederationPeerManagerTest extends TestCase
         $this->setMasterPeerId('peer-master-1');
         $this->adminDel->expects(self::never())->method('grant');
         $this->adminDel->expects(self::never())->method('revoke');
-        $this->libraryShares->expects(self::never())->method('handleIncomingOffer');
+        $this->libraryShares->expects(self::never())->method('handleIncomingOffers');
         $this->audit->expects(self::once())
             ->method('logFailedAuth')
             ->with('federation_data_frame_before_verification', self::anything());
@@ -1247,18 +1248,19 @@ final class FederationPeerManagerTest extends TestCase
 
     public function testOfferWithoutDialedPeerIsDropped(): void
     {
-        self::assertNull($this->rebase(['id' => 'o1', 'peer_id' => 'x', 'library_id' => 'l1']));
+        // No dialed peer id: the caller's hoist yields a null row and the
+        // rebase refuses — the same posture as the old per-share lookup miss.
+        self::assertNull($this->rebase(['id' => 'o1', 'peer_id' => 'x', 'library_id' => 'l1'], null));
     }
 
     public function testOfferRebasesToMasterPeerLocalRowId(): void
     {
         $this->setMasterPeerId('peer-master-1');
-        $this->hubRepo->method('getPeerById')->willReturn([
-            'id' => 'peer-master-1',
-            'leaf_hub_id' => 'master-uuid',
-        ]);
 
-        $out = $this->rebase(['id' => 'o1', 'peer_id' => 'master-uuid', 'library_id' => 'l1']);
+        $out = $this->rebase(
+            ['id' => 'o1', 'peer_id' => 'master-uuid', 'library_id' => 'l1'],
+            $this->masterPeerRowForRebase('master-uuid'),
+        );
 
         self::assertNotNull($out);
         self::assertSame('peer-master-1', $out['peer_id']);
@@ -1267,25 +1269,189 @@ final class FederationPeerManagerTest extends TestCase
     public function testOfferWithContradictingWirePeerIdIsDropped(): void
     {
         $this->setMasterPeerId('peer-master-1');
-        $this->hubRepo->method('getPeerById')->willReturn([
-            'id' => 'peer-master-1',
-            'leaf_hub_id' => 'master-uuid',
-        ]);
 
-        self::assertNull($this->rebase(['id' => 'o1', 'peer_id' => 'OTHER-uuid', 'library_id' => 'l1']));
+        self::assertNull($this->rebase(
+            ['id' => 'o1', 'peer_id' => 'OTHER-uuid', 'library_id' => 'l1'],
+            $this->masterPeerRowForRebase('master-uuid'),
+        ));
     }
 
     /**
-     * @param array<string, mixed> $offer
+     * hub-tunnel-010 leg 2 (finding hub-tunnel-030) — THE QUERY-COUNT PIN.
+     *
+     * Pre-fix, `rebaseOfferIdentity()` ran `$this->hubRepo->getPeerById()`
+     * INSIDE the share loop, so a frame carrying N offers paid N peer-row
+     * SELECTs (the master sink already read once). The cure hoists the read
+     * to the frame. The observable is the call count on the repository
+     * seam: 5 shares must still mean exactly ONE getPeerById().
+     */
+    public function testMultiShareFrameReadsThePeerRowOnceNotOncePerShare(): void
+    {
+        $this->verifiedChannel();
+
+        $peerReads = 0;
+        $this->hubRepo->method('getPeerById')->willReturnCallback(
+            function (string $id) use (&$peerReads): array {
+                $peerReads++;
+
+                return $this->masterPeerRowForRebase('master-hub-uuid');
+            },
+        );
+
+        $captured = null;
+        $this->libraryShares->expects(self::once())
+            ->method('handleIncomingOffers')
+            ->willReturnCallback(static function (array $offers) use (&$captured): void {
+                $captured = $offers;
+            });
+        $this->audit->expects(self::never())->method('logFailedAuth');
+
+        $shares = [];
+        for ($i = 0; $i < 5; $i++) {
+            $shares[] = [
+                'id' => sprintf('aaaaaaaa-1111-4222-8333-%012d', $i),
+                'peer_id' => 'master-hub-uuid',
+                'library_id' => sprintf('cccccccc-1111-4222-8333-%012d', $i),
+                'library_name' => 'Library ' . $i,
+                'permission' => 'read',
+            ];
+        }
+
+        $this->invokeHandleDataFrame(json_encode(['shares' => $shares], JSON_THROW_ON_ERROR));
+
+        self::assertSame(
+            1,
+            $peerReads,
+            'a 5-share frame must read the peer row ONCE — N shares must not mean N peer-row SELECTs',
+        );
+        self::assertIsArray($captured, 'the frame must hand the sink its offers in one batch');
+        self::assertCount(5, $captured, 'all five entries survive the rebase');
+        foreach ($captured as $offer) {
+            self::assertSame('peer-master-1', $offer['peer_id'], 'M-5: local FK, never the wire id');
+        }
+    }
+
+    /**
+     * hub-tunnel-010 leg 1 (leaf sink): an over-cap shares[] frame is
+     * dropped WHOLE and audited — under the SAME event name the master
+     * sink emits, and the drop covers the frame's other legs (the
+     * revocation riding the same payload must not run either).
+     */
+    public function testOverCapDataFrameIsDroppedAndAuditedOnTheLeafSide(): void
+    {
+        $this->verifiedChannel();
+        $this->hubRepo->method('getPeerById')->willReturn($this->masterPeerRowForRebase('master-hub-uuid'));
+
+        $this->libraryShares->expects(self::never())->method('handleIncomingOffers');
+        $this->libraryShares->expects(self::never())->method('deleteIncomingOffer');
+        $this->audit->expects(self::once())
+            ->method('logFailedAuth')
+            ->with('federation_data_frame_shares_over_cap', self::callback(
+                static fn (array $c): bool => ($c['share_count'] ?? null) === 257,
+            ));
+
+        $this->invokeHandleDataFrame(json_encode([
+            'shares' => $this->shareEntries(FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME + 1),
+            // The revocation leg rides the same payload: a whole-frame drop
+            // must refuse it too, or "drop the frame" would be a lie.
+            'share_id' => 'dddddddd-1111-4222-8333-444444444444',
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * The cap boundary, leaf side: a frame AT the cap passes (the cap is a
+     * ceiling, not a target) — zero refusals, one batched upsert of every
+     * entry.
+     */
+    public function testAtCapDataFramePassesTheLeafGate(): void
+    {
+        $this->verifiedChannel();
+        $this->hubRepo->method('getPeerById')->willReturn($this->masterPeerRowForRebase('master-hub-uuid'));
+
+        $batches = [];
+        $this->libraryShares->expects(self::once())
+            ->method('handleIncomingOffers')
+            ->willReturnCallback(static function (array $offers) use (&$batches): void {
+                $batches[] = count($offers);
+            });
+        $this->audit->expects(self::never())->method('logFailedAuth');
+
+        $this->invokeHandleDataFrame(json_encode(
+            ['shares' => $this->shareEntries(FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME)],
+            JSON_THROW_ON_ERROR,
+        ));
+
+        self::assertSame(
+            [FederationFrameHandler::MAX_SHARE_ENTRIES_PER_DATA_FRAME],
+            $batches,
+            'an at-cap frame must be accepted as ONE batch of exactly the cap',
+        );
+    }
+
+    /**
+     * hub-tunnel-010 leg 3 (leaf sink): the multi-share frame reaches the
+     * repository as ONE batched call, not one call per entry.
+     */
+    public function testMultiShareFrameIsUpsertedAsOneBatchOnTheLeafSide(): void
+    {
+        $this->verifiedChannel();
+        $this->hubRepo->method('getPeerById')->willReturn($this->masterPeerRowForRebase('master-hub-uuid'));
+
+        $this->libraryShares->expects(self::exactly(1))->method('handleIncomingOffers');
+        $this->libraryShares->expects(self::never())->method('handleIncomingOffer');
+
+        $this->invokeHandleDataFrame(json_encode(
+            ['shares' => $this->shareEntries(3)],
+            JSON_THROW_ON_ERROR,
+        ));
+    }
+
+    /**
+     * @return list<array<string, string>>
+     */
+    private function shareEntries(int $count): array
+    {
+        $shares = [];
+        for ($i = 0; $i < $count; $i++) {
+            $shares[] = [
+                'id' => sprintf('aaaaaaaa-1111-4222-8333-%012d', $i),
+                'peer_id' => 'master-hub-uuid',
+                'library_id' => sprintf('cccccccc-1111-4222-8333-%012d', $i),
+                'library_name' => 'Library ' . $i,
+                'permission' => 'read',
+            ];
+        }
+
+        return $shares;
+    }
+
+    /**
+     * Master peer row in the shape the rebase reads (local row id + the
+     * ceremony-bound hub uuid).
+     *
+     * @return array<string, mixed>
+     */
+    private function masterPeerRowForRebase(string $boundHubId): array
+    {
+        return [
+            'id' => 'peer-master-1',
+            'leaf_hub_id' => $boundHubId,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed>      $offer
+     * @param array<string, mixed>|null $masterPeer The row the FRAME handler
+     *        hoists (hub-tunnel-010: one read per frame, passed down).
      *
      * @return array<string, mixed>|null
      */
-    private function rebase(array $offer): ?array
+    private function rebase(array $offer, ?array $masterPeer): ?array
     {
         $method = new ReflectionMethod($this->manager, 'rebaseOfferIdentity');
 
         /** @var array<string, mixed>|null $result */
-        $result = $method->invoke($this->manager, $offer);
+        $result = $method->invoke($this->manager, $offer, $masterPeer);
         return $result;
     }
 

@@ -102,6 +102,37 @@ final class FederationFrameHandler
     private const HELLO_ACCEPTED_STATUSES = ['pending', 'connected', 'disconnected'];
 
     /**
+     * hub-tunnel-010: hard bound on the number of `shares[]` entries ONE
+     * DATA frame may carry — a frame is charged a single token-bucket unit
+     * and must not buy unbounded per-entry work on either side of the link.
+     * Enforced IDENTICALLY at both sinks (master side
+     * {@see self::handleDataFrame()}, leaf side
+     * {@see FederationPeerManager::handleDataFrame()}): an over-cap frame
+     * is dropped whole — revocation and delegation legs included — and
+     * audited under the same event name, `federation_data_frame_shares_over_cap`.
+     * The leaf reads THIS constant rather than carrying its own copy, so
+     * the symmetry is structural, not a convention two files maintain.
+     *
+     * Origin of the bound: DATA payloads ride the relay binary lane, whose
+     * per-frame payload ceiling is {@see \Phlix\Hub\Relay\FrameDecoder::MAX_BUFFER_SIZE}
+     * (131072 bytes). The worst-case LEGITIMATE entry — three CHAR(36)
+     * UUIDs, a 255-byte `library_name` (the sink's own
+     * MAX_LIBRARY_NAME_BYTES valve), `readwrite`, status — serialises to
+     * roughly 460 JSON bytes, so at most ~285 entries can physically fit
+     * one frame at all. 256 is the largest power of two under that
+     * physical ceiling: a frame AT the cap still fits the wire buffer even
+     * at worst-case entry size, while the cap itself sits far above any
+     * real per-peer library count (media hubs have dozens of libraries,
+     * not hundreds) and inside the estate's batch-size family
+     * (100/500/1000). Producers chunk their pushes at this cap
+     * ({@see self::pushLibrarySharesToLeaf()} and
+     * {@see FederationPeerManager::replayActiveOutgoingShares()}), so the
+     * sink drop fires only against oversized or hostile frames — never
+     * against a legitimate share set.
+     */
+    public const int MAX_SHARE_ENTRIES_PER_DATA_FRAME = 256;
+
+    /**
      * The `$enabledResolver` seam in its stored form (hub-tunnel-065).
      *
      * It used to be a nullable-`mixed` slot that every read re-tested
@@ -1013,27 +1044,34 @@ final class FederationFrameHandler
             return;
         }
 
-        $sharePayload = json_encode([
-            'shares' => array_map(
-                /** @param array<string, mixed> $share @return array<string, mixed> */
-                static fn (array $share): array => [
-                    'id' => $share['id'],
-                    // Wire identity: the ORIGINATING hub's own id (see docblock).
-                    'peer_id' => $originHubId,
-                    'library_id' => $share['library_id'],
-                    'library_name' => $share['library_name'],
-                    'permission' => $share['permission'],
-                    'status' => $share['status'],
-                ],
-                $activeShares,
-            ),
-        ], JSON_THROW_ON_ERROR);
+        // hub-tunnel-010 producer law: chunk the push at the sink's entry
+        // cap so a legitimate share set larger than one frame still
+        // converges — the sink drop fires only against oversized or
+        // hostile frames, never against this hub's own honest replay.
+        foreach (array_chunk($activeShares, self::MAX_SHARE_ENTRIES_PER_DATA_FRAME) as $chunk) {
+            /** @var list<array<string, mixed>> $chunk */
+            $sharePayload = json_encode([
+                'shares' => array_map(
+                    /** @param array<string, mixed> $share @return array<string, mixed> */
+                    static fn (array $share): array => [
+                        'id' => $share['id'],
+                        // Wire identity: the ORIGINATING hub's own id (see docblock).
+                        'peer_id' => $originHubId,
+                        'library_id' => $share['library_id'],
+                        'library_name' => $share['library_name'],
+                        'permission' => $share['permission'],
+                        'status' => $share['status'],
+                    ],
+                    $chunk,
+                ),
+            ], JSON_THROW_ON_ERROR);
 
-        // Encode as a binary relay frame through the guarded federation
-        // encoder (S-tunnel-15 r2: same bytes as plain encode for seq 0,
-        // plus the federation head-byte seq law at the sending site).
-        $frame = $this->encoder->encodeFederation(RelayFrameType::DATA, 0, $sharePayload);
-        $conn->send($frame);
+            // Encode as a binary relay frame through the guarded federation
+            // encoder (S-tunnel-15 r2: same bytes as plain encode for seq 0,
+            // plus the federation head-byte seq law at the sending site).
+            $frame = $this->encoder->encodeFederation(RelayFrameType::DATA, 0, $sharePayload);
+            $conn->send($frame);
+        }
     }
 
     /**
@@ -1109,8 +1147,33 @@ final class FederationFrameHandler
         $boundHubId = is_string($peer['leaf_hub_id'] ?? null) ? $peer['leaf_hub_id'] : '';
 
         if (isset($data['shares']) && is_array($data['shares'])) {
+            // hub-tunnel-010 leg 1 (master sink): one DATA frame is charged
+            // ONE token-bucket unit, so it may not buy unbounded per-entry
+            // work. An over-cap frame is dropped WHOLE — the revocation and
+            // delegation legs below never run for it — and audited under the
+            // same event name the leaf sink emits. Symmetric law, shared
+            // constant (see MAX_SHARE_ENTRIES_PER_DATA_FRAME).
+            $shareEntries = array_values($data['shares']);
+            if (count($shareEntries) > self::MAX_SHARE_ENTRIES_PER_DATA_FRAME) {
+                $this->log()->warning('Federation DATA frame dropped: shares[] over cap', [
+                    'peer_id' => $peerId,
+                    'route_hub_id' => $hubId,
+                    'share_count' => count($shareEntries),
+                    'cap' => self::MAX_SHARE_ENTRIES_PER_DATA_FRAME,
+                ]);
+                $this->audit->logFailedAuth('federation_data_frame_shares_over_cap', [
+                    'peer_id' => $peerId,
+                    'share_count' => count($shareEntries),
+                ]);
+
+                return;
+            }
+
+            /** @var list<array<array-key, mixed>> $offers */
+            $offers = [];
+
             /** @var mixed $share */
-            foreach ($data['shares'] as $share) {
+            foreach ($shareEntries as $share) {
                 if (!is_array($share)) {
                     continue;
                 }
@@ -1145,7 +1208,16 @@ final class FederationFrameHandler
                 /** @var array<string, mixed> $offer */
                 $offer = $share;
                 $offer['peer_id'] = $peerId; // Local FK, resolved from transport.
-                $this->libraryShares->handleIncomingOffer($offer);
+                $offers[] = $offer;
+            }
+
+            // hub-tunnel-010 leg 3 (master sink): ONE batched upsert per
+            // frame, not one INSERT per entry — the :8805 worker is a
+            // count=1 hot path. The repository parses each offer with the
+            // same valve; a frame whose every entry is malformed costs zero
+            // queries.
+            if ($offers !== []) {
+                $this->libraryShares->handleIncomingOffers($offers);
             }
         }
 

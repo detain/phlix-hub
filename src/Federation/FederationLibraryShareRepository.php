@@ -284,6 +284,97 @@ class FederationLibraryShareRepository
      */
     public function handleIncomingOffer(array $offer): void
     {
+        $this->handleIncomingOffers([$offer]);
+    }
+
+    /**
+     * Handle a whole frame's worth of incoming offers in ONE upsert.
+     *
+     * hub-tunnel-010 leg 3: both DATA sinks used to pay one
+     * INSERT...ON DUPLICATE KEY UPDATE per share entry, on the count=1
+     * :8805 worker — a frame that costs one token-bucket unit bought an
+     * unbounded number of round trips. The sinks now hand the parsed offers
+     * over here and the frame costs one statement.
+     *
+     * The parse valve is NOT relaxed by the batching: every entry runs
+     * through {@see self::parseIncomingOffer()} first (the M-HUB-29
+     * boundary-parses law), a malformed entry is refused loudly and
+     * contributes nothing, and a frame whose every entry is malformed
+     * reaches no SQL at all.
+     *
+     * Placeholder names are index-suffixed (`:id_0`, `:peer_id_0`, …)
+     * because the vendored connection binds each NAME once
+     * (`bindMore()`/`bindParam()`) — the same distinct-bind law
+     * {@see \Phlix\Hub\Tests\Integration\Hub\FederationSessionSweepRealDbTest}
+     * states for repeated `:name` occurrences. Proven against the real
+     * engine (MySQL 8.0, emulated prepares forced on by
+     * {@see \Phlix\Hub\Common\Database\PhlixMySQLConnection}): the multi-row
+     * `AS new_row` alias form upserts N rows and never touches `status`, so
+     * the M-5 local-decision law survives the batch exactly as it did the
+     * per-entry form.
+     *
+     * @param list<array<array-key, mixed>> $offers Offers as received.
+     *
+     * @return void
+     */
+    public function handleIncomingOffers(array $offers): void
+    {
+        /** @var list<array<string, string>> $rows */
+        $rows = [];
+        foreach ($offers as $offer) {
+            $parsed = $this->parseIncomingOffer($offer);
+            if ($parsed === null) {
+                continue;
+            }
+
+            $rows[] = $parsed;
+        }
+
+        if ($rows === []) {
+            return;
+        }
+
+        /** @var list<string> $tuples */
+        $tuples = [];
+        /** @var array<string, string> $params */
+        $params = [];
+        foreach ($rows as $index => $row) {
+            $columns = [];
+            foreach (['id', 'peer_id', 'library_id', 'library_name', 'permission'] as $column) {
+                $placeholder = $column . '_' . $index;
+                $columns[]          = ':' . $placeholder;
+                $params[$placeholder] = $row[$column];
+            }
+
+            $tuples[] = '(' . implode(', ', $columns) . ')';
+        }
+
+        $this->db->query(
+            UpsertSyntax::adapt('INSERT INTO federation_incoming_share_offers
+             (id, peer_id, library_id, library_name, permission)
+             VALUES ' . implode(', ', $tuples) . '
+             AS new_row
+             ON DUPLICATE KEY UPDATE
+               library_name = new_row.library_name,
+               permission = new_row.permission'),
+            $params,
+        );
+    }
+
+    /**
+     * Parse one wire offer to the SQL row shape, or refuse it (M-HUB-29).
+     *
+     * Returns null when the entry is malformed — the refusal is logged
+     * loudly here and the caller simply omits the row, which is what lets
+     * the batch path keep its guarantee that hostile input never reaches
+     * the statement.
+     *
+     * @param array<array-key, mixed> $offer
+     *
+     * @return array<string, string>|null
+     */
+    private function parseIncomingOffer(array $offer): ?array
+    {
         /** @var mixed $rawId */
         $rawId = $offer['id'] ?? null;
         /** @var mixed $rawPeerId */
@@ -318,35 +409,26 @@ class FederationLibraryShareRepository
             || !preg_match(self::UUID_PATTERN, $libraryId)
         ) {
             $this->refuseOffer('malformed offer id (id/peer_id/library_id must be UUIDs)', $id, $peerId, $libraryId);
-            return;
+            return null;
         }
 
         if ($permission !== 'read' && $permission !== 'readwrite') {
             $this->refuseOffer('unknown permission in offer', $id, $peerId, $libraryId);
-            return;
+            return null;
         }
 
         if ($libraryName === '' || strlen($libraryName) > self::MAX_LIBRARY_NAME_BYTES) {
             $this->refuseOffer('library_name empty or oversized in offer', $id, $peerId, $libraryId);
-            return;
+            return null;
         }
 
-        $this->db->query(
-            UpsertSyntax::adapt('INSERT INTO federation_incoming_share_offers
-             (id, peer_id, library_id, library_name, permission)
-             VALUES (:id, :peer_id, :library_id, :library_name, :permission)
-             AS new_row
-             ON DUPLICATE KEY UPDATE
-               library_name = new_row.library_name,
-               permission = new_row.permission'),
-            [
-                'id' => $id,
-                'peer_id' => $peerId,
-                'library_id' => $libraryId,
-                'library_name' => $libraryName,
-                'permission' => $permission,
-            ],
-        );
+        return [
+            'id' => $id,
+            'peer_id' => $peerId,
+            'library_id' => $libraryId,
+            'library_name' => $libraryName,
+            'permission' => $permission,
+        ];
     }
 
     /**

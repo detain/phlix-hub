@@ -245,15 +245,21 @@ final class FederationMasterTlsDialTest extends TestCase
         $sessions->method('registerSession')->willReturn('sess-e2e');
 
         $libraryShares = $this->createMock(FederationLibraryShareRepository::class);
-        $libraryShares->method('handleIncomingOffer')->willReturnCallback(
-            function (array $offer) use (&$offers, &$managerRef): void {
-                $offers[] = $offer;
-                // Answer over the SAME verified channel from inside the
-                // inbound handler — a mid-callback send through TLS.
-                if (!$managerRef instanceof FederationPeerManager) {
-                    self::fail('precondition: manager wired before connect');
+        // hub-tunnel-010 leg 3: the sink seam takes the frame's whole batch
+        // as a list; flatten so the offer-by-offer assertions below (and the
+        // mid-callback leaf push, which must fire once per offer) are
+        // unchanged in shape.
+        $libraryShares->method('handleIncomingOffers')->willReturnCallback(
+            function (array $batch) use (&$offers, &$managerRef): void {
+                foreach ($batch as $offer) {
+                    $offers[] = $offer;
+                    // Answer over the SAME verified channel from inside the
+                    // inbound handler — a mid-callback send through TLS.
+                    if (!$managerRef instanceof FederationPeerManager) {
+                        self::fail('precondition: manager wired before connect');
+                    }
+                    $managerRef->pushLibraryShare('share-out-1', 'lib-out', 'Out', 'read');
                 }
-                $managerRef->pushLibraryShare('share-out-1', 'lib-out', 'Out', 'read');
             },
         );
 
@@ -370,6 +376,11 @@ final class FederationMasterTlsDialTest extends TestCase
 
         $sessions = $this->createMock(FederationSessionManager::class);
         $libraryShares = $this->createMock(FederationLibraryShareRepository::class);
+        // hub-tunnel-010 leg 3: the sink seam is the batched method now.
+        // Both legs are pinned never() — a mock does not execute the
+        // singular method's delegation body, so a stray singular call would
+        // slip past a plural-only pin.
+        $libraryShares->expects(self::never())->method('handleIncomingOffers');
         $libraryShares->expects(self::never())->method('handleIncomingOffer');
 
         $audit = $this->createMock(AuditLogger::class);
