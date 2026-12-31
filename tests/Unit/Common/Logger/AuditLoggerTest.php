@@ -223,6 +223,52 @@ final class AuditLoggerTest extends TestCase
         ]);
     }
 
+    /**
+     * phlix-hub-once-010 (S-once-012): logAdminAction() is the fourth writer to
+     * the audit sinks and, until this step, the only one that did NOT route its
+     * context through redactPii() — the logFailedAuth/logSignup/logCliAction
+     * writers all fingerprint a plaintext username/email/identifier before
+     * EITHER sink sees it, while an admin action carrying a username-shaped key
+     * reached both the audit file channel and the `audit_logs` context column in
+     * the clear. This pins the parity: one call, both sinks, the redacted form.
+     */
+    public function testAdminActionRedactsPlaintextContextIntoBothSinks(): void
+    {
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects(self::once())
+            ->method('info')
+            ->with('Admin action', self::callback(static function ($context): bool {
+                return is_array($context)
+                    && ($context['event'] ?? null) === 'admin_action'
+                    && ($context['username_fp'] ?? null) === AuditLogger::identifierFingerprint('mallory')
+                    && ($context['is_admin'] ?? null) === true
+                    && !array_key_exists('username', $context)
+                    && !in_array('mallory', $context, true);
+            }));
+
+        $repo = $this->createMock(AuditLogRepository::class);
+        $repo->expects(self::once())
+            ->method('log')
+            ->willReturnCallback(self::onRepoLog(static function (array $row): void {
+                self::assertSame('admin_action', $row['event']);
+                self::assertSame('admin-1', $row['userId']);
+                self::assertSame([
+                    'username_fp' => AuditLogger::identifierFingerprint('mallory'),
+                    'is_admin'    => true,
+                ], $row['context'], 'context must carry only the *_fp fingerprint, never the plaintext');
+
+                // The "never lands" pin: no plaintext identifier survives
+                // anywhere in what the repository receives.
+                $received = json_encode($row, JSON_THROW_ON_ERROR);
+                self::assertStringNotContainsString('mallory', $received);
+            }));
+
+        (new AuditLogger($logger, $repo))->logAdminAction('admin-1', 'user.set_admin', 'u-7', [
+            'username' => 'mallory',
+            'is_admin' => true,
+        ]);
+    }
+
     public function testFailedAuthPersistsIpAndUserAgentWhenAvailable(): void
     {
         $logger = $this->createMock(StructuredLogger::class);

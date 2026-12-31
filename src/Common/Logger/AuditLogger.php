@@ -570,6 +570,11 @@ class AuditLogger
     /**
      * Record an admin-initiated action on a target resource (HUB-A09-2).
      *
+     * The context passes through {@see redactPii()} before EITHER sink sees
+     * it, the same law the auth-path writers state (S-hub-once-08): a
+     * plaintext username/email/identifier value can never land in the audit
+     * file channel or the `audit_logs` context column (phlix-hub-once-010).
+     *
      * @param string               $userId   Admin user id performing the action.
      * @param string               $action   Short machine-friendly action tag
      *                                       (e.g. "request.approve").
@@ -578,19 +583,21 @@ class AuditLogger
      */
     public function logAdminAction(string $userId, string $action, string $resource, array $context = []): void
     {
+        $safeContext = self::redactPii($context);
+
         $this->logger->info('Admin action', array_merge([
             'event' => 'admin_action',
             'user_id' => $userId,
             'action' => $action,
             'resource' => $resource,
-        ], $context));
+        ], $safeContext));
 
         $this->auditRepo?->log(
             event: 'admin_action',
             userId: $userId,
             action: $action,
             resource: $resource,
-            context: $context,
+            context: $safeContext,
         );
     }
 
