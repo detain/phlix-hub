@@ -149,6 +149,11 @@ final class TokenSessionFamilyMigration055RealDbTest extends RealDatabaseTestCas
             ['auth_refresh_grants:idx_arg_consumed', 'auth_refresh_grants:idx_arg_expires_at',
                 'auth_refresh_grants:idx_arg_session',
                 'auth_refresh_grants:PRIMARY',
+                // 073 (hub-identity-012): the revoked-retention sweep gets a
+                // (status, revoked_at) composite — a second named divergence
+                // from the server twin's era, same class as 061's listing key
+                // below. IdentityStoreIndexRealDbTest pins its behaviour.
+                'auth_token_sessions:idx_ats_status_revoked',
                 'auth_token_sessions:idx_ats_user_status',
                 // 061 (phlix-hub-identity-018): the hub's session listing
                 // carries one composite the server twin's era predates —

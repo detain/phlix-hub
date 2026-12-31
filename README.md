@@ -1602,7 +1602,7 @@ A deployment running a non-default sql_mode must re-verify both paths.
 | Table | Purpose |
 |-------|---------|
 | **Accounts and authentication** | |
-| `users` | Hub accounts (Argon2id passwords; unique email + username) |
+| `users` | Hub accounts (Argon2id passwords; unique email + username); migration 074 added `idx_users_is_admin` so the last-admin guard's locking read (`lockedAdminIds`, `WHERE is_admin = 1 FOR UPDATE`) confines its next-key locks to the admin key range instead of the whole table — signup INSERTs no longer queue behind an open admin-removal transaction |
 | `invite_links` | Invite links — opaque tokens stored as SHA-256 hashes, usable until `max_uses` (1 by default) is spent or the link expires |
 | `login_rate_limit` | Shared, cross-worker login rate-limit buckets (one row per key; the only DB-backed limiter) |
 | `auth_signup_guard` | First-admin election mutex — a single-row INSERT serializes concurrent registrations, so exactly one first user can ever self-elect |
@@ -1613,7 +1613,7 @@ A deployment running a non-default sql_mode must re-verify both paths.
 | `oauth_consent_requests` | ~10-minute, single-use consent requests, consumed by the consent POST |
 | `oauth_authorization_codes` | ~60-second, single-use authorization codes, consumed by the token endpoint |
 | `oauth_tokens` | Access/refresh grants (1 hour / 30 days) — revocable, rotated on refresh; migration 062 added `idx_oauth_tokens_client_id` so the compromised-client revocation sweep (`revokeForClient`) ranges its client key instead of scanning |
-| `auth_token_sessions` | Session-family revocation store for the hub's JWT auth path (migration 055) — one row per device session, enabling per-device sign-out; migration 061 retired the unbounded revoked history (90-day retention sweep) and indexed the listing (`idx_ats_user_status_last`); migration 068 dropped the redundant standalone `idx_ats_user` — user-scoped reads ride the composites' left prefix |
+| `auth_token_sessions` | Session-family revocation store for the hub's JWT auth path (migration 055) — one row per device session, enabling per-device sign-out; migration 061 retired the unbounded revoked history (90-day retention sweep) and indexed the listing (`idx_ats_user_status_last`); migration 068 dropped the redundant standalone `idx_ats_user` — user-scoped reads ride the composites' left prefix; migration 073 added `idx_ats_status_revoked` (`status`, `revoked_at`) so the 90-day revoked sweep (`pruneRevokedSessions`) ranges the revoked segment instead of walking history |
 | `auth_refresh_grants` | Refresh-token reuse-detection ledger (migrations 055/056/068) — one row per minted refresh grant with its own `expires_at`, cascade-deleted with its session; migration 068 widened `jti` to `VARCHAR(64)`, the width 047 declares for the revoked-token ledger |
 | **Servers and libraries** | |
 | `servers` | Claimed media servers and their operational state (status, enrollment key `public_key_jwk`, hostname candidates); the vestigial `jwks_json` blob 002 declared is dropped by migration `072_drop_vestigial_dead_columns.sql` |
