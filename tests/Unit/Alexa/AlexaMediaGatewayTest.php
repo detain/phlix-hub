@@ -397,7 +397,10 @@ final class AlexaMediaGatewayTest extends TestCase
         $sessions = $this->createMock(RelaySessionManager::class);
         $sessions->expects(self::once())
             ->method('checkUserQuota')
-            ->with(self::OWNER, 0)
+            // S-tunnel-028 (hub-tunnel-064): the ignored $additionalBytesOut
+            // parameter is gone — the quota gate is called with the user id
+            // alone. The old `with(self::OWNER, 0)` pinned the dead arity.
+            ->with(self::OWNER)
             ->willReturn(['allowed' => true, 'reason' => null, 'maxConcurrentStreams' => 0]);
 
         $forwarded = [];

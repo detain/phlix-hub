@@ -67,10 +67,16 @@ final class QuotaRefusalHttpEnvelopeIntegrationTest extends RealDatabaseTestCase
     /**
      * Seed a quota row with the DOWNLOAD cap reached for the CURRENT monthly
      * period (the dimension a media stream grows). Returns the period anchor.
+     *
+     * The anchor is the DB-clock boundary, not a PHP-side date('Y-m-01'):
+     * {@see RelaySessionManager} derives every quota row's `period_start` from
+     * MySQL's CURRENT_DATE (S-tunnel-028, hub-tunnel-044), so a seed keyed by
+     * the host clock would be invisible to the read during the hours at each
+     * month edge where the host timezone trails the server's.
      */
     private function seedDownloadCapReached(): string
     {
-        $periodStart = date('Y-m-01');
+        $periodStart = $this->dbClockPeriodStart();
         $this->db->query(
             'INSERT INTO relay_user_quotas (user_id, period_start, bytes_in, quota_bytes_in)'
             . ' VALUES (:uid, :ps, :bi, :qi)',
@@ -172,7 +178,7 @@ final class QuotaRefusalHttpEnvelopeIntegrationTest extends RealDatabaseTestCase
 
     public function testWithinQuotaRowAllowsAndCarriesNoRecoveryInstant(): void
     {
-        $periodStart = date('Y-m-01');
+        $periodStart = $this->dbClockPeriodStart();
         $this->db->query(
             'INSERT INTO relay_user_quotas (user_id, period_start, bytes_in, quota_bytes_in)'
             . ' VALUES (:uid, :ps, :bi, :qi)',
@@ -192,5 +198,23 @@ final class QuotaRefusalHttpEnvelopeIntegrationTest extends RealDatabaseTestCase
             $verdict['retryAt'],
             'an allowed verdict has nothing to wait for — no fabricated recovery time',
         );
+    }
+
+    /**
+     * The first day of the month the SERVER's clock is in — the same
+     * DATE_FORMAT(CURRENT_DATE, '%Y-%m-01') expression the manager embeds in
+     * every quota statement, read through the connection under test.
+     */
+    private function dbClockPeriodStart(): string
+    {
+        $rows = $this->db->query("SELECT DATE_FORMAT(CURRENT_DATE, '%Y-%m-01') AS period_start");
+        self::assertIsArray($rows);
+        self::assertNotEmpty($rows, 'the DB-clock boundary read returned nothing');
+        $first = $rows[0];
+        self::assertIsArray($first);
+        $value = $first['period_start'] ?? null;
+        self::assertIsString($value, 'the DB-clock boundary must be a string');
+
+        return $value;
     }
 }

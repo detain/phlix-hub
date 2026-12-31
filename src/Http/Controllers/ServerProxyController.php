@@ -1157,7 +1157,7 @@ final class ServerProxyController
         // upload cap. A refined per-request estimate may be added later.
         // M-HUB-16: the refusal rides the canonical flat envelope at 429 with
         // the derivable period-roll recovery time (see quotaRefusal()).
-        $quotaCheck = $this->sessionManager->checkUserQuota($userId, 0);
+        $quotaCheck = $this->sessionManager->checkUserQuota($userId);
         if (!$quotaCheck['allowed']) {
             return $this->quotaRefusal($quotaCheck);
         }

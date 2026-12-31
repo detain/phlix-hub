@@ -17,6 +17,87 @@ use Phlix\Hub\Tests\Support\Narrow;
  */
 final class RelaySessionManagerTest extends TestCase
 {
+    /**
+     * The DB-clock boundary expression S-tunnel-028 mandates (hub-tunnel-044).
+     *
+     * Written as a literal here ON PURPOSE rather than read back from the
+     * production const: a seam that imported the implementation's own value
+     * could never catch the derivation quietly reverting to a PHP-side
+     * date('Y-m-01') bind — the exact tautology hub-tunnel-053 reports. The
+     * skew cases below only pass while the boundary is resolved by the
+     * injected SERVER clock, and the structural case pins this text into every
+     * quota statement.
+     */
+    private const string DB_CLOCK_PERIOD_SQL = "DATE_FORMAT(CURRENT_DATE, '%Y-%m-01')";
+
+    /**
+     * Clock seam (hub-tunnel-053): a manager over a Connection double that
+     * behaves like a MySQL SERVER whose clock is a FIXED injected instant.
+     *
+     * The boundary is resolved the way the engine resolves it: a statement
+     * embedding {@see self::DB_CLOCK_PERIOD_SQL} gets the injected server
+     * month, while a statement that binds a PHP-side `:period_start` (the
+     * pre-S-tunnel-028 shape) gets that bind verbatim. Rows are then matched or
+     * written under the resolved period. Tests therefore never recompute
+     * `date('Y-m-01')` to predict what the boundary should be — the expected
+     * value is the literal they injected, so reverting the derivation to the
+     * PHP clock lands the read on a DIFFERENT period and reddens them.
+     *
+     * @param string                       $serverDate CURRENT_DATE the fake server reports (Y-m-d).
+     * @param list<array<string, mixed>>   $rows       relay_user_quotas rows the server holds.
+     * @param list<array{sql: string, params: array<string, mixed>, period: string|null}> $calls
+     *                                     Out: every statement run, with the period it resolved to.
+     */
+    private function managerOnDbClock(string $serverDate, array $rows, array &$calls): RelaySessionManager
+    {
+        $serverPeriod = (new \DateTimeImmutable($serverDate))->format('Y-m-01');
+
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use ($serverPeriod, $rows, &$calls): ?array {
+                /** @var array<string, mixed> $bind */
+                $bind = is_array($params) ? $params : [];
+                $period = str_contains($sql, self::DB_CLOCK_PERIOD_SQL)
+                    ? $serverPeriod
+                    : (array_key_exists('period_start', $bind) ? Narrow::castString($bind['period_start']) : null);
+
+                $calls[] = ['sql' => $sql, 'params' => $bind, 'period' => $period];
+
+                if (str_contains($sql, 'INSERT INTO relay_user_quotas')) {
+                    return null;
+                }
+
+                $userId = array_key_exists('user_id', $bind) ? Narrow::castString($bind['user_id']) : '';
+                foreach ($rows as $row) {
+                    if (
+                        Narrow::castString($row['user_id'] ?? null) === $userId
+                        && Narrow::castString($row['period_start'] ?? null) === $period
+                    ) {
+                        return [$row];
+                    }
+                }
+
+                return [];
+            },
+        );
+
+        return new RelaySessionManager($db, $this->createMock(StructuredLogger::class));
+    }
+
+    /**
+     * A CURRENT_DATE whose month the PHP process clock cannot be producing at
+     * the same moment — two months ahead of the host's own month. The value is
+     * FIXED for the duration of a case (that is the seam); it is chosen
+     * relative to the host clock only so the DISAGREEMENT the case exists to
+     * pin holds whenever the suite runs. Each skew case re-asserts that
+     * disagreement as a precondition, so the case can never decay into a
+     * silent mirror of the implementation.
+     */
+    private function skewedServerDate(): string
+    {
+        return (new \DateTimeImmutable('first day of +2 months 12:00:00'))->format('Y-m-d');
+    }
+
     public function testRegisterServerSupersedesOpenSessionsBeforeInsert(): void
     {
         $db = $this->createMock(Connection::class);
@@ -616,10 +697,46 @@ final class RelaySessionManagerTest extends TestCase
         self::assertStringContainsString('bytes_in = relay_user_quotas.bytes_in + new_row.bytes_in', $capturedSql);
         self::assertStringContainsString('bytes_out = relay_user_quotas.bytes_out + new_row.bytes_out', $capturedSql);
 
+        self::assertIsArray($capturedParams);
         self::assertSame('user-abc', $capturedParams['user_id']);
-        self::assertSame(date('Y-m-01'), $capturedParams['period_start']);
+        // S-tunnel-028 (hub-tunnel-044): the bucket key is derived by MySQL in
+        // the same statement that writes the row — the write carries NO
+        // PHP-side period bind, and the old test's date('Y-m-01') self-compare
+        // (hub-tunnel-053) is gone with it.
+        self::assertStringContainsString(self::DB_CLOCK_PERIOD_SQL, $capturedSql);
+        self::assertArrayNotHasKey('period_start', $capturedParams);
         self::assertSame(2048, $capturedParams['bytes_in']);
         self::assertSame(512, $capturedParams['bytes_out']);
+    }
+
+    public function testRecordUserBandwidthBucketsIntoTheDbClockPeriodUnderTzSkew(): void
+    {
+        // hub-tunnel-044 skew case: the MySQL server date and the PHP process
+        // date disagree on the MONTH, and the MySQL clock must win — the usage
+        // row lands in the period the server's own rows are bucketed by.
+        $serverDate = $this->skewedServerDate();
+        $serverPeriod = (new \DateTimeImmutable($serverDate))->format('Y-m-01');
+        self::assertNotSame(
+            date('Y-m-01'),
+            $serverPeriod,
+            'precondition: the injected MySQL month must disagree with the PHP process month — this IS the skew case',
+        );
+
+        /** @var list<array{sql: string, params: array<string, mixed>, period: string|null}> $calls */
+        $calls = [];
+        $manager = $this->managerOnDbClock($serverDate, [], $calls);
+
+        $manager->recordUserBandwidth('user-skew', 2048, 512);
+
+        self::assertCount(1, $calls);
+        self::assertStringContainsString('INSERT INTO relay_user_quotas', $calls[0]['sql']);
+        self::assertStringContainsString(self::DB_CLOCK_PERIOD_SQL, $calls[0]['sql']);
+        self::assertArrayNotHasKey('period_start', $calls[0]['params']);
+        // The period the server resolves for this write is the injected DB
+        // month. A reverted PHP-clock derivation lands on date('Y-m-01') and
+        // reddens both of these.
+        self::assertSame($serverPeriod, $calls[0]['period']);
+        self::assertNotSame(date('Y-m-01'), $calls[0]['period'], 'the MySQL clock must win the boundary');
     }
 
     public function testGetUserBandwidthReturnsCurrentMonthNoData(): void
@@ -682,8 +799,12 @@ final class RelaySessionManagerTest extends TestCase
         self::assertStringContainsString('quota_bytes_in = new_row.quota_bytes_in', $capturedSql);
         self::assertStringContainsString('quota_bytes_out = new_row.quota_bytes_out', $capturedSql);
 
+        self::assertIsArray($capturedParams);
         self::assertSame('user-xyz', $capturedParams['user_id']);
-        self::assertSame(date('Y-m-01'), $capturedParams['period_start']);
+        // S-tunnel-028: the cap row is keyed by the DB-clock boundary too, so
+        // it lands in the SAME period the usage rows accumulate into.
+        self::assertStringContainsString(self::DB_CLOCK_PERIOD_SQL, $capturedSql);
+        self::assertArrayNotHasKey('period_start', $capturedParams);
         self::assertSame(10485760, $capturedParams['quota_bytes_in']);
         self::assertSame(5242880, $capturedParams['quota_bytes_out']);
         // The 3-arg call must NOT touch the concurrent-stream column (backward compat).
@@ -738,13 +859,15 @@ final class RelaySessionManagerTest extends TestCase
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
 
-        // bytes_out >= quota_bytes_out → denied
+        // bytes_out >= quota_bytes_out → denied. The row carries its DB-clock
+        // period because the denial's recovery instant is now derived from the
+        // boundary the ROW reports, not from a PHP-computed month.
         $db->method('query')->willReturn([
-            ['bytes_out' => '5242880', 'quota_bytes_out' => '5242880'],
+            ['period_start' => '2027-06-01', 'bytes_out' => '5242880', 'quota_bytes_out' => '5242880'],
         ]);
 
         $manager = new RelaySessionManager($db, $logger);
-        $result = $manager->checkUserQuota('user-over', 0);
+        $result = $manager->checkUserQuota('user-over');
 
         self::assertFalse($result['allowed']);
         self::assertNotNull($result['reason']);
@@ -762,7 +885,7 @@ final class RelaySessionManagerTest extends TestCase
         ]);
 
         $manager = new RelaySessionManager($db, $logger);
-        $result = $manager->checkUserQuota('user-under', 0);
+        $result = $manager->checkUserQuota('user-under');
 
         self::assertTrue($result['allowed']);
         self::assertNull($result['reason']);
@@ -780,6 +903,7 @@ final class RelaySessionManagerTest extends TestCase
             function (string $sql, $params = null) use (&$capturedSql): array {
                 $capturedSql = $sql;
                 return [[
+                    'period_start' => '2027-06-01',
                     'bytes_in' => '5242880',
                     'bytes_out' => '0',
                     'quota_bytes_in' => '5242880',
@@ -879,20 +1003,30 @@ final class RelaySessionManagerTest extends TestCase
     }
 
     /**
-     * M-HUB-16: a set-cap DENIAL names its recovery instant — the epoch of the
-     * first second of the NEXT monthly period, derived from the same
-     * calendar-month key the row is stored under. Expected computed via
-     * DateTimeImmutable (independent of the production strtotime path; the two
-     * agree until the month rolls, and both read one host clock).
+     * M-HUB-16 + S-tunnel-028 (hub-tunnel-053): a set-cap DENIAL names its
+     * recovery instant as the roll of the period the DENIED ROW carries. The
+     * boundary is a FIXED instant the test injects through the clock seam and
+     * the expected roll is derived from it by an independent path
+     * (DateTimeImmutable, not the production strtotime) — the old case
+     * recomputed "first day of next month" from the live host clock, which
+     * mirrors the implementation and can never catch it.
      */
     public function testCheckUserQuotaDenialCarriesThePeriodRollRecoveryInstant(): void
     {
-        $expectedRoll = (new \DateTimeImmutable('first day of next month 00:00:00'))->getTimestamp();
+        $periodStart = '2027-06-01';
+        $expectedRoll = (new \DateTimeImmutable($periodStart . ' 00:00:00'))
+            ->modify('first day of next month 00:00:00')
+            ->getTimestamp();
+        // The fixed instant this case owns — stated as a literal so a drift in
+        // the derivation above is caught here, not silently shared with the
+        // assertion below.
+        self::assertSame((new \DateTimeImmutable('2027-07-01 00:00:00'))->getTimestamp(), $expectedRoll);
 
         // DOWNLOAD cap denial carries it…
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
         $db->method('query')->willReturn([[
+            'period_start' => $periodStart,
             'bytes_in' => '5242880',
             'bytes_out' => '0',
             'quota_bytes_in' => '5242880',
@@ -903,11 +1037,11 @@ final class RelaySessionManagerTest extends TestCase
 
         self::assertFalse($result['allowed']);
         self::assertSame($expectedRoll, $result['retryAt']);
-        self::assertGreaterThan(time(), $result['retryAt'], 'the roll is in the future — recovery is not now');
 
         // …and so does the UPLOAD cap denial.
         $db2 = $this->createMock(Connection::class);
         $db2->method('query')->willReturn([[
+            'period_start' => $periodStart,
             'bytes_in' => '0',
             'bytes_out' => '5242880',
             'quota_bytes_in' => '0',
@@ -915,6 +1049,141 @@ final class RelaySessionManagerTest extends TestCase
         ]]);
         $manager2 = new RelaySessionManager($db2, $logger);
         self::assertSame($expectedRoll, $manager2->checkUserQuota('user-ul-over')['retryAt']);
+    }
+
+    public function testCheckUserQuotaReadsTheDbClockPeriodAndIgnoresTheHostPeriodUnderTzSkew(): void
+    {
+        // hub-tunnel-044 skew case, read leg: the server holds TWO rows for the
+        // user — an under-cap row in the month the PHP process would pick, and
+        // an over-cap row in the month the DB clock picks. Only the DB-clock
+        // row may be enforced: the MySQL clock wins.
+        $serverDate = $this->skewedServerDate();
+        $serverPeriod = (new \DateTimeImmutable($serverDate))->format('Y-m-01');
+        $hostPeriod = date('Y-m-01');
+        self::assertNotSame($hostPeriod, $serverPeriod, 'precondition: the two clocks must disagree on the month');
+
+        /** @var list<array<string, mixed>> $rows */
+        $rows = [
+            [
+                'user_id' => 'user-skew-read',
+                'period_start' => $hostPeriod,
+                'bytes_in' => '1',
+                'bytes_out' => '0',
+                'quota_bytes_in' => '5242880',
+                'quota_bytes_out' => '0',
+                'max_concurrent_streams' => '9',
+            ],
+            [
+                'user_id' => 'user-skew-read',
+                'period_start' => $serverPeriod,
+                'bytes_in' => '5242880',
+                'bytes_out' => '0',
+                'quota_bytes_in' => '5242880',
+                'quota_bytes_out' => '0',
+                'max_concurrent_streams' => '2',
+            ],
+        ];
+
+        /** @var list<array{sql: string, params: array<string, mixed>, period: string|null}> $calls */
+        $calls = [];
+        $manager = $this->managerOnDbClock($serverDate, $rows, $calls);
+
+        $verdict = $manager->checkUserQuota('user-skew-read');
+
+        self::assertSame(1, count($calls), 'the admission check stays a single row read (HB-3.4)');
+        self::assertStringContainsString(self::DB_CLOCK_PERIOD_SQL, $calls[0]['sql']);
+        self::assertArrayNotHasKey('period_start', $calls[0]['params']);
+        self::assertSame($serverPeriod, $calls[0]['period'], 'the read must target the DB-clock period');
+
+        // The DB-clock row is the over-cap one: its cap (2), not the host row's
+        // (9), is what the verdict carries alongside the denial.
+        self::assertFalse($verdict['allowed'], 'the DB-clock period row is the one that must be enforced');
+        self::assertSame(2, $verdict['maxConcurrentStreams']);
+
+        // Recovery instant = roll of the injected boundary, derived here by an
+        // independent path. Under a PHP-clock derivation the denial would come
+        // from the host row (or not at all) and this instant would not match.
+        self::assertSame(
+            (new \DateTimeImmutable($serverPeriod . ' 00:00:00'))
+                ->modify('first day of next month 00:00:00')
+                ->getTimestamp(),
+            $verdict['retryAt'],
+        );
+        self::assertNotSame(
+            (new \DateTimeImmutable($hostPeriod . ' 00:00:00'))
+                ->modify('first day of next month 00:00:00')
+                ->getTimestamp(),
+            $verdict['retryAt'],
+            'the advertised recovery must not be the host-clock roll',
+        );
+    }
+
+    public function testEveryQuotaStatementDerivesThePeriodFromTheDbClock(): void
+    {
+        // Structural pin for the same law, stated once for the whole surface:
+        // no quota read or write may keep a PHP-side period bind, and none may
+        // reach for the MariaDB-only FIRST_DAY() the plan named in parentheses
+        // (the MySQL 8 deploy target rejects it — 1305, measured on the fleet's
+        // throwaway 8.0.46).
+        $serverDate = $this->skewedServerDate();
+        $serverPeriod = (new \DateTimeImmutable($serverDate))->format('Y-m-01');
+
+        /** @var list<array{sql: string, params: array<string, mixed>, period: string|null}> $calls */
+        $calls = [];
+        $manager = $this->managerOnDbClock($serverDate, [], $calls);
+
+        $manager->recordUserBandwidth('user-sweep', 10, 20);
+        $manager->setUserQuota('user-sweep', 100, 200);
+        $manager->setUserQuota('user-sweep', 100, 200, 3);
+        $manager->getUserBandwidth('user-sweep');
+        $manager->checkUserQuota('user-sweep');
+        $manager->getUserMaxConcurrentStreams('user-sweep');
+
+        self::assertCount(6, $calls);
+        foreach ($calls as $i => $call) {
+            self::assertStringContainsString(
+                self::DB_CLOCK_PERIOD_SQL,
+                $call['sql'],
+                'quota statement #' . $i . ' must derive its period from the DB clock',
+            );
+            self::assertStringNotContainsString('FIRST_DAY', $call['sql']);
+            self::assertArrayNotHasKey('period_start', $call['params']);
+            self::assertSame($serverPeriod, $call['period']);
+        }
+    }
+
+    public function testCheckUserQuotaSignatureCarriesOnlyTheUserId(): void
+    {
+        // hub-tunnel-064: the ignored $additionalBytesOut parameter is gone, and
+        // it must not come back — a signature that lies about what it accounts
+        // for is the finding. Arity and the required-ness of the survivor are
+        // pinned by reflection so a re-added optional default cannot sneak past.
+        $method = new \ReflectionMethod(RelaySessionManager::class, 'checkUserQuota');
+        $params = $method->getParameters();
+
+        self::assertCount(1, $params);
+        self::assertSame('userId', $params[0]->getName());
+        self::assertFalse($params[0]->isOptional());
+    }
+
+    public function testServerProxyControllerCallsCheckUserQuotaWithTheNewArity(): void
+    {
+        // The call-site half of hub-tunnel-064, pinned where a type checker is
+        // not the only witness: the proxy admission leg must call the
+        // one-argument signature, and no call site in the controller may pass a
+        // second argument again.
+        $src = file_get_contents(dirname(__DIR__, 3) . '/src/Http/Controllers/ServerProxyController.php');
+        self::assertIsString($src);
+        self::assertMatchesRegularExpression(
+            '/checkUserQuota\(\s*\$userId\s*\)/',
+            $src,
+            'the relay-proxy admission leg must call checkUserQuota($userId)',
+        );
+        self::assertDoesNotMatchRegularExpression(
+            '/checkUserQuota\([^)\n]*,/',
+            $src,
+            'no call site may pass a second argument to checkUserQuota again',
+        );
     }
 
     /**

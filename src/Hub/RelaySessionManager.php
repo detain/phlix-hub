@@ -129,6 +129,33 @@ class RelaySessionManager
     public const int DEFAULT_THROTTLE_BPS = 3000000;
 
     /**
+     * SQL expression deriving the quota period boundary — the first day of the
+     * current calendar month as a `YYYY-MM-DD` string — from the MySQL SERVER
+     * clock (hub-tunnel-044/053/064, S-tunnel-028).
+     *
+     * `relay_user_quotas` rows are bucketed by `period_start`, so the boundary
+     * must come from the SAME clock as the rows it buckets. A PHP-side
+     * date('Y-m-01') read the PROCESS clock instead: whenever the two clocks
+     * disagree across a month boundary (the hub process runs in its host TZ
+     * while MySQL answers in its own — measured on this fleet's deploy engine,
+     * the host date and CURRENT_DATE already differ day-to-day), the write
+     * buckets usage into a period the quota reads then never match, silently
+     * under- or over-counting the month. Every statement that writes or reads
+     * a quota row therefore embeds this expression itself, evaluated in the
+     * same round-trip as the row it buckets: no separate clock query, no
+     * second round-trip on the per-segment admission path (the HB-3.4
+     * single-row-read law), and no clock-vs-write window at the month roll.
+     *
+     * NOT `FIRST_DAY(CURRENT_DATE)` despite the plan's parenthetical:
+     * FIRST_DAY() is MariaDB-only — the MySQL 8 deploy target rejects it
+     * (measured on the fleet's throwaway MySQL 8.0.46: `ERROR 1305: FUNCTION
+     * phlix_hub_test.FIRST_DAY does not exist`), the exact engine class the
+     * migration rules in AGENTS.md warn about. DATE_FORMAT() is the portable
+     * DB-clock form both MySQL 8 and MariaDB understand.
+     */
+    private const string QUOTA_PERIOD_START_SQL = "DATE_FORMAT(CURRENT_DATE, '%Y-%m-01')";
+
+    /**
      * In-memory accumulator: sessionId => bytes to add to bytes_out.
      *
      * @var array<string, int>
@@ -767,6 +794,12 @@ class RelaySessionManager
      * Uses INSERT ... ON DUPLICATE KEY UPDATE so the row is created on the
      * first write of the period and subsequently updated in-place.
      *
+     * The `period_start` bucket key is written from the DB clock
+     * ({@see self::QUOTA_PERIOD_START_SQL}), never from a PHP-computed date:
+     * this statement accumulates onto the row the SAME clock's usage stamps
+     * select, so the boundary must be evaluated by the server that owns the
+     * rows (S-tunnel-028, hub-tunnel-044).
+     *
      * @param string $userId   Hub user UUID.
      * @param int    $bytesIn  Bytes received from the server (downloaded by user).
      * @param int    $bytesOut Bytes sent to the server (uploaded by user).
@@ -775,18 +808,15 @@ class RelaySessionManager
      */
     public function recordUserBandwidth(string $userId, int $bytesIn, int $bytesOut): void
     {
-        $periodStart = $this->currentPeriodStart();
-
         $this->db->query(
             UpsertSyntax::adapt('INSERT INTO relay_user_quotas (user_id, period_start, bytes_in, bytes_out)
-             VALUES (:user_id, :period_start, :bytes_in, :bytes_out)
+             VALUES (:user_id, ' . self::QUOTA_PERIOD_START_SQL . ', :bytes_in, :bytes_out)
              AS new_row
              ON DUPLICATE KEY UPDATE
                  bytes_in = relay_user_quotas.bytes_in + new_row.bytes_in,
                  bytes_out = relay_user_quotas.bytes_out + new_row.bytes_out'),
             [
                 'user_id' => $userId,
-                'period_start' => $periodStart,
                 'bytes_in' => $bytesIn,
                 'bytes_out' => $bytesOut,
             ],
@@ -796,6 +826,12 @@ class RelaySessionManager
     /**
      * Get the current month's bandwidth record for a user.
      *
+     * The period filter is the DB-clock boundary
+     * ({@see self::QUOTA_PERIOD_START_SQL}) — the same clock the accumulate
+     * write in {@see self::recordUserBandwidth()} buckets rows with, so a
+     * host/DB timezone skew can never make this read a different period than
+     * the writes landed in.
+     *
      * @param string $userId Hub user UUID.
      *
      * @return array{bytes_in: int, bytes_out: int, quota_bytes_in: int, quota_bytes_out: int}|null
@@ -803,17 +839,14 @@ class RelaySessionManager
      */
     public function getUserBandwidth(string $userId): ?array
     {
-        $periodStart = $this->currentPeriodStart();
-
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
             'SELECT bytes_in, bytes_out, quota_bytes_in, quota_bytes_out
              FROM relay_user_quotas
-             WHERE user_id = :user_id AND period_start = :period_start
+             WHERE user_id = :user_id AND period_start = ' . self::QUOTA_PERIOD_START_SQL . '
              LIMIT 1',
             [
                 'user_id' => $userId,
-                'period_start' => $periodStart,
             ],
         );
 
@@ -842,6 +875,10 @@ class RelaySessionManager
      * concurrent cap is only ever mutated when a caller explicitly provides one
      * (the HB-3.4 G5 admin quota endpoint sets all three caps together).
      *
+     * The `period_start` key of both upsert arms is the DB-clock boundary
+     * ({@see self::QUOTA_PERIOD_START_SQL}), matching the accumulate and read
+     * paths so the cap row lands in the period the usage rows bucket into.
+     *
      * @param string   $userId               Hub user UUID.
      * @param int      $quotaBytesIn         Monthly download cap (0 = unlimited).
      * @param int      $quotaBytesOut        Monthly upload cap (0 = unlimited).
@@ -856,20 +893,17 @@ class RelaySessionManager
         int $quotaBytesOut,
         ?int $maxConcurrentStreams = null,
     ): void {
-        $periodStart = $this->currentPeriodStart();
-
         if ($maxConcurrentStreams === null) {
             $this->db->query(
                 UpsertSyntax::adapt('INSERT INTO relay_user_quotas
                      (user_id, period_start, bytes_in, bytes_out, quota_bytes_in, quota_bytes_out)
-                 VALUES (:user_id, :period_start, 0, 0, :quota_bytes_in, :quota_bytes_out)
+                 VALUES (:user_id, ' . self::QUOTA_PERIOD_START_SQL . ', 0, 0, :quota_bytes_in, :quota_bytes_out)
                  AS new_row
                  ON DUPLICATE KEY UPDATE
                      quota_bytes_in = new_row.quota_bytes_in,
                      quota_bytes_out = new_row.quota_bytes_out'),
                 [
                     'user_id' => $userId,
-                    'period_start' => $periodStart,
                     'quota_bytes_in' => $quotaBytesIn,
                     'quota_bytes_out' => $quotaBytesOut,
                 ],
@@ -881,7 +915,8 @@ class RelaySessionManager
         $this->db->query(
             UpsertSyntax::adapt('INSERT INTO relay_user_quotas
                  (user_id, period_start, bytes_in, bytes_out, quota_bytes_in, quota_bytes_out, max_concurrent_streams)
-             VALUES (:user_id, :period_start, 0, 0, :quota_bytes_in, :quota_bytes_out, :max_concurrent_streams)
+             VALUES (:user_id, ' . self::QUOTA_PERIOD_START_SQL . ', 0, 0,
+                     :quota_bytes_in, :quota_bytes_out, :max_concurrent_streams)
              AS new_row
              ON DUPLICATE KEY UPDATE
                  quota_bytes_in = new_row.quota_bytes_in,
@@ -889,7 +924,6 @@ class RelaySessionManager
                  max_concurrent_streams = new_row.max_concurrent_streams'),
             [
                 'user_id' => $userId,
-                'period_start' => $periodStart,
                 'quota_bytes_in' => $quotaBytesIn,
                 'quota_bytes_out' => $quotaBytesOut,
                 'max_concurrent_streams' => $maxConcurrentStreams,
@@ -919,35 +953,33 @@ class RelaySessionManager
      * {@see self::getUserMaxConcurrentStreams()}.
      *
      * Best-effort: if the user has no quota row for the current period, they are
-     * allowed and the concurrent cap is 0 (unlimited). A refined check accounting
-     * for the estimated bytes of an in-flight request may be added later.
+     * allowed and the concurrent cap is 0 (unlimited).
      *
      * On DENIAL `retryAt` carries the epoch second the monthly period rolls
      * ({@see self::quotaPeriodEnd()}) — the machine-readable recovery time the
      * relay-proxy refusal rides as a `Retry-After` header + `retry_at` envelope
      * field (M-HUB-16) so a TV can render "resumes Nov 1" instead of spinning on
-     * the verdict. On ALLOW (including the no-row best-effort pass) it is null:
+     * the verdict. The roll is derived from the boundary the DENIED row itself
+     * carries (the DB clock), never from a PHP-computed month, so the advertised
+     * recovery instant names the period the usage actually landed in.
+     * On ALLOW (including the no-row best-effort pass) it is null:
      * there is nothing to wait for, and the refusal shape never fabricates a
      * recovery instant it does not know.
      *
-     * @param string $userId          Hub user UUID.
-     * @param int    $additionalBytesOut Ignored in the simplified implementation.
+     * @param string $userId Hub user UUID.
      *
      * @return array{allowed: bool, reason: string|null, maxConcurrentStreams: int, retryAt: int|null}
      */
-    public function checkUserQuota(string $userId, int $additionalBytesOut = 0): array
+    public function checkUserQuota(string $userId): array
     {
-        $periodStart = $this->currentPeriodStart();
-
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
-            'SELECT bytes_in, bytes_out, quota_bytes_in, quota_bytes_out, max_concurrent_streams
+            'SELECT period_start, bytes_in, bytes_out, quota_bytes_in, quota_bytes_out, max_concurrent_streams
              FROM relay_user_quotas
-             WHERE user_id = :user_id AND period_start = :period_start
+             WHERE user_id = :user_id AND period_start = ' . self::QUOTA_PERIOD_START_SQL . '
              LIMIT 1',
             [
                 'user_id' => $userId,
-                'period_start' => $periodStart,
             ],
         );
 
@@ -973,7 +1005,7 @@ class RelaySessionManager
                 'allowed' => false,
                 'reason' => 'You have reached your monthly download bandwidth quota',
                 'maxConcurrentStreams' => $maxConcurrentStreams,
-                'retryAt' => $this->quotaPeriodEnd($periodStart),
+                'retryAt' => $this->denialRetryAt($row),
             ];
         }
 
@@ -983,7 +1015,7 @@ class RelaySessionManager
                 'allowed' => false,
                 'reason' => 'You have reached your monthly upload bandwidth quota',
                 'maxConcurrentStreams' => $maxConcurrentStreams,
-                'retryAt' => $this->quotaPeriodEnd($periodStart),
+                'retryAt' => $this->denialRetryAt($row),
             ];
         }
 
@@ -1016,16 +1048,13 @@ class RelaySessionManager
      */
     public function getUserMaxConcurrentStreams(string $userId): int
     {
-        $periodStart = $this->currentPeriodStart();
-
         /** @var list<array<string, mixed>> $rows */
         $rows = $this->db->query(
             'SELECT max_concurrent_streams FROM relay_user_quotas
-             WHERE user_id = :user_id AND period_start = :period_start
+             WHERE user_id = :user_id AND period_start = ' . self::QUOTA_PERIOD_START_SQL . '
              LIMIT 1',
             [
                 'user_id' => $userId,
-                'period_start' => $periodStart,
             ],
         );
 
@@ -1162,13 +1191,31 @@ class RelaySessionManager
     }
 
     /**
-     * Return the first day of the current calendar month as a DATE string.
+     * The recovery instant a bandwidth denial advertises: the roll of the
+     * period the DENIED row itself belongs to.
      *
-     * @return string YYYY-MM-DD format.
+     * The boundary is read off the row ({@see self::quotaPeriodEnd()}), i.e.
+     * from the DB clock that bucketed the usage, NOT from a PHP-computed
+     * month (S-tunnel-028, hub-tunnel-044): under a host/DB timezone skew the
+     * advertised "resumes" instant must name the period the bytes actually
+     * landed in, or a client would spin until the wrong boundary.
+     *
+     * @param array<string, mixed> $row The quota row checkUserQuota denied on.
      */
-    private function currentPeriodStart(): string
+    private function denialRetryAt(array $row): int
     {
-        return date('Y-m-01');
+        // nullableStr() (not the newer nullableStrictString() alias): the
+        // installed vendor pin of phlix-shared predates the alias mint, and a
+        // lane may not composer-update the lock to chase it.
+        $periodStart = RowMap::nullableStr($row, 'period_start');
+        if ($periodStart === null) {
+            // Fail loud: the SELECT projects period_start, so a row without it
+            // means the read path drifted — never fall back to a PHP-side
+            // boundary, which is exactly the skew this step removes.
+            throw new RuntimeException('Quota row carries no DB-clock period_start boundary');
+        }
+
+        return $this->quotaPeriodEnd($periodStart);
     }
 
     /**
@@ -1176,11 +1223,13 @@ class RelaySessionManager
      * `$periodStart` rolls over — the instant a bandwidth-quota denial recovers.
      *
      * `relay_user_quotas` rows are keyed by the first day of a calendar month
-     * in the host PHP clock ({@see self::currentPeriodStart()}); the row for
-     * the NEW period does not exist until usage lands after the roll and
+     * in the DB clock ({@see self::QUOTA_PERIOD_START_SQL}); the row for the
+     * NEW period does not exist until usage lands after the roll and
      * {@see self::checkUserQuota()}'s no-row pass then allows, so recovery is
-     * exactly the first second of the next month in that same clock. The
-     * `Y-m-01` anchor makes `+1 month` overflow-free (every month has a day 1).
+     * exactly the first second of the next month. The `Y-m-01` anchor makes
+     * `+1 month` overflow-free (every month has a day 1). The boundary string
+     * is DB-clock; rendering it to an epoch is the hub process's own calendar
+     * reading of that date (Retry-After is consumed against time()).
      */
     private function quotaPeriodEnd(string $periodStart): int
     {

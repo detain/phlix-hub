@@ -49,7 +49,14 @@ final class RelayQuotaAccumulateRealDbTest extends RealDatabaseTestCase
 {
     private RelaySessionManager $manager;
 
-    /** First day of the current calendar month — the period the manager writes. */
+    /**
+     * First day of the calendar month the SERVER's clock is in — the period the
+     * manager writes. Read through the connection under test, NOT recomputed
+     * with PHP date('Y-m-01'): the manager derives `period_start` from MySQL's
+     * CURRENT_DATE (S-tunnel-028, hub-tunnel-044), so a host-clock expectation
+     * here would go red for the hours at each month edge where the host
+     * timezone trails the server's — the very skew the fix removes.
+     */
     private string $periodStart;
 
     #[\Override]
@@ -65,7 +72,7 @@ final class RelayQuotaAccumulateRealDbTest extends RealDatabaseTestCase
         // (MySQL row-alias) flavor.
         UpsertSyntax::detect($this->liveServerVersion());
 
-        $this->periodStart = date('Y-m-01');
+        $this->periodStart = $this->dbClockPeriodStart();
         $logger = $this->createMock(StructuredLogger::class);
         $this->manager = new RelaySessionManager($this->db, $logger);
     }
@@ -189,6 +196,24 @@ final class RelayQuotaAccumulateRealDbTest extends RealDatabaseTestCase
         $version = reset($rows[0]);
 
         return is_string($version) ? $version : '';
+    }
+
+    /**
+     * The DB-clock month boundary — the same DATE_FORMAT(CURRENT_DATE,
+     * '%Y-%m-01') expression {@see RelaySessionManager} embeds in every quota
+     * statement, read through this connection.
+     */
+    private function dbClockPeriodStart(): string
+    {
+        $rows = $this->db->query("SELECT DATE_FORMAT(CURRENT_DATE, '%Y-%m-01') AS period_start");
+        self::assertIsArray($rows);
+        self::assertNotEmpty($rows, 'the DB-clock boundary read returned nothing');
+        $first = $rows[0];
+        self::assertIsArray($first);
+        $value = $first['period_start'] ?? null;
+        self::assertIsString($value, 'the DB-clock boundary must be a string');
+
+        return $value;
     }
 
     /**
