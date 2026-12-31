@@ -426,6 +426,122 @@ class AuditLogger
     }
 
     /**
+     * Record a nightly retention prune of a retired invite link
+     * (hub-tunnel-045 / S-tunnel-029).
+     *
+     * The sweep HARD-deletes the row, so this entry is the only surviving
+     * evidence the invite ever existed: it names the owner (the actor whose
+     * link it was), the invite (resource), HOW it ended (the dedicated
+     * `reason` column — 'revoked' or 'expired') and what it pointed at
+     * (server / library / end-time in context). A deleted row that cannot be
+     * attributed is an audit hole, and the whole reason the sweep may delete
+     * at all is that this line rides with every delete.
+     *
+     * ⚠ Written only after the sweep's DELETE reported an affected-row verdict
+     * of 1 for THIS id — the trail is evidence of the write, never of the
+     * intent (tunnel-017 log law, the same discipline
+     * {@see self::logLibraryShareRevoke()} applies).
+     *
+     * @param string    $ownerId  Invite owner's user UUID (the granting actor).
+     * @param string    $inviteId Pruned invite row id.
+     * @param string    $serverId Server the invite targeted.
+     * @param string    $libraryId Library the invite targeted; null = all libraries.
+     * @param string    $reason   End state that made the row collectible ('revoked' | 'expired').
+     * @param int|null  $endedAt  Epoch of that end stamp (revoke time, or expiry time).
+     */
+    public function logInviteLinkPruned(
+        string $ownerId,
+        string $inviteId,
+        string $serverId,
+        string $libraryId,
+        string $reason,
+        ?int $endedAt,
+    ): void {
+        $this->logger->info('Invite link pruned by retention sweep', [
+            'event' => 'invite_link_pruned',
+            'user_id' => $ownerId,
+            'invite_id' => $inviteId,
+            'server_id' => $serverId,
+            'library_id' => $libraryId,
+            'reason' => $reason,
+            'ended_at' => $endedAt,
+        ]);
+
+        $this->auditRepo?->log(
+            event: 'invite_link_pruned',
+            userId: $ownerId,
+            resource: $inviteId,
+            action: 'prune',
+            reason: $reason,
+            context: [
+                'server_id' => $serverId,
+                'library_id' => $libraryId,
+                'ended_at' => $endedAt,
+            ],
+        );
+    }
+
+    /**
+     * Record a nightly retention prune of a retired library share
+     * (hub-tunnel-046 / S-tunnel-029).
+     *
+     * Sibling of {@see self::logInviteLinkPruned()} for the other soft-delete-
+     * only sharing table, and the same law: the row is gone, so this entry is
+     * what keeps a pruned grant attributable — owner (actor), share (resource),
+     * the party it was granted to, the server and library it unlocked, the
+     * permission it carried, and how it ended.
+     *
+     * ⚠ Written only after the sweep's DELETE reported an affected-row verdict
+     * of 1 for THIS id (tunnel-017 log law).
+     *
+     * @param string   $ownerId        Grant owner's user UUID (the actor).
+     * @param string   $shareId        Pruned share row id.
+     * @param string   $collaboratorId Granted collaborator's user UUID.
+     * @param string   $serverId       Server the library lives on.
+     * @param string   $libraryId      Library UUID ('' = all-libraries sentinel).
+     * @param string   $permission     Permission level the grant carried.
+     * @param string   $reason         End state that made the row collectible ('revoked' | 'expired').
+     * @param int|null $endedAt        Epoch of that end stamp.
+     */
+    public function logLibrarySharePruned(
+        string $ownerId,
+        string $shareId,
+        string $collaboratorId,
+        string $serverId,
+        string $libraryId,
+        string $permission,
+        string $reason,
+        ?int $endedAt,
+    ): void {
+        $this->logger->info('Library share pruned by retention sweep', [
+            'event' => 'library_share_pruned',
+            'user_id' => $ownerId,
+            'share_id' => $shareId,
+            'collaborator_id' => $collaboratorId,
+            'server_id' => $serverId,
+            'library_id' => $libraryId,
+            'permission' => $permission,
+            'reason' => $reason,
+            'ended_at' => $endedAt,
+        ]);
+
+        $this->auditRepo?->log(
+            event: 'library_share_pruned',
+            userId: $ownerId,
+            resource: $shareId,
+            action: 'prune',
+            reason: $reason,
+            context: [
+                'collaborator_user_id' => $collaboratorId,
+                'server_id' => $serverId,
+                'library_id' => $libraryId,
+                'permission' => $permission,
+                'ended_at' => $endedAt,
+            ],
+        );
+    }
+
+    /**
      * Record a voluntary server deregistration landing (hub-tunnel-069 /
      * S-tunnel-049).
      *

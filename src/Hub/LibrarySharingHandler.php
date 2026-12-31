@@ -16,6 +16,7 @@ use Phlix\Hub\Common\Support\Ids;
 use InvalidArgumentException;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\ServerReaper;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use PDOException;
 use RuntimeException;
@@ -43,6 +44,25 @@ use Phlix\Shared\Support\Json;
 class LibrarySharingHandler
 {
     /**
+     * Default grace window (days) {@see pruneRetiredShares()} keeps a retired
+     * share before the row is hard-deleted (hub-tunnel-046 / S-tunnel-029).
+     *
+     * Same value and same reasoning as {@see InviteLinkHandler::
+     * DEFAULT_RETENTION_GRACE_DAYS}: one retention law for the two sharing
+     * tables, so an operator's single dial cannot make invites and grants
+     * age out on different clocks. Normalized through the shared
+     * ServerReaper::normalizeRetentionDays() belt — a non-positive dial falls
+     * back to this default rather than arming the delete-everything sweep.
+     */
+    public const int DEFAULT_RETENTION_GRACE_DAYS = 30;
+
+    /** Seconds in a day — the grace window is held in days, computed here. */
+    private const int DAY_SECONDS = 86400;
+
+    /** Upper bound of rows one {@see pruneRetiredShares()} pass may retire. */
+    private const int PRUNE_BATCH_SIZE = 1000;
+
+    /**
      * The `$maxUsersResolver` seam in its stored form (hub-tunnel-065).
      *
      * It used to be a nullable-`mixed` slot that every read re-tested
@@ -56,6 +76,9 @@ class LibrarySharingHandler
      */
     private readonly ?\Closure $maxUsersResolver;
 
+    /** Grace window in days, normalized at the boundary (never < 1). */
+    private readonly int $retentionGraceDays;
+
     /**
      * @param Connection        $db         MySQL connection.
      * @param UserRepository    $users      User repository for email lookups.
@@ -68,10 +91,17 @@ class LibrarySharingHandler
      *        the engine validates callability once here and the seam is stored
      *        as a `?\Closure` (hub-tunnel-065).
      * @param AuditLogger|null  $audit      Durable audit trail for the
-     *        grant/revoke mutations (hub-tunnel-069, S-tunnel-049). Null is
+     *        grant/revoke mutations (hub-tunnel-069, S-tunnel-049) AND for the
+     *        nightly retention prune (hub-tunnel-046, S-tunnel-029). Null is
      *        the test/unwired posture — file-log only, no `audit_logs` rows;
      *        the container always passes the bound instance (see
      *        HubServicesProvider).
+     * @param int              $retentionGraceDays Days past revoke/expiry
+     *        before {@see self::pruneRetiredShares()} may hard-delete the row
+     *        (S-tunnel-029). Raw operator dial, normalized HERE through the
+     *        shared ServerReaper::normalizeRetentionDays() belt — the estate
+     *        mass-delete law: a 0/negative window is not "keep nothing", it is
+     *        "wipe the table", so it falls back to the default loudly.
      */
     public function __construct(
         private readonly Connection $db,
@@ -79,10 +109,15 @@ class LibrarySharingHandler
         private readonly StructuredLogger $logger,
         ?callable $maxUsersResolver = null,
         private readonly ?AuditLogger $audit = null,
+        int $retentionGraceDays = self::DEFAULT_RETENTION_GRACE_DAYS,
     ) {
         $this->maxUsersResolver = $maxUsersResolver === null
             ? null
             : \Closure::fromCallable($maxUsersResolver);
+        $this->retentionGraceDays = ServerReaper::normalizeRetentionDays(
+            $retentionGraceDays,
+            self::DEFAULT_RETENTION_GRACE_DAYS,
+        );
     }
 
     /**
@@ -1018,5 +1053,114 @@ class LibrarySharingHandler
             createdAt: $now,
             expiresAt: $expiresAt,
         );
+    }
+
+    /**
+     * Nightly retention sweep: hard-delete shares retired past the grace window.
+     *
+     * hub-tunnel-046 (S-tunnel-029). `library_shares` soft-deletes forever:
+     * revoke stamps `revoked_at` and the row is kept ON PURPOSE, because
+     * `uk_library_share_server_scoped` (migration 064) is a permanent UNIQUE
+     * over (owner, collaborator, server, library) and the re-grant path
+     * UPDATE-reactivates the occupying row rather than colliding with it. That
+     * design has no exit: nothing ever retired the dead rows, so the table
+     * grew one permanent corpse per revoke and per lapse.
+     *
+     * ⚠ THE GRACE WINDOW IS WHAT MAKES THE DELETE SAFE, NOT AN OPTIONAL
+     * EXTRA. Deleting a revoked row frees its UNIQUE tuple, and the re-grant
+     * then takes the fresh-INSERT branch instead of the reactivate branch —
+     * which is why the S-tunnel-029 integration pins
+     * (`tests/Integration/Hub/InviteShareRetentionSweepRealDbTest.php`) prove
+     * BOTH halves: a re-share after the prune inserts cleanly, and an
+     * in-window revoke MUST survive the sweep so reactivation stays the law
+     * for recent history. Inside the window the row still occupies the tuple;
+     * past the window the history is old enough that a new grant is honestly a
+     * new fact, and the durable trail this method writes is what keeps the
+     * retired one attributable.
+     *
+     * Two disjoint arms, mirroring {@see \Phlix\Hub\Hub\InviteLinkHandler::pruneRetiredLinks()}
+     * so both sharing tables age out under one law and every deleted row is
+     * attributed to exactly one end state:
+     *
+     *  - `revoked` — `revoked_at IS NOT NULL AND revoked_at < :cutoff`;
+     *  - `expired` — `revoked_at IS NULL AND expires_at IS NOT NULL AND
+     *    expires_at < :cutoff` (lapsed and never revoked; the `revoked_at IS
+     *    NULL` arm is what keeps a doubly-retired row in the revoke bucket).
+     *
+     * Shape: non-locking batch SELECT carrying the attribution columns, then a
+     * per-row DELETE that RE-ASSERTS the arm predicate, then the audit write —
+     * only on that DELETE's affected-row verdict of 1 (tunnel-017 log law:
+     * evidence of the write, never of the intent). The batch is bounded at
+     * {@see self::PRUNE_BATCH_SIZE} so one tick cannot hold a wide lock range;
+     * a backlog converges over the following nightly ticks.
+     *
+     * The cutoff binds PHP's clock as a parameter (estate TZ law —
+     * `revoked_at`/`expires_at` are INT UNSIGNED epochs written from PHP's
+     * `time()`, so this is the same clock; MySQL NOW() would mix server
+     * timezones into a delete decision).
+     *
+     * @return int Number of share rows hard-deleted this sweep.
+     */
+    public function pruneRetiredShares(): int
+    {
+        $cutoff = time() - $this->retentionGraceDays * self::DAY_SECONDS;
+
+        /** @var array<string, string> $arms reason => collectible predicate */
+        $arms = [
+            'revoked' => 'revoked_at IS NOT NULL AND revoked_at < :cutoff',
+            'expired' => 'revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at < :cutoff',
+        ];
+
+        $deleted = 0;
+        foreach ($arms as $reason => $predicate) {
+            /** @var list<array<string, mixed>> $rows */
+            $rows = $this->db->query(
+                'SELECT id, owner_user_id, collaborator_user_id, server_id, library_id,'
+                . ' permission_level, revoked_at, expires_at'
+                . ' FROM library_shares'
+                . ' WHERE ' . $predicate
+                . ' ORDER BY id LIMIT ' . self::PRUNE_BATCH_SIZE,
+                ['cutoff' => $cutoff],
+            );
+
+            foreach ($rows as $row) {
+                $id = RowMap::str($row, 'id', '');
+                if ($id === '') {
+                    continue;
+                }
+
+                /** @var mixed $affected */
+                $affected = $this->db->query(
+                    'DELETE FROM library_shares WHERE id = :id AND ' . $predicate,
+                    ['id' => $id, 'cutoff' => $cutoff],
+                );
+                if ((is_numeric($affected) ? (int) $affected : 0) !== 1) {
+                    continue;
+                }
+                $deleted++;
+
+                $this->audit?->logLibrarySharePruned(
+                    ownerId: RowMap::str($row, 'owner_user_id', ''),
+                    shareId: $id,
+                    collaboratorId: RowMap::str($row, 'collaborator_user_id', ''),
+                    serverId: RowMap::str($row, 'server_id', ''),
+                    libraryId: RowMap::str($row, 'library_id', ''),
+                    permission: RowMap::str($row, 'permission_level', LibraryShare::PERMISSION_READ),
+                    reason: $reason,
+                    endedAt: $reason === 'revoked'
+                        ? RowMap::nullableIntFromNumeric($row, 'revoked_at')
+                        : RowMap::nullableIntFromNumeric($row, 'expires_at'),
+                );
+            }
+        }
+
+        if ($deleted > 0) {
+            $this->logger->info('Library share retention sweep pruned retired rows', [
+                'deleted' => $deleted,
+                'grace_days' => $this->retentionGraceDays,
+            ]);
+        }
+
+        return $deleted;
     }
 }

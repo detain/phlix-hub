@@ -11,6 +11,8 @@ use Phlix\Hub\Common\RateLimit\RateLimitProfiles;
 use Phlix\Hub\Federation\FederationSessionManager;
 use Phlix\Hub\Health\MaintenanceHeartbeat;
 use Phlix\Hub\Hub\Updates\CoreUpdateCheckWorker;
+use Phlix\Hub\Hub\InviteLinkHandler;
+use Phlix\Hub\Hub\LibrarySharingHandler;
 use Phlix\Hub\Relay\IdleReaper;
 use Phlix\Hub\Relay\TunnelInterface;
 use Phlix\Hub\Relay\TunnelManager;
@@ -20,6 +22,7 @@ use Phlix\Hub\Tests\Support\Container\RecordingWrongTypeContainer;
 use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use Throwable;
 
 /**
  * Covers the HB-2.6 DATA-LOCALITY split of the periodic reaper wiring:
@@ -124,6 +127,16 @@ final class HubServicesProviderTest extends TestCase
             // instanceof check keeps a wrong-type resolution hermetic here, so
             // no real Timer::add is ever reached.
             RateLimitProfiles::LOGIN,
+            // S-tunnel-029 (findings hub-tunnel-045/046): the nightly
+            // invite/share retention sweep. Both handlers resolve on THIS
+            // worker — the two prunes are DB-only (a batched SELECT plus
+            // per-row PK DELETEs plus one audit INSERT per delete) and share
+            // one grace dial, so they arm as ONE timer, not two. They are
+            // resolved as a PAIR and armed only when BOTH land, because a
+            // half-swept night is the worst of both: invites retired while
+            // revoked grants still pile up.
+            InviteLinkHandler::class,
+            LibrarySharingHandler::class,
             // S75: the core update check polls a remote VERSION marker and
             // writes hub_settings rows — DB + outbound HTTP, no tunnel
             // registry — so it belongs on this count=1 worker.
@@ -337,6 +350,179 @@ final class HubServicesProviderTest extends TestCase
         $logger->expects(self::never())->method('error');
 
         self::assertSame(0, HubServicesProvider::tickTunnelHeartbeats([], $logger));
+    }
+
+    // -----------------------------------------------------------------------
+    // S-tunnel-029: the nightly invite/share retention sweep is DUE-GATED.
+    //
+    // The estate law these pins exist to hold is the one IdleReaper writes down
+    // twice and OAuthPruneTimerTest proves: a `Timer::add(86400, …)` armed at
+    // boot fires its first tick a DAY later, so on a hub restarted more often
+    // than daily it fires NEVER — the sweep would read as "wired, tests green"
+    // while the two tables grew exactly as if it had not been written. So the
+    // arm rides the maintenance worker's 60-second cadence and the extracted
+    // runRetentionSweepIfDue() decides when a pass is due.
+    //
+    // The method is named rather than inline for the same S312 reason as
+    // runGuardedSweep(): a Timer::add() callback cannot be reached from a unit
+    // test, so an inline gate would be pinned by the container run alone.
+    // -----------------------------------------------------------------------
+
+    public function testRetentionSweepRunsOnTheFirstTickAfterBoot(): void
+    {
+        // The boot catch-up, which is the whole point of the tick: a FRESH stamp
+        // (null, i.e. "no pass attempted since this process started") must sweep
+        // on the very first tick, not wait out a day.
+        $invites = $this->createMock(InviteLinkHandler::class);
+        $invites->expects(self::once())->method('pruneRetiredLinks')->willReturn(0);
+        $shares = $this->createMock(LibrarySharingHandler::class);
+        $shares->expects(self::once())->method('pruneRetiredShares')->willReturn(0);
+
+        $lastSweepAt = null;
+        $ran = HubServicesProvider::runRetentionSweepIfDue(
+            $lastSweepAt,
+            $invites,
+            $shares,
+            null,
+            $this->createMock(StructuredLogger::class),
+        );
+
+        self::assertTrue($ran, 'The first tick after boot must prune.');
+        self::assertNotNull($lastSweepAt);
+        self::assertEqualsWithDelta(time(), $lastSweepAt, 5, 'The attempt is stamped with the PHP clock.');
+    }
+
+    public function testRetentionSweepIsNotRunTwiceInsideOneNight(): void
+    {
+        $invites = $this->createMock(InviteLinkHandler::class);
+        $invites->expects(self::never())->method('pruneRetiredLinks');
+        $shares = $this->createMock(LibrarySharingHandler::class);
+        $shares->expects(self::never())->method('pruneRetiredShares');
+
+        // 60 ticks a night means the gate is consulted every minute: without it,
+        // the "nightly" batched prune becomes a per-minute full-table scan.
+        $lastSweepAt = time();
+        $before = $lastSweepAt;
+        $ran = HubServicesProvider::runRetentionSweepIfDue(
+            $lastSweepAt,
+            $invites,
+            $shares,
+            null,
+            $this->createMock(StructuredLogger::class),
+        );
+
+        self::assertFalse($ran, 'A tick inside the interval must not sweep.');
+        self::assertSame($before, $lastSweepAt, 'A skipped tick must not move the stamp.');
+    }
+
+    public function testRetentionSweepRunsAgainOnceTheNightHasPassed(): void
+    {
+        $invites = $this->createMock(InviteLinkHandler::class);
+        $invites->expects(self::once())->method('pruneRetiredLinks')->willReturn(0);
+        $shares = $this->createMock(LibrarySharingHandler::class);
+        $shares->expects(self::once())->method('pruneRetiredShares')->willReturn(0);
+
+        $lastSweepAt = time() - HubServicesProvider::NIGHTLY_RETENTION_SWEEP_SECONDS - 1;
+        $staleStamp = $lastSweepAt;
+        $ran = HubServicesProvider::runRetentionSweepIfDue(
+            $lastSweepAt,
+            $invites,
+            $shares,
+            null,
+            $this->createMock(StructuredLogger::class),
+        );
+
+        self::assertTrue($ran, 'The next night must sweep again — this is a recurring sweep, not a boot job.');
+        self::assertGreaterThan(
+            $staleStamp,
+            $lastSweepAt,
+            'A pass refreshes the stamp, or the gate opens on every later tick.',
+        );
+        self::assertEqualsWithDelta(time(), $lastSweepAt, 5, 'The refresh is to now, not to the stale stamp.');
+    }
+
+    public function testAFailedRetentionSweepIsLoggedReportedAndNotRetriedEveryTick(): void
+    {
+        // Two laws in one tick. (1) S312: the throw is swallowed by the guard and
+        // reported — an escaping exception in a Timer callback is
+        // Worker::stopAll(250, $e), i.e. the maintenance worker killed per
+        // interval. (2) The stamp records the ATTEMPT, not the success, so a
+        // database refusing writes is retried NIGHTLY, not every 60 seconds;
+        // without this the sweep becomes a retry storm against a sick DB.
+        $invites = $this->createMock(InviteLinkHandler::class);
+        $invites->method('pruneRetiredLinks')
+            ->willThrowException(new RuntimeException('simulated dead pool'));
+        $shares = $this->createMock(LibrarySharingHandler::class);
+        $shares->expects(self::never())->method('pruneRetiredShares');
+
+        $logger = $this->createMock(StructuredLogger::class);
+        $logger->expects(self::once())
+            ->method('error')
+            ->with(self::stringContains('retention'), self::arrayHasKey('error'));
+
+        $reported = [];
+        $onSweep = static function (?\Throwable $failure) use (&$reported): void {
+            $reported[] = $failure;
+        };
+
+        $lastSweepAt = null;
+        self::assertTrue(HubServicesProvider::runRetentionSweepIfDue(
+            $lastSweepAt,
+            $invites,
+            $shares,
+            $onSweep,
+            $logger,
+        ));
+
+        self::assertCount(1, $reported);
+        self::assertInstanceOf(Throwable::class, $reported[0], 'Liveness sees the RED tick, not a silent pass.');
+
+        $secondTickInvites = $this->createMock(InviteLinkHandler::class);
+        $secondTickInvites->expects(self::never())->method('pruneRetiredLinks');
+
+        self::assertFalse(HubServicesProvider::runRetentionSweepIfDue(
+            $lastSweepAt,
+            $secondTickInvites,
+            $shares,
+            null,
+            $logger,
+        ), 'A failed pass is retried on the next night, not on the next minute.');
+    }
+
+    /**
+     * The regression that matters most here is someone "simplifying" the arm
+     * back to a daily timer — it looks correct, passes every container run, and
+     * never fires on a hub that is redeployed more often than it runs a day.
+     * So the cadence is pinned at the SOURCE, the way MaintenanceSweepGuardTest
+     * pins the guard's arming sites.
+     */
+    public function testRetentionSweepIsArmedOnTheTickCadenceAndNotOnTheDailyPeriod(): void
+    {
+        $source = (string) file_get_contents(
+            dirname(__DIR__, 5) . '/src/Common/Container/Providers/HubServicesProvider.php',
+        );
+
+        self::assertMatchesRegularExpression(
+            '/Timer::add\(\s*self::NIGHTLY_RETENTION_SWEEP_TICK_SECONDS,/',
+            $source,
+            'The retention sweep must be armed at the 60-second maintenance cadence.',
+        );
+
+        self::assertDoesNotMatchRegularExpression(
+            '/Timer::add\(\s*(self::)?NIGHTLY_RETENTION_SWEEP_SECONDS/',
+            $source,
+            'The sweep must NOT be armed at the 86400 s period: a daily timer '
+            . 'armed at boot fires its first tick a day later and therefore NEVER '
+            . 'on a hub restarted more often than daily (IdleReaper::reapDbMaintenance() '
+            . 'S62/S286, OAuthPruneTimerTest). The daily value is the DUE INTERVAL, '
+            . 'consulted from the already-armed tick.',
+        );
+
+        self::assertMatchesRegularExpression(
+            '/runGuardedSweep\(\s*\'invite\/share retention\'/',
+            $source,
+            'The retention body must go THROUGH the guard, not sit bare in the tick.',
+        );
     }
 
     /**

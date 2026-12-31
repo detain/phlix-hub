@@ -175,6 +175,29 @@ use function DI\get;
 final class HubServicesProvider implements ServiceProviderInterface
 {
     /**
+     * Period of the nightly invite/share retention sweep (S-tunnel-029).
+     *
+     * Once a day on the count=1 maintenance worker. The sweep's batch bound
+     * (1000 rows per table per tick) is what makes a large backlog converge
+     * over successive nights rather than one long lock-holding pass.
+     */
+    public const NIGHTLY_RETENTION_SWEEP_SECONDS = 86400;
+
+    /**
+     * How often the nightly retention sweep's DUE GATE is re-examined.
+     *
+     * This is the maintenance worker's existing cadence (see
+     * {@see IdleReaper::DEFAULT_INTERVAL_SECONDS}), not a new timer of its own:
+     * the sweep rides the 60-second tick and {@see self::runRetentionSweepIfDue()}
+     * decides when a pass is due. A `Timer::add(86400, …)` would instead fire
+     * its first tick a day after boot and therefore NEVER on a hub restarted
+     * more often than daily — the law {@see IdleReaper::reapDbMaintenance()}
+     * states twice and {@see \Phlix\Hub\Tests\Integration\OAuth\OAuthPruneTimerTest}
+     * pins. 60 s is what makes the boot catch-up structural.
+     */
+    public const NIGHTLY_RETENTION_SWEEP_TICK_SECONDS = 60;
+
+    /**
      * @inheritDoc
      */
     #[\Override]
@@ -209,6 +232,17 @@ final class HubServicesProvider implements ServiceProviderInterface
         $maxUsersBoot = is_numeric($appConfig['max_users_per_server'] ?? null)
             ? max(0, min(10000, (int) $appConfig['max_users_per_server']))
             : 0;
+        // S-tunnel-029: raw dial for the invite/share retention sweeps. The
+        // literal mirrors InviteLinkHandler::DEFAULT_RETENTION_GRACE_DAYS and
+        // LibrarySharingHandler::DEFAULT_RETENTION_GRACE_DAYS (config files
+        // must stay loadable without class autoload). Forwarded VERBATIM —
+        // both handlers clamp through the shared
+        // ServerReaper::normalizeRetentionDays() belt at construction, so a
+        // mis-set 0 can never arm the delete-everything sweep (the
+        // audit_retention_days / relay_session_retention_days posture).
+        $sharingGraceBoot = is_int($appConfig['sharing_retention_grace_days'] ?? null)
+            ? (int) $appConfig['sharing_retention_grace_days']
+            : 30;
         /** @var array<array-key, mixed> $arrBootConfig */
         $arrBootConfig = is_array($appConfig['arr'] ?? null) ? $appConfig['arr'] : [];
 
@@ -1064,7 +1098,10 @@ final class HubServicesProvider implements ServiceProviderInterface
             LibrarySharingHandler::class => factory(static function (
                 UserRepository $users,
                 AuditLogger $audit,
-            ) use ($maxUsersBoot): LibrarySharingHandler {
+            ) use (
+                $maxUsersBoot,
+                $sharingGraceBoot,
+            ): LibrarySharingHandler {
                 return new LibrarySharingHandler(
                     // Dedicated 'txn' connection (SH-052, mirroring the
                     // ClaimRequestHandler binding above): shareLibrary wraps its
@@ -1082,6 +1119,10 @@ final class HubServicesProvider implements ServiceProviderInterface
                     // hub-tunnel-069 (S-tunnel-049): durable grant/revoke rows.
                     // Passed explicitly — the closure form bypasses autowiring.
                     $audit,
+                    // S-tunnel-029: the nightly retention prune's grace window.
+                    // Raw dial, clamped by the handler itself (see the
+                    // $sharingGraceBoot note in register()).
+                    $sharingGraceBoot,
                 );
             })->parameter('users', get(UserRepository::class))
                 ->parameter('audit', get(AuditLogger::class)),
@@ -1095,15 +1136,28 @@ final class HubServicesProvider implements ServiceProviderInterface
             InviteLinkHandler::class => factory(static function (
                 Connection $db,
                 LibrarySharingHandler $sharingHandler,
-            ) use ($hubBaseUrl): InviteLinkHandler {
+                AuditLogger $audit,
+            ) use (
+                $hubBaseUrl,
+                $sharingGraceBoot,
+            ): InviteLinkHandler {
                 return new InviteLinkHandler(
                     $db,
                     $sharingHandler,
                     LoggerFactory::get(LogChannels::HUB),
                     $hubBaseUrl,
+                    // S-tunnel-029: the prune's durable attribution trail.
+                    // Passed explicitly — the closure form bypasses autowiring
+                    // (the S269 law: a nullable dependency without this line
+                    // resolves to null and every deleted row silently loses
+                    // its audit record).
+                    $audit,
+                    // S-tunnel-029: nightly retention prune's grace window.
+                    $sharingGraceBoot,
                 );
             })->parameter('db', get(Connection::class))
-                ->parameter('sharingHandler', get(LibrarySharingHandler::class)),
+                ->parameter('sharingHandler', get(LibrarySharingHandler::class))
+                ->parameter('audit', get(AuditLogger::class)),
 
             InviteLinkController::class => factory(static function (
                 InviteLinkHandler $handler,
@@ -2303,6 +2357,107 @@ final class HubServicesProvider implements ServiceProviderInterface
             );
         }
 
+        // S-tunnel-029 (findings hub-tunnel-045 + hub-tunnel-046): the NIGHTLY
+        // retention sweep over the two soft-delete-only sharing tables.
+        //
+        // `invite_links` and `library_shares` stamp a terminal state
+        // (`revoked_at` / a lapsed `expires_at`) and keep the row forever —
+        // for shares that retention is deliberate (migration 064's permanent
+        // server-scoped UNIQUE tuple is what the re-grant path reactivates),
+        // but neither table had an exit, so both grew one dead row per revoke
+        // and migration 066's `idx_invite_revoked_at` was an index with no
+        // reader. These two prunes are that reader.
+        //
+        // ⚠ WHY A 60-SECOND TICK WITH A DUE GATE, AND NOT `Timer::add(86400, …)`.
+        // The estate measured this exact shape and wrote the law down twice:
+        // see IdleReaper::reapDbMaintenance()'s S62/S286 notes and
+        // tests/Integration/OAuth/OAuthPruneTimerTest.php — a daily timer armed
+        // at boot fires its FIRST tick a day later, so on a hub restarted more
+        // often than once a day (deploy, update, reboot) it fires NEVER, and the
+        // tables it was meant to bound grow exactly as if the timer had not been
+        // written. So the arm rides the maintenance worker's 60-second cadence
+        // and {@see runRetentionSweepIfDue()} decides when a pass is actually
+        // due: the first tick after every boot prunes (structural boot catch-up,
+        // no gap to miss), and afterwards at most one pass per
+        // NIGHTLY_RETENTION_SWEEP_SECONDS.
+        //
+        // One timer for BOTH tables, not two: they share one grace dial
+        // (`sharing_retention_grace_days`) and one retention law, and a
+        // half-swept night — invites retired while revoked grants pile up — is
+        // the worst of both. Each pass is batch-bounded (1000 rows per table)
+        // and idempotent, so a backlog converges over successive nights.
+        //
+        // The two handlers are resolved INDEPENDENTLY, each under its own
+        // guard, so one unavailable service cannot hide the other from the
+        // recording wiring test — but the timer arms only when BOTH landed
+        // (the pairing above is the contract).
+        //
+        // ⚠ Same S312 law as every arm above: the tick is guarded INSIDE the
+        // callback (runGuardedSweep) — the outer try/catch only guards the
+        // arming, and an uncaught PDOException in a callback is
+        // `Worker::stopAll(250, $e)`, i.e. the maintenance worker killed once
+        // per interval, silently.
+        $retentionInvites = null;
+        try {
+            /** @var mixed $resolvedInvites */
+            $resolvedInvites = $container->get(InviteLinkHandler::class);
+            if ($resolvedInvites instanceof InviteLinkHandler) {
+                $retentionInvites = $resolvedInvites;
+            }
+        } catch (\Throwable $e) {
+            $logger->error(
+                'Maintenance: failed to resolve InviteLinkHandler for the retention sweep',
+                ['error' => $e->getMessage()],
+            );
+        }
+
+        $retentionShares = null;
+        try {
+            /** @var mixed $resolvedShares */
+            $resolvedShares = $container->get(LibrarySharingHandler::class);
+            if ($resolvedShares instanceof LibrarySharingHandler) {
+                $retentionShares = $resolvedShares;
+            }
+        } catch (\Throwable $e) {
+            $logger->error(
+                'Maintenance: failed to resolve LibrarySharingHandler for the retention sweep',
+                ['error' => $e->getMessage()],
+            );
+        }
+
+        if ($retentionInvites !== null && $retentionShares !== null) {
+            try {
+                $onRetentionSweep = $reporter('invite_share_retention');
+                // The by-reference cell IS the nightly gate: it lives in this
+                // count=1 worker's closure, so it needs no process-global
+                // static and no test-only reset seam.
+                $lastRetentionSweepAt = null;
+                Timer::add(
+                    self::NIGHTLY_RETENTION_SWEEP_TICK_SECONDS,
+                    static function () use (
+                        &$lastRetentionSweepAt,
+                        $retentionInvites,
+                        $retentionShares,
+                        $onRetentionSweep,
+                        $logger,
+                    ): void {
+                        self::runRetentionSweepIfDue(
+                            $lastRetentionSweepAt,
+                            $retentionInvites,
+                            $retentionShares,
+                            $onRetentionSweep,
+                            $logger,
+                        );
+                    },
+                );
+            } catch (\Throwable $e) {
+                $logger->error(
+                    'Maintenance: failed to start invite/share retention sweep timer',
+                    ['error' => $e->getMessage()],
+                );
+            }
+        }
+
         // Core update check (S75, reshaped by S308): a 60-second DUE-GATED
         // sweep of the remote VERSION marker. `start()` performs NO fetch — it
         // arms a timer and returns.
@@ -2333,6 +2488,77 @@ final class HubServicesProvider implements ServiceProviderInterface
                 ['error' => $e->getMessage()],
             );
         }
+    }
+
+    /**
+     * Run the nightly invite/share retention sweep IF (and only if) one is due.
+     *
+     * ## Why the gate is a named method taking its stamp by reference
+     *
+     * The tick that calls this fires every
+     * {@see self::NIGHTLY_RETENTION_SWEEP_TICK_SECONDS} seconds (the law behind
+     * that cadence is in {@see self::startDbMaintenanceTimers()} and in
+     * {@see IdleReaper::reapDbMaintenance()}), so the sweep needs a place to
+     * decide "nightly" from "every minute". A `Timer::add()` callback cannot be
+     * reached by a unit test, so a gate written inline would be pinned by
+     * nothing but a container run — the same S312 reasoning that put
+     * {@see self::runGuardedSweep()} outside its closures. Written here, both
+     * halves of the contract are callable directly: the first tick after boot
+     * must sweep, and a tick immediately after a sweep must not.
+     *
+     * The stamp is a by-reference cell owned by the arming closure. It lives in
+     * ONE worker's closure, which is exactly the scope the cadence needs (the
+     * sweep is armed on the count=1 maintenance worker), so there is no
+     * process-global static to leak between tests and no test-only reset seam
+     * to keep honest.
+     *
+     * ⚠ The stamp records the ATTEMPT, taken before the work runs, not its
+     * success. A failed sweep is retried on the next night, not retried every
+     * minute for the rest of the process: an unguarded retry loop against a
+     * database that is refusing writes is how a maintenance worker becomes the
+     * outage. The failure is not silent either — {@see self::runGuardedSweep()}
+     * logs it and reports it to the liveness closure, so `/health` sees the red
+     * tick while the gate keeps the retry cadence nightly.
+     *
+     * @param int|null                 $lastSweepAt By-reference stamp of the last
+     *                                              attempt; null until the first
+     *                                              pass after this boot.
+     * @param-out                      int          $lastSweepAt Every path leaves
+     *                                              an int: null is the INPUT-only
+     *                                              "never attempted since boot"
+     *                                              state, and a pass (due or not)
+     *                                              stamps or keeps an int.
+     * @param InviteLinkHandler        $invites     Resolved invite handler.
+     * @param LibrarySharingHandler    $shares      Resolved share handler.
+     * @param (\Closure(?\Throwable): void)|null $onSweep Liveness reporter, or null.
+     * @param StructuredLogger         $logger      Where a failure is logged.
+     *
+     * @return bool True when a sweep pass ran (whether or not it succeeded).
+     */
+    public static function runRetentionSweepIfDue(
+        ?int &$lastSweepAt,
+        InviteLinkHandler $invites,
+        LibrarySharingHandler $shares,
+        ?\Closure $onSweep,
+        StructuredLogger $logger,
+    ): bool {
+        if ($lastSweepAt !== null && time() - $lastSweepAt < self::NIGHTLY_RETENTION_SWEEP_SECONDS) {
+            return false;
+        }
+
+        $lastSweepAt = time();
+
+        self::runGuardedSweep(
+            'invite/share retention',
+            static function () use ($invites, $shares): void {
+                $invites->pruneRetiredLinks();
+                $shares->pruneRetiredShares();
+            },
+            $onSweep,
+            $logger,
+        );
+
+        return true;
     }
 
     /**

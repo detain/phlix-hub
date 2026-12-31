@@ -13,7 +13,9 @@ namespace Phlix\Hub\Hub;
 
 use Phlix\Hub\Common\Support\Ids;
 use InvalidArgumentException;
+use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\ServerReaper;
 use Throwable;
 use Workerman\MySQL\Connection;
 use Phlix\Shared\Database\RowMap;
@@ -27,21 +29,67 @@ use Phlix\Shared\Database\RowMap;
  */
 class InviteLinkHandler
 {
+    /**
+     * Default grace window (days) {@see pruneRetiredLinks()} keeps after a
+     * link's end state before the row is hard-deleted (hub-tunnel-045 /
+     * S-tunnel-029).
+     *
+     * 30 days sits deliberately past every live reason a revoked/expired row
+     * is still read: the default invite expiry is 7 days
+     * (`config/invite.php`), so a retired link's own lifecycle never overlaps
+     * its prune window, and an owner investigating a grant a month back still
+     * sees the row. The mass-delete footgun law (ServerReaper::
+     * normalizeRetentionDays) applies: a non-positive dial is a mis-typed
+     * "wipe the table" request and falls back to this default; the ceiling is
+     * ServerReaper::RETENTION_DAYS_CAP.
+     */
+    public const int DEFAULT_RETENTION_GRACE_DAYS = 30;
+
+    /**
+     * Upper bound of rows one {@see pruneRetiredLinks()} pass may retire —
+     * the same lock-footprint bound as every sibling sweep (ServerReaper's
+     * 1000-row batches); any backlog converges over the following nightly
+     * ticks.
+     */
+    private const int PRUNE_BATCH_SIZE = 1000;
+
+    /** Seconds in a day — the grace window is held in days, computed here. */
+    private const int DAY_SECONDS = 86400;
+
     private string $hubBaseUrl;
+
+    /** Grace window in days, normalized at the boundary (never < 1). */
+    private readonly int $retentionGraceDays;
 
     /**
      * @param Connection            $db             MySQL connection.
      * @param LibrarySharingHandler $sharingHandler Library sharing handler for redeeming links.
      * @param StructuredLogger     $logger         Application logger.
      * @param string               $hubBaseUrl     Base URL of the hub for building invite URLs.
+     * @param AuditLogger|null     $audit          Durable attribution for the
+     *        nightly retention prune (hub-tunnel-045, S-tunnel-029). Null is
+     *        the test/unwired posture — the sweep may still delete, but the
+     *        container always passes the bound instance so every deleted row
+     *        keeps its audit trail (the S269 explicit-pass law: PHP-DI skips
+     *        optional parameters, so a silent null here is a silent audit hole).
+     * @param int                  $retentionGraceDays Days past the end state before a
+     *        row is collectible; raw dial, normalized here through the shared
+     *        ServerReaper::normalizeRetentionDays() belt (config/server.php
+     *        `sharing_retention_grace_days`).
      */
     public function __construct(
         private readonly Connection $db,
         private readonly LibrarySharingHandler $sharingHandler,
         private readonly StructuredLogger $logger,
         string $hubBaseUrl = 'http://localhost:8800',
+        private readonly ?AuditLogger $audit = null,
+        int $retentionGraceDays = self::DEFAULT_RETENTION_GRACE_DAYS,
     ) {
         $this->hubBaseUrl = rtrim($hubBaseUrl, '/');
+        $this->retentionGraceDays = ServerReaper::normalizeRetentionDays(
+            $retentionGraceDays,
+            self::DEFAULT_RETENTION_GRACE_DAYS,
+        );
     }
 
     /**
@@ -465,6 +513,111 @@ class InviteLinkHandler
         /** @var string $libraryName */
         $libraryName = $rows[0]['library_name'] ?? 'Shared Library';
         return $libraryName;
+    }
+
+    /**
+     * Nightly retention sweep: hard-delete invite links retired past the grace window.
+     *
+     * hub-tunnel-045 (S-tunnel-029). Revocation and expiry are TERMINAL states
+     * — no read path ever resurrects a revoked or expired row — so before this
+     * sweep existed the table only ever grew: every burned, revoked or lapsed
+     * invite stayed forever, and migration 066's `idx_invite_revoked_at` was
+     * built for a sweep that had not been written yet. Its header states the
+     * intent this method implements: "a future sweep selecting revoked rows
+     * with `revoked_at IS NOT NULL` runs as an index range scan over the
+     * revoked tail instead of a full table scan."
+     *
+     * Two disjoint arms, so every deleted row is attributed to exactly one
+     * end state (a doubly-retired row belongs to its revoke, the owner's
+     * deliberate act):
+     *
+     *  - `revoked`  — `revoked_at IS NOT NULL AND revoked_at < :cutoff`:
+     *    the 066 predicate verbatim, riding the index it added;
+     *  - `expired`  — `revoked_at IS NULL AND expires_at IS NOT NULL AND
+     *    expires_at < :cutoff`: lapsed and never revoked.
+     *
+     * Shape (the ServerReaper/KeySweeper two-phase discipline, adapted): a
+     * non-locking batch SELECT picks the doomed rows WITH their attribution
+     * columns, then each row is removed by a per-row DELETE that RE-ASSERTS
+     * the arm predicate, and the audit row is written only on that DELETE's
+     * affected-row verdict of 1. {@see \Phlix\Hub\Common\Database\KeySweeper}
+     * is not used here because its batched `id IN (...)` delete cannot report
+     * WHICH rows it removed — and the prune's audit law (a deleted row must
+     * stay attributable) needs a per-row verdict, not a count. Per-row PK
+     * point deletes also hold the narrowest possible lock footprint.
+     *
+     * The audit write rides AFTER the delete, never inside a transaction —
+     * the hub-tunnel-069 posture: the trail records the state change that
+     * landed, not the intent to make it.
+     *
+     * The cutoff is PHP's clock bound as a parameter (estate TZ law —
+     * `revoked_at`/`expires_at` are INT UNSIGNED epochs, so this is the same
+     * clock the stamps were written with; MySQL NOW() would mix server
+     * timezones into a delete decision).
+     *
+     * @return int Number of invite rows hard-deleted this sweep.
+     */
+    public function pruneRetiredLinks(): int
+    {
+        $cutoff = time() - $this->retentionGraceDays * self::DAY_SECONDS;
+
+        /** @var array<string, string> $arms reason => collectible predicate */
+        $arms = [
+            'revoked' => 'revoked_at IS NOT NULL AND revoked_at < :cutoff',
+            'expired' => 'revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at < :cutoff',
+        ];
+
+        $deleted = 0;
+        foreach ($arms as $reason => $predicate) {
+            /** @var list<array<string, mixed>> $rows */
+            $rows = $this->db->query(
+                'SELECT id, owner_user_id, server_id, library_id, revoked_at, expires_at'
+                . ' FROM invite_links'
+                . ' WHERE ' . $predicate
+                . ' ORDER BY id LIMIT ' . self::PRUNE_BATCH_SIZE,
+                ['cutoff' => $cutoff],
+            );
+
+            foreach ($rows as $row) {
+                $id = RowMap::str($row, 'id', '');
+                if ($id === '') {
+                    continue;
+                }
+
+                // The DELETE re-asserts the arm: a row that stopped matching
+                // between the SELECT and this statement (out-of-band edit) is
+                // not deleted, and above all is not audited as if it were.
+                /** @var mixed $affected */
+                $affected = $this->db->query(
+                    'DELETE FROM invite_links WHERE id = :id AND ' . $predicate,
+                    ['id' => $id, 'cutoff' => $cutoff],
+                );
+                if ((is_numeric($affected) ? (int) $affected : 0) !== 1) {
+                    continue;
+                }
+                $deleted++;
+
+                $this->audit?->logInviteLinkPruned(
+                    ownerId: RowMap::str($row, 'owner_user_id', ''),
+                    inviteId: $id,
+                    serverId: RowMap::str($row, 'server_id', ''),
+                    libraryId: RowMap::str($row, 'library_id', ''),
+                    reason: $reason,
+                    endedAt: $reason === 'revoked'
+                        ? RowMap::nullableIntFromNumeric($row, 'revoked_at')
+                        : RowMap::nullableIntFromNumeric($row, 'expires_at'),
+                );
+            }
+        }
+
+        if ($deleted > 0) {
+            $this->logger->info('Invite link retention sweep pruned retired rows', [
+                'deleted' => $deleted,
+                'grace_days' => $this->retentionGraceDays,
+            ]);
+        }
+
+        return $deleted;
     }
 
     /**

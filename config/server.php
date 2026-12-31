@@ -209,6 +209,42 @@ return [
     // can never arm the delete-everything sweep.
     'relay_session_retention_days' => $envInt('HUB_RELAY_SESSION_RETENTION_DAYS', 90),
 
+    // Days a REVOKED or EXPIRED `invite_links` / `library_shares` row is kept
+    // before the nightly retention sweep hard-deletes it (S-tunnel-029,
+    // findings hub-tunnel-045 + hub-tunnel-046).
+    // REAL CONSUMERS: Phlix\Hub\Hub\InviteLinkHandler::pruneRetiredLinks()
+    // and Phlix\Hub\LibrarySharingHandler::pruneRetiredShares(), both armed on
+    // the count=1 maintenance worker by
+    // HubServicesProvider::startDbMaintenanceTimers() — one DUE-GATED nightly
+    // pass riding the 60-second maintenance tick (a bare daily timer never
+    // fires on a hub restarted more often than daily), 1000-row batch bound
+    // each.
+    // ONE dial for BOTH tables on purpose: the two sharing tables share one
+    // retention law, and letting invites age out on a different clock from
+    // grants would make "why is this row gone" unanswerable.
+    // WHY 30 AND NOT 7: the window is what makes the delete safe. A revoked
+    // `library_shares` row still OCCUPIES its server-scoped UNIQUE tuple
+    // (migration 064) so a re-grant UPDATE-reactivates it; deleting the row
+    // frees the slot and the next grant becomes a fresh INSERT. Inside the
+    // window recent history keeps that reactivation law; past it a new grant
+    // is honestly a new fact. 30 days also sits past the default invite
+    // expiry (config/invite.php, 7 days), so a retired invite never has its
+    // own lifecycle overlap its prune window — and every deleted row leaves a
+    // durable `audit_logs` trail row, so the window is a lookup convenience,
+    // never the only record.
+    // Deliberately an ENV knob, not a `hub_settings` key — same posture as
+    // audit_retention_days and relay_session_retention_days above: mass-delete
+    // policy stays an operator dial. Literal 30 mirrors
+    // InviteLinkHandler::DEFAULT_RETENTION_GRACE_DAYS and
+    // LibrarySharingHandler::DEFAULT_RETENTION_GRACE_DAYS (config files must
+    // stay loadable without class autoload).
+    // SAFETY: this seam forwards ANY numeric verbatim (0, -5 included) — the
+    // consumers clamp: both handlers normalize the window through the shared
+    // ServerReaper::normalizeRetentionDays() at construction, so a mis-set 0
+    // resolves to the 30-day default instead of arming the
+    // delete-everything sweep.
+    'sharing_retention_grace_days' => $envInt('HUB_SHARING_RETENTION_GRACE_DAYS', 30),
+
     // Public display domain for subdomain-allocated servers: the server detail
     // page renders `<subdomain>.<domain>`. TRUTH NOTES (S-hub-once-11): the
     // phlix.media ALLOCATION plane derives FQDNs from the frozen constant
