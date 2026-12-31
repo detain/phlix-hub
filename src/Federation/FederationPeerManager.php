@@ -1099,22 +1099,119 @@ class FederationPeerManager
     }
 
     /**
-     * Read the dial-side mandate with the EXACT truth table
-     * `config/server.php` uses for `federation_require_tls` (S-tunnel-08):
-     * since S-tunnel-003 the shipped default is ARMED — unset/empty = true;
-     * filter_var truthiness otherwise. The SAME env governs both ends —
-     * setting it is a statement that federation must ride TLS wherever this
-     * hub touches the link, and the flip means the default statement is now
-     * "TLS, unless the operator pins it false". Read directly via getenv,
-     * like every other dial-side knob in this file
-     * (PHLIX_FEDERATION_CA_BUNDLE, PHLIX_FEDERATION_ALLOWED_HOSTS): the dial
-     * plan runs on three different call paths that all lack a config array.
+     * The config-file half of the dial-side mandate, published by the boot seam
+     * (S-tunnel-003 fix wave, review r1 [major]).
+     *
+     * This class has no config array: the three dial escape sites run in the
+     * :8805 child (the S-tunnel-08 design), so the dial read the env and the env
+     * ONLY. That made the security-default flip half-finished — an operator who
+     * pinned `federation_require_tls => false` in their own `config/server.php`
+     * with no env line got the listener warn-only and the dial ARMED, i.e. a
+     * `ws://` peer that used to dial now threw. `Application::boot()` publishes
+     * the RESOLVED value here in the master, pre-fork, and every child inherits
+     * it across the fork.
+     *
+     * null = this process never booted a config (a unit test, or a dial ahead
+     * of boot): {@see self::requireTlsForDial()} answers ARMED, so a missing
+     * export fails closed instead of silently disarming the link.
+     *
+     * @var bool|null
+     */
+    private static ?bool $dialMandateFromConfig = null;
+
+    /**
+     * Resolve the federation mandate out of a parsed `config/server.php` array.
+     *
+     * THE single federation-file resolution: the :8805 listener seam
+     * (HubServicesProvider::boot()) calls this, and {@see
+     * self::publishDialMandateFromConfig()} publishes from it, so the two ends
+     * of the link cannot resolve the same file differently a second time. Its
+     * law is the seam's own — `(bool) ($appConfig['federation_require_tls'] ??
+     * true)`: an absent key is the ARMED shipped default, and the (bool) cast
+     * semantics are the original expression's (pinned by
+     * FederationWorkerTlsPostureTest §8 and FederationDialConfigMandateTest §5).
+     *
+     * @param array<array-key, mixed> $serverConfig the parsed config as the
+     *                                              container hands it over
+     *                                              (key type not narrowed —
+     *                                              only one literal key is read)
+     */
+    public static function federationMandateFromConfig(array $serverConfig): bool
+    {
+        /** @var mixed $mandate */
+        $mandate = $serverConfig['federation_require_tls'] ?? true;
+
+        return (bool) $mandate;
+    }
+
+    /**
+     * Publish the config-resolved mandate to the dial mirror.
+     *
+     * Called once by {@see \Phlix\Hub\Application::boot()} in the master process
+     * before any worker forks (beside the single BootPosture emission it shares
+     * the one-voice law with), and inherited by every :8805 child across the
+     * fork. An explicit `HUB_FEDERATION_REQUIRE_TLS` still outranks it at read
+     * time: the env remains the both-ends knob the runbook's recipe writes.
+     *
+     * @param array<string, mixed> $serverConfig
+     *
+     * @return bool what was published — the listener seam resolves the same
+     *              expression, so this is the both-ends posture in force
+     */
+    public static function publishDialMandateFromConfig(array $serverConfig): bool
+    {
+        $mandate = self::federationMandateFromConfig($serverConfig);
+        self::$dialMandateFromConfig = $mandate;
+
+        return $mandate;
+    }
+
+    /** What the boot seam published, or null when this process never booted one. */
+    public static function dialMandateFromConfig(): ?bool
+    {
+        return self::$dialMandateFromConfig;
+    }
+
+    /**
+     * @internal Test seam (S-tunnel-003 fix wave): forget a published config
+     *             mandate so a dial pin can observe the never-booted shape on
+     *             its own.
+     */
+    public static function resetDialMandateFromConfig(): void
+    {
+        self::$dialMandateFromConfig = null;
+    }
+
+    /**
+     * Read the dial-side mandate (S-tunnel-08), three layers deep:
+     *
+     *   1. an explicit `HUB_FEDERATION_REQUIRE_TLS` (set, non-empty) — parsed
+     *      with the EXACT truth table `config/server.php` uses for
+     *      `federation_require_tls`;
+     *   2. otherwise the config-file value the boot seam published
+     *      ({@see self::publishDialMandateFromConfig()}) — the arm that makes a
+     *      file-pinned `false` reach the leaf dial, which is what
+     *      docs/operator-hardening.md §2.1 promises of an operator file;
+     *   3. otherwise the ARMED shipped default (the S-tunnel-003 flip), which a
+     *      process that never resolved a config array fails closed to.
+     *
+     * The SAME mandate governs both ends: setting it is a statement that
+     * federation must ride TLS wherever this hub touches the link, and the flip
+     * means the default statement is "TLS, unless the operator pins it false" —
+     * by env OR by file. Layer 1 is still read directly via getenv, like every
+     * other dial-side knob in this file (PHLIX_FEDERATION_CA_BUNDLE,
+     * PHLIX_FEDERATION_ALLOWED_HOSTS): the dial plan runs on three call paths
+     * that all lack a config array, which is exactly why layer 2 arrives as a
+     * published value rather than as a lookup.
      */
     public static function requireTlsForDial(): bool
     {
         $value = getenv('HUB_FEDERATION_REQUIRE_TLS');
+        if ($value !== false && $value !== '') {
+            return filter_var($value, FILTER_VALIDATE_BOOLEAN);
+        }
 
-        return filter_var($value !== false && $value !== '' ? $value : 'true', FILTER_VALIDATE_BOOLEAN);
+        return self::$dialMandateFromConfig ?? true;
     }
 
     /**

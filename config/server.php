@@ -411,7 +411,10 @@ return [
     // documented common production shape the flip disrupts: opt out with
     // HUB_FEDERATION_REQUIRE_TLS=0 (or the key false in an operator file,
     // which is what every pre-flip install already holds — existing files are
-    // untouched) and boot says so once, loudly, on the dated
+    // untouched, and the file pin reaches BOTH ends: Application::boot()
+    // publishes this resolved key to the dial mirror pre-fork, so a
+    // file-pinned false with no env line dials warn-only exactly as the
+    // listener binds warn-only) and boot says so once, loudly, on the dated
     // [phlix-hub] TLS-MANDATE-OPT-OUT line. docs/operator-hardening.md carries
     // the upgrade runbook for the flip.
     // S-tunnel-08 (findings phlix-hub-tunnel-042/-028): HUB_FEDERATION_REQUIRE_TLS
@@ -419,9 +422,15 @@ return [
     // http:// or ws:// master refuses before the socket opens under it
     // (FederationPeerManager::outboundDialPosture), and without it each
     // cleartext dial posture logs a rate-limited relay-channel advisory. The
-    // dial side reads the env directly (like PHLIX_FEDERATION_CA_BUNDLE — the
+    // dial side reads the env FIRST (like PHLIX_FEDERATION_CA_BUNDLE — the
     // three dial escape sites carry no config array), mirroring this exact
-    // truth table, so no new key: one env, both ends of every link.
+    // truth table, so no new key: one env, both ends of every link. Since the
+    // S-tunnel-003 fix wave the FILE value reaches the dial too:
+    // Application::boot() publishes this resolved key to
+    // FederationPeerManager::publishDialMandateFromConfig() in the master
+    // pre-fork, so a key pinned false with no env line disarms BOTH ends
+    // (the half-flip class this step exists to prevent); at the dial an
+    // explicit env pin outranks the published file value in either direction.
     'federation_tls' => filter_var(($v = getenv('HUB_FEDERATION_TLS')) !== false && $v !== '' ? $v : 'false', FILTER_VALIDATE_BOOLEAN),
     'federation_tls_cert' => ($v = getenv('HUB_FEDERATION_TLS_CERT')) !== false && $v !== '' ? $v : null,
     'federation_tls_key' => ($v = getenv('HUB_FEDERATION_TLS_KEY')) !== false && $v !== '' ? $v : null,

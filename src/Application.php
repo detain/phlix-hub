@@ -22,6 +22,7 @@ use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Logger\StructuredLogger;
 use Phlix\Hub\Common\RateLimit\RateLimiter;
+use Phlix\Hub\Federation\FederationPeerManager;
 use Phlix\Hub\Federation\FederationPushBridge;
 use Phlix\Hub\Health\HealthController;
 use Phlix\Hub\Relay\ClientRelayWorker;
@@ -2735,6 +2736,22 @@ final class Application
             fwrite(STDERR, $optOutWarning . PHP_EOL);
         }
 
+        // S-tunnel-003 fix wave (review r1 [major]): the federation mandate has
+        // TWO ends and only one of them reads a config array. The :8805 listener
+        // resolves `federation_require_tls` at the HubServicesProvider::boot() seam;
+        // the leaf's own dial (FederationPeerManager::requireTlsForDial()) runs
+        // in a child that carries no config array at all (the S-tunnel-08 design)
+        // and reads the env. So a file-pinned `false` with no env line — the
+        // shape docs/operator-hardening.md §2.1 tells an existing install is
+        // "unaffected behaviorally" — armed the dial while the listener went
+        // warn-only: a ws:// peer that used to dial threw on upgrade. Publish the
+        // RESOLVED file value here, in the master, BEFORE any worker is
+        // constructed, so the forked :8805 children inherit it and both ends move
+        // together. An explicit HUB_FEDERATION_REQUIRE_TLS still outranks it at
+        // read time (the env stays the both-ends knob the runbook's recipe
+        // writes); a process that never publishes fails closed to ARMED.
+        FederationPeerManager::publishDialMandateFromConfig($this->config);
+
         // S-tunnel-045 (hub-tunnel-035): one WARN line when TRUSTED_PROXIES
         // covers non-loopback space AND a listener still binds a wildcard
         // address — that stack silently makes every IP-keyed rate-limit
@@ -3239,8 +3256,11 @@ final class Application
         // HUB_RELAY_REQUIRE_TLS=0 or the key false); an absent key resolves
         // the same true the template ships. The opt-out says so once per boot
         // on the dated [phlix-hub] TLS-MANDATE-OPT-OUT line (BootPosture).
+        // Resolved through the named pure seam so the absent-key ARMED default
+        // is pinned executably (ApplicationTlsMandateSeamsTest) — inlined here,
+        // it was mutation-invisible (review r1 [minor]).
         /** @var bool $relayRequireTls */
-        $relayRequireTls = (bool) ($this->config['relay_require_tls'] ?? true);
+        $relayRequireTls = self::relayRequireTlsFromConfig($this->config);
         // HOST-3 (H3-3): one shared TCP-accept → WS-upgrade deadline for the
         // governed trio (:8802/:8803/:8804), parsed once at boot by the
         // guard's own boundary parser (env slop → default, `0` → off).
@@ -3272,8 +3292,10 @@ final class Application
         $clientRelayTlsCert = $this->config['client_relay_tls_cert'] ?? null;
         /** @var string|null $clientRelayTlsKey */
         $clientRelayTlsKey = $this->config['client_relay_tls_key'] ?? null;
+        // Named pure seams — see relayRequireTlsFromConfig() for why the
+        // resolution is executable rather than inlined (review r1 [minor]).
         /** @var bool $clientRelayRequireTls */
-        $clientRelayRequireTls = (bool) ($this->config['client_relay_require_tls'] ?? true);
+        $clientRelayRequireTls = self::clientRelayRequireTlsFromConfig($this->config);
         /** @var bool $syncplayTls */
         $syncplayTls = (bool) ($this->config['syncplay_tls'] ?? false);
         /** @var string|null $syncplayTlsCert */
@@ -3281,7 +3303,7 @@ final class Application
         /** @var string|null $syncplayTlsKey */
         $syncplayTlsKey = $this->config['syncplay_tls_key'] ?? null;
         /** @var bool $syncplayRequireTls */
-        $syncplayRequireTls = (bool) ($this->config['syncplay_require_tls'] ?? true);
+        $syncplayRequireTls = self::syncplayRequireTlsFromConfig($this->config);
         // Boundary parse, not a blind cast: env slop falls back to the
         // historical default rather than binding a garbage host.
         /** @var mixed $wsBindHostRaw */
@@ -3635,6 +3657,57 @@ final class Application
         }
 
         return $verdict;
+    }
+
+    /**
+     * The :8802 relay mandate seam, as a named pure function (S-tunnel-003 fix
+     * wave, review r1 [minor]).
+     *
+     * boot() inlines this same resolution; it stayed mutation-invisible because
+     * nothing executes boot() under test (it forks workers — only the container
+     * smoke gate reaches it, and that gate pins the plaintext leg on purpose).
+     * Reviewer mutation (b) — flipping the absent-key fallback back to `false`
+     * — kept the whole suite green. Extracted verbatim so
+     * ApplicationTlsMandateSeamsTest can convict it: an ABSENT key is the ARMED
+     * shipped default (the S-tunnel-003 flip), an explicit false pins the
+     * opt-out, and the (bool) cast semantics are the original expression's.
+     *
+     * @param array<string, mixed> $config the parsed `config/server.php` return
+     */
+    public static function relayRequireTlsFromConfig(array $config): bool
+    {
+        /** @var mixed $mandate */
+        $mandate = $config['relay_require_tls'] ?? true;
+
+        return (bool) $mandate;
+    }
+
+    /**
+     * The :8803 client-relay mandate seam — same law, same shape as
+     * {@see self::relayRequireTlsFromConfig()} (SH-064 surface, S-tunnel-003 flip).
+     *
+     * @param array<string, mixed> $config
+     */
+    public static function clientRelayRequireTlsFromConfig(array $config): bool
+    {
+        /** @var mixed $mandate */
+        $mandate = $config['client_relay_require_tls'] ?? true;
+
+        return (bool) $mandate;
+    }
+
+    /**
+     * The :8804 SyncPlay mandate seam — same law, same shape as
+     * {@see self::relayRequireTlsFromConfig()} (SH-064 surface, S-tunnel-003 flip).
+     *
+     * @param array<string, mixed> $config
+     */
+    public static function syncplayRequireTlsFromConfig(array $config): bool
+    {
+        /** @var mixed $mandate */
+        $mandate = $config['syncplay_require_tls'] ?? true;
+
+        return (bool) $mandate;
     }
 
     /**

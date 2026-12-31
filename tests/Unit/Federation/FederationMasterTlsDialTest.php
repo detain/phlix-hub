@@ -145,8 +145,13 @@ final class FederationMasterTlsDialTest extends TestCase
 
         // S-tunnel-08: the plaintext-dial advisory window is process-static;
         // reset it (and the recorder) so each test observes its own
-        // once-per-window law.
+        // once-per-window law. The S-tunnel-003 fix wave adds a second dial-side
+        // process static — the config-published mandate the unset-env arm of the
+        // truth-table pin below falls back to — so it is isolated here too:
+        // this file's law is the ENV mirror, and it must never read another
+        // suite's published config value.
         FederationPeerManager::resetPlaintextDialAdvisory();
+        FederationPeerManager::resetDialMandateFromConfig();
         $this->recordedWarnings = [];
 
         // Workerman prints handshake/echo noise via Worker::safeEcho onto

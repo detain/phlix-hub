@@ -1964,9 +1964,9 @@ final class HubServicesProvider implements ServiceProviderInterface
             /** @var string|null $federationTlsKey */
             $federationTlsKey = is_array($appConfig) ? ($appConfig['federation_tls_key'] ?? null) : null;
             /** @var bool $federationRequireTls */
-            $federationRequireTls = (bool) (is_array($appConfig)
-                ? ($appConfig['federation_require_tls'] ?? true)
-                : true);
+            $federationRequireTls = is_array($appConfig)
+                ? FederationPeerManager::federationMandateFromConfig($appConfig)
+                : true;
 
             // Listen host (HUB_FEDERATION_BIND); default 0.0.0.0 = historical literal.
             /** @var mixed $federationBindRaw */

@@ -122,6 +122,13 @@ enablement.
   `config/server.php` value or an `HUB_*_REQUIRE_TLS=0` line in
   `/etc/phlix-hub.env`): **unaffected behaviorally** — env and file values
   always win over the shipped template, so warn-only plaintext keeps binding.
+  For federation both ends honour the pin: the `:8805` listener through its own
+  config seam, and the leaf's outbound dial through the value `Application::boot()`
+  publishes to `FederationPeerManager` in the master, pre-fork, so the `ws://`
+  peer you dialed warn-only before the upgrade still dials warn-only after it.
+  `HUB_FEDERATION_REQUIRE_TLS` remains the primary knob — on the untouched
+  template the file value IS the env — and at the dial an explicit env pin
+  outranks a published file value in either direction.
   What is new is the noise: the decision now announces itself (§below).
 - *Existing install that never touched the keys*: this is the fresh case —
   the absent key now resolves `true`. **Plan the restart**: a hub that booted

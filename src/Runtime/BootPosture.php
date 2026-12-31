@@ -223,6 +223,14 @@ final class BootPosture
      * Only an explicit `false` counts: an absent key is the ARMED shipped
      * default, and a fresh install must be silent.
      *
+     * And only a PLAINTEXT-capable surface counts: a surface whose `*_tls` is
+     * ON binds wss://, so pinning its mandate false disabled a refusal — and
+     * the line must not announce "every relayed request/response rides it in
+     * the clear" about a socket that has no cleartext at all. The sibling
+     * {@see self::openItems()} already reads it that way
+     * (`$tlsOn !== true && $mandate !== true`); the strict `!== true` is kept
+     * here too — a non-bool TLS flag buys no silence (fail-loud tie-break).
+     *
      * @param array<string, mixed> $serverConfig the parsed `config/server.php` return
      *
      * @return string|null the single-line dated warning, or null when armed
@@ -230,10 +238,12 @@ final class BootPosture
     public static function mandateOptOut(array $serverConfig): ?string
     {
         $disabled = [];
-        foreach (self::MANDATE_SURFACES as [$surface, , $requireKey, , $requireEnvKey, $exposure]) {
+        foreach (self::MANDATE_SURFACES as [$surface, $tlsKey, $requireKey, , $requireEnvKey, $exposure]) {
+            /** @var mixed $tlsOn */
+            $tlsOn = $serverConfig[$tlsKey] ?? false;
             /** @var mixed $mandate */
             $mandate = $serverConfig[$requireKey] ?? true;
-            if ($mandate === false) {
+            if ($mandate === false && $tlsOn !== true) {
                 $disabled[] = $surface . ': ' . $requireKey . ' DISABLED (' . $requireEnvKey
                     . '=0) — ' . $exposure . '; the listener falls back to warn-only plaintext';
             }

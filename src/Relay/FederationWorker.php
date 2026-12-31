@@ -254,7 +254,10 @@ final class FederationWorker
      * link (this listener plus the leaf dial, one env). The managed install's
      * proxy-terminated :8805 remains the documented supported topology — opt
      * out with HUB_FEDERATION_REQUIRE_TLS=0 (or the key false; pre-flip
-     * operator files keep working untouched) and boot says so once per boot
+     * operator files keep working untouched on BOTH ends — Application::boot()
+     * publishes the resolved key to FederationPeerManager::requireTlsForDial()
+     * pre-fork, so a file-pinned false dials warn-only just as this listener
+     * binds warn-only) and boot says so once per boot
      * on the dated [phlix-hub] TLS-MANDATE-OPT-OUT line
      * (src/Runtime/BootPosture.php).
      *

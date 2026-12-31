@@ -287,4 +287,75 @@ final class BootPostureTest extends TestCase
             'exactly one emission point in the boot path',
         );
     }
+
+    /**
+     * Review r1 [minor]: the opt-out line must not claim a plaintext exposure
+     * that cannot exist. A surface whose `*_tls` is ON binds wss://, so pinning
+     * its mandate false disables a refusal — it does not stand up a cleartext
+     * listener. The sibling `openItems()` already reads it that way
+     * (`$tlsOn !== true && $mandate !== true`); `mandateOptOut()` dropped that
+     * half when the surface table was shared, and the line went on announcing
+     * "rides it in the clear; the listener falls back to warn-only plaintext"
+     * about a socket that has no plaintext at all.
+     */
+    public function testMandateOptOutStaysSilentOnATlsConfiguredSurface(): void
+    {
+        self::assertNull(
+            BootPosture::mandateOptOut([
+                'relay_tls' => true,
+                'relay_require_tls' => false,
+            ]),
+            'a wss:// bind has no cleartext listener to announce — the dated line would be a false alarm',
+        );
+
+        // All four TLS-configured + mandates pinned false = nothing to say.
+        self::assertNull(BootPosture::mandateOptOut([
+            'relay_tls' => true,
+            'relay_require_tls' => false,
+            'client_relay_tls' => true,
+            'client_relay_require_tls' => false,
+            'syncplay_tls' => true,
+            'syncplay_require_tls' => false,
+            'federation_tls' => true,
+            'federation_require_tls' => false,
+        ]));
+    }
+
+    /**
+     * Mixed pin: the TLS-configured surface is skipped and the plaintext one is
+     * still named, in the SAME one line — the alignment must not degrade into
+     * silence-by-association.
+     */
+    public function testMandateOptOutNamesOnlyThePlaintextSurfaceOfAMixedPin(): void
+    {
+        $line = BootPosture::mandateOptOut([
+            'client_relay_tls' => true,
+            'client_relay_require_tls' => false,
+            'syncplay_tls' => false,
+            'syncplay_require_tls' => false,
+        ]);
+
+        self::assertIsString($line);
+        self::assertStringContainsString('syncplay_require_tls', (string) $line);
+        self::assertStringNotContainsString('client_relay_require_tls', (string) $line);
+        self::assertSame(1, substr_count((string) $line, 'DISABLED'));
+        self::assertSame(1, substr_count((string) $line, BootPosture::MANDATE_OPT_OUT_TOKEN));
+    }
+
+    /**
+     * The added condition is the sibling's STRICT reading (`$tlsOn !== true`),
+     * so a hand-edited string `'1'` buys no silence: BootPosture never treats a
+     * non-bool as proof of TLS and keeps the line. Fail-loud stays the direction
+     * of the tie-break, same as the `=== false` mandate check above it.
+     */
+    public function testMandateOptOutTrustsOnlyABoolTrueTlsFlag(): void
+    {
+        $line = BootPosture::mandateOptOut([
+            'federation_tls' => '1',
+            'federation_require_tls' => false,
+        ]);
+
+        self::assertIsString($line);
+        self::assertStringContainsString('federation_require_tls', (string) $line);
+    }
 }

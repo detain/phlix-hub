@@ -14,6 +14,7 @@ namespace Phlix\Hub\Tests\Unit\Relay;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Federation\FederationPeerManager;
 use Phlix\Hub\Relay\FederationWorker;
 use Phlix\Hub\Relay\RelayProxyProtocol;
 use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
@@ -406,6 +407,16 @@ final class FederationWorkerTlsPostureTest extends TestCase
 
     // ---- 8. the construction site is real wiring -----------------------------
 
+    /**
+     * S-tunnel-003 fix wave (review r1 [minor]): the mandate arm of this pin used
+     * to grep the seam's spelling (`$appConfig['federation_require_tls'] ?? true`)
+     * — a source form that convicts a deletion but not a changed VALUE, and was
+     * the only one of the four seams guarded at all. The provider now resolves
+     * through the shared pure resolver the dial mirror publishes from, so the
+     * mandate is pinned by EXECUTION here: an absent key must arm the listener,
+     * exactly as it arms the dial (ApplicationTlsMandateSeamsTest and
+     * FederationDialConfigMandateTest pin the same resolver from both ends).
+     */
     public function testBootProviderReadsFederationTlsKeysAndPassesThem(): void
     {
         $provider = (string) file_get_contents(
@@ -417,7 +428,7 @@ final class FederationWorkerTlsPostureTest extends TestCase
                 '$appConfig[\'federation_tls\'] ?? false',
                 '$appConfig[\'federation_tls_cert\'] ?? null',
                 '$appConfig[\'federation_tls_key\'] ?? null',
-                '$appConfig[\'federation_require_tls\'] ?? true',
+                'FederationPeerManager::federationMandateFromConfig($appConfig)',
             ] as $read
         ) {
             self::assertStringContainsString(
@@ -426,6 +437,19 @@ final class FederationWorkerTlsPostureTest extends TestCase
                 'boot() must read the key (the constructor default alone is not wiring)',
             );
         }
+
+        // Executed, not grepped: the value the provider hands the constructor is
+        // the resolver's answer for the SAME array the dial mirror publishes
+        // from — one resolution, both ends. A flipped absent-key fallback
+        // (`?? false`) reddens this as well as the two fix-wave suites.
+        self::assertTrue(
+            FederationPeerManager::federationMandateFromConfig([]),
+            'an absent key must arm the :8805 listener seam (S-tunnel-003 shipped default)',
+        );
+        self::assertFalse(
+            FederationPeerManager::federationMandateFromConfig(['federation_require_tls' => false]),
+            'the pinned-false opt-out must stay honoured at the listener seam',
+        );
 
         self::assertStringContainsString(
             "                \$channelPort,
