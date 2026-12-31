@@ -136,8 +136,22 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
      */
     public const MAX_FAMILY_LEGS = 4;
 
-    /** Lazily-created shared HTTP client (one per process). */
+    /**
+     * Lazily-created shared HTTP client (one per process) serving the
+     * unpinned leg 0. S-tunnel-046 fix r1: this field must NEVER be read as
+     * "a client was injected" — fetch() materialises it before any leg
+     * runs, so every real dial leaves it non-null.
+     */
     private ?Client $client = null;
+
+    /**
+     * S-tunnel-046 fix r1: the client injected through the constructor (test
+     * doubles), kept SEPARATE from {@see $client} so the rotation path can
+     * tell "observable double under test" from "shared production client".
+     * The two were conflated, which made the peer_name-pinned rotation
+     * client dead code on every real dial.
+     */
+    private readonly ?Client $injectedClient;
 
     /**
      * S-tunnel-046: rotation clients keyed by the ORIGINAL hostname — each
@@ -145,9 +159,12 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
      * that host, because a leg dialed by literal address must still verify
      * the certificate against the configured host (the tunnel-003 posture
      * law, restated for the family fallback: rotating the ADDRESS never
-     * changes the TLS IDENTITY). When a client was injected (tests), it
-     * serves as the rotation client too, so every leg stays observable on
-     * the double.
+     * changes the TLS IDENTITY). Only a constructor-injected client (tests)
+     * replaces them — it serves as the rotation client too, so every leg
+     * stays observable on the double. The lazily-materialised shared client
+     * never does: it carries no peer_name, and substituting it for a
+     * rotation leg mis-verifies the certificate against the fallback IP
+     * (r1 major).
      *
      * @var array<string, Client>
      */
@@ -175,7 +192,7 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
         ?Client $client = null,
         ?callable $addressResolver = null,
     ) {
-        $this->client = $client;
+        $this->injectedClient = $client;
         $this->addressResolver = $addressResolver === null
             ? null
             : \Closure::fromCallable($addressResolver);
@@ -214,10 +231,10 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
         };
 
         try {
-            $client = $this->client ??= new Client([
+            $client = $this->injectedClient ?? ($this->client ??= new Client([
                 'timeout' => $this->timeoutSeconds,
                 'context' => self::STRICT_TLS_CONTEXT,
-            ]);
+            ]));
             $this->requestMarker($client, $url, $complete);
         } catch (Throwable $e) {
             $complete(null, $e->getMessage());
@@ -227,7 +244,8 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
     /**
      * Issue one marker GET. On a transport error whose URL is the raw-github
      * shape, re-issue once against `api.github.com`; any other error completes
-     * as-is. A synchronous throw from the fallback leg is folded into the
+     * naming the FIRST leg's failure. A synchronous throw from the fallback
+     * leg is folded into the
      * combined error rather than escaping the primary's callback.
      *
      * @param Client                                       $client   The (possibly double) HTTP client.
@@ -319,7 +337,12 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
 
                 $fallback = self::apiContentsFallback($url);
                 if ($fallback === null) {
-                    $complete(null, $message);
+                    // Report the FIRST leg's failure, not the last
+                    // rotation's: on a mirror URL with a black-holed first
+                    // family, the operator's symptom is that first error
+                    // (r1 info). With no rotation $carried === $message, so
+                    // the historical single-leg shape is unchanged.
+                    $complete(null, $carried);
                     return;
                 }
 
@@ -378,14 +401,20 @@ final class AsyncVersionMarkerFetcher implements VersionMarkerFetcherInterface
     /**
      * The rotation client for one original hostname: strict TLS context with
      * `peer_name` pinned to the REAL host, so a literal-address dial still
-     * verifies the certificate against the configured identity. A test-
-     * injected client serves instead, keeping every leg observable on the
-     * double.
+     * verifies the certificate against the configured identity. Only a
+     * constructor-injected client (a test double) serves instead, keeping
+     * every leg observable on the double — the shared leg-0 client must
+     * NOT, because it carries no peer_name and a leg dialed by literal
+     * address would then verify the certificate against the fallback IP.
+     * (r1 major: fetch() materialises the shared client before any leg
+     * runs, so an `!== null` test on it short-circuited this cure out of
+     * every real dial.)
      */
     private function rotationClient(string $host): Client
     {
-        if ($this->client !== null) {
-            return $this->client;
+        $injected = $this->injectedClient;
+        if ($injected !== null) {
+            return $injected;
         }
 
         return $this->rotationClients[$host] ??= new Client([

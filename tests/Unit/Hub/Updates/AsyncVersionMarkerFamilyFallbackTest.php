@@ -15,11 +15,16 @@
  * fallback can never downgrade or mis-verify a mandated-TLS fetch (the
  * tunnel-003 posture law, restated here).
  *
- * Every leg here runs on the RecordingVersionHttpClient double — no socket is
- * opened, so the pinned-address/Host-header/peer_name facts are asserted at
+ * The seam pins run every leg on the RecordingVersionHttpClient double — no
+ * socket is opened, so the pinned-address/Host-header facts are asserted at
  * the seam, and the "connects" leg is proven by driving the rotated leg's
  * success callback (the double's contract for a connected fetch), exactly as
- * the existing Fastly-fallback pins in this suite do.
+ * the existing Fastly-fallback pins in this suite do. TLS IDENTITY is NOT
+ * observable on the double — r1's major was exactly a cure no double could
+ * see. The fetch()-driven pin below therefore opens real loopback sockets:
+ * no injected client, real event loop, and a TLS server whose certificate
+ * matches the configured host but NOT the fallback address, so the rotated
+ * leg's verify identity is measured by the handshake itself.
  *
  * @copyright 2026 Phlix
  * @license   MPL-2.0
@@ -29,20 +34,43 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Hub\Updates;
 
+use OpenSSLCertificateSigningRequest;
 use Phlix\Hub\Hub\Updates\AsyncVersionMarkerFetcher;
 use Phlix\Hub\Tests\Support\Updates\RecordingVersionHttpClient;
+use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionMethod;
 use RuntimeException;
+use Workerman\Events\Select;
 use Workerman\Http\Client;
+use Workerman\Timer;
+use Workerman\Worker;
 
 /**
  * @package Phlix\Hub\Tests\Unit\Hub\Updates
  */
 final class AsyncVersionMarkerFamilyFallbackTest extends TestCase
 {
+    use WorkermanTimerRuntimeControl;
+
     private const RAW_URL = 'https://raw.githubusercontent.com/detain/phlix-hub/master/VERSION';
+
+    /**
+     * RFC 2606 reserved TLD — this host NEVER resolves, so the unpinned
+     * leg 0 dial black-holes at the CONNECT stage on every box and the
+     * rotation leg is always the one under test.
+     */
+    private const MARKER_HOST = 's-tunnel-046.invalid';
+
+    /** Body the loopback TLS server serves to the rotated leg. */
+    private const ROTATED_BODY = "1.2.3\n";
+
+    /**
+     * The repo's generic one-connection TLS server child (the script the
+     * Alexa timeout suite spawns) — reused rather than duplicated.
+     */
+    private const TLS_CHILD = __DIR__ . '/../../../Support/Alexa/tls_probe_server.php';
 
     /** @return (callable(string): list<string>) */
     private function resolver(string ...$addresses): callable
@@ -197,7 +225,10 @@ final class AsyncVersionMarkerFamilyFallbackTest extends TestCase
      * pinned to the ORIGINAL host — so a leg dialed by literal address still
      * verifies the certificate against the configured identity, never the
      * fallback IP. Asserted on a real Client (no request issued, no socket),
-     * mirroring how the existing suite inspects the lazy client's pool.
+     * mirroring how the existing suite inspects the lazy client's pool — the
+     * BUILD half of the cure; the call-site half (fetch() must actually
+     * reach this client on a real dial — r1's major) is pinned end-to-end
+     * by {@see testTheFetchPathRotatesOverThePeerNamePinnedClient}.
      */
     public function testTheRotationClientPinsPeerNameToTheOriginalHost(): void
     {
@@ -259,8 +290,11 @@ final class AsyncVersionMarkerFamilyFallbackTest extends TestCase
 
     /**
      * A non-github (operator mirror) URL with a wired resolver still rotates
-     * families, but when they are exhausted it completes as-is — there is no
-     * host fallback for a non-github shape (that scoping is unchanged).
+     * families, but when they are exhausted it completes naming the FIRST
+     * leg's error — the operator's symptom, not the last rotation's (r1
+     * info cure); with no rotation the first error IS the only one, so the
+     * historical shape is unchanged. There is no host fallback for a
+     * non-github shape (that scoping is unchanged).
      */
     public function testANonGithubUrlRotatesFamiliesButHasNoHostFallback(): void
     {
@@ -286,9 +320,259 @@ final class AsyncVersionMarkerFamilyFallbackTest extends TestCase
             'the mirror URL rotates to the pinned A family too',
         );
         self::assertSame(
-            [[null, 'v4 dead']],
+            [[null, 'v6 dead']],
             $seen,
-            'the last family error completes as-is (no host fallback to combine)',
+            'the FIRST family error completes (no host fallback to combine)',
         );
+    }
+
+    /**
+     * MAJOR CURE PIN (r1): the PRODUCTION fetch() path — no injected client,
+     * real Workerman event loop, real loopback sockets, ephemeral port. The
+     * URL host is a reserved .invalid name (leg 0 never resolves, so the
+     * rotation leg is always exercised), and the pinned A answer is a REAL
+     * TLS server whose certificate is for the CONFIGURED HOST ONLY (DNS
+     * SAN, deliberately no IP SAN). A rotated leg that verifies TLS against
+     * the configured host completes with the body; a leg that verifies the
+     * dialed IP — the r1 dead-cure shape (the shared client, which carries
+     * no peer_name) or a pinned client with the pin stripped — fails the
+     * handshake and completes with the first leg's error. The handshake end
+     * state is the pin's teeth: it measures the identity the connected
+     * socket ACTUALLY verified, past the vendor pool's array_merge in
+     * ConnectionPool::create(). The reflection tail then names the client
+     * that served the leg.
+     */
+    public function testTheFetchPathRotatesOverThePeerNamePinnedClient(): void
+    {
+        $dir = sys_get_temp_dir() . '/phlix-hub-marker-046-' . bin2hex(random_bytes(6));
+        self::assertNotFalse(mkdir($dir, 0700, true));
+
+        $combined  = self::hostOnlyCertPem();
+        $serverPem = $dir . '/server.pem';
+        $trustPem  = $dir . '/ca.pem';
+        $bodyFile  = $dir . '/body';
+        file_put_contents($serverPem, $combined);
+        self::assertSame(1, preg_match('#-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----#s', $combined, $m));
+        $certOnly = is_string($m[0] ?? null) ? $m[0] : '';
+        self::assertNotSame('', $certOnly, 'the fixture PEM must carry the certificate block');
+        file_put_contents($trustPem, $certOnly);
+        file_put_contents($bodyFile, self::ROTATED_BODY);
+
+        $child = self::spawnTlsServerChild($serverPem, $bodyFile, $dir . '/port');
+
+        $prevGlobalEvent  = Worker::$globalEvent;
+        $prevOutputStream = Worker::$outputStream;
+        $prevCaEnv        = getenv('SSL_CERT_FILE');
+        $noise            = fopen($dir . '/workerman.log', 'a');
+        self::assertIsResource($noise);
+
+        try {
+            // Workerman noise (handshake echoes on the mutation-red paths)
+            // must not reach the test output.
+            Worker::$outputStream = $noise;
+
+            // Trust the fixture cert the way the production dial trusts its
+            // real CA: through the process trust store, NOT through a context
+            // key. The fetcher's ssl context stays the exact strict set
+            // production ships, so the ONLY thing that can make this
+            // handshake pass is peer_name pinning the name check to the
+            // configured host.
+            putenv('SSL_CERT_FILE=' . $trustPem);
+
+            $loop = new Select();
+            Worker::$globalEvent = $loop;
+            Timer::init($loop);
+
+            // Production construction: null client — the fetcher must build
+            // its own per-host pinned client for the rotated leg.
+            $fetcher = new AsyncVersionMarkerFetcher(5, null, $this->resolver('::1', '127.0.0.1'));
+
+            $seen = null;
+            $fetcher->fetch(
+                'https://' . self::MARKER_HOST . ':' . $child['port'] . '/VERSION',
+                static function (?string $body, ?string $error) use (&$seen, $loop): void {
+                    $seen = [$body, $error];
+                    $loop->stop();
+                },
+            );
+            Timer::add(15.0, static function () use ($loop): void {
+                $loop->stop();
+            }, [], false);
+            $loop->run();
+
+            self::assertSame(
+                [self::ROTATED_BODY, null],
+                $seen,
+                'the fetch()-driven rotation leg must complete a TLS handshake that verifies the CONFIGURED '
+                . 'host; a leg verifying the dialed IP (no peer_name — the r1 dead-cure shape) fails here',
+            );
+
+            // Name the client that served the leg: fetch() built exactly one
+            // rotation client, keyed by the configured host, carrying the pin
+            // in the context the pool hands its connections — and it is NOT
+            // the shared leg-0 client, which carries none (the identity
+            // conflation that made this cure dead code in r1).
+            /** @var mixed $rotationClients */
+            $rotationClients = (new ReflectionClass($fetcher))->getProperty('rotationClients')->getValue($fetcher);
+            self::assertIsArray($rotationClients);
+            self::assertSame([self::MARKER_HOST], array_keys($rotationClients));
+            /** @var mixed $pinnedClient */
+            $pinnedClient = $rotationClients[self::MARKER_HOST] ?? null;
+            self::assertInstanceOf(Client::class, $pinnedClient);
+
+            $pinned = self::poolSslOptions($pinnedClient);
+            self::assertSame(
+                self::MARKER_HOST,
+                $pinned['peer_name'] ?? null,
+                'the rotated leg verified the configured host, not the dialed IP',
+            );
+            self::assertTrue($pinned['verify_peer'], 'family rotation never relaxes verify_peer');
+            self::assertTrue($pinned['verify_peer_name']);
+            self::assertFalse($pinned['allow_self_signed']);
+
+            /** @var mixed $sharedClient */
+            $sharedClient = (new ReflectionClass($fetcher))->getProperty('client')->getValue($fetcher);
+            self::assertInstanceOf(Client::class, $sharedClient);
+            self::assertNotSame(
+                $sharedClient,
+                $pinnedClient,
+                'the pinned client is not the shared leg-0 client (r1: that short-circuit made the cure dead)',
+            );
+            self::assertArrayNotHasKey(
+                'peer_name',
+                self::poolSslOptions($sharedClient),
+                'the shared leg-0 client carries no pin — it must never serve a rotated leg',
+            );
+        } finally {
+            Worker::$globalEvent   = $prevGlobalEvent;
+            Worker::$outputStream  = $prevOutputStream;
+            if ($prevCaEnv === false) {
+                putenv('SSL_CERT_FILE');
+            } else {
+                putenv('SSL_CERT_FILE=' . $prevCaEnv);
+            }
+            if (is_resource($noise)) {
+                fclose($noise);
+            }
+            proc_terminate($child['proc'], SIGKILL);
+            proc_close($child['proc']);
+            foreach (glob($dir . '/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($dir);
+        }
+    }
+
+    /**
+     * A throwaway self-signed certificate + key for {@see MARKER_HOST}:
+     * DNS SAN only, deliberately NO IP SAN — the pin rests on the
+     * certificate matching the configured host and NOT the fallback
+     * address, so a leg that verifies the dialed IP must fail the name
+     * check. Generated in-process exactly like the Alexa TLS probe (no
+     * openssl CLI dependency).
+     */
+    private static function hostOnlyCertPem(): string
+    {
+        $configPath = tempnam(sys_get_temp_dir(), 'phlix-marker-046-cnf-');
+        if (!is_string($configPath)) {
+            throw new RuntimeException('could not create the fixture openssl config');
+        }
+        file_put_contents(
+            $configPath,
+            "[req]\ndistinguished_name = req_dn\nprompt = no\n\n"
+            . '[req_dn]' . "\nCN = " . self::MARKER_HOST . "\n\n[server_ext]\n"
+            . "basicConstraints = critical,CA:TRUE\n"
+            . "keyUsage = critical,digitalSignature,keyCertSign\n"
+            . "extendedKeyUsage = serverAuth\n"
+            . 'subjectAltName = DNS:' . self::MARKER_HOST . "\n",
+        );
+
+        try {
+            $key = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+            if ($key === false) {
+                throw new RuntimeException('could not generate the marker fixture key');
+            }
+
+            $csr = openssl_csr_new(['commonName' => self::MARKER_HOST], $key, [
+                'digest_alg' => 'sha256',
+                'config' => $configPath,
+            ]);
+            if (!$csr instanceof OpenSSLCertificateSigningRequest) {
+                throw new RuntimeException('could not build the marker fixture CSR');
+            }
+
+            $cert = openssl_csr_sign($csr, null, $key, 1, [
+                'digest_alg' => 'sha256',
+                'config' => $configPath,
+                'x509_extensions' => 'server_ext',
+            ], random_int(1, PHP_INT_MAX));
+            if ($cert === false) {
+                throw new RuntimeException('could not self-sign the marker fixture certificate');
+            }
+
+            $certPem = '';
+            openssl_x509_export($cert, $certPem);
+            $keyPem = '';
+            openssl_pkey_export($key, $keyPem, null, ['config' => $configPath]);
+
+            return $certPem . $keyPem;
+        } finally {
+            @unlink($configPath);
+        }
+    }
+
+    /**
+     * Boot the repo's generic one-connection TLS probe child in `serve`
+     * mode on an ephemeral loopback port and wait for it to report that
+     * port — the same port-file protocol as the Alexa TlsProbeServer.
+     *
+     * @return array{proc: resource, port: int}
+     */
+    private static function spawnTlsServerChild(string $certFile, string $bodyFile, string $portFile): array
+    {
+        $logFile = $portFile . '.log';
+        $proc = proc_open(
+            [PHP_BINARY, self::TLS_CHILD, $certFile, 'serve', '0', $portFile, $bodyFile],
+            [0 => ['file', '/dev/null', 'r'], 1 => ['file', $logFile, 'a'], 2 => ['file', $logFile, 'a']],
+            $pipes,
+        );
+        if (!is_resource($proc)) {
+            throw new RuntimeException('could not start the marker TLS fixture child');
+        }
+
+        $deadline = microtime(true) + 10.0;
+        while (microtime(true) < $deadline) {
+            $raw = @file_get_contents($portFile);
+            if (is_string($raw) && (int) trim($raw) > 0) {
+                return ['proc' => $proc, 'port' => (int) trim($raw)];
+            }
+            if (proc_get_status($proc)['running'] === false) {
+                break;
+            }
+            usleep(20_000);
+        }
+
+        throw new RuntimeException('the marker TLS fixture child never reported its port; log: '
+            . substr((string) @file_get_contents($logFile), -512));
+    }
+
+    /**
+     * The ssl context the vendored pool hands its connections for a Client —
+     * after the array_merge in ConnectionPool::create(), this is exactly
+     * what the connected socket verifies with.
+     *
+     * @return array<string, mixed>
+     */
+    private static function poolSslOptions(Client $client): array
+    {
+        /** @var mixed $pool */
+        $pool = (new ReflectionClass(Client::class))->getProperty('_connectionPool')->getValue($client);
+        self::assertIsObject($pool);
+        /** @var mixed $options */
+        $options = (new ReflectionClass($pool))->getProperty('options')->getValue($pool);
+        self::assertIsArray($options);
+        $context = is_array($options['context'] ?? null) ? $options['context'] : [];
+
+        return is_array($context['ssl'] ?? null) ? $context['ssl'] : [];
     }
 }

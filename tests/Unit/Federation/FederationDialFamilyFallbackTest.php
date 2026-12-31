@@ -27,8 +27,12 @@
  *     handshake into the accept backlog, so connect() SUCCEEDS. That is NOT a
  *     connect-stage black hole (it is the HELLO_ACK-zombie shape the M-6
  *     reaper already owns), so it deliberately must NOT trigger a family
- *     rotation — and {@see testABoundNotAcceptingFamilyIsNotRotated} pins that
- *     the gate stays shut once onConnect has fired.
+ *     rotation — and {@see testGateStaysShutOnceTheLegConnected} pins that the
+ *     rotation gate stays shut once onConnect has fired. (Honest scope: that
+ *     pin drives the gate seam after a markDialLegConnected(), exactly as the
+ *     watchdog pin drives its seam; the not-accepting listener itself is not
+ *     dialed here — on loopback it CONNECTS, which is why it is not the
+ *     black-hole shape.)
  *
  * The TRUE black hole (a SYN that is silently dropped and never answered)
  * cannot be produced hermetically on loopback without a firewall rule, so its
