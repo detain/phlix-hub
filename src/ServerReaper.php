@@ -129,6 +129,19 @@ final class ServerReaper
     private const FEDERATION_SESSION_SWEEP_BATCH_SIZE = 1000;
 
     /**
+     * Maximum stale servers flipped per {@see markStaleServersOffline()} call.
+     *
+     * Same lock-footprint bound as the delete sweeps: the phase-1 read is
+     * non-locking, but every per-PK UPDATE in phase 2 still queues behind
+     * whatever lock that `servers` row already holds (the heartbeat writer),
+     * so bounding the batch bounds the row locks one pass can accumulate.
+     * The leftover backlog (if any) is caught by the next tick.
+     *
+     * @var int
+     */
+    private const STALE_SERVER_SWEEP_BATCH_SIZE = 1000;
+
+    /**
      * Attempts (initial pass + retries) allowed for one deadlock-prone sweep.
      *
      * @var int
@@ -329,8 +342,8 @@ final class ServerReaper
      * ## S312 — every slot callback is GUARDED, and that is load-bearing
      *
      * `[$this, 'tick']` used to be the callback. {@see markStaleServersOffline()}
-     * is a bare `$this->db->query(...)` and the connection is lazy, so with no
-     * reachable database the first tick threw `PDOException: SQLSTATE[HY000]
+     * was then a bare `$this->db->query(...)` and the connection is lazy, so with
+     * no reachable database the first tick threw `PDOException: SQLSTATE[HY000]
      * [2002] Connection refused` into the event loop. Workerman hands an
      * exception that escapes a callback to the error handler installed in
      * `Worker::run()` — `Worker::stopAll(250, $exception)` — which kills the
@@ -488,34 +501,98 @@ final class ServerReaper
      * Only flips servers that are not already `offline` to avoid unnecessary
      * writes on every tick.
      *
+     * Two-phase keyed write (deadlock avoidance), the same shape as
+     * {@see sweepHeartbeats()} and its siblings:
+     *
+     *  1. A plain, non-locking consistent SELECT picks the primary keys of up
+     *     to {@see STALE_SERVER_SWEEP_BATCH_SIZE} stale servers, ordered by
+     *     `id`. This read takes no row/gap locks at all — which is why the
+     *     anti-join against `relay_sessions` lives HERE: an `id NOT IN
+     *     (SELECT ... FROM relay_sessions ...)` predicate inside the write is
+     *     what made the old single UPDATE take a broad lock set across the
+     *     subquery's probe range and deadlock/starve against concurrent
+     *     session churn (every tunnel open/close touches `relay_sessions`).
+     *     On the read side the same predicate is a lock-free consistent read.
+     *  2. `UPDATE ... WHERE id = :id AND status != 'offline'` — one statement
+     *     per PRIMARY KEY, issued in PK order — flips exactly those rows. Each
+     *     statement locks one `servers` row, never a range and never the
+     *     session table. The `status != 'offline'` arm is re-checked per write
+     *     so a server whose heartbeat landed between the two phases is not
+     *     falsely flipped, and a ladder retry (phase 1 re-runs after a
+     *     deadlock) can never double-flip a row the aborted pass had already
+     *     committed.
+     *
+     * The bounded deadlock-retry ladder ({@see runWithDeadlockRetry()}) wraps
+     * both phases. Observable outcome is unchanged from the single UPDATE:
+     * the same rows go offline, the return value is still the number of rows
+     * actually flipped, and the same info line is logged when it is non-zero.
+     * At most one batch of {@see STALE_SERVER_SWEEP_BATCH_SIZE} ids is
+     * processed per call; any leftover backlog is drained by the next tick.
+     *
      * @return int Number of servers marked offline.
      */
     public function markStaleServersOffline(): int
     {
-        /** @var mixed $result */
-        $result = $this->db->query(
-            "UPDATE servers
-             SET status = 'offline'
-             WHERE status != 'offline'
-               AND last_seen_at < NOW() - INTERVAL :threshold SECOND
-               AND id NOT IN (
-                   SELECT DISTINCT server_id
-                   FROM relay_sessions
-                   WHERE closed_at IS NULL
-               )",
-            ['threshold' => $this->offlineThresholdSeconds],
+        return $this->runWithDeadlockRetry(
+            function (): int {
+                // Phase 1: non-locking read of the stale PKs, PK-ordered so
+                // phase 2 acquires row locks in a deterministic order.
+                /** @var mixed $rows */
+                $rows = $this->db->query(
+                    "SELECT id FROM servers
+                     WHERE status != 'offline'
+                       AND last_seen_at < NOW() - INTERVAL :threshold SECOND
+                       AND id NOT IN (
+                           SELECT DISTINCT server_id
+                           FROM relay_sessions
+                           WHERE closed_at IS NULL
+                       )
+                     ORDER BY id
+                     LIMIT " . self::STALE_SERVER_SWEEP_BATCH_SIZE,
+                    ['threshold' => $this->offlineThresholdSeconds],
+                );
+
+                $ids = [];
+                if (is_array($rows)) {
+                    /** @var list<array<string, mixed>> $rows */
+                    foreach ($rows as $row) {
+                        /** @var mixed $rawId */
+                        $rawId = $row['id'] ?? null;
+                        if (is_string($rawId) && $rawId !== '') {
+                            $ids[] = $rawId;
+                        }
+                    }
+                }
+
+                // Nothing stale — no lock-taking UPDATE needed.
+                if ($ids === []) {
+                    return 0;
+                }
+
+                // Phase 2: flip exactly those rows by PRIMARY KEY, one
+                // statement per id. Colon-free named placeholder
+                // (workerman/mysql prepends `:`).
+                $count = 0;
+                foreach ($ids as $id) {
+                    /** @var mixed $result */
+                    $result = $this->db->query(
+                        "UPDATE servers SET status = 'offline' WHERE id = :id AND status != 'offline'",
+                        ['id' => $id],
+                    );
+                    $count += is_numeric($result) ? (int) $result : 0;
+                }
+
+                if ($count > 0) {
+                    $this->logger->info('ServerReaper: marked servers offline', [
+                        'count' => $count,
+                        'threshold_seconds' => $this->offlineThresholdSeconds,
+                    ]);
+                }
+
+                return $count;
+            },
+            'stale server sweep',
         );
-
-        $count = is_numeric($result) ? (int) $result : 0;
-
-        if ($count > 0) {
-            $this->logger->info('ServerReaper: marked servers offline', [
-                'count' => $count,
-                'threshold_seconds' => $this->offlineThresholdSeconds,
-            ]);
-        }
-
-        return $count;
     }
 
     /**

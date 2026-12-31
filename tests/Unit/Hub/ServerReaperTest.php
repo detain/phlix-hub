@@ -16,32 +16,243 @@ use Workerman\MySQL\Connection;
  */
 final class ServerReaperTest extends TestCase
 {
-    public function testMarkStaleServersOfflineUpdatesStatusToOffline(): void
+    /**
+     * Collapse a multi-line SQL literal to single-space text so a shape
+     * assertion reads the STATEMENT, not the source formatting.
+     */
+    private static function sqlShape(string $sql): string
+    {
+        return strtoupper((string) preg_replace('/\s+/', ' ', trim($sql)));
+    }
+
+    /**
+     * phlix-hub-edge-009 acceptance leg 1 — the SQL-SHAPE PIN.
+     *
+     * No UPDATE the reaper ever issues may carry a `NOT IN` subquery against
+     * `relay_sessions`. That predicate in the WRITE is the defect: it makes
+     * the statement take a broad lock set across the subquery's probe range,
+     * so every concurrent tunnel open/close (which touches `relay_sessions`)
+     * contends with the sweep. The anti-join belongs on the non-locking
+     * consistent READ; the write locks one `servers` row by PRIMARY KEY.
+     *
+     * Runs the WHOLE tick so "anywhere in the reaper" is measured, not just
+     * the sweep under repair, and asserts the positive arm too: the live-
+     * session exclusion must still exist (on a SELECT). A fix that quietly
+     * deleted the check would pass a bare absence-pin and start flipping
+     * servers with open tunnels offline.
+     */
+    public function testNoReaperUpdateCarriesANotInSubqueryAgainstRelaySessions(): void
     {
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
 
-        $capturedSql = '';
-        $capturedParams = null;
+        /** @var list<string> $sqls */
+        $sqls = [];
         $db->method('query')->willReturnCallback(
-            function (string $sql, $params = null) use (&$capturedSql, &$capturedParams): int {
-                $capturedSql = $sql;
-                $capturedParams = $params;
-                return 3; // 3 servers marked offline
+            function (string $sql, $params = null) use (&$sqls): int|array {
+                $sqls[] = $sql;
+                return str_starts_with(ltrim($sql), 'SELECT') ? [['id' => 'srv-1']] : 1;
             },
         );
+
+        $reaper = new ServerReaper($db, $logger, 60, 180, 7);
+        $reaper->tick();
+
+        $updates = array_values(array_filter(
+            $sqls,
+            static fn (string $sql): bool => str_starts_with(ltrim($sql), 'UPDATE'),
+        ));
+        self::assertNotEmpty($updates, 'A reaper tick must issue the offline-flip UPDATE');
+
+        foreach ($updates as $sql) {
+            $shape = self::sqlShape($sql);
+            self::assertFalse(
+                str_contains($shape, 'NOT IN') && str_contains($shape, 'RELAY_SESSIONS'),
+                'No UPDATE may carry a NOT IN subquery against relay_sessions; got: ' . $shape,
+            );
+        }
+
+        $antiJoinLivesOnARead = false;
+        foreach ($sqls as $sql) {
+            $shape = self::sqlShape($sql);
+            if (
+                str_starts_with($shape, 'SELECT')
+                && str_contains($shape, 'NOT IN')
+                && str_contains($shape, 'RELAY_SESSIONS')
+            ) {
+                $antiJoinLivesOnARead = true;
+            }
+        }
+        self::assertTrue(
+            $antiJoinLivesOnARead,
+            'The live-relay-session exclusion must survive the rewrite, on the non-locking read side.',
+        );
+    }
+
+    /**
+     * phlix-hub-edge-009 acceptance leg 2 — the PER-PK BEHAVIOUR PIN.
+     *
+     * Several stale rows flip offline with ONE statement each (not a batched
+     * `IN (...)` write, and never the old subquery UPDATE): a non-locking
+     * PK-ordered SELECT of the stale ids, then one `WHERE id = :id` UPDATE per
+     * id carrying that id. Return-count semantics and the info line are the
+     * ones the single UPDATE had.
+     */
+    public function testMarkStaleServersOfflineFlipsEachStaleRowWithItsOwnPrimaryKeyStatement(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        $selectSql = '';
+        $selectParams = null;
+        /** @var list<string> $updateSqls */
+        $updateSqls = [];
+        /** @var list<mixed> $updateParams */
+        $updateParams = [];
+        $db->method('query')->willReturnCallback(
+            function (
+                string $sql,
+                $params = null
+            ) use (
+                &$selectSql,
+                &$selectParams,
+                &$updateSqls,
+                &$updateParams,
+            ): int|array {
+                if (str_starts_with(ltrim($sql), 'SELECT')) {
+                    $selectSql = $sql;
+                    $selectParams = $params;
+                    // Three stale servers, returned PK-ordered.
+                    return [['id' => 'aaa'], ['id' => 'bbb'], ['id' => 'ccc']];
+                }
+                // Per-PK UPDATE phase.
+                $updateSqls[] = $sql;
+                $updateParams[] = $params;
+                return 1;
+            },
+        );
+
+        $logger->expects(self::once())
+            ->method('info')
+            ->with('ServerReaper: marked servers offline', [
+                'count' => 3,
+                'threshold_seconds' => 180,
+            ]);
 
         $reaper = new ServerReaper($db, $logger, 60, 180, 7);
         $count = $reaper->markStaleServersOffline();
 
         self::assertSame(3, $count);
-        self::assertStringContainsString("UPDATE servers", $capturedSql);
-        self::assertStringContainsString("status = 'offline'", $capturedSql);
-        self::assertStringContainsString("status != 'offline'", $capturedSql);
-        self::assertStringContainsString('last_seen_at < NOW() - INTERVAL :threshold SECOND', $capturedSql);
-        self::assertStringContainsString('id NOT IN', $capturedSql);
-        self::assertStringContainsString('relay_sessions', $capturedSql);
-        self::assertSame(['threshold' => 180], $capturedParams);
+
+        // Phase 1: non-locking, PK-ordered read of the stale ids carrying the
+        // freshness threshold and the live-session anti-join.
+        self::assertStringContainsString('SELECT id FROM servers', $selectSql);
+        self::assertStringContainsString("status != 'offline'", $selectSql);
+        self::assertStringContainsString('last_seen_at < NOW() - INTERVAL :threshold SECOND', $selectSql);
+        self::assertStringContainsString('ORDER BY id', $selectSql);
+        self::assertStringContainsString('LIMIT 1000', $selectSql);
+        self::assertSame(['threshold' => 180], $selectParams);
+
+        // Phase 2: exactly one statement per stale PRIMARY KEY, in read order,
+        // each keyed on `id` — the old range/subquery write is gone.
+        self::assertCount(3, $updateSqls, 'Each stale row must get its own per-PK statement');
+        foreach ($updateSqls as $sql) {
+            self::assertStringContainsString("UPDATE servers SET status = 'offline'", $sql);
+            self::assertStringContainsString('WHERE id = :id', $sql);
+            self::assertStringContainsString("status != 'offline'", $sql);
+            self::assertStringNotContainsString('NOT IN', $sql);
+            self::assertStringNotContainsString('relay_sessions', $sql);
+            self::assertStringNotContainsString('last_seen_at', $sql);
+        }
+        self::assertSame([['id' => 'aaa'], ['id' => 'bbb'], ['id' => 'ccc']], $updateParams);
+    }
+
+    /**
+     * phlix-hub-edge-009: the per-PK writes run INSIDE the bounded
+     * deadlock-retry ladder, not beside it. A deadlock on the SECOND
+     * statement of the batch (the shape that made the old single UPDATE
+     * fatal) must enter the ladder, log the preserved debug contract, and
+     * re-run phase 1 — and because each write re-checks
+     * `status != 'offline'`, the replayed pass cannot double-flip.
+     *
+     * This is the conviction for the "write escapes runWithDeadlockRetry"
+     * mutation: unwrapped, the exception propagates and this test reddens.
+     */
+    public function testMarkStaleServersOfflineRetriesPerPrimaryKeyWritesOnDeadlock(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        $deadlock = self::realisticDeadlockException();
+        $selectPasses = 0;
+        $updateAttempts = 0;
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use (&$selectPasses, &$updateAttempts, $deadlock): int|array {
+                if (str_starts_with(ltrim($sql), 'SELECT')) {
+                    $selectPasses++;
+                    return [['id' => 'aaa'], ['id' => 'bbb'], ['id' => 'ccc']];
+                }
+                $updateAttempts++;
+                if ($updateAttempts === 2) {
+                    throw $deadlock;
+                }
+                return 1;
+            },
+        );
+
+        // The preserved ladder debug contract (HUB-m56 rotation): sweep label
+        // in the composed message plus the attempt/max_retries context keys.
+        $logger->expects(self::once())
+            ->method('debug')
+            ->with(
+                'ServerReaper: stale server sweep deadlock, retrying',
+                self::callback(static fn (array $context): bool => $context['attempt'] === 1
+                    && $context['max_retries'] === 3),
+            );
+
+        $reaper = new ServerReaper($db, $logger, 60, 180, 7);
+        $count = $reaper->markStaleServersOffline();
+
+        // Pass 1: aaa committed, bbb deadlocked. Pass 2 re-reads and flips all
+        // three. 5 UPDATE statements and 2 SELECT passes prove the ladder
+        // wrapped the write loop rather than only the read.
+        self::assertSame(3, $count);
+        self::assertSame(2, $selectPasses, 'Phase 1 must re-run inside the retry ladder');
+        self::assertSame(5, $updateAttempts, 'Expected exactly one retry after the deadlock');
+    }
+
+    /**
+     * Second discriminator for "the wrapper is engaged": with every write
+     * deadlocking, the ladder must be EXHAUSTED (3 passes) before the original
+     * exception reaches the caller — never bypassed on the first one.
+     */
+    public function testMarkStaleServersOfflineRethrowsAfterMaxDeadlockRetries(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        $deadlock = self::realisticDeadlockException();
+        $selectPasses = 0;
+        $updateAttempts = 0;
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use (&$selectPasses, &$updateAttempts, $deadlock): array {
+                if (str_starts_with(ltrim($sql), 'SELECT')) {
+                    $selectPasses++;
+                    return [['id' => 'aaa']];
+                }
+                $updateAttempts++;
+                throw $deadlock;
+            },
+        );
+
+        $reaper = new ServerReaper($db, $logger, 60, 180, 7);
+        $this->expectException(\PDOException::class);
+        try {
+            $reaper->markStaleServersOffline();
+        } finally {
+            self::assertSame(3, $selectPasses, 'Every ladder pass must re-run the two-phase sweep');
+            self::assertSame(3, $updateAttempts);
+        }
     }
 
     public function testMarkStaleServersOfflineUsesDefaultThreshold(): void
@@ -49,10 +260,13 @@ final class ServerReaperTest extends TestCase
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
 
-        $capturedParams = null;
+        $selectParams = null;
         $db->method('query')->willReturnCallback(
-            function (string $sql, $params = null) use (&$capturedParams): int {
-                $capturedParams = $params;
+            function (string $sql, $params = null) use (&$selectParams): int|array {
+                if (str_starts_with(ltrim($sql), 'SELECT')) {
+                    $selectParams = $params;
+                    return [];
+                }
                 return 0;
             },
         );
@@ -60,15 +274,56 @@ final class ServerReaperTest extends TestCase
         $reaper = new ServerReaper($db, $logger); // default threshold 180
         $reaper->markStaleServersOffline();
 
-        self::assertSame(['threshold' => 180], $capturedParams);
+        self::assertSame(['threshold' => 180], $selectParams);
     }
 
+    /**
+     * The live-session exclusion must be READ, not assumed: nothing stale (or
+     * nothing but live-session servers) means zero per-PK writes — no
+     * lock-taking UPDATE is issued and nothing is logged.
+     */
+    public function testMarkStaleServersOfflineSkipsUpdateWhenNothingStale(): void
+    {
+        $db = $this->createMock(Connection::class);
+        $logger = $this->createMock(StructuredLogger::class);
+
+        $updateIssued = false;
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null) use (&$updateIssued): int|array {
+                if (str_starts_with(ltrim($sql), 'SELECT')) {
+                    return []; // nothing stale
+                }
+                $updateIssued = true;
+                return 0;
+            },
+        );
+
+        $logger->expects(self::never())->method('info');
+
+        $reaper = new ServerReaper($db, $logger);
+        self::assertSame(0, $reaper->markStaleServersOffline());
+        self::assertFalse($updateIssued, 'No UPDATE should run when nothing is stale');
+    }
+
+    /**
+     * A non-numeric write result must count as zero flips (and must not log),
+     * matching the old `is_numeric($result) ? (int) $result : 0` arm.
+     */
     public function testMarkStaleServersOfflineReturnsZeroWhenResultNotNumeric(): void
     {
         $db = $this->createMock(Connection::class);
         $logger = $this->createMock(StructuredLogger::class);
 
-        $db->method('query')->willReturn(null);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, $params = null): array|null {
+                if (str_starts_with(ltrim($sql), 'SELECT')) {
+                    return [['id' => 'aaa'], ['id' => 'bbb']];
+                }
+                return null;
+            },
+        );
+
+        $logger->expects(self::never())->method('info');
 
         $reaper = new ServerReaper($db, $logger);
         self::assertSame(0, $reaper->markStaleServersOffline());
@@ -622,6 +877,10 @@ final class ServerReaperTest extends TestCase
         $db->method('query')->willReturnCallback(
             function (string $sql, $params = null) use (&$sqlCalls): int|array {
                 $sqlCalls[] = $sql;
+                if (str_starts_with(ltrim($sql), 'SELECT id FROM servers')) {
+                    // S-edge-009: phase 1 of the stale-server sweep.
+                    return [['id' => 'srv-1']];
+                }
                 if (str_starts_with(ltrim($sql), 'SELECT id FROM server_heartbeats')) {
                     return [['id' => 'aaa']];
                 }
@@ -648,7 +907,7 @@ final class ServerReaperTest extends TestCase
         $hasAuditDelete = false;
         $hasFederationDelete = false;
         foreach ($sqlCalls as $sql) {
-            if (str_contains($sql, "status = 'offline'")) {
+            if (str_contains($sql, "UPDATE servers SET status = 'offline'")) {
                 $hasOfflineUpdate = true;
             }
             if (str_contains($sql, 'DELETE FROM server_heartbeats')) {
@@ -794,7 +1053,9 @@ final class ServerReaperTest extends TestCase
             $issued = count($sqlCalls);
         }
 
-        self::assertStringContainsString('UPDATE servers', $perJobFirstSql['mark_stale_servers_offline']);
+        // S-edge-009: the stale-server sweep is two-phase now, so its FIRST
+        // statement is the non-locking PK read, not the write.
+        self::assertStringContainsString('SELECT id FROM servers', $perJobFirstSql['mark_stale_servers_offline']);
         self::assertStringContainsString('SELECT id FROM server_heartbeats', $perJobFirstSql['heartbeat_sweep']);
         self::assertStringContainsString('SELECT id FROM audit_logs', $perJobFirstSql['audit_sweep']);
         self::assertStringContainsString(
@@ -854,10 +1115,16 @@ final class ServerReaperTest extends TestCase
             });
         }
 
-        // Siblings ran AFTER the throw: the UPDATE is the first statement,
+        // Siblings ran AFTER the throw: the stale-server sweep's UPDATE is the
+        // second statement (phase 1 is the non-locking PK read — S-edge-009),
         // and every later sweep still reached its own SQL.
-        self::assertStringContainsString('UPDATE servers', $sqlCalls[0]);
-        $siblings = implode("\n", array_slice($sqlCalls, 1));
+        self::assertStringContainsString('SELECT id FROM servers', $sqlCalls[0]);
+        $updateIndexes = array_keys(array_filter(
+            $sqlCalls,
+            static fn (string $sql): bool => str_contains($sql, 'UPDATE servers'),
+        ));
+        self::assertNotEmpty($updateIndexes, 'Expected the stale-server UPDATE to be attempted');
+        $siblings = implode("\n", array_slice($sqlCalls, (int) $updateIndexes[0] + 1));
         self::assertStringContainsString('SELECT id FROM server_heartbeats', $siblings);
         self::assertStringContainsString('SELECT id FROM audit_logs', $siblings);
         self::assertStringContainsString('SELECT id FROM federation_sessions', $siblings);
@@ -885,7 +1152,9 @@ final class ServerReaperTest extends TestCase
                 if (str_contains($sql, 'UPDATE servers') && $failUpdate) {
                     throw new \RuntimeException('window one');
                 }
-                return str_starts_with(ltrim($sql), 'SELECT') ? [] : 0;
+                // S-edge-009: the stale-server sweep is two-phase, so the read
+                // must hand back an id for the failing UPDATE to be issued.
+                return str_starts_with(ltrim($sql), 'SELECT') ? [['id' => 'srv-1']] : 0;
             },
         );
 
