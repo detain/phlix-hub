@@ -11,6 +11,7 @@ import HubSecuritySettingsPage from './pages/HubSecuritySettingsPage.vue';
 import HubWatchPartyPage from './pages/HubWatchPartyPage.vue';
 import { isHiddenMediaPath, needsServerSelection, SERVER_DIRECTORY_PATH } from './utils/mediaGuard';
 import { installMaintenanceNotice } from './utils/maintenanceNotice';
+import { showBootFailure } from './utils/bootFailure';
 
 interface MinimalRouter {
     beforeEach(guard: (to: { path: string }) => true | { path: string }): void;
@@ -290,4 +291,9 @@ async function boot(): Promise<void> {
     installMaintenanceNotice({ isAdmin: () => useAuthStore().isAdmin });
 }
 
-void boot();
+// [phlix-hub-once-088] boot() has a catch: a rejection (the media-guard
+// shell-contract throw, a locale chunk that fails to load, a render error in
+// mount()) swaps the served placeholder for an honest "portal failed to start"
+// notice instead of leaving the support-floor blame on screen. Law + the
+// console-only-reason rule in src/utils/bootFailure.ts.
+void boot().catch(showBootFailure);

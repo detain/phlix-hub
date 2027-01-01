@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="robots" content="noindex, nofollow" />
     <title>Phlix Hub</title>
-    <script type="module" crossorigin src="/assets/app/assets/index-B0l9Uf2D.js"></script>
+    <script type="module" crossorigin src="/assets/app/assets/index-GsE2gWGi.js"></script>
     <link rel="stylesheet" crossorigin href="/assets/app/assets/index-CvN6d0NE.css">
   </head>
   <body>
@@ -13,7 +13,10 @@
       <!-- Boot placeholder: the Vue app replaces this on mount (M-HUB-10).
            A browser below the declared floor (`build.target` in vite.config.ts
            — ≈Chrome/Edge 107+, Safari 16+, Firefox 104+) never runs the module
-           script, so it reads this instead of a silent white screen. -->
+           script, so it reads this instead of a silent white screen.
+           [phlix-hub-once-088] this floor blame is reserved for that no-module
+           arm: when the module DOES run and boot() rejects, src/main.ts catches
+           it and swaps in "portal failed to start — see console". -->
       <noscript><p><strong>Phlix Hub needs JavaScript enabled.</strong></p></noscript>
       <p>Loading Phlix Hub… if this message stays, this browser is below the
       portal's support floor (Chrome/Edge 107+, Safari 16+, Firefox 104+ or
