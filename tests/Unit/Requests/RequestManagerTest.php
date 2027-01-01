@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Requests;
 
 use PHPUnit\Framework\TestCase;
+use Phlix\Hub\Requests\PendingDuplicateException;
 use Phlix\Hub\Requests\RequestManager;
 use Phlix\Hub\Requests\RequestNotification;
 use Phlix\Hub\Requests\RequestTransitionResult;
@@ -166,6 +167,128 @@ final class RequestManagerTest extends TestCase
         self::assertSame('series', $result['type']);
         self::assertSame(2, $result['season']);
         self::assertSame(5, $result['episode']);
+    }
+
+    /**
+     * S-edge-030: the INSERT lost the race to the pending-dedup UNIQUE
+     * (migration 078). The manager must re-read the winner through the
+     * probe and surface it as PendingDuplicateException — the race outcome
+     * as data — not let a 1062 reach the wire as a 500.
+     */
+    public function testCreateRequestRaceSurfacesTheWinnerRow(): void
+    {
+        $winner = self::row(['id' => 'winner-1', 'user_id' => 'user-123', 'tmdb_id' => 12345, 'title' => 'Test Movie']);
+
+        $this->db->expects(self::exactly(2))
+            ->method('query')
+            ->willReturnCallback(static function (string $sql) use ($winner) {
+                if (str_contains($sql, 'INSERT INTO requests')) {
+                    throw self::dupKeyRace();
+                }
+                self::assertStringContainsString("status = 'pending'", $sql, 'the loser re-reads through the probe');
+                return [$winner];
+            });
+
+        try {
+            $this->manager->createRequest('user-123', 'movie', 12345, 'Test Movie', 'https://poster.url');
+            self::fail('expected PendingDuplicateException');
+        } catch (PendingDuplicateException $e) {
+            self::assertSame('winner-1', $e->request['id']);
+            self::assertSame('pending', $e->request['status']);
+            self::assertSame('Request already pending.', $e->getMessage());
+        }
+    }
+
+    /**
+     * A 1062 naming a DIFFERENT key is not this race — the raw driver
+     * failure rethrows untouched and no probe re-read is spent.
+     */
+    public function testCreateRequestRethrowsForeignDuplicateKey(): void
+    {
+        $this->db->expects(self::once())
+            ->method('query')
+            ->willReturnCallback(static function (string $sql): never {
+                self::assertStringContainsString('INSERT INTO requests', $sql);
+                $e = new \PDOException(
+                    'SQL:INSERT INTO requests ... SQLSTATE[23000]: Integrity constraint violation: 1062'
+                    . " Duplicate entry 'x' for key 'requests.PRIMARY'",
+                    23000,
+                );
+                $e->errorInfo = ['23000', 1062, "Duplicate entry 'x' for key 'requests.PRIMARY'"];
+                throw $e;
+            });
+
+        $this->expectException(\PDOException::class);
+        $this->expectExceptionMessage('requests.PRIMARY');
+
+        $this->manager->createRequest('user-123', 'movie', 12345, 'Test Movie');
+    }
+
+    /**
+     * Our key refused but the winner already left 'pending' (auto-approve
+     * ran between its commit and our re-read): there is no pending row to
+     * echo, so the honest answer stays the raw driver failure.
+     */
+    public function testCreateRequestRethrowsWhenWinnerVanishedFromPending(): void
+    {
+        $this->db->expects(self::exactly(2))
+            ->method('query')
+            ->willReturnCallback(static function (string $sql) {
+                if (str_contains($sql, 'INSERT INTO requests')) {
+                    throw self::dupKeyRace();
+                }
+                return [];
+            });
+
+        $this->expectException(\PDOException::class);
+        $this->expectExceptionMessage('uk_requests_pending_dedup');
+
+        $this->manager->createRequest('user-123', 'movie', 12345, 'Test Movie');
+    }
+
+    /**
+     * A non-duplicate driver failure (lock wait timeout) is never the race
+     * arm: rethrow untouched, no probe spent.
+     */
+    public function testCreateRequestRethrowsNonDuplicateDriverErrors(): void
+    {
+        $this->db->expects(self::once())
+            ->method('query')
+            ->willReturnCallback(static function (string $sql): never {
+                self::assertStringContainsString('INSERT INTO requests', $sql);
+                $e = new \PDOException(
+                    'SQL:INSERT INTO requests ... SQLSTATE[HY000]: General error: 1205 Lock wait timeout exceeded',
+                    23000,
+                );
+                $e->errorInfo = ['HY000', 1205, 'Lock wait timeout exceeded'];
+                throw $e;
+            });
+
+        $this->expectException(\PDOException::class);
+        $this->expectExceptionMessage('1205');
+
+        $this->manager->createRequest('user-123', 'movie', 12345, 'Test Movie');
+    }
+
+    /**
+     * A pending-dedup 1062 in the exact shape the hub connection layer
+     * re-wraps: errorInfo intact, key name in the rendered message.
+     */
+    private static function dupKeyRace(): \PDOException
+    {
+        $e = new \PDOException(
+            "SQL:INSERT INTO requests ... SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry"
+            . " 'user-123:movie:12345:-2147483648:-2147483648' for key 'requests.uk_requests_pending_dedup'",
+            23000,
+        );
+        $e->errorInfo = [
+            '23000',
+            1062,
+            "Duplicate entry 'user-123:movie:12345:-2147483648:-2147483648'"
+            . " for key 'requests.uk_requests_pending_dedup'",
+        ];
+
+        return $e;
     }
 
     public function testGetRequestByIdReturnsNullWhenNotFound(): void

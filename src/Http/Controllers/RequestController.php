@@ -20,6 +20,7 @@ use Phlix\Hub\Http\ControllerRequests;
 use Phlix\Hub\Http\QuotaFrames;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Http\Response;
+use Phlix\Hub\Requests\PendingDuplicateException;
 use Phlix\Hub\Requests\RequestManager;
 use Phlix\Hub\Requests\RequestNotification;
 use Phlix\Hub\Requests\RequestTransitionResult;
@@ -186,15 +187,30 @@ final class RequestController
             ]);
         }
 
-        $result = $this->manager->createRequest(
-            $userId,
-            $typeRaw,
-            $tmdbId,
-            $titleRaw,
-            $posterUrl,
-            $season,
-            $episode,
-        );
+        try {
+            $result = $this->manager->createRequest(
+                $userId,
+                $typeRaw,
+                $tmdbId,
+                $titleRaw,
+                $posterUrl,
+                $season,
+                $episode,
+            );
+        } catch (PendingDuplicateException $race) {
+            // S-edge-030: the advisory probe above found no twin, but the
+            // database's pending-dedup UNIQUE (migration 078) caught one
+            // mid-INSERT — a concurrent submit of this exact target won the
+            // race and its row is the one carried here. Nothing was created
+            // and no second row exists, so the answer is byte-identical to
+            // the probe-hit echo above: 200 with the winner, no notify-
+            // submitted (that frame already went to the winner's submitter),
+            // and never a 201 claiming a creation that did not happen.
+            return (new Response())->status(200)->json([
+                'request' => $race->request,
+                'message' => 'Request already pending.',
+            ]);
+        }
 
         $this->notification->notifySubmitted($userId, $titleRaw, $result['id'] ?? '');
 

@@ -18,6 +18,7 @@ use Phlix\Hub\Common\RateLimit\RateLimiterInterface;
 use Phlix\Hub\Common\RateLimit\RateLimitState;
 use Phlix\Hub\Http\Controllers\RequestController;
 use Phlix\Hub\Http\Request;
+use Phlix\Hub\Requests\PendingDuplicateException;
 use Phlix\Hub\Requests\RequestManager;
 use Phlix\Hub\Requests\RequestNotification;
 use Phlix\Hub\Tests\Support\DecodedJsonAssertions;
@@ -167,6 +168,35 @@ final class RequestControllerCreateGuardTest extends TestCase
         /** @var array<string, mixed> $pending */
         $pending = $decoded['request'];
         self::assertSame('r-existing', $pending['id']);
+    }
+
+    public function testLostRaceEchoesTheWinnerWithoutNotify(): void
+    {
+        // S-edge-030: the probe said no (both concurrent submits passed it),
+        // but the database's pending-dedup UNIQUE refused our INSERT and the
+        // manager handed back the winner. The answer must be byte-identical
+        // to the probe-hit echo above — same 200 frame, same message — and
+        // notifySubmitted must stay silent: the winner's submitter already
+        // got the admin notice, a second one is the pump this guard exists
+        // to stop.
+        $winner = $this->row(['id' => 'r-winner', 'title' => 'The Movie', 'tmdb_id' => 42]);
+
+        $this->manager->method('findPendingDuplicate')->willReturn(null);
+        $this->manager->method('countPendingForUser')->willReturn(0);
+        $this->manager->expects(self::once())
+            ->method('createRequest')
+            ->willThrowException(new PendingDuplicateException($winner));
+        $this->notification->expects(self::never())->method('notifySubmitted');
+
+        $response = $this->controller(null)->createRequest($this->post($this->validBody()), []);
+
+        self::assertSame(200, $response->statusCode);
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($response->body, true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame('Request already pending.', $decoded['message']);
+        /** @var array<string, mixed> $pending */
+        $pending = $decoded['request'];
+        self::assertSame('r-winner', $pending['id']);
     }
 
     public function testStandingPendingCapRefusesWithQuotaExceededFrame(): void

@@ -20,7 +20,9 @@ use Phlix\Shared\Arr\ArrClientFactory;
 use Phlix\Shared\Arr\RadarrClient;
 use Phlix\Shared\Arr\SonarrClient;
 use Phlix\Shared\Arr\Transport\ArrTransportInterface;
+use Phlix\Shared\Database\MysqlError;
 use Phlix\Shared\Database\WriteResult;
+use PDOException;
 use Throwable;
 use Workerman\MySQL\Connection;
 
@@ -361,6 +363,14 @@ class RequestManager
     public const int DEFAULT_QUALITY_PROFILE_ID = 1;
 
     /**
+     * Name of the UNIQUE index migration 078_requests_pending_unique adds
+     * over the pending_dedup_key generated column — the discriminator that
+     * tells createRequest()'s 1062 "this is the pending-dedup race" from a
+     * collision on some other key.
+     */
+    private const string PENDING_DEDUP_KEY = 'uk_requests_pending_dedup';
+
+    /**
      * Find a pending request by the SAME member for the SAME target
      * (type + tmdb_id + season + episode) — the M-HUB-23 dedup probe.
      *
@@ -371,10 +381,12 @@ class RequestManager
      * be deduped against a NULL-season row; the failure mode is a duplicate
      * being suppressed, never data loss, so the sentinel stands.
      *
-     * Advisory-honest TOCTOU: two concurrent creates of the same brand-new
-     * target can both miss this probe and both land (no UNIQUE index on the
-     * queue — adding one is a migration beyond a minors ask). The per-member
-     * time-window limiter bounds that race to a handful of rows.
+     * The probe is the advisory fast path; the law is now enforced at the
+     * database: migration 078_requests_pending_unique puts a UNIQUE over a
+     * pending_dedup_key generated column, so two concurrent creates of the
+     * same brand-new target can still both miss this probe but only one
+     * INSERT lands — the loser surfaces through createRequest() as
+     * PendingDuplicateException carrying this winner row.
      *
      * @return array<string,mixed>|null The hydrated pending row, or null when none exists.
      */
@@ -442,6 +454,12 @@ class RequestManager
      * @return RequestRow The newly-created request row.
      *
      * @throws \RuntimeException When the row cannot be re-read after INSERT.
+     *
+     * @throws PendingDuplicateException When the INSERT itself was refused by
+     *         the pending-dedup UNIQUE (migration 078_requests_pending_unique)
+     *         and the winning row is still pending — the race outcome, not a
+     *         failure: the exception carries the winner so the controller can
+     *         answer with the same 200 echo the advisory probe path gives.
      */
     public function createRequest(
         string $userId,
@@ -454,22 +472,56 @@ class RequestManager
     ): array {
         $id = Ids::uuidV4();
 
-        $this->db->query(
-            'INSERT INTO requests
-                (id, user_id, type, tmdb_id, title, poster_url, season, episode, status)
-             VALUES
-                (:id, :user_id, :type, :tmdb_id, :title, :poster_url, :season, :episode, \'pending\')',
-            [
-                'id'         => $id,
-                'user_id'    => $userId,
-                'type'       => $type,
-                'tmdb_id'    => $tmdbId,
-                'title'      => $title,
-                'poster_url' => $posterUrl,
-                'season'     => $season,
-                'episode'    => $episode,
-            ]
-        );
+        try {
+            $this->db->query(
+                'INSERT INTO requests
+                    (id, user_id, type, tmdb_id, title, poster_url, season, episode, status)
+                 VALUES
+                    (:id, :user_id, :type, :tmdb_id, :title, :poster_url, :season, :episode, \'pending\')',
+                [
+                    'id'         => $id,
+                    'user_id'    => $userId,
+                    'type'       => $type,
+                    'tmdb_id'    => $tmdbId,
+                    'title'      => $title,
+                    'poster_url' => $posterUrl,
+                    'season'     => $season,
+                    'episode'    => $episode,
+                ]
+            );
+        } catch (PDOException $race) {
+            // S-edge-030: the advisory probe above is the fast path, not the
+            // law — migration 078_requests_pending_unique made the law the
+            // database's. Two concurrent same-target submits can both miss
+            // the probe; exactly one INSERT lands and the loser arrives here
+            // with a 1062. Wire identity first (D-16 law): only a parsed
+            // driver code of 1062 is a duplicate-key rejection at all, and
+            // only a 1062 naming THIS key is the pending-dedup race — the
+            // key name is message text because the driver code alone cannot
+            // say which index refused, so the phrase belt sits explicitly at
+            // this call site for that one discrimination. Every other
+            // failure rethrows untouched.
+            $code = MysqlError::driverCode($race->errorInfo)
+                ?? MysqlError::driverCode($race->getMessage());
+            if ($code === null || !MysqlError::isDuplicateKey($code)) {
+                throw $race;
+            }
+            if (!str_contains($race->getMessage(), self::PENDING_DEDUP_KEY)) {
+                throw $race;
+            }
+
+            // The winner committed before this 1062 could fire (InnoDB
+            // refuses against its index entry, not a half-written row), so
+            // the probe re-read finds it — unless auto-approve already moved
+            // it out of 'pending', in which case there is no pending row to
+            // echo and the raw driver failure is the honest answer.
+            $winner = $this->findPendingDuplicate($userId, $type, $tmdbId, $season, $episode);
+            if ($winner === null) {
+                throw $race;
+            }
+
+            throw new PendingDuplicateException($winner, $race);
+        }
 
         $rows = $this->db->query(
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
