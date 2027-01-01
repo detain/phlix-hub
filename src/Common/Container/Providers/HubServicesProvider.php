@@ -1492,15 +1492,19 @@ final class HubServicesProvider implements ServiceProviderInterface
             })->parameter('auth', get(AuthManager::class)),
 
             // Shared admin console user-management API. Reuses
-            // the existing UserRepository and AuditLogger; gated [auth, admin]
+            // the existing UserRepository and AuditLogger, and since
+            // S-edge-015 the AuthManager session-family cut seam the
+            // password reset fires; gated [auth, admin]
             // at the route group in Application::registerAdminUserRoutes().
             AdminUserController::class => factory(static function (
                 UserRepository $users,
                 AuditLogger $audit,
+                AuthManager $auth,
             ): AdminUserController {
-                return new AdminUserController($users, $audit);
+                return new AdminUserController($users, $audit, $auth);
             })->parameter('users', get(UserRepository::class))
-                ->parameter('audit', get(AuditLogger::class)),
+                ->parameter('audit', get(AuditLogger::class))
+                ->parameter('auth', get(AuthManager::class)),
 
             AuditLogController::class => factory(static function (
                 AuditLogRepository $repo,

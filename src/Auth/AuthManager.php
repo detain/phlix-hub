@@ -966,10 +966,14 @@ class AuthManager
      * session id that could be spared, and sparing the caller's own
      * family would let a stolen-token caller keep the device that issued
      * the change. The reset-token path cuts the same account-wide scope
-     * (reason 'password_reset'); the ADMIN reset stays the one rotation
-     * that touches no sessions — an imposed secret is a different trust
-     * model. Honest scope limit unchanged: already-minted access JWTs
-     * ride out their short TTL (no per-user carrier watermark).
+     * (reason 'password_reset'), and since S-edge-015 so does the ADMIN
+     * reset (reason 'admin_reset'): an admin rotates a secret precisely
+     * when the account is suspect, so the imposed-secret door no longer
+     * lets the attacker's live families ride out the rotation through the
+     * shared seam {@see self::revokeAllSessionsForUser()} — one primitive,
+     * three doors, differing only in the reason vocabulary. Honest scope
+     * limit unchanged: already-minted access JWTs ride out their short TTL
+     * (no per-user carrier watermark).
      *
      * Audit: the failure rides `logFailedAuth` with reason
      * 'password_change_current_invalid' (auth-failure family, like logins);
@@ -1025,6 +1029,34 @@ class AuthManager
             'self_service' => true,
         ]);
         $this->logger->info('User password changed', ['user_id' => $userId]);
+    }
+
+    /**
+     * The account-wide session-family cut for doors outside this manager.
+     *
+     * S-edge-015: the admin reset (AdminUserController::resetPassword) is
+     * the first caller — an admin rotates a secret precisely when the
+     * account is suspect, so the imposed-secret door no longer lets the
+     * attacker's live families ride out the rotation; it fires the same
+     * primitive the member-facing doors fire inline (changePassword()
+     * reason 'password_changed', completePasswordReset() reason
+     * 'password_reset'), with reason 'admin_reset'. The store guard here
+     * is the honest no-capability case (those doors' null-guard idiom):
+     * an unwired store no-ops the sweep while the credential write
+     * stands. The cut is the user-keyed bulk UPDATE of
+     * {@see TokenSessionRepository::revokeAllForUser()} — cap-free by
+     * construction, so no family beyond any listed page survives it.
+     *
+     * @param string $userId Owner whose families all die.
+     * @param string $reason Audit context carried into revoke_reason
+     *                       ('admin_reset' from the admin door) —
+     *                       free-form, never a wire code.
+     */
+    public function revokeAllSessionsForUser(string $userId, string $reason): void
+    {
+        if ($this->tokenSessions !== null) {
+            $this->tokenSessions->revokeAllForUser($userId, $reason);
+        }
     }
 
     /**
@@ -1158,14 +1190,16 @@ class AuthManager
      *     the Argon2id SSOT hashes it (this manager never touches hashes);
      *  6. retirement sweep — every OTHER outstanding token of the account is
      *     spent and every active device session is revoked (reason
-     *     'password_reset'). changePassword now performs the same
-     *     account-wide cut (reason 'password_changed', S-hub-identity-21),
-     *     so this door is stricter only than the admin reset, which still
-     *     touches no sessions: the caller of this door has just proved the
-     *     old secret is lost, so a stolen logged-in session must die with
-     *     the rotation. In-flight access JWTs ride their short TTL — the
-     *     hub has no per-user bulk carrier cut, the same honest scope
-     *     limit both member-facing rotation doors document;
+     *     'password_reset'). changePassword performs the same account-wide
+     *     cut (reason 'password_changed', S-hub-identity-21) and since
+     *     S-edge-015 so does the admin reset (reason 'admin_reset', fired
+     *     through revokeAllSessionsForUser() by AdminUserController): every
+     *     rotation door now cuts the whole family set, because a reset is
+     *     exactly what an operator reaches for when an account is
+     *     compromised — a stolen logged-in session must die with the
+     *     rotation on every door. In-flight access JWTs ride their short
+     *     TTL — the hub has no per-user bulk carrier cut, the honest scope
+     *     limit all three rotation doors document;
      *  7. audit 'user.reset_password' marked self_service/reset_token, then
      *     the logger line (changePassword's idiom).
      *

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Auth;
 
+use Phlix\Hub\Auth\AuthManager;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LogChannels;
@@ -393,7 +394,10 @@ final class LastAdminAtomicGuardTest extends TestCase
 
     private function controller(AuditLogger $audit): AdminUserController
     {
-        return new AdminUserController(new UserRepository($this->db), $audit);
+        // S-edge-015: the controller now carries the AuthManager session-cut
+        // seam; this suite never reaches resetPassword(), so an inert mock
+        // stands in for the wiring.
+        return new AdminUserController(new UserRepository($this->db), $audit, $this->createMock(AuthManager::class));
     }
 
     /** @param array<string, mixed> $body */

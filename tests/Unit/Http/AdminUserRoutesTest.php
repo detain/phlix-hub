@@ -4,8 +4,13 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Http;
 
+use Phlix\Hub\Auth\AuthManager;
+use Phlix\Hub\Auth\JwtHandler;
+use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\RateLimit\RateLimiter;
 use Phlix\Hub\Http\Controllers\AdminUserController;
 use Phlix\Hub\Http\Middleware\AdminMiddleware;
 use Phlix\Hub\Http\Request;
@@ -51,6 +56,9 @@ final class AdminUserRoutesTest extends TestCase
     /** @var list<string> SQL strings the mocked Connection saw this test. */
     private array $queries = [];
 
+    /** @var list<array{sql: string, params: mixed}> every query with its binds. */
+    private array $calls = [];
+
     #[\Override]
     protected function setUp(): void
     {
@@ -77,10 +85,24 @@ final class AdminUserRoutesTest extends TestCase
      * Build a fresh Router with the admin-users group wired exactly the way
      * {@see \Phlix\Hub\Application::registerAdminUserRoutes()} does, over a
      * controller backed by a real UserRepository on the given Connection.
+     *
+     * S-edge-015: the controller also carries a REAL AuthManager whose
+     * session-family store is a real TokenSessionRepository over the SAME
+     * recording Connection — so the account-wide `admin_reset` cut the
+     * reset door must fire lands in {@see self::$calls} as observable SQL
+     * plus binds, exactly like the repository's own writes.
      */
     private function buildRouter(Connection $db): Router
     {
-        $controller = new AdminUserController(new UserRepository($db), $this->audit);
+        $authManager = new AuthManager(
+            new UserRepository($db),
+            new JwtHandler('an-extra-long-test-secret-with-32-bytes-min'),
+            $this->createMock(AuditLogger::class),
+            $this->createMock(StructuredLogger::class),
+            new RateLimiter(windowSeconds: 900, maxAttempts: 5, cap: 1000),
+            tokenSessions: new TokenSessionRepository($db),
+        );
+        $controller = new AdminUserController(new UserRepository($db), $this->audit, $authManager);
         $auth = $this->auth;
         $admin = $this->admin;
 
@@ -144,6 +166,7 @@ final class AdminUserRoutesTest extends TestCase
     private function makeDb(array $opts = []): Connection
     {
         $this->queries = [];
+        $this->calls = [];
         $db = $this->createMock(Connection::class);
         // NB: Workerman\MySQL\Connection::query()'s second arg defaults to
         // null, and PHPUnit forwards that resolved default to the callback for
@@ -151,6 +174,7 @@ final class AdminUserRoutesTest extends TestCase
         $db->method('query')->willReturnCallback(
             function (string $sql, mixed $params = null) use ($opts): array|bool {
                 $this->queries[] = $sql;
+                $this->calls[] = ['sql' => $sql, 'params' => $params];
 
                 // S-hub-identity-07: the locked admin-set read of the guarded
                 // repository primitives; served from lockAdminIds so the
@@ -887,6 +911,78 @@ final class AdminUserRoutesTest extends TestCase
         self::assertIsString($payload['new_password']);
         self::assertSame(12, strlen($payload['new_password']));
         self::assertTrue($this->queriedFragment('password_hash = :password_hash'));
+    }
+
+    /**
+     * S-edge-015 (finding phlix-hub-edge-015): the admin reset is the door
+     * an operator reaches for precisely when the account is compromised, so
+     * the rotation must take every active session family of the TARGET with
+     * it — the same account-wide bulk cut the member-facing changePassword
+     * fires (AuthManagerPasswordChangeTest pins that door's
+     * 'password_changed' cut unchanged), here with reason 'admin_reset'.
+     * The recording store is the real TokenSessionRepository over the
+     * mocked Connection, so the assertion reads the actual revocation SQL
+     * and its binds, not a call-count proxy.
+     */
+    public function testResetPasswordCutsEveryActiveSessionOfTheTargetUserWithAdminResetReason(): void
+    {
+        $this->asAdmin('admin-1', true);
+        $db = $this->makeDb(['findById' => ['id' => 'u-2', 'username' => 'bob']]);
+        $router = $this->buildRouter($db);
+
+        // The audit row keeps its action string — the seat's pin.
+        $this->audit->expects(self::once())->method('logAdminAction')
+            ->with('admin-1', 'user.reset_password', 'u-2');
+
+        $res = $router->dispatch(
+            $this->request('POST', '/api/v1/admin/users/u-2/reset-password', 'admin-1'),
+        );
+        self::assertSame(200, $res->statusCode);
+
+        $cuts = array_values(array_filter(
+            $this->calls,
+            static fn (array $call): bool => str_contains($call['sql'], 'UPDATE auth_token_sessions'),
+        ));
+        self::assertCount(1, $cuts, 'the reset fires exactly one account-wide session cut');
+        // The bulk primitive: keyed on user_id + status='active', no LIMIT —
+        // EVERY active family of the target dies, cap-free by construction.
+        self::assertStringContainsString("WHERE user_id = :user_id AND status = 'active'", $cuts[0]['sql']);
+        self::assertSame(['reason' => 'admin_reset', 'user_id' => 'u-2'], $cuts[0]['params']);
+
+        // Ordered AFTER the credential write (changePassword's law: a write
+        // failure must never sign anyone out).
+        $writeAt = null;
+        $cutAt = null;
+        foreach ($this->calls as $i => $call) {
+            $isWrite = str_contains($call['sql'], 'UPDATE users SET')
+                && str_contains($call['sql'], 'password_hash = :password_hash');
+            if ($isWrite) {
+                $writeAt ??= $i;
+            }
+            if (str_contains($call['sql'], 'UPDATE auth_token_sessions')) {
+                $cutAt = $i;
+            }
+        }
+        self::assertNotNull($writeAt, 'the rotation write must run');
+        self::assertNotNull($cutAt, 'the session cut must run');
+        self::assertLessThan($cutAt, $writeAt, 'the cut follows the credential write');
+    }
+
+    /**
+     * The 404 arm cuts nothing: an unknown target never reaches the
+     * rotation, so no revocation may reach the session store either.
+     */
+    public function testResetPasswordForMissingUserCutsNoSessions(): void
+    {
+        $this->asAdmin('admin-1', true);
+        $db = $this->makeDb(['findById' => null]);
+        $router = $this->buildRouter($db);
+
+        $res = $router->dispatch(
+            $this->request('POST', '/api/v1/admin/users/ghost/reset-password', 'admin-1'),
+        );
+        self::assertSame(404, $res->statusCode);
+        self::assertFalse($this->queriedFragment('UPDATE auth_token_sessions'));
     }
 
     // ── profiles (always empty on the hub) ───────────────────────────────────────

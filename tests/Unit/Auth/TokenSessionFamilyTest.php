@@ -951,7 +951,10 @@ final class TokenSessionFamilyTest extends TestCase
         // HUB-5.4 (bug #14): an account-wide primitive with no production
         // caller is a trap — it reads as available surface while nothing
         // exercises it. The ONLY account-wide revocation triggers are
-        // exactly two: user deletion and the member's own password change.
+        // exactly three: user deletion, the member's own password change
+        // and the member's own token reset — plus, since S-edge-015, the
+        // ADMIN reset door, which fires the same primitive with reason
+        // 'admin_reset' through AuthManager::revokeAllSessionsForUser().
         // Since S-hub-identity-03b the delete seam fires
         // TokenSessionRepository::revokeAllForUser() as the service-level
         // first cut, with the 055 FK CASCADE (sessions.user_id and

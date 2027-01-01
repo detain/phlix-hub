@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Http\Controllers;
 
+use Phlix\Hub\Auth\AuthManager;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Http\ControllerErrorFrames;
@@ -74,10 +75,14 @@ final class AdminUserController
     /**
      * @param UserRepository $users Repository for user data access.
      * @param AuditLogger    $audit Audit logger; records each mutation.
+     * @param AuthManager    $auth  Auth manager; owns the account-wide
+     *                              session-family cut the password reset
+     *                              fires (S-edge-015).
      */
     public function __construct(
         private readonly UserRepository $users,
         private readonly AuditLogger $audit,
+        private readonly AuthManager $auth,
     ) {
     }
 
@@ -341,8 +346,17 @@ final class AdminUserController
 
     /**
      * `POST /api/v1/admin/users/{id}/reset-password` — generate a new random
-     * password, store its hash, and return the plaintext once (the only time
-     * it is ever exposed).
+     * password, store its hash, cut every session family of the account
+     * (reason 'admin_reset', S-edge-015 — an admin rotates a secret
+     * precisely when the account is suspect, so the attacker's logged-in
+     * sessions must not outlive the rotation), and return the plaintext
+     * once (the only time it is ever exposed).
+     *
+     * The cut rides the same account-wide seam as the member-facing
+     * rotations ({@see AuthManager::revokeAllSessionsForUser()}) and is
+     * ordered AFTER the credential write, matching changePassword(): a
+     * write failure must never sign anyone out. The audit row keeps its
+     * action string 'user.reset_password' — the pin the seat holds.
      *
      * @param array<string, string> $params Path params; expects `id`.
      */
@@ -356,6 +370,7 @@ final class AdminUserController
 
         $newPassword = $this->generatePassword();
         $this->users->update($id, ['password' => $newPassword]);
+        $this->auth->revokeAllSessionsForUser($id, 'admin_reset');
         $this->audit->logAdminAction($request->userId ?? '', 'user.reset_password', $id);
 
         return (new Response())->json([
