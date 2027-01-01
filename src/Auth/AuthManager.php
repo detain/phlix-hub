@@ -222,6 +222,22 @@ class AuthManager
      *                                                          tests drive both sides
      *                                                          of the date without
      *                                                          waiting or sleeping.
+     * @param SignupWindow|null             $signupWindow       S-hub-edge-35
+     *                                                          (phlix-hub-edge-053): the
+     *                                                          time-box on the open
+     *                                                          posture. Null (unit
+     *                                                          tests, a bare
+     *                                                          construction) means NO
+     *                                                          box — the pre-35 posture,
+     *                                                          decided by the flag and
+     *                                                          the settings row alone.
+     *                                                          Production wiring passes
+     *                                                          the window parsed from
+     *                                                          config/auth.php; the
+     *                                                          class carries its own
+     *                                                          clock seam, so a test
+     *                                                          advances the deadline
+     *                                                          instead of sleeping.
      */
     public function __construct(
         private readonly UserRepository $userRepository,
@@ -238,6 +254,7 @@ class AuthManager
         private readonly ?TokenSessionRepository $tokenSessions = null,
         ?PasswordResetService $passwordResets = null,
         private readonly int $legacyRefreshCutoff = self::LEGACY_REFRESH_CUTOFF_DEFAULT,
+        ?SignupWindow $signupWindow = null,
     ) {
         // `callable` is not a legal property type in PHP — the seam is stored
         // as a native \Closure, coerced at this boundary (review hub Major 34
@@ -248,7 +265,18 @@ class AuthManager
         // Mutable (not promoted): the lazy same-connection fallback below
         // replaces a null — same storage pattern as the resolver seam.
         $this->passwordResets = $passwordResets;
+        // Non-promoted for the same reason as $bootInstant in SignupWindow:
+        // the null arm resolves to a default object, which a promoted parameter
+        // default cannot express without constructing it at every call site.
+        $this->signupWindow = $signupWindow ?? SignupWindow::unbudgeted();
     }
+
+    /**
+     * The signup time-box consulted by {@see registrationsAreClosed()}. Null
+     * wiring arrives as {@see SignupWindow::unbudgeted()} — no deadline, so an
+     * unwired manager behaves exactly as it did before S-hub-edge-35.
+     */
+    private readonly SignupWindow $signupWindow;
 
     /**
      * Live signup-gate resolver — see the constructor documentation. Null
@@ -577,10 +605,23 @@ class AuthManager
      *     Mirrors the JwtHandler TTL-resolver doctrine — "token minting must
      *     never fail because a settings lookup did", applied to signup.
      *
+     * S-hub-edge-35 (phlix-hub-edge-053) adds a CEILING in front of all three:
+     * when the signup time-box has expired, registrations are closed whatever
+     * the dials above say. The window can only ever close registration
+     * earlier, never open it — an expired box with `auth.signups_disabled`
+     * false still refuses, and an unexpired box with the env closed still
+     * refuses. A refusal the window decides wears the same
+     * `403 auth.signups_disabled` frame as every other closed answer, so no
+     * caller learns which dial shut it.
+     *
      * Evaluated before ANY hashing, limiter, or repository work.
      */
     private function registrationsAreClosed(): bool
     {
+        if (!$this->signupWindow->isOpen()) {
+            return true;
+        }
+
         if ($this->signupsDisabledResolver === null) {
             return !$this->signupsEnabled;
         }
@@ -1580,6 +1621,19 @@ class AuthManager
     public function refreshTtl(): int
     {
         return $this->jwtHandler->getRefreshTtl();
+    }
+
+    /**
+     * The signup time-box this manager enforces (S-hub-edge-35). Exposed so
+     * the `/health` detail arm reports the SAME window the gate consults,
+     * rather than a second object built from the same config that could
+     * disagree about the deadline. An unwired manager returns
+     * {@see SignupWindow::unbudgeted()}, which the controller renders as
+     * "no time-box".
+     */
+    public function signupWindow(): SignupWindow
+    {
+        return $this->signupWindow;
     }
 
     /**

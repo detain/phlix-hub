@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Health;
 
 use Phlix\Hub\Auth\JwtHandler;
+use Phlix\Hub\Auth\SignupWindow;
 use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Health\HealthController;
@@ -33,6 +34,12 @@ use RuntimeException;
  */
 final class HealthControllerTest extends TestCase
 {
+    /**
+     * Fixed boot anchor for the S-hub-edge-35 window pins, so a rendered
+     * deadline is exact instead of "somewhere near now + 72h".
+     */
+    private const WINDOW_BOOT = 1_700_000_000;
+
     private string $dir;
     private string $path;
 
@@ -611,5 +618,153 @@ final class HealthControllerTest extends TestCase
 
         self::assertTrue($gate(self::bearer($jwt->createAccessToken('admin-1'))));
         self::assertSame(1, $usersCalls);
+    }
+
+    // -----------------------------------------------------------------------
+    // S-hub-edge-35 — the open-signup flag, detail arm
+    // -----------------------------------------------------------------------
+
+    /**
+     * A window anchored to a fixed boot instant so the rendered deadline is
+     * exact rather than "somewhere near now + 72h".
+     */
+    private static function window(?int $pinned, int $seconds = 3600, bool $timebox = true): SignupWindow
+    {
+        return new SignupWindow($pinned, $timebox, $seconds, self::WINDOW_BOOT);
+    }
+
+    /**
+     * A window whose deadline is a fixed number of seconds AHEAD of the real
+     * clock. The arm that must read OPEN cannot be pinned to WINDOW_BOOT + 600:
+     * that instant is 2023-11-14, years in the past, and the field would be
+     * withheld for the reason the next test is asserting.
+     */
+    private static function openWindow(int $secondsFromNow = 600): SignupWindow
+    {
+        return self::window(time() + $secondsFromNow);
+    }
+
+    public function testSignupWindowIsAbsentWithoutAWindowWired(): void
+    {
+        // The bare-controller default omits the key, exactly as `channel_broker`
+        // does without a probe: a missing dependency must not read as a
+        // measured posture.
+        $detail = (new HealthController(null, null, self::gateAllow()))(self::adminRequest());
+
+        self::assertArrayNotHasKey('signup_window', $detail);
+    }
+
+    public function testSignupWindowIsWithheldFromTheLivenessArm(): void
+    {
+        // The field answers "can a stranger still create an account here, and
+        // until when" — a signup-posture oracle, and signup posture is precisely
+        // what S-hub-edge-33 stopped handing to anonymous callers. A monitor
+        // that wants it authenticates.
+        $window = self::openWindow();
+
+        $anonymous = (new HealthController(null, null, self::gateDeny(), $window))(self::adminRequest());
+        self::assertArrayNotHasKey('signup_window', $anonymous);
+
+        // No gate at all, and a throwing gate, both fail closed the same way.
+        self::assertArrayNotHasKey(
+            'signup_window',
+            (new HealthController(null, null, null, $window))(self::adminRequest()),
+        );
+        $boom = (new HealthController(null, null, static function (): bool {
+            throw new RuntimeException('admin lookup blew up');
+        }, $window))(self::adminRequest());
+        self::assertArrayNotHasKey('signup_window', $boom);
+        self::assertSame('ok', $boom['status'], 'a disclosure decision must never break the endpoint');
+    }
+
+    public function testActiveWindowIsPublishedWithItsDeadlineAndTimeLeft(): void
+    {
+        $window = self::openWindow();
+        $deadline = $window->deadline();
+        self::assertNotNull($deadline, 'precondition: the arm under test must carry a deadline');
+
+        $detail = (new HealthController(null, null, self::gateAllow(), $window))(self::adminRequest());
+
+        self::assertIsArray($detail['signup_window'] ?? null, 'an active window must be published');
+        $field = $detail['signup_window'] ?? [];
+        self::assertSame('active', $field['timebox']);
+        self::assertTrue($field['open']);
+        self::assertSame(gmdate('c', $deadline), $field['until']);
+        // A live figure, not a fixture: the value must be measured against the
+        // real clock at render time, or the field would stop being useful the
+        // moment the deadline passed.
+        self::assertLessThanOrEqual(600, $field['seconds_remaining']);
+        self::assertGreaterThanOrEqual(595, $field['seconds_remaining']);
+    }
+
+    public function testAnExpiredWindowDropsTheFieldRatherThanReportingFalse(): void
+    {
+        // Past the deadline the answer to "can a stranger join?" is no, and the
+        // honest rendering of no is the absent key — the same law
+        // `consecutive_failures` follows on this arm. A `false` would also mean
+        // "there is a window and it is shut", which is a different sentence.
+        $window = self::window(time() - 10);
+
+        $detail = (new HealthController(null, null, self::gateAllow(), $window))(self::adminRequest());
+
+        self::assertFalse($window->isOpen(), 'precondition: the window itself reads closed');
+        self::assertArrayNotHasKey('signup_window', $detail);
+    }
+
+    public function testAnOptedOutWindowIsPublishedAsSuchBecauseThatIsTheAlarm(): void
+    {
+        // The asymmetry with the expired arm is deliberate. An expired box is
+        // the safety net WORKING, which /health already says by refusing
+        // signups; an opted-out box is the safety net REMOVED, and the field
+        // existing to say so out loud is the whole point of the second half of
+        // the acceptance ("loud persistent banner + health flag"). Absent-means-
+        // fine would invert the one state an operator most needs to see.
+        // Invoked through a named controller: `(new X)(...)` on one line is
+        // over the 120-column cap, and splitting it as `)` newline `(` is the
+        // SpaceBeforeOpenBracket phpcs error. A variable is the only shape
+        // that clears both.
+        $controller = new HealthController(null, null, self::gateAllow(), self::window(null, 3600, false));
+        $detail = $controller(self::adminRequest());
+
+        $field = $detail['signup_window'] ?? null;
+        self::assertIsArray($field, 'an opted-out box must be PUBLISHED, not withheld');
+        self::assertSame('opted_out', $field['timebox']);
+        self::assertTrue($field['open']);
+        self::assertNull($field['until']);
+        self::assertNull($field['seconds_remaining']);
+    }
+
+    public function testTheSignupWindowFieldNeverMovesTheProbeVerdict(): void
+    {
+        // Informational, like `channel_broker` and `maintenance.status =
+        // degraded`: HAProxy and the container HEALTHCHECK read `status`, and an
+        // open signup door is a security posture, not an outage. Flipping 503
+        // over it would pull a reachable hub out of the pool for a reason the
+        // load balancer cannot act on.
+        $openController = new HealthController(null, null, self::gateAllow(), self::openWindow());
+        $outController = new HealthController(null, null, self::gateAllow(), self::window(null, 3600, false));
+        $open = $openController(self::adminRequest());
+        $out = $outController(self::adminRequest());
+
+        self::assertSame('ok', $open['status']);
+        self::assertSame('ok', $out['status']);
+        self::assertSame(200, HealthController::statusCodeFor($open));
+        self::assertSame(200, HealthController::statusCodeFor($out));
+    }
+
+    public function testThePublishedWindowIsTheObjectTheGateEnforces(): void
+    {
+        // Wiring law, stated at the surface the operator reads: the controller
+        // renders the window it was GIVEN, not one it rebuilds from config, so
+        // the deadline in /health and the deadline at the gate cannot disagree.
+        // AuthServicesProvider binds the single SignupWindow container node both
+        // consumers resolve; this pins that the controller does its half.
+        $window = self::openWindow();
+
+        $detail = (new HealthController(null, null, self::gateAllow(), $window))(self::adminRequest());
+
+        $field = $detail['signup_window'] ?? null;
+        self::assertIsArray($field);
+        self::assertSame($window->describe(), $field);
     }
 }

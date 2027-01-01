@@ -358,4 +358,183 @@ final class BootPostureTest extends TestCase
         self::assertIsString($line);
         self::assertStringContainsString('federation_require_tls', (string) $line);
     }
+
+    // ---- S-hub-edge-35: the signup line names the WINDOW, not just the door --
+
+    /**
+     * S-hub-edge-35 (phlix-hub-edge-053): the open posture is a time-box, so
+     * the boot line says how long it stays open and when it shuts. The
+     * `signups OPEN` token is kept verbatim at the head of the item — it is
+     * what the two pins above and any operator journald grep match on — so
+     * this asserts the ADDITION without re-proving the prefix.
+     */
+    public function testTheSignupLineNamesTheDeadlineAndBothEnvKeys(): void
+    {
+        $items = BootPosture::openItems(
+            ['host' => '127.0.0.1'],
+            ['signups_enabled' => true, 'signup_open_until' => 4_102_444_800],
+        );
+
+        $signup = null;
+        foreach ($items as $item) {
+            if (str_starts_with($item, 'signups OPEN')) {
+                $signup = $item;
+            }
+        }
+
+        self::assertNotNull($signup, 'an open-signup config must still produce the signup item');
+        self::assertStringContainsString('HUB_SIGNUP_WINDOW_SECONDS', (string) $signup);
+        self::assertStringContainsString('HUB_SIGNUP_OPEN_UNTIL', (string) $signup);
+        // The concrete deadline, not a promise about one: an operator reading a
+        // single boot must learn WHEN the door shuts without doing arithmetic.
+        self::assertStringContainsString(gmdate('c', 4_102_444_800), (string) $signup);
+        // And the pre-existing advice survives the rewrite.
+        self::assertStringContainsString('HUB_SIGNUPS_ENABLED=0 after the first admin account', (string) $signup);
+    }
+
+    /**
+     * The opt-out is the arm that has to be LOUD, because it is the only case
+     * where nothing will ever close the door by itself. Saying "signups OPEN
+     * for the first 72 hours" about a hub with no deadline would be the most
+     * reassuring possible lie.
+     */
+    public function testAnOptedOutWindowIsAnnouncedAsHavingNoTimebox(): void
+    {
+        $items = BootPosture::openItems(
+            ['host' => '127.0.0.1'],
+            ['signups_enabled' => true, 'signup_timebox' => false],
+        );
+
+        $joined = implode('; ', $items);
+
+        self::assertStringContainsString('signups OPEN', $joined);
+        self::assertStringContainsString('NO time-box', $joined);
+        self::assertStringContainsString('HUB_SIGNUP_OPEN_UNTIL=never', $joined);
+        self::assertStringNotContainsString('until ', $joined, 'no deadline may be printed when there is none');
+    }
+
+    /**
+     * Missing signup keys read as ARMED, never as open-forever — the same
+     * missing-key doctrine as the binds above (an `include` that never
+     * happened must not look safer, or in this case less safe, than a fresh
+     * config resolves).
+     */
+    public function testAnAbsentTimeboxConfigStillPrintsADeadline(): void
+    {
+        $items = BootPosture::openItems(['host' => '127.0.0.1'], []);
+
+        self::assertStringContainsString('until ', implode('; ', $items));
+        self::assertStringNotContainsString('NO time-box', implode('; ', $items));
+    }
+
+    /**
+     * A closed door prints no signup item at all, whatever the window says —
+     * the time-box is a ceiling on an OPEN posture, and the banner must not
+     * start advertising a deadline for a hub that is already shut.
+     */
+    public function testClosedSignupsProduceNoWindowLine(): void
+    {
+        self::assertSame(
+            [],
+            BootPosture::openItems(
+                [
+                    'host' => '127.0.0.1',
+                    'relay_bind_host' => '127.0.0.1',
+                    'federation_bind_host' => '127.0.0.1',
+                    'ws_bind_host' => '127.0.0.1',
+                ],
+                ['signups_enabled' => false, 'signup_timebox' => false],
+            ),
+        );
+    }
+
+    /**
+     * The line stays ONE line. The window arm interpolates a gmdate() and a
+     * human duration, and the class's single-line guarantee was written before
+     * either existed — this is the pin that says the new arm honours it.
+     */
+    public function testTheWindowArmCannotBreakTheSingleLineGuarantee(): void
+    {
+        $line = BootPosture::warning([], ['signups_enabled' => true, 'signup_open_until' => 1_800_000_000]);
+
+        self::assertIsString($line);
+        self::assertStringNotContainsString("\n", (string) $line);
+        self::assertStringNotContainsString("\r", (string) $line);
+        self::assertSame(1, substr_count((string) $line, BootPosture::WARNING_TOKEN));
+    }
+
+    /**
+     * A pinned deadline is printed as the pin, not as boot + the default
+     * length: the two arms are different instructions and the banner must show
+     * which one the operator actually gave the hub.
+     */
+    public function testAPinnedDeadlineIsTheOnePrinted(): void
+    {
+        $items = BootPosture::openItems(
+            ['host' => '127.0.0.1'],
+            ['signups_enabled' => true, 'signup_open_until' => 4_102_444_800, 'signup_window_seconds' => 60],
+        );
+
+        self::assertStringContainsString(gmdate('c', 4_102_444_800), implode('; ', $items));
+    }
+
+    /**
+     * The duration phrase must be legible at the extremes and never silent.
+     *
+     * Deliberately clock-safe: the remaining-time figure is measured against
+     * the PROCESS boot anchor, so asserting a specific number of days/hours
+     * here would be the box-clock flake class this estate refuses (S173) —
+     * 259200s renders "3 days" only in the first second of a process's life.
+     * What IS deterministic: a zero-length window has nothing left to round,
+     * and a far-future pin must produce a non-empty phrase wherever in the run
+     * the test lands.
+     */
+    public function testTheDurationRenderingStaysLegibleAtTheExtremes(): void
+    {
+        $shut = implode('; ', BootPosture::openItems(
+            ['host' => '127.0.0.1'],
+            ['signups_enabled' => true, 'signup_window_seconds' => 0],
+        ));
+        self::assertStringContainsString('0 minutes', $shut);
+
+        $far = implode('; ', BootPosture::openItems(
+            ['host' => '127.0.0.1'],
+            ['signups_enabled' => true, 'signup_open_until' => 4_102_444_800],
+        ));
+        // A filled-in phrase, and no hole where the duration should be: an
+        // empty rendering would read as "signups OPEN for the first  of boot".
+        self::assertMatchesRegularExpression('/signups OPEN for the first .+ of boot \(until /', $far);
+        self::assertStringNotContainsString('the first  of boot', $far);
+    }
+
+    /**
+     * The coarse renderer's own arithmetic, pinned where it is stable: the
+     * remaining figure is measured against the live clock, so the assertion
+     * sits well inside a bucket rather than on one of its edges (a deadline
+     * `time() + 7200` renders "2 hours" or "1 hour 59 minutes" depending on
+     * which microsecond the render lands in — the box-clock flake class S173
+     * refuses). This is what stops the banner printing a duration that
+     * disagrees with the deadline beside it.
+     */
+    public function testThePrintedDurationAgreesWithThePrintedDeadline(): void
+    {
+        $deadline = time() + 9_000;
+        $window = \Phlix\Hub\Auth\SignupWindow::fromConfig([
+            'signup_open_until' => $deadline,
+            'signup_timebox' => true,
+        ]);
+
+        $items = BootPosture::openItems(
+            ['host' => '127.0.0.1'],
+            ['signups_enabled' => true, 'signup_open_until' => $deadline],
+        );
+        $joined = implode('; ', $items);
+
+        // 2.5 hours either way: the hour bucket is unambiguous even as the
+        // minute tail moves.
+        self::assertStringContainsString('2 hours', $joined);
+        self::assertStringContainsString(gmdate('c', $deadline), $joined);
+        self::assertGreaterThanOrEqual(8_998, $window->secondsRemaining() ?? 0);
+        self::assertLessThanOrEqual(9_000, $window->secondsRemaining() ?? 0);
+    }
 }

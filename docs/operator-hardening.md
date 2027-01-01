@@ -178,7 +178,27 @@ users, and whoever deploys the box should be able to claim it by simply
 signing up first (the first `/signup` account is auto-promoted admin). That
 was the finding's whole complaint — the door is fine, the silence is not.
 
-Close it **after the first admin account exists**, by any of:
+**Since S-hub-edge-35 the door has an expiry, so the silence is gone too.** The
+open posture is now a *window*: it closes by itself
+`HUB_SIGNUP_WINDOW_SECONDS` (default 72h) after process boot, and past that
+instant `POST /api/v1/auth/{register,signup}` answers the same **403**
+`auth.signups_disabled` whether or not anyone ever read this page. A hub whose
+operator skipped the step below ends up shut, not permanently joinable.
+
+Read the window as a **ceiling, never a floor** — it can close registration
+earlier than the env would, and can never re-open what the env or the settings
+row closed. To pin the deadline to a calendar moment instead of an interval from
+boot, set `HUB_SIGNUP_OPEN_UNTIL` (a unix instant or any date PHP parses). To
+remove the box entirely — the pre-35 posture, where only the two dials below
+decide — write the word, not a number: `HUB_SIGNUP_OPEN_UNTIL=never`. An
+opt-out is a decision, so the `BOOT-POSTURE` line says it out loud on every
+start and `/health`'s detail arm publishes `signup_window.timebox: "opted_out"`
+for a monitor to alert on; a window that is still open publishes its deadline
+and `seconds_remaining`, and an expired one withholds the key.
+
+Close it **after the first admin account exists** — do not wait for the box to
+do it for you, because the box closing with nobody claimed leaves you a hub no
+one can get into either — by any of:
 
 ```bash
 # Static, for the next restart:
@@ -189,10 +209,17 @@ sudo systemctl restart phlix-hub
 …or live without a restart: flip the `auth.signups_disabled` hub setting (the
 DB-backed row in `HubSettingsRepository::ALLOWED_KEYS`) from the admin
 settings UI — it overrides the boot env for enforcement, and the next restart
-inherits it (config/auth.php header is the authority on precedence).
+inherits it (config/auth.php header is the authority on precedence). The
+time-box is deliberately **not** a hub-settings row: a network-reachable toggle
+that could re-open an expired signup window is a worse door than the one the
+window closes.
 
-- [ ] First admin account claimed, **then** signups closed by env **and** the
-      settings row (belt: the env alone re-opens on a restored `/etc` file).
+- [ ] First admin account claimed **inside the window**, **then** signups closed
+      by env **and** the settings row (belt: the env alone re-opens on a
+      restored `/etc` file, and the window alone locks you out if you never
+      claimed anybody).
+- [ ] If `HUB_SIGNUP_OPEN_UNTIL=never` was set on purpose, the reason is written
+      down somewhere the next operator will read it.
 
 ## 4. JWT secret(s)
 

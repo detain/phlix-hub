@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Health;
 
 use Phlix\Hub\Auth\JwtHandler;
+use Phlix\Hub\Auth\SignupWindow;
 use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Http\Request;
@@ -107,11 +108,24 @@ final class HealthController
      *                                               ever does — the fail-closed default, mirroring the
      *                                               S312 explicitness lesson above. Production wires
      *                                               {@see self::bearerAdminGate()}.
+     * @param SignupWindow|null $signupWindow S-hub-edge-35: the open-signup
+     *                                               time-box, rendered in the DETAIL arm only as
+     *                                               `signup_window` while it is still armed (finding
+     *                                               phlix-hub-edge-053: the operator needs a live answer to
+     *                                               "is this hub still joinable by strangers, and for how
+     *                                               long", and /health is the surface monitors already
+     *                                               poll). Null — a bare controller — omits the key, the
+     *                                               same "absent, not a sentinel" law as
+     *                                               `channel_broker`; the window is a disclosure-bearing
+     *                                               posture field, so it is never served anonymously, and
+     *                                               an opted-out or already-expired box is likewise
+     *                                               absent because the answer to "open signups?" is no.
      */
     public function __construct(
         private readonly ?MaintenanceHeartbeat $maintenance = null,
         private readonly ?\Closure $channelProbe = null,
         private readonly ?\Closure $adminGate = null,
+        private readonly ?SignupWindow $signupWindow = null,
     ) {
     }
 
@@ -237,6 +251,7 @@ final class HealthController
      *     phlixShared?: string,
      *     timestamp: int,
      *     channel_broker?: string,
+     *     signup_window?: array{timebox: string, open: bool, until: string|null, seconds_remaining: int|null},
      *     maintenance: array{
      *         status: string,
      *         reason: string,
@@ -297,6 +312,24 @@ final class HealthController
                 $up = false;
             }
             $payload['channel_broker'] = $up ? 'up' : 'down';
+        }
+
+        // S-hub-edge-35: the open-signup flag, detail arm only, and only while
+        // the window says the door is open (finding phlix-hub-edge-053). An
+        // EXPIRED box is absent because the answer to "can a stranger still
+        // join?" is no — the same "withheld, not a sentinel" law
+        // `channel_broker` and `consecutive_failures` follow above. An
+        // OPTED-OUT box is PRESENT and says so (`timebox: opted_out`,
+        // `until: null`): that is the state this field exists to make loud, an
+        // operator who removed the safety net on purpose, and a monitor that
+        // cannot see it cannot alert on it. A present `signup_window` is
+        // therefore itself the alarm, and it carries the deadline and the
+        // seconds left beside it.
+        // The verdict comes from the WINDOW's own clock (isOpen()), not a
+        // local time() comparison, so a test that advances the seam makes the
+        // field disappear exactly when the gate starts refusing.
+        if ($detail && $this->signupWindow !== null && $this->signupWindow->isOpen()) {
+            $payload['signup_window'] = $this->signupWindow->describe();
         }
 
         return $payload;

@@ -15,6 +15,7 @@ use DI\ContainerBuilder;
 use Phlix\Hub\Auth\AuthManager;
 use Phlix\Hub\Auth\JwtHandler;
 use Phlix\Hub\Auth\RefreshTokenRevocationService;
+use Phlix\Hub\Auth\SignupWindow;
 use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Container\MissingJwtSecretException;
@@ -157,6 +158,15 @@ final class AuthServicesProvider implements ServiceProviderInterface
         // to TRUE (signups open), so a rename in config/auth.php silently
         // disables HUB_SIGNUPS_ENABLED rather than failing loudly.
         $signupsEnabled = (bool) ($authConfig['signups_enabled'] ?? true);
+        // S-hub-edge-35 (phlix-hub-edge-053): the signup TIME-BOX. Built once
+        // here from the parsed config (env grammar already resolved in
+        // config/auth.php) and handed to AuthManager, which treats it as a
+        // ceiling in front of the flag + settings row. The same window is
+        // published through the SignupWindow::class container node below so
+        // HealthController's detail arm reports the deadline the gate
+        // enforces — one object, so the banner, the gate and /health cannot
+        // name three different instants.
+        $signupWindow = SignupWindow::fromConfig($authConfig);
 
         $builder->addDefinitions([
             JwtHandler::class => factory(static function () use (
@@ -182,6 +192,17 @@ final class AuthServicesProvider implements ServiceProviderInterface
 
             UserRepository::class => factory(static function (Connection $db): UserRepository {
                 return new UserRepository($db);
+            }),
+
+            // S-hub-edge-35: the ONE signup time-box instance per container.
+            // PHP-DI caches this factory, so HealthController's detail arm and
+            // the AuthManager gate below resolve the same object and therefore
+            // the same deadline — the shape the AuthTokenSessionWiringGuardTest
+            // lineage pins for every "two readers must agree" node. Config-
+            // only (no DB, no clock beyond time()), so unlike the repos beside
+            // it this stays resolvable in a pool-uninitialised container.
+            SignupWindow::class => factory(static function () use ($signupWindow): SignupWindow {
+                return $signupWindow;
             }),
 
             // CP-029 / D-1a. The ONE session-family store instance: PHP-DI
@@ -249,6 +270,7 @@ final class AuthServicesProvider implements ServiceProviderInterface
                 ?EventDispatcherInterface $dispatcher,
                 RateLimiterInterface $signupRateLimiter,
                 TokenSessionRepository $tokenSessions,
+                SignupWindow $signupWindow,
             ) use (
                 $signupsEnabled,
                 $legacyRefreshCutoff,
@@ -303,6 +325,11 @@ final class AuthServicesProvider implements ServiceProviderInterface
                     // passwordResets slot (the manager's lazy same-connection
                     // fallback is the documented production shape).
                     legacyRefreshCutoff: $legacyRefreshCutoff,
+                    // S-hub-edge-35: the time-box on the open posture, read
+                    // from the same parsed config the flag above came from.
+                    // Positional after the named cutoff would be illegal, so
+                    // it is named too — the constructor's final parameter.
+                    signupWindow: $signupWindow,
                 );
             })->parameter('logger', get('logger.' . LogChannels::AUTH))
                 ->parameter('dispatcher', null)

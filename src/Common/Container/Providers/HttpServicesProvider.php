@@ -14,6 +14,7 @@ namespace Phlix\Hub\Common\Container\Providers;
 use DI\ContainerBuilder;
 use Phlix\Hub\Auth\AuthManager;
 use Phlix\Hub\Auth\JwtHandler;
+use Phlix\Hub\Auth\SignupWindow;
 use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Container\ServiceProviderInterface;
@@ -77,6 +78,7 @@ final class HttpServicesProvider implements ServiceProviderInterface
                 MaintenanceHeartbeat $maintenance,
                 JwtHandler $jwt,
                 ContainerInterface $container,
+                SignupWindow $signupWindow,
             ) use ($appConfig): HealthController {
                 // HUB-28: surface the channel broker's bind health.
                 /** @var mixed $portRaw */
@@ -107,6 +109,10 @@ final class HttpServicesProvider implements ServiceProviderInterface
                             return $sessions;
                         },
                     ),
+                    // S-hub-edge-35: the SAME container node AuthManager got,
+                    // so /health's `signup_window` cannot name a deadline the
+                    // gate disagrees with (PHP-DI caches the factory).
+                    $signupWindow,
                 );
             })->parameter('maintenance', get(MaintenanceHeartbeat::class)),
 

@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Phlix\Hub\Auth\SignupWindow;
 use Phlix\Hub\Common\Env\EnvConfig;
 
 // Config files load EnvConfig by path, not through the composer autoloader:
@@ -9,6 +10,10 @@ use Phlix\Hub\Common\Env\EnvConfig;
 // (tests/Unit/Config/DatabaseConfigTest proves it with `env -i` children).
 // require_once dedupes against the PSR-4 loader on the long-running path.
 require_once __DIR__ . '/../src/Common/Env/EnvConfig.php';
+// Same doctrine for the signup time-box grammar (S-hub-edge-35): the file must
+// stay loadable with no autoloader, and SignupWindow has no dependencies
+// outside PHP internals, so a path require is enough here too.
+require_once __DIR__ . '/../src/Auth/SignupWindow.php';
 
 /**
  * Hub auth configuration. Override via env vars in production.
@@ -63,6 +68,29 @@ require_once __DIR__ . '/../src/Common/Env/EnvConfig.php';
  *                          account exists; the admin settings row
  *                          (auth.signups_disabled) is the live override that
  *                          needs no restart.
+ *   HUB_SIGNUP_WINDOW_SECONDS — S-hub-edge-35 (phlix-hub-edge-053): how long
+ *                          the open-signup posture stays armed from process
+ *                          boot. Default 259200 (72 hours). The open-by-
+ *                          default above is FIRST-BOOT UX, and a UX with no
+ *                          expiry is how a hub quietly becomes a public
+ *                          registration service: past this deadline
+ *                          POST /api/v1/auth/{register,signup} refuses with
+ *                          the same 403 auth.signups_disabled frame the env
+ *                          deny-list emits, with no operator action. A
+ *                          duration belongs HERE, never in the UNTIL key.
+ *   HUB_SIGNUP_OPEN_UNTIL  — an absolute deadline instead of one derived from
+ *                          boot: a unix instant or any date PHP can parse
+ *                          (2027-02-01, 2027-02-01T00:00:00Z, …). The opt-out
+ *                          is spelled with a word: never / off / none / no /
+ *                          false / 0 / disable / disabled removes the time-box
+ *                          entirely and leaves the pre-S-hub-edge-35 posture
+ *                          (only HUB_SIGNUPS_ENABLED and the settings row
+ *                          decide) — a deliberate choice, which the boot
+ *                          posture then says out loud on every start. A value
+ *                          the grammar rejects throws at config LOAD rather
+ *                          than degrading into an open door: same loud-
+ *                          refusal doctrine as HUB_JWT_SECRETS above, applied
+ *                          to a security knob.
  *
  * @package Phlix\Hub
  */
@@ -100,6 +128,40 @@ $signupsEnabled = !in_array(
     ['0', 'false', 'no', 'off'],
     true,
 );
+
+/*
+ * S-hub-edge-35 (phlix-hub-edge-053): the open posture above is a WINDOW, not
+ * a state. HUB_SIGNUP_WINDOW_SECONDS (length from boot) and
+ * HUB_SIGNUP_OPEN_UNTIL (absolute deadline, or an opt-out word) are parsed
+ * HERE so the grammar has exactly one home — src/Auth/SignupWindow.php — and
+ * every consumer (AuthManager's gate, BootPosture's banner, /health's detail
+ * arm) reads the same resolved shape. An unparseable value throws at config
+ * LOAD, the HUB_JWT_SECRETS doctrine above applied to a security knob: a
+ * deadline that silently failed to parse is a hub that stays open forever,
+ * which is the exact defect this step exists to close.
+ *
+ * The env names are written as literals (not SignupWindow::*_ENV) on purpose:
+ * EnvVocabularyParityTest scans config/ for literal read forms only, and a
+ * variable-read key is invisible to it — the README's "complete env
+ * vocabulary" claim is enforced through THIS file, not through the class.
+ *
+ * ⚠ Load-bearing key names for the same reason as the TTL keys:
+ * SignupWindow::fromConfig() reads `signup_open_until` / `signup_timebox` /
+ * `signup_window_seconds` and defaults each ARMED when absent, so a rename
+ * here does not fail loudly — it quietly re-widens the box to its shipped
+ * length.
+ */
+$signupOpenUntilRaw = EnvConfig::nullableText('HUB_SIGNUP_OPEN_UNTIL');
+// An explicit opt-out outranks an absolute pin: both cannot mean anything at
+// once, and `never` is the operator's word, not a date to guess at.
+$signupTimebox = $signupOpenUntilRaw === null || !SignupWindow::isOptOut($signupOpenUntilRaw);
+$signupOpenUntil = $signupTimebox && $signupOpenUntilRaw !== null
+    ? SignupWindow::parseOpenUntil($signupOpenUntilRaw)
+    : null;
+// integer() forwards an explicit 0 (a box closed from boot — an operator dial,
+// not this file's problem to second-guess) and falls back to the class's own
+// default when unset, so the length literal lives in exactly one place.
+$signupWindowSeconds = EnvConfig::integer('HUB_SIGNUP_WINDOW_SECONDS', SignupWindow::DEFAULT_WINDOW_SECONDS);
 
 /*
  * HUB_JWT_SECRETS grammar (S-hub-identity-20): `kid:secret` entries,
@@ -178,6 +240,24 @@ return [
     // here, so `signups_disabled` is always exactly `!signups_enabled` at
     // config level — the DB override row is the only thing that can diverge.
     'signups_disabled' => !$signupsEnabled,
+    // ---- S-hub-edge-35 signup time-box -------------------------------------
+    // Deliberately NOT admitted to HubSettingsRepository::ALLOWED_KEYS: these
+    // are BOOT posture, parsed from env above, with no live settings row. The
+    // ceiling they set is a first-boot safety net, and a network-reachable
+    // toggle that could re-open an expired signup window would be a worse
+    // door than the one this closes. The live override that re-opens or closes
+    // registration at any moment stays `auth.signups_disabled` alone.
+    //
+    // Load-bearing trio read verbatim by SignupWindow::fromConfig() (and
+    // therefore by AuthServicesProvider, which hands the window to AuthManager
+    // and HealthController): a rename here defaults each arm to the SHIPPED
+    // posture rather than failing loudly, which for `signup_timebox` means
+    // silently re-arming a box an operator opted out of. The env GRAMMAR
+    // (opt-out words, instant floor) is not duplicated here — it lives in
+    // src/Auth/SignupWindow.php, which this file loads by path above.
+    'signup_open_until' => $signupOpenUntil,
+    'signup_timebox' => $signupTimebox,
+    'signup_window_seconds' => $signupWindowSeconds,
     // The auth.cookie.* twins admitted to
     // {@see \Phlix\Hub\Hub\HubSettingsRepository::ALLOWED_KEYS} (rule 4:
     // getDefault() must resolve both to non-null booleans). These are the

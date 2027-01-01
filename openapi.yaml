@@ -6342,6 +6342,49 @@ components:
             connections. Informational: `down` never changes `status` or the HTTP code.
             Detail arm (S-hub-edge-33): probed and present only for an admin bearer
             credential — an anonymous scrape opens no broker connection.
+        signup_window:
+          type: object
+          description: |-
+            The open-signup time-box (S-hub-edge-35, finding phlix-hub-edge-053): the
+            deadline after which `POST /api/v1/auth/{register,signup}` refuses with 403
+            `auth.signups_disabled` even though `HUB_SIGNUPS_ENABLED` still ships open.
+            Informational: like `channel_broker`, its presence or value never changes
+            `status` or the HTTP code — an open signup door is a security posture, not an
+            outage, and flipping 503 over it would pull a reachable hub out of a load
+            balancer's pool for a reason the balancer cannot act on.
+            Detail arm only (S-hub-edge-33): the field answers "can a stranger still
+            create an account here, and until when", which is exactly the deployment
+            posture an anonymous caller must not learn.
+            Absent in two cases, present in the third, and the asymmetry is deliberate:
+            an EXPIRED box is absent (the answer to "can a stranger join?" is no, and the
+            honest rendering of no is a withheld key, not a sentinel — same law as
+            `consecutive_failures`), while an OPTED-OUT box (`HUB_SIGNUP_OPEN_UNTIL=never`,
+            i.e. the safety net removed on purpose) is PRESENT and says so, because that
+            is the state a monitor most needs to alert on.
+          required: [timebox, open]
+          properties:
+            timebox:
+              type: string
+              enum: [active, opted_out]
+              description: "`active` — a deadline is armed. `opted_out` — the operator removed the box."
+            open:
+              type: boolean
+              description: |-
+                Whether self-service registration is still inside its window at render
+                time. Always true when the key is present at all: an expired window
+                withholds the field rather than reporting false.
+            until:
+              type: string
+              format: date-time
+              nullable: true
+              description: "The enforced deadline in ISO-8601 UTC, or null when the box was opted out."
+            seconds_remaining:
+              type: integer
+              nullable: true
+              minimum: 0
+              description: |-
+                Seconds until the deadline, floored at zero (never negative). Null when
+                opted out — there is no deadline to be short of.
         maintenance:
           $ref: "#/components/schemas/MaintenanceHealth"
     MaintenanceHealth:

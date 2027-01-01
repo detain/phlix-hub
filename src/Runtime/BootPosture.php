@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Runtime;
 
+use Phlix\Hub\Auth\SignupWindow;
+
 /**
  * Computes the hub's consolidated boot-posture warning (S-hub-edge-34 /
  * finding phlix-hub-edge-043).
@@ -179,10 +181,68 @@ final class BootPosture
         /** @var mixed $signupsEnabled */
         $signupsEnabled = $authConfig['signups_enabled'] ?? true;
         if ($signupsEnabled === true) {
-            $items[] = 'signups OPEN (HUB_SIGNUPS_ENABLED=0 after the first admin account)';
+            // S-hub-edge-35 (phlix-hub-edge-053): the open posture is a WINDOW,
+            // so the line names the window rather than just the door. The
+            // `signups OPEN` token is kept verbatim at the head of every arm —
+            // it is what BootPostureTest and any operator journald grep match
+            // on — and what follows is the part that changed.
+            $window = SignupWindow::fromConfig($authConfig);
+            $deadline = $window->deadline();
+            if ($deadline === null) {
+                // An explicit opt-out is a decision, and a decision must be
+                // visible on every boot: same doctrine as the TLS mandate
+                // opt-out line below. This is the ONLY voice that says it —
+                // the gate itself now refuses silently, so a hub with no
+                // time-box and no operator watching would otherwise be
+                // permanently joinable with nothing in the log to show for it.
+                $items[] = 'signups OPEN with NO time-box (' . SignupWindow::OPEN_UNTIL_ENV
+                    . '=never): the deadline that closes self-service registration was opted out,'
+                    . ' so only HUB_SIGNUPS_ENABLED=0 or the auth.signups_disabled setting closes the door';
+            } else {
+                $items[] = 'signups OPEN for the first ' . self::humanDuration($window->secondsRemaining() ?? 0)
+                    . ' of boot (until ' . gmdate('c', $deadline) . '; length '
+                    . SignupWindow::WINDOW_SECONDS_ENV . ', deadline ' . SignupWindow::OPEN_UNTIL_ENV
+                    . ', HUB_SIGNUPS_ENABLED=0 after the first admin account)';
+            }
         }
 
         return $items;
+    }
+
+    /**
+     * Coarse human rendering of a seconds count for the boot line.
+     *
+     * Deliberately coarse (days/hours/minutes, never seconds): the line is one
+     * of several on a busy boot and nobody reads a number below a minute
+     * anyway; the exact figure lives in `/health`'s `signup_window` field,
+     * which is the machine-readable surface.
+     */
+    private static function humanDuration(int $seconds): string
+    {
+        if ($seconds <= 0) {
+            return '0 minutes';
+        }
+
+        $units = [
+            'day' => 86_400,
+            'hour' => 3_600,
+            'minute' => 60,
+        ];
+
+        $parts = [];
+        foreach ($units as $label => $size) {
+            if ($seconds < $size) {
+                continue;
+            }
+            $count = intdiv($seconds, $size);
+            $parts[] = $count . ' ' . $label . ($count === 1 ? '' : 's');
+            $seconds -= $count * $size;
+            if (count($parts) === 2) {
+                break;
+            }
+        }
+
+        return $parts === [] ? 'under a minute' : implode(' ', $parts);
     }
 
     /**
