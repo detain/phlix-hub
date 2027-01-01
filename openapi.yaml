@@ -6374,13 +6374,11 @@ components:
                 time. Always true when the key is present at all: an expired window
                 withholds the field rather than reporting false.
             until:
-              type: string
+              type: [string, 'null']
               format: date-time
-              nullable: true
               description: "The enforced deadline in ISO-8601 UTC, or null when the box was opted out."
             seconds_remaining:
-              type: integer
-              nullable: true
+              type: [integer, 'null']
               minimum: 0
               description: |-
                 Seconds until the deadline, floored at zero (never negative). Null when
