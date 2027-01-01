@@ -181,6 +181,110 @@ final class TrustedProxyResolverTest extends TestCase
         self::assertSame($expected, TrustedProxyResolver::ipMatches($ip, $range));
     }
 
+    /**
+     * S-once-015 (phlix-hub-once-035): the well-formedness law, entry by entry.
+     * The exactness mirrors ipMatches(): a valid IP, or a digit-only prefix
+     * within the subnet family's width. Everything else can never match a peer.
+     */
+    public function testIsWellFormedProxyEntryPerEntry(): void
+    {
+        $valid = [
+            '127.0.0.1', '::1', '203.0.113.7', '10.0.0.0/8', '127.0.0.0/8',
+            '::1/128', '2001:db8::/32', '192.168.0.0/16', '10.0.0.0/0', '10.0.0.0/32',
+            ' 10.0.0.0/8 ', 'fe80::/10', '::/0', '0.0.0.0/0',
+        ];
+        foreach ($valid as $entry) {
+            self::assertTrue(TrustedProxyResolver::isWellFormedProxyEntry($entry), "'$entry' is well-formed");
+        }
+
+        $malformed = [
+            '', 'not-an-ip', '10.0.0.0/xx', '10.0.0.0/33', '::1/129', '127.0.0.0/-1',
+            '10.0.0.0/', '/8', '10.0.0.0/8/8', '999.999.999.999', '2001:db8::/notbits',
+            '10.0.0.0/18446744073709551616',
+        ];
+        foreach ($malformed as $entry) {
+            self::assertFalse(TrustedProxyResolver::isWellFormedProxyEntry($entry), "'$entry' is malformed");
+        }
+    }
+
+    /**
+     * Acceptance bullet 1: a malformed CIDR in the list produces a warning that
+     * NAMES the entry — one line per rejected entry, in list order, each
+     * single-line and actionable.
+     */
+    public function testMalformedCidrProducesWarningNamingTheEntry(): void
+    {
+        $lines = TrustedProxyResolver::malformedEntryWarnings([
+            '127.0.0.0/8', '10.0.0.0/33', 'garbage', '::1/128',
+        ]);
+
+        self::assertCount(2, $lines, 'one line per rejected entry, valid entries silent');
+        self::assertStringContainsString('10.0.0.0/33', $lines[0]);
+        self::assertStringContainsString('garbage', $lines[1]);
+        $prefix = '[phlix-hub] WARN ' . TrustedProxyResolver::REJECTED_ENTRY_TOKEN . ': ';
+        foreach ($lines as $line) {
+            self::assertStringStartsWith($prefix, $line);
+            self::assertStringContainsString('TRUSTED_PROXIES', $line);
+            self::assertStringNotContainsString("\n", $line);
+            self::assertStringNotContainsString("\r", $line);
+        }
+    }
+
+    /**
+     * Acceptance bullet 1 (shape): a rejected entry carrying a newline can never
+     * split the boot log — the line is collapsed to one.
+     */
+    public function testMalformedEntryWarningIsAlwaysSingleLine(): void
+    {
+        $lines = TrustedProxyResolver::malformedEntryWarnings(["10.0.0.0/8\nINJECTED"]);
+
+        self::assertCount(1, $lines);
+        self::assertStringNotContainsString("\n", $lines[0]);
+    }
+
+    /**
+     * Acceptance bullet 2: valid entries behave unchanged — the shipped default
+     * (and any hand-built valid list) is silent, and a malformed entry is still
+     * inert at resolve time exactly as it was before this WARN existed.
+     */
+    public function testValidEntriesAreSilentAndBehaviourUnchanged(): void
+    {
+        self::assertSame(
+            [],
+            TrustedProxyResolver::malformedEntryWarnings(TrustedProxyResolver::DEFAULT_TRUSTED_PROXIES),
+        );
+        self::assertSame(
+            [],
+            TrustedProxyResolver::malformedEntryWarnings(['10.0.0.0/8', '192.168.0.0/16', '203.0.113.7']),
+        );
+
+        // The dead entry still trusts nobody, and the valid one still works.
+        $resolver = new TrustedProxyResolver(['10.0.0.0/33', '192.168.10.0/24']);
+        self::assertFalse($resolver->isTrustedPeer('10.0.0.5'), 'a malformed CIDR never becomes trusted');
+        self::assertTrue($resolver->isTrustedPeer('192.168.10.5'));
+        self::assertSame(
+            '203.0.113.99',
+            $resolver->resolve('192.168.10.5', '203.0.113.99', null),
+        );
+    }
+
+    /**
+     * The boot path must source the list from the resolver's own
+     * configuredProxies() so the WARN can never disagree with what the resolver
+     * actually trusts, and print one fwrite per rejected entry.
+     */
+    public function testBootEmissionIsWiredInApplication(): void
+    {
+        $source = file_get_contents(dirname(__DIR__, 4) . '/src/Application.php');
+        self::assertIsString($source);
+        self::assertStringContainsString(
+            '$configuredProxies = TrustedProxyResolver::configuredProxies();',
+            $source,
+        );
+        self::assertStringContainsString('malformedEntryWarnings($configuredProxies)', $source);
+        self::assertSame(1, substr_count($source, 'malformedEntryWarnings('));
+    }
+
     public function testConfiguredProxiesDefaultsToLoopback(): void
     {
         $saved = getenv('TRUSTED_PROXIES');

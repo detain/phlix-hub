@@ -2769,6 +2769,20 @@ final class Application
             fwrite(STDERR, $proxyWarning . PHP_EOL);
         }
 
+        // S-once-015 (phlix-hub-once-035): one WARN line per MALFORMED
+        // TRUSTED_PROXIES entry. A typo'd CIDR can never match a peer, so it
+        // silently trusts nobody and every request through the intended proxy
+        // is treated as direct — rate-limit buckets key on the proxy, not the
+        // client. Behaviour is unchanged (the entry was already inert); this
+        // only names the rejected entry at boot so the operator fixes it now
+        // instead of debugging spoof-proof-looking limiters later. Emitted
+        // once in the master process beside the TRUSTED-PROXIES width
+        // advisory above; the default loopback list is silent.
+        $configuredProxies = TrustedProxyResolver::configuredProxies();
+        foreach (TrustedProxyResolver::malformedEntryWarnings($configuredProxies) as $entryWarning) {
+            fwrite(STDERR, $entryWarning . PHP_EOL);
+        }
+
         /** @var mixed $dbConfigPath */
         $dbConfigPath = $this->config['db_config_path'] ?? null;
         self::checkDbCeiling($workers, $dbConfigPath);

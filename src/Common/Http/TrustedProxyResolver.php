@@ -70,6 +70,16 @@ final class TrustedProxyResolver
     /** Maximum length of any resolved key fragment (IPv6 max is 45 chars). */
     private const int MAX_IP_LENGTH = 45;
 
+    /**
+     * The greppable token of the per-entry boot WARN (S-once-015 /
+     * phlix-hub-once-035). Deliberately distinct from the {@see
+     * \Phlix\Hub\Runtime\TrustedProxyBootAudit::WARNING_TOKEN} width advisory:
+     * "you listed an entry that can never match" is a different fix than
+     * "your list is too wide for these binds", and an operator (or a
+     * journald grep, or a CI smoke pin) must be able to tell them apart.
+     */
+    public const string REJECTED_ENTRY_TOKEN = 'TRUSTED-PROXIES-ENTRY';
+
     /** @var list<string> Trusted-proxy IPs and/or CIDR ranges. */
     private array $trustedProxies;
 
@@ -151,6 +161,79 @@ final class TrustedProxyResolver
             static fn (string $p): bool => $p !== '',
         ));
         return $parts === [] ? self::DEFAULT_TRUSTED_PROXIES : $parts;
+    }
+
+    /**
+     * Is one `TRUSTED_PROXIES` entry a well-formed IP or CIDR range — i.e. can
+     * it EVER match a peer through {@see self::ipMatches()}? (S-once-015 /
+     * phlix-hub-once-035.)
+     *
+     * The exactness law mirrors `ipMatches()` byte for byte: no-slash entries
+     * must be a valid IPv4/IPv6 address (exact string match); slash entries
+     * must have a digit-only prefix, a subnet that survives `inet_pton()` and
+     * a prefix within the subnet family's width (≤32 v4, ≤128 v6). Anything
+     * else is dead config — it silently trusts nobody, so a typo'd CIDR reads
+     * as "my proxy is trusted" while every request through it is treated as a
+     * direct client. The resolver's behaviour is NOT changed here (garbage
+     * still fails closed, exactly as before); this predicate only lets the
+     * boot path NAME the rejected entry so the operator learns of it at boot
+     * instead of debugging silent rate-limit misbehaviour at 3am.
+     */
+    public static function isWellFormedProxyEntry(string $entry): bool
+    {
+        $entry = trim($entry);
+        if ($entry === '') {
+            return false;
+        }
+
+        if (!str_contains($entry, '/')) {
+            return filter_var($entry, FILTER_VALIDATE_IP) !== false;
+        }
+
+        /** @psalm-suppress PossiblyUndefinedArrayOffset */
+        [$subnet, $bitsRaw] = explode('/', $entry, 2);
+        if (!ctype_digit($bitsRaw)) {
+            return false;
+        }
+        $bin = @inet_pton(trim($subnet));
+        if ($bin === false) {
+            return false;
+        }
+
+        return (int) $bitsRaw <= strlen($bin) * 8;
+    }
+
+    /**
+     * One WARN line per rejected `TRUSTED_PROXIES` entry, in list order
+     * (S-once-015 / phlix-hub-once-035). Empty list = silence = the pass
+     * condition, so the shipped loopback default never prints anything.
+     *
+     * Deliberately SEPARATE from the {@see \Phlix\Hub\Runtime\TrustedProxyBootAudit}
+     * width advisory: a malformed entry is a typo to fix regardless of bind
+     * posture (and unlike a wide entry it is NOT even trusted, so the width
+     * audit correctly ignores it). Each line is single-line and names its
+     * entry, like the BootPosture and TRUSTED-PROXIES precedents it sits
+     * beside in {@see \Phlix\Hub\Application::boot()}.
+     *
+     * @param list<string> $proxies the effective `TRUSTED_PROXIES` list
+     *
+     * @return list<string> one warning line per malformed entry
+     */
+    public static function malformedEntryWarnings(array $proxies): array
+    {
+        $lines = [];
+        foreach ($proxies as $entry) {
+            if (self::isWellFormedProxyEntry($entry)) {
+                continue;
+            }
+            $lines[] = '[phlix-hub] WARN ' . self::REJECTED_ENTRY_TOKEN
+                . ': TRUSTED_PROXIES entry "' . str_replace(["\r", "\n"], ' ', trim($entry))
+                . '" is malformed (not a valid IP or CIDR range) — it is never trusted,'
+                . ' so requests through that proxy look direct and land in peer-keyed'
+                . ' rate-limit buckets; fix or remove the entry';
+        }
+
+        return $lines;
     }
 
     /**
