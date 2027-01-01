@@ -239,6 +239,9 @@ final class MetricsFlushServiceTest extends TestCase
         foreach ($keys as $a) {
             foreach ($keys as $b) {
                 if ($a !== $b) {
+                    if ($a === '' || $b === '') {
+                        $this->fail('bind param names must be non-empty');
+                    }
                     $this->assertStringStartsNotWith(
                         $a,
                         $b,
