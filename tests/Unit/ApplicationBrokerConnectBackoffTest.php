@@ -50,16 +50,24 @@ use Workerman\Timer;
  * the supervisor cannot help a child that looks perfectly healthy.
  *
  * These tests drive the seam {@see Application::armBrokerConnectBackoff()}
- * through the boot seam's injectable $connect/$schedule boundaries — a unit
- * run has no event loop to advance, so the fake scheduler IS the clock — and
- * prove against the REAL emitted log lines:
+ * through the boot seam's injectable $connect/$schedule/$joined boundaries — a
+ * unit run has no event loop to advance, so the fake scheduler IS the clock —
+ * and prove against the REAL emitted log lines:
  *
+ *  - the backoff is REACHABLE from the worker's real failure mode (r1 major):
+ *    inside a live loop the vendor never throws, so boot must watch
+ *    `Channel\Client::$onClose` — the only signal that loop produces — and a
+ *    close there arms the chain exactly like a synchronous throw does;
+ *  - a tick succeeds only on a CONFIRMED join (r1 major): "no throw" is always
+ *    true inside a loop, so a merely-returning connect must keep the chain
+ *    alive and log nothing, never a false-green recovery;
  *  - a failing connect arms a self-rearming backoff tick (1 s, doubling,
  *    capped at 30 s, unbounded in attempts: a broker that returns after an
  *    hour is still joined);
- *  - the ticks re-attempt the SAME $connect callable, so a successful tick
- *    runs the same `noteBrokerConnected()` bookkeeping the boot path runs
- *    (proved twice: a source pin on the threading, and the marker flipping);
+ *  - the ticks re-attempt the SAME $connect callable and hand the join to the
+ *    boot call's $confirm, so a confirmed tick runs the same
+ *    `noteBrokerConnected()` bookkeeping a healthy join runs (proved twice: a
+ *    source pin on the threading, and the marker flipping);
  *  - a successful attempt subscribes EXACTLY ONCE — the three reply events
  *    are registered at boot and the re-arm never re-registers them, because
  *    the vendor's own `onRemoteConnect()` re-sends a SUBSCRIBE frame for
