@@ -273,8 +273,19 @@ ZONE;
 
         $content = self::stringNode(file_get_contents($zoneFile));
         self::assertStringContainsString('IN SOA', $content);
-        // Serial should have been updated
-        self::assertStringContainsString('2026', $content);
+        // The serial should have been updated. updateSoa() stamps
+        // date('YmdHis'), so this assertion must not name a year: hardcoding
+        // '2026' reddened the whole hub suite at midnight on 2027-01-01 with
+        // no code change — the same code was green in the pre-midnight
+        // baseline log and red in the post-midnight after log. A 14-digit
+        // serial in the SOA slot proves the seeded 10-digit value was
+        // replaced (an untouched seed cannot match: it is followed by a
+        // space), and the trailing numbers prove nothing else moved.
+        self::assertMatchesRegularExpression(
+            '/IN SOA ns1\.example\.com\. admin\.example\.com\. \d{14} 3600 900 604800 86400/',
+            $content,
+            'the refresh must replace the seeded serial with a clock stamp and leave the rest of the SOA line intact'
+        );
     }
 
     public function testUpdateSoaHandlesNonExistentZone(): void
