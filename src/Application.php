@@ -171,6 +171,24 @@ final class Application
     private const int MAINTENANCE_ARM_RETRY_SECONDS = 2;
 
     /**
+     * phlix-hub-edge-011 (finding hub-edge-011): first delay of the
+     * broker-connect backoff a resident HTTP worker arms when its boot-time
+     * connect threw. Doubles from here up to
+     * {@see self::BROKER_CONNECT_RETRY_MAX_SECONDS}.
+     */
+    private const float BROKER_CONNECT_RETRY_BASE_SECONDS = 1.0;
+
+    /**
+     * phlix-hub-edge-011: ceiling on that doubling. The re-attempt is
+     * unbounded in COUNT and capped in RATE — the worker is resident for days,
+     * so a broker that returns after an hour must still be joined and no
+     * supervisor can help a child that is otherwise healthy, while a broker
+     * that never returns must cost one connect attempt per this many seconds,
+     * never a hot loop against a dead port.
+     */
+    private const float BROKER_CONNECT_RETRY_MAX_SECONDS = 30.0;
+
+    /**
      * Extensions the static-file fast path must NEVER serve (R20-03).
      *
      *  - `php`  — never hand out raw script sources through the static leg;
@@ -2588,13 +2606,16 @@ final class Application
      * (tests/Unit/ApplicationWorkerStartIsolationTest.php): production passes
      * nothing and gets the real ChannelClient calls; tests inject fakes that
      * throw on demand, because the vendor broker only fails synchronously
-     * outside a workerman event loop.
+     * outside a workerman event loop. The $schedule seam (same precedent)
+     * arms the phlix-hub-edge-011 backoff tick, so a test can advance a clock
+     * no unit run has.
      *
      * @param string                                  $channelHost    broker host
      * @param int                                     $channelPort    broker port
      * @param ContainerInterface                      $proxyContainer worker-side service container
      * @param (callable(string, int): void)|null      $connect        seam overriding ChannelClient::connect
      * @param (callable(string, callable): void)|null $subscribe      seam overriding ChannelClient::on
+     * @param (callable(float, callable): void)|null  $schedule       seam arming one backoff tick
      */
     private static function bootHttpWorkerChannels(
         string $channelHost,
@@ -2602,6 +2623,7 @@ final class Application
         ContainerInterface $proxyContainer,
         ?callable $connect = null,
         ?callable $subscribe = null,
+        ?callable $schedule = null,
     ): void {
         $connect ??= static function (string $host, int $port): void {
             ChannelClient::connect($host, $port);
@@ -2619,17 +2641,45 @@ final class Application
             /** @psalm-suppress InvalidArgument */
             ChannelClient::on($event, $handler);
         };
+        $schedule ??= static function (float $delaySeconds, callable $tick): void {
+            // One-shot: the trailing `false` is REQUIRED (house law, cf.
+            // Common/Support/WorkermanProcessReloader.php) — the backoff tick
+            // re-arms its own successor, so a persistent timer would double
+            // the attempt rate on every tick.
+            try {
+                Timer::add($delaySeconds, $tick, [], false);
+            } catch (Throwable $e) {
+                // No event loop to arm in (the master's boot path, or a unit
+                // run — see tests/Support/WorkermanTimerRuntimeControl.php for
+                // which of the two applies and why it must not be guessed).
+                // Without a timer the degraded state is permanent again — the
+                // exact defect phlix-hub-edge-011 exists to close — so this is
+                // reported loud instead of swallowed.
+                LoggerFactory::get(LogChannels::RELAY)->error(
+                    'Relay proxy: HTTP worker channel broker re-arm could not be scheduled',
+                    ['error' => $e->getMessage(), 'delay_seconds' => $delaySeconds],
+                );
+            }
+        };
 
         try {
             $connect($channelHost, $channelPort);
         } catch (Throwable $e) {
             // A dead broker must not kill the resident HTTP worker; the
             // three subscription legs below still attempt (degraded: their
-            // publishes simply never reach a listener).
+            // publishes simply never reach a listener until the re-arm
+            // below joins).
             LoggerFactory::get(LogChannels::RELAY)->error(
                 'Relay proxy: HTTP worker channel broker connect failed',
                 ['error' => $e->getMessage()],
             );
+            // phlix-hub-edge-011 (finding hub-edge-011): degraded used to be
+            // FOREVER. A worker forked while the broker was down never
+            // subscribed again, so relay-proxy replies, pending-command pushes
+            // and the federation bridge stayed silently dead for the process
+            // lifetime while /health kept answering green. The re-arm keeps
+            // trying the SAME connect seam with capped backoff.
+            self::armBrokerConnectBackoff($channelHost, $channelPort, $connect, $schedule);
         }
 
         try {
@@ -2685,6 +2735,92 @@ final class Application
                 ['error' => $e->getMessage()],
             );
         }
+    }
+
+    /**
+     * phlix-hub-edge-011 (finding hub-edge-011): keep a resident HTTP worker
+     * trying to join the channel broker until it succeeds.
+     *
+     * ## Why only the connect leg re-runs
+     *
+     * The three subscription legs are NOT re-attempted here, and must not be:
+     * `Channel\Client::on()` files its handler in a process-static map keyed
+     * by event name, and the vendor's own `onRemoteConnect()` re-sends a
+     * SUBSCRIBE frame for every event in that map the moment a connection
+     * lands. One registration per reply event is therefore exactly what a
+     * later join needs, while a second `on()` for the same event would risk a
+     * duplicate handler on a singleton bridge. What the process genuinely
+     * lacked was anyone calling `connect()` again: Workerman 5.1's
+     * `AsyncTcpConnection` carries no reconnect of its own, so a boot-time
+     * miss was terminal for the child — and `brokerConnected()` stayed false
+     * for its lifetime, which is what gates DeregisterHandler's tunnel-sever
+     * publish.
+     *
+     * ## Posture
+     *
+     * Capped exponential backoff, unbounded in attempts (see the two
+     * BROKER_CONNECT_RETRY_* constants). One log line per STATE CHANGE, never
+     * per tick: the failure that opened the degraded period is logged by the
+     * caller, and the tick that finally joins logs the recovery carrying
+     * `attempts`, so the outage is measurable after the fact. Silent
+     * intermediate ticks are deliberate — an operator greps the state change,
+     * not a heartbeat.
+     *
+     * Public + injectable per the {@see self::armMaintenanceWorker()}
+     * precedent: production arms a one-shot Workerman Timer, a test advances a
+     * fake clock through the ticks.
+     *
+     * @param string                            $channelHost broker host
+     * @param int                               $channelPort broker port
+     * @param (callable(string, int): void)     $connect     the boot seam's connect callable, so a
+     *                                                       successful retry runs the same
+     *                                                       noteBrokerConnected() bookkeeping
+     * @param (callable(float, callable): void) $schedule    arms $tick after $delaySeconds
+     * @param int                               $attempt     1-based index of the tick being armed
+     * @param float                             $delay       seconds until that tick
+     */
+    public static function armBrokerConnectBackoff(
+        string $channelHost,
+        int $channelPort,
+        callable $connect,
+        callable $schedule,
+        int $attempt = 1,
+        float $delay = self::BROKER_CONNECT_RETRY_BASE_SECONDS,
+    ): void {
+        $tick = static function () use (
+            $channelHost,
+            $channelPort,
+            $connect,
+            $schedule,
+            $attempt,
+            $delay,
+        ): void {
+            try {
+                $connect($channelHost, $channelPort);
+            } catch (Throwable) {
+                // Still degraded: no new line, because the state has not
+                // changed — only the next tick, further out.
+                self::armBrokerConnectBackoff(
+                    $channelHost,
+                    $channelPort,
+                    $connect,
+                    $schedule,
+                    $attempt + 1,
+                    min($delay * 2.0, self::BROKER_CONNECT_RETRY_MAX_SECONDS),
+                );
+
+                return;
+            }
+
+            // State change: degraded -> joined. The loop ends by simply never
+            // arming a successor.
+            LoggerFactory::get(LogChannels::RELAY)->info(
+                'Relay proxy: HTTP worker channel broker connect recovered',
+                ['attempts' => $attempt, 'host' => $channelHost, 'port' => $channelPort],
+            );
+        };
+
+        $schedule($delay, $tick);
     }
 
     /**
@@ -3257,9 +3393,15 @@ final class Application
                             }
                         },
                         static function (int $attempt, string $error): void {
-                            trigger_error(
+                            // phlix-hub-edge-025: the line belongs in the
+                            // channel logger this very scope proves
+                            // reachable. The old bare warning wrote to
+                            // whichever SAPI stderr happened to be attached,
+                            // so a reaper outage left no trace in relay.log
+                            // for an operator to grep.
+                            LoggerFactory::get(LogChannels::RELAY)->warning(
                                 'Maintenance worker failed to start: ' . $error,
-                                E_USER_WARNING,
+                                ['attempt' => $attempt],
                             );
                         },
                     );
