@@ -2757,16 +2757,26 @@ final class Application
 
             LoggerFactory::get(LogChannels::RELAY)->error(
                 'Relay proxy: HTTP worker channel broker connect failed',
-                $e instanceof Throwable
-                    // phlix-hub-edge-011 (finding hub-edge-011): degraded used
-                    // to be FOREVER. A worker forked while the broker was down
-                    // never subscribed again, so relay-proxy replies, pending-
-                    // command pushes and the federation bridge stayed silently
-                    // dead for the process lifetime while /health kept
-                    // answering green. The re-arm keeps trying the SAME connect
-                    // seam, on a capped cadence, until a join is CONFIRMED.
-                    ? ['error' => $e->getMessage()]
-                    : ['host' => $channelHost, 'port' => $channelPort, 'signal' => 'onClose'],
+                // One literal context (the ErrorCodesContractTest opaque-feed
+                // census reads the code position's FIRST token, so a ternary
+                // here registers as an untraceable new feed): the throw arm
+                // keeps its `error`, and the async-close arm says which signal
+                // fired. host/port ride both arms so the line names the broker.
+                // phlix-hub-edge-011 (finding hub-edge-011): degraded used to be
+                // FOREVER. A worker forked while the broker was down never
+                // subscribed again, so relay-proxy replies, pending-command
+                // pushes and the federation bridge stayed silently dead for the
+                // process lifetime while /health kept answering green. The
+                // re-arm keeps trying the SAME connect seam, on a capped
+                // cadence, until a join is CONFIRMED.
+                [
+                    'signal' => $e instanceof Throwable ? 'throw' : 'onClose',
+                    'error'  => $e instanceof Throwable
+                        ? $e->getMessage()
+                        : 'channel broker closed the link without a throw',
+                    'host'   => $channelHost,
+                    'port'   => $channelPort,
+                ],
             );
 
             self::armBrokerConnectBackoff(
