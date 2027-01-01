@@ -1156,6 +1156,12 @@ final class MetricsFlushServiceTest extends TestCase
         // handed back for retry.
         $this->assertSame(date('Y-m-d H:i:s', 1000), $overall[0]['params']['bucket']);
         $this->assertSame(date('Y-m-d H:i:s', 1010), $overall[1]['params']['bucket']);
-        $this->assertCount(2, $this->queriesMatching('INSERT INTO metrics_route_rollup'));
+        // S-edge-012: both undelivered route rows ride ONE batched statement
+        // (2 rows <= ROUTE_BATCH_ROWS); the redelivery law is unchanged, only
+        // the statement count is no longer per-row.
+        $routes = $this->queriesMatching('INSERT INTO metrics_route_rollup');
+        $this->assertCount(1, $routes);
+        $this->assertSame('/a', $routes[0]['params']['route_00']);
+        $this->assertSame('/b', $routes[0]['params']['route_01']);
     }
 }
