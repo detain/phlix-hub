@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit;
 
+use Channel\Client as ChannelClient;
 use Phlix\Hub\Application;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
@@ -24,6 +25,7 @@ use Phlix\Hub\Tests\Support\TempLoggerCapture;
 use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
+use ReflectionProperty;
 use RuntimeException;
 use Workerman\Timer;
 
@@ -36,11 +38,16 @@ use Workerman\Timer;
  * 'HTTP worker channel broker connect failed' once and never called
  * `connect()` again, so relay-proxy replies, pending-command pushes and the
  * federation bridge stayed dead for the process lifetime while /health kept
- * answering green. Workerman 5.1's `AsyncTcpConnection` carries no reconnect
- * of its own (measured in vendor/workerman/workerman/src/Connection/
- * AsyncTcpConnection.php: a failed `doConnect()` emits onError and returns —
- * nothing re-attempts), so the ONLY recovery path was the supervisor, and a
- * supervisor cannot help a child that looks perfectly healthy.
+ * answering green. The bare `AsyncTcpConnection` the vendor dials with carries
+ * no reconnect of its own (a failed `doConnect()` emits onError and returns);
+ * `Channel\Client::onRemoteClose()` does arm a 1 s retry, but under the hub's
+ * default Swoole loop that retry is useless — `connect()` assigns
+ * `$_remoteConnection` AFTER the close nulled it, so the static keeps a
+ * destroyed link and every later `connect()` no-ops on the vendor's own
+ * `if (self::$_remoteConnection) return;` guard (measured against closed
+ * ports; the r1 verdict carries both probe transcripts). Recovery therefore
+ * needs someone to REAP that poisoned static and re-dial on a capped cadence —
+ * the supervisor cannot help a child that looks perfectly healthy.
  *
  * These tests drive the seam {@see Application::armBrokerConnectBackoff()}
  * through the boot seam's injectable $connect/$schedule boundaries — a unit
@@ -113,13 +120,41 @@ final class ApplicationBrokerConnectBackoffTest extends TestCase
         // The broker marker is process-global; start every test from "no
         // connection in this process" so a sibling suite's note cannot leak in.
         RelayProxyProtocol::resetForTests();
+        // The vendor link static + signal callbacks are process-global too: the
+        // default $joined predicate reads $_remoteConnection, and boot WIRES
+        // $onConnect/$onClose, so a stale link or callback from a prior test
+        // would decide these assertions. Clear all three every test.
+        self::resetVendorBrokerStatics();
     }
 
     #[\Override]
     protected function tearDown(): void
     {
         RelayProxyProtocol::resetForTests();
+        self::resetVendorBrokerStatics();
         $this->stopLoggerCapture();
+    }
+
+    /**
+     * Null the vendor's `Channel\Client::$_remoteConnection` static and reset
+     * its `$onConnect`/`$onClose` callbacks to the pristine `null`.
+     *
+     * The two callback properties are typed with the vendor's undefined legacy
+     * `callback` pseudo-type, which neither an assignment of null nor a call
+     * satisfies for the analysers — the same suppression the src side carries
+     * (Application::bootHttpWorkerChannels, Relay/FederationWorker).
+     */
+    private static function resetVendorBrokerStatics(): void
+    {
+        $link = new ReflectionProperty(ChannelClient::class, '_remoteConnection');
+        $link->setAccessible(true);
+        $link->setValue(null, null);
+        /** @psalm-suppress InvalidPropertyAssignmentValue */
+        // @phpstan-ignore assign.propertyType
+        ChannelClient::$onConnect = null;
+        /** @psalm-suppress InvalidPropertyAssignmentValue */
+        // @phpstan-ignore assign.propertyType
+        ChannelClient::$onClose = null;
     }
 
     // ------------------------------------------------------------------
@@ -167,7 +202,17 @@ final class ApplicationBrokerConnectBackoffTest extends TestCase
             }
         };
 
-        $this->bootChannels(new RecordingServiceContainer(), $connect, $this->nullSubscribe());
+        $this->bootChannels(
+            new RecordingServiceContainer(),
+            $connect,
+            $this->nullSubscribe(),
+            static function () use (&$connectCalls): bool {
+                // The r1-major contract: a tick joins only when the link is
+                // CONFIRMED, and the fake's confirmation is the same condition
+                // its throwing model of failure turns off.
+                return $connectCalls >= 9;
+            },
+        );
         $this->advanceClock();
 
         self::assertSame(
@@ -193,7 +238,14 @@ final class ApplicationBrokerConnectBackoffTest extends TestCase
             }
         };
 
-        $this->bootChannels(new RecordingServiceContainer(), $connect, $this->nullSubscribe());
+        $this->bootChannels(
+            new RecordingServiceContainer(),
+            $connect,
+            $this->nullSubscribe(),
+            static function () use (&$connectCalls): bool {
+                return $connectCalls >= 3;
+            },
+        );
         $this->advanceClock();
 
         $output = $this->capturedLoggerOutput();
@@ -227,7 +279,14 @@ final class ApplicationBrokerConnectBackoffTest extends TestCase
             }
         };
 
-        $this->bootChannels(new RecordingServiceContainer(), $connect, $this->nullSubscribe());
+        $this->bootChannels(
+            new RecordingServiceContainer(),
+            $connect,
+            $this->nullSubscribe(),
+            static function () use (&$connectCalls): bool {
+                return $connectCalls >= 15;
+            },
+        );
         $this->advanceClock();
 
         $output = $this->capturedLoggerOutput();
@@ -275,6 +334,9 @@ final class ApplicationBrokerConnectBackoffTest extends TestCase
             $connect,
             $subscribe,
             $this->fakeScheduler(),
+            static function () use (&$connectCalls): bool {
+                return $connectCalls >= 4;
+            },
         );
         $this->advanceClock();
 
@@ -297,22 +359,31 @@ final class ApplicationBrokerConnectBackoffTest extends TestCase
         );
     }
 
-    public function testTheReArmRunsTheBootSeamsOwnConnectSoTheBrokerMarkerFlips(): void
+    public function testTheReArmRunsTheBootSeamsOwnConnectAndAConfirmFlipsTheBrokerMarker(): void
     {
-        // Wiring pin: the re-arm is handed the seam's $connect variable, not a
-        // fresh closure — which is what makes a successful tick run the same
-        // RelayProxyProtocol::noteBrokerConnected() bookkeeping the boot path
+        // Wiring pin: the re-arm is threaded the boot seam's $connect/$schedule
+        // callables plus the join-confirmation pair — not fresh closures — which
+        // is what makes a confirmed tick run the same
+        // RelayProxyProtocol::noteBrokerConnected() bookkeeping a healthy boot
         // runs (DeregisterHandler's tunnel-sever leg gates on that marker).
         $src = (string) file_get_contents(__DIR__ . '/../../src/Application.php');
+        // Whitespace-normalised so the pin survives PSR-12 re-wrapping of the
+        // call but still dies if the seam callables stop being threaded.
+        $flat = (string) preg_replace('/\s+/', ' ', $src);
         self::assertSame(
             1,
-            substr_count($src, 'self::armBrokerConnectBackoff($channelHost, $channelPort, $connect, $schedule);'),
-            'the backoff must be threaded the seam callable, exactly once, at the connect catch',
+            substr_count(
+                $flat,
+                'self::armBrokerConnectBackoff( $channelHost, $channelPort, $connect, $schedule, 1, '
+                . 'self::BROKER_CONNECT_RETRY_BASE_SECONDS, $joined, $confirm, );',
+            ),
+            'the backoff must be threaded the seam callables, exactly once, at the degraded entry',
         );
 
-        // Behavioural half: a connect that mirrors the production default
-        // (note on success) leaves the marker false through the outage and
-        // true the moment a tick joins.
+        // Behavioural half: the marker is latched by the CONFIRMATION, not by a
+        // connect() that merely returned — during the outage it stays false
+        // (r1 minor: the old immediate latch read TRUE through a whole outage),
+        // and it flips the moment a tick confirms a join.
         self::assertFalse(RelayProxyProtocol::brokerConnected(), 'premise: no broker in this process');
 
         $connectCalls = 0;
@@ -321,10 +392,16 @@ final class ApplicationBrokerConnectBackoffTest extends TestCase
             if ($connectCalls < 3) {
                 throw new RuntimeException('broker down');
             }
-            RelayProxyProtocol::noteBrokerConnected();
         };
 
-        $this->bootChannels(new RecordingServiceContainer(), $connect, $this->nullSubscribe());
+        $this->bootChannels(
+            new RecordingServiceContainer(),
+            $connect,
+            $this->nullSubscribe(),
+            static function () use (&$connectCalls): bool {
+                return $connectCalls >= 3;
+            },
+        );
 
         self::assertFalse(
             RelayProxyProtocol::brokerConnected(),
@@ -335,7 +412,92 @@ final class ApplicationBrokerConnectBackoffTest extends TestCase
 
         self::assertTrue(
             RelayProxyProtocol::brokerConnected(),
-            'the successful tick ran the same bookkeeping, so guarded publishers un-gate',
+            'the confirmed tick ran the same bookkeeping, so guarded publishers un-gate',
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 011 r1 major: reachability from the worker's REAL failure mode
+    // ------------------------------------------------------------------
+
+    public function testTheVendorAsyncCloseSignalArmsTheBackoffInsideALiveLoop(): void
+    {
+        // The failure the finding is about: INSIDE a live event loop the vendor
+        // never throws — a refused dial is reported asynchronously through
+        // Channel\Client::$onClose (vendor Client.php:113 wires it, :181-192
+        // emits it), which is why the boot catch that armed this backoff can
+        // never run there. So the backoff must be armed from that signal.
+        $connect = static function (string $host, int $port): void {
+            // Exactly what Channel\Client::connect() does in a loop with a dead
+            // broker: it returns. Measured under both Select and the hub's
+            // default Swoole loop against closed ports.
+        };
+
+        $this->bootChannels(new RecordingServiceContainer(), $connect, $this->nullSubscribe());
+
+        // Read the wired signal through a typed local: the vendor declares the
+        // property with the undefined legacy `callback` pseudo-type, so a
+        // direct call is unanalysable (same reason the src side annotates its
+        // assignment). @var restates it as the callable it actually holds.
+        /** @var (callable(): void)|null $closeSignal */
+        $closeSignal = ChannelClient::$onClose;
+        self::assertIsCallable(
+            $closeSignal,
+            'the HTTP worker boot must watch the vendor close signal — it is the only '
+            . 'thing a live loop reports, and without it the re-arm is unreachable',
+        );
+
+        // Be the vendor: emit the signal a dead broker actually produces.
+        $closeSignal();
+
+        self::assertSame(
+            [1.0],
+            $this->armLog,
+            'the async close arms exactly one backoff tick at the base delay',
+        );
+        self::assertSame(
+            1,
+            substr_count($this->capturedLoggerOutput(), self::CONNECT_TOKEN),
+            'and the degraded period opens with exactly one line',
+        );
+
+        // A long outage fires the close signal once per failed attempt (the
+        // vendor's own 1 s retry keeps dialling): that must not stack a chain
+        // per attempt, and must not log the degraded state per attempt either.
+        $closeSignal();
+        $closeSignal();
+
+        self::assertSame([1.0], $this->armLog, 'a repeat close while degraded arms nothing new');
+        self::assertSame(
+            1,
+            substr_count($this->capturedLoggerOutput(), self::CONNECT_TOKEN),
+            'one line per STATE CHANGE still holds when the close signal repeats',
+        );
+    }
+
+    public function testATickThatOnlyFailsToThrowDoesNotClaimARecovery(): void
+    {
+        // The other half of the same major: inside a loop "no throw" is always
+        // true, so a tick that treats it as a join trades a silent degradation
+        // for a false-green recovery. Success must be a CONFIRMED join.
+        $connect = static function (string $host, int $port): void {
+            // Never throws — and never joins: the link is not established.
+        };
+
+        Application::armBrokerConnectBackoff('127.0.0.1', 1881, $connect, $this->fakeScheduler());
+
+        $this->runOneTick();
+
+        self::assertStringNotContainsString(
+            self::RECOVERED_TOKEN,
+            $this->capturedLoggerOutput(),
+            'a tick whose connect merely returned must not report a recovery',
+        );
+        self::assertFalse(RelayProxyProtocol::brokerConnected(), 'and must not claim a broker join');
+        self::assertSame(
+            [1.0, 2.0],
+            $this->armLog,
+            'instead it stays degraded and arms the next, longer, tick',
         );
     }
 
@@ -528,16 +690,18 @@ final class ApplicationBrokerConnectBackoffTest extends TestCase
     }
 
     /**
-     * @param callable(string, int): void       $connect
-     * @param (callable(string, callable): void)|null $subscribe
+     * @param callable(string, int): void              $connect
+     * @param (callable(string, callable): void)|null  $subscribe
+     * @param (callable(): bool)|null                  $joined
      */
     private function bootChannels(
         RecordingServiceContainer $container,
         callable $connect,
         ?callable $subscribe,
+        ?callable $joined = null,
     ): void {
         $method = new ReflectionMethod(Application::class, 'bootHttpWorkerChannels');
-        $method->invoke(null, '127.0.0.1', 1881, $container, $connect, $subscribe, $this->fakeScheduler());
+        $method->invoke(null, '127.0.0.1', 1881, $container, $connect, $subscribe, $this->fakeScheduler(), $joined);
     }
 
     /**

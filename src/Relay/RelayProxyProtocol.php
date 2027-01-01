@@ -104,16 +104,22 @@ final class RelayProxyProtocol
 
     /**
      * Process-local marker: did an HTTP worker actually connect to the channel
-     * broker? Recorded by Application::bootHttpWorkerChannels() (its own
-     * connect call, and the FederationWorker sibling, are injected seams in
-     * tests, so the vendor static can carry no such marker). The default
-     * tunnel-sever publish in DeregisterHandler is guarded on this because
-     * Channel\Client::publish() outside a Workerman event loop degrades to a
-     * blocking stream_socket_client() probe (S-tunnel-19 r1 Major-1): it emits
-     * PHP warnings (fail-on-warning test suites) and writes real bytes to
-     * whatever happens to listen on the configured address. The vendor static
-     * is never read here — it keeps its own connection state for the real
-     * publish leg.
+     * broker? Recorded by Application::bootHttpWorkerChannels() ONLY on a
+     * CONFIRMED join — the vendor's async `onConnect` signal, or a backoff tick
+     * whose link reads ESTABLISHED — never merely because `Channel\Client::
+     * connect()` returned. (r1 minor: the pre-fix code latched this right after
+     * the synchronous connect() call, but inside a live event loop connect()
+     * starts the dial and returns WITHOUT throwing even against a dead broker,
+     * so the marker read TRUE through a whole outage — the exact opposite of the
+     * "did we join?" answer DeregisterHandler needs.) Its own connect call and
+     * the FederationWorker sibling are injected seams in tests, so the vendor
+     * static can carry no such marker. The default tunnel-sever publish in
+     * DeregisterHandler is guarded on this because Channel\Client::publish()
+     * outside a Workerman event loop degrades to a blocking
+     * stream_socket_client() probe (S-tunnel-19 r1 Major-1): it emits PHP
+     * warnings (fail-on-warning test suites) and writes real bytes to whatever
+     * happens to listen on the configured address. The vendor static is never
+     * read here — it keeps its own connection state for the real publish leg.
      */
     private static bool $brokerConnected = false;
 

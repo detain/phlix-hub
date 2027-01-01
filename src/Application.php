@@ -89,6 +89,8 @@ use Phlix\Hub\Http\Router;
 use Phlix\Hub\Stats\Metrics\MetricsCollector;
 use Phlix\Hub\Stats\Metrics\MetricsFlushService;
 use Psr\Container\ContainerInterface;
+use ReflectionException;
+use ReflectionProperty;
 use Throwable;
 use Workerman\Connection\TcpConnection;
 use Workerman\MySQL\Connection as MySQLConnection;
@@ -2608,7 +2610,18 @@ final class Application
      * throw on demand, because the vendor broker only fails synchronously
      * outside a workerman event loop. The $schedule seam (same precedent)
      * arms the phlix-hub-edge-011 backoff tick, so a test can advance a clock
-     * no unit run has.
+     * no unit run has. The $joined seam is the join-confirmation predicate
+     * (r1 major): inside a live loop a failed dial never throws, so "did we
+     * join?" is answered by reading the vendor link's status, never by the
+     * absence of a throw — a test injects a fake to drive that ladder.
+     *
+     * Reachability (r1 major): the phlix-hub-edge-011 backoff is armed from
+     * BOTH the synchronous catch (the only failure mode outside a loop) AND
+     * the vendor's async `Channel\Client::$onClose` signal (the only failure
+     * mode INSIDE one — the configuration the hub ships), and a recovery is
+     * logged only on a confirmed join via `$onConnect`/the tick's $joined().
+     * Degrade/join are state changes, so each logs exactly once no matter how
+     * many times the vendor fires the signal during an outage.
      *
      * @param string                                  $channelHost    broker host
      * @param int                                     $channelPort    broker port
@@ -2616,6 +2629,7 @@ final class Application
      * @param (callable(string, int): void)|null      $connect        seam overriding ChannelClient::connect
      * @param (callable(string, callable): void)|null $subscribe      seam overriding ChannelClient::on
      * @param (callable(float, callable): void)|null  $schedule       seam arming one backoff tick
+     * @param (callable(): bool)|null                 $joined         seam confirming the broker join
      */
     private static function bootHttpWorkerChannels(
         string $channelHost,
@@ -2624,13 +2638,27 @@ final class Application
         ?callable $connect = null,
         ?callable $subscribe = null,
         ?callable $schedule = null,
+        ?callable $joined = null,
     ): void {
         $connect ??= static function (string $host, int $port): void {
+            // r1 major: under the hub's default Swoole loop a failed dial
+            // leaves the vendor's `$_remoteConnection` static holding a
+            // DESTROYED connection (connect() assigns it after onRemoteClose()
+            // nulled it), and every later connect() — the vendor's own retry
+            // and our tick alike — no-ops on its
+            // `if (self::$_remoteConnection) return;` guard. Reap that poisoned
+            // static first, or the re-arm re-dials nothing forever.
+            self::reapDeadBrokerLink();
             ChannelClient::connect($host, $port);
-            // Record the successful broker join so guarded cross-process
-            // publishers (DeregisterHandler tunnel-sever leg) know a real
-            // connection exists in this process.
-            RelayProxyProtocol::noteBrokerConnected();
+            // Deliberately NO noteBrokerConnected() here: inside a live event
+            // loop connect() only STARTS the dial and returns WITHOUT throwing
+            // (measured against closed ports under both Select and Swoole).
+            // The join is confirmed asynchronously — by the vendor's onConnect
+            // signal wired below — and latching it here is what made
+            // brokerConnected() read TRUE through a whole outage (r1 minor).
+        };
+        $joined ??= static function (): bool {
+            return self::brokerLinkEstablished();
         };
         $subscribe ??= static function (string $event, callable $handler): void {
             // The vendor Channel\Client::on() docblock types its callback
@@ -2662,24 +2690,128 @@ final class Application
             }
         };
 
+        // r1 major: "degraded" and "joined" are STATE CHANGES, and the worker
+        // must report each exactly once however many signals the outage fires.
+        // $degradeState lives in this boot call — one HTTP worker, one broker
+        // link, one degraded period at a time — so no process-global flag can
+        // leak a stale "already degraded" into the next test or the next boot.
+        // It is an object (not a by-reference bool) because both static
+        // analysers narrow a by-reference `false` literal to `false` across
+        // closure boundaries and then call the recovery branch unreachable;
+        // an object property's type is the join of every write, so `->armed`
+        // reads as `bool` and the state machine analyses honestly.
+        $degradeState = new \stdClass();
+        $degradeState->armed = false;
+
+        $confirm = static function (?int $attempts) use ($degradeState, $channelHost, $channelPort): void {
+            // Record the confirmed broker join so guarded cross-process
+            // publishers (DeregisterHandler tunnel-sever leg) know a real
+            // connection exists in this process.
+            RelayProxyProtocol::noteBrokerConnected();
+
+            // Psalm analyses each closure body against the property's
+            // narrowing OUTSIDE it (literal false from the single
+            // initialiser) and so calls this guard redundant: it does not
+            // carry the `= true` write the sibling $degrade closure makes.
+            // Runtime-wise this is the whole state machine — a join after a
+            // degradation IS reachable, and is what logs the recovery.
+            /** @psalm-suppress RedundantCondition,TypeDoesNotContainType */
+            if (!$degradeState->armed) {
+                // Joined without ever having degraded: no state change to log.
+                return;
+            }
+
+            $degradeState->armed = false;
+
+            LoggerFactory::get(LogChannels::RELAY)->info(
+                'Relay proxy: HTTP worker channel broker connect recovered',
+                $attempts === null
+                    ? ['host' => $channelHost, 'port' => $channelPort]
+                    : ['attempts' => $attempts, 'host' => $channelHost, 'port' => $channelPort],
+            );
+        };
+
+        $degrade = static function (?Throwable $e) use (
+            $degradeState,
+            $channelHost,
+            $channelPort,
+            $connect,
+            $schedule,
+            $joined,
+            $confirm,
+        ): void {
+            // A dead broker must not kill the resident HTTP worker; the three
+            // subscription legs below still attempt (degraded: their publishes
+            // simply never reach a listener until the re-arm below joins).
+            // Same cross-closure narrowing as in $confirm above: psalm cannot
+            // see that $confirm's `= false` write can precede this read.
+            /** @psalm-suppress RedundantCondition,TypeDoesNotContainType */
+            if ($degradeState->armed) {
+                // Still degraded: the state has not changed, so no new line and
+                // no second chain — the vendor's own 1 s retry fires onClose
+                // once per failed dial for the whole outage.
+                return;
+            }
+
+            $degradeState->armed = true;
+
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'Relay proxy: HTTP worker channel broker connect failed',
+                $e instanceof Throwable
+                    // phlix-hub-edge-011 (finding hub-edge-011): degraded used
+                    // to be FOREVER. A worker forked while the broker was down
+                    // never subscribed again, so relay-proxy replies, pending-
+                    // command pushes and the federation bridge stayed silently
+                    // dead for the process lifetime while /health kept
+                    // answering green. The re-arm keeps trying the SAME connect
+                    // seam, on a capped cadence, until a join is CONFIRMED.
+                    ? ['error' => $e->getMessage()]
+                    : ['host' => $channelHost, 'port' => $channelPort, 'signal' => 'onClose'],
+            );
+
+            self::armBrokerConnectBackoff(
+                $channelHost,
+                $channelPort,
+                $connect,
+                $schedule,
+                1,
+                self::BROKER_CONNECT_RETRY_BASE_SECONDS,
+                $joined,
+                $confirm,
+            );
+        };
+
+        // r1 major: INSIDE a forked worker with a live event loop a dead broker
+        // never throws — the catch below cannot run there, which is why the
+        // re-arm used to be unreachable in the configuration the hub actually
+        // ships. The vendor reports that failure asynchronously through
+        // Channel\Client::$onClose (vendor/workerman/channel/src/Client.php:113
+        // wires it, :181-192 emits it) and confirms a join through
+        // $onConnect (:198-210) — the same async-truth posture
+        // Relay/FederationWorker.php:638-644 already takes at its own connect.
+        // Watching those signals is what makes the backoff reachable; the catch
+        // stays for the non-loop arm, where the vendor's blocking
+        // stream_socket_client branch DOES throw (vendor Client.php:122-128).
+        // Vendor properties are typed with the undefined legacy `callback`
+        // pseudo-type (FederationWorker precedent).
+        /** @psalm-suppress InvalidPropertyAssignmentValue */
+        // @phpstan-ignore assign.propertyType
+        ChannelClient::$onConnect = static function () use ($confirm): void {
+            $confirm(null);
+        };
+        /** @psalm-suppress InvalidPropertyAssignmentValue */
+        // @phpstan-ignore assign.propertyType
+        ChannelClient::$onClose = static function () use ($degrade): void {
+            $degrade(null);
+        };
+
         try {
             $connect($channelHost, $channelPort);
         } catch (Throwable $e) {
-            // A dead broker must not kill the resident HTTP worker; the
-            // three subscription legs below still attempt (degraded: their
-            // publishes simply never reach a listener until the re-arm
-            // below joins).
-            LoggerFactory::get(LogChannels::RELAY)->error(
-                'Relay proxy: HTTP worker channel broker connect failed',
-                ['error' => $e->getMessage()],
-            );
-            // phlix-hub-edge-011 (finding hub-edge-011): degraded used to be
-            // FOREVER. A worker forked while the broker was down never
-            // subscribed again, so relay-proxy replies, pending-command pushes
-            // and the federation bridge stayed silently dead for the process
-            // lifetime while /health kept answering green. The re-arm keeps
-            // trying the SAME connect seam with capped backoff.
-            self::armBrokerConnectBackoff($channelHost, $channelPort, $connect, $schedule);
+            // The synchronous arm only (see the vendor signals above): outside
+            // a workerman event loop the vendor's blocking connect throws, and
+            // the re-arm is armed from that throw exactly as before.
+            $degrade($e);
         }
 
         try {
@@ -2750,19 +2882,37 @@ final class Application
      * lands. One registration per reply event is therefore exactly what a
      * later join needs, while a second `on()` for the same event would risk a
      * duplicate handler on a singleton bridge. What the process genuinely
-     * lacked was anyone calling `connect()` again: Workerman 5.1's
-     * `AsyncTcpConnection` carries no reconnect of its own, so a boot-time
-     * miss was terminal for the child — and `brokerConnected()` stayed false
-     * for its lifetime, which is what gates DeregisterHandler's tunnel-sever
-     * publish.
+     * lacked was a re-dial that survives the vendor's own broken retry:
+     * `Channel\Client::onRemoteClose()` (vendor Client.php:181-192) DOES arm a
+     * 1 s `Client::connect` retry, but under the hub's default Swoole loop
+     * `connect()` re-assigns `$_remoteConnection` AFTER that close nulled it, so
+     * the static keeps a destroyed link and every later `connect()` — the
+     * vendor's retry and this tick alike — no-ops on its
+     * `if (self::$_remoteConnection) return;` guard (measured against closed
+     * ports). The production $connect seam reaps that poisoned static first, so
+     * the re-dial actually leaves a fresh socket. (r1 minor: the pre-fix text
+     * here claimed the bare `AsyncTcpConnection` "carries no reconnect" and that
+     * `brokerConnected()` "stayed false" — both were wrong: the vendor DOES
+     * retry, and the old immediate latch made the marker read TRUE through a
+     * whole outage. The marker is now latched only on a CONFIRMED join.)
+     *
+     * ## Success is a confirmed join, not a non-throw
+     *
+     * Inside a live event loop `Channel\Client::connect()` starts the dial and
+     * returns WITHOUT throwing even against a dead broker (measured under both
+     * Select and Swoole), so the old tick treated "no throw" as a join and would
+     * have logged a false recovery. A tick now succeeds only when $joined()
+     * confirms the vendor's link is ESTABLISHED; otherwise it stays degraded and
+     * arms the next, longer, tick. $onJoin runs the same noteBrokerConnected()
+     * bookkeeping a healthy boot runs.
      *
      * ## Posture
      *
      * Capped exponential backoff, unbounded in attempts (see the two
      * BROKER_CONNECT_RETRY_* constants). One log line per STATE CHANGE, never
      * per tick: the failure that opened the degraded period is logged by the
-     * caller, and the tick that finally joins logs the recovery carrying
-     * `attempts`, so the outage is measurable after the fact. Silent
+     * caller, and the tick that finally confirms a join logs the recovery
+     * carrying `attempts`, so the outage is measurable after the fact. Silent
      * intermediate ticks are deliberate — an operator greps the state change,
      * not a heartbeat.
      *
@@ -2770,14 +2920,16 @@ final class Application
      * precedent: production arms a one-shot Workerman Timer, a test advances a
      * fake clock through the ticks.
      *
-     * @param string                            $channelHost broker host
-     * @param int                               $channelPort broker port
-     * @param (callable(string, int): void)     $connect     the boot seam's connect callable, so a
-     *                                                       successful retry runs the same
-     *                                                       noteBrokerConnected() bookkeeping
-     * @param (callable(float, callable): void) $schedule    arms $tick after $delaySeconds
-     * @param int                               $attempt     1-based index of the tick being armed
-     * @param float                             $delay       seconds until that tick
+     * @param string                                   $channelHost broker host
+     * @param int                                      $channelPort broker port
+     * @param (callable(string, int): void)            $connect     the boot seam's connect callable, so a
+     *                                                              re-dial reaps the poisoned static and
+     *                                                              leaves a fresh socket
+     * @param (callable(float, callable): void)        $schedule    arms $tick after $delaySeconds
+     * @param int                                      $attempt     1-based index of the tick being armed
+     * @param float                                    $delay       seconds until that tick
+     * @param (callable(): bool)|null                  $joined      confirms the broker link is ESTABLISHED
+     * @param (callable(int): void)|null               $onJoin      runs the join bookkeeping + recovery log
      */
     public static function armBrokerConnectBackoff(
         string $channelHost,
@@ -2786,7 +2938,18 @@ final class Application
         callable $schedule,
         int $attempt = 1,
         float $delay = self::BROKER_CONNECT_RETRY_BASE_SECONDS,
+        ?callable $joined = null,
+        ?callable $onJoin = null,
     ): void {
+        $joined ??= static fn(): bool => self::brokerLinkEstablished();
+        $onJoin ??= static function (int $attempts) use ($channelHost, $channelPort): void {
+            RelayProxyProtocol::noteBrokerConnected();
+            LoggerFactory::get(LogChannels::RELAY)->info(
+                'Relay proxy: HTTP worker channel broker connect recovered',
+                ['attempts' => $attempts, 'host' => $channelHost, 'port' => $channelPort],
+            );
+        };
+
         $tick = static function () use (
             $channelHost,
             $channelPort,
@@ -2794,33 +2957,127 @@ final class Application
             $schedule,
             $attempt,
             $delay,
+            $joined,
+            $onJoin,
         ): void {
+            $threw = false;
             try {
                 $connect($channelHost, $channelPort);
             } catch (Throwable) {
-                // Still degraded: no new line, because the state has not
-                // changed — only the next tick, further out.
-                self::armBrokerConnectBackoff(
-                    $channelHost,
-                    $channelPort,
-                    $connect,
-                    $schedule,
-                    $attempt + 1,
-                    min($delay * 2.0, self::BROKER_CONNECT_RETRY_MAX_SECONDS),
-                );
+                // The synchronous arm (outside a loop the vendor's blocking
+                // connect throws). Either way the link is not up — fall through
+                // to the still-degraded branch below.
+                $threw = true;
+            }
+
+            if (!$threw && $joined()) {
+                // State change: degraded -> joined, and CONFIRMED. The loop
+                // ends by simply never arming a successor.
+                $onJoin($attempt);
 
                 return;
             }
 
-            // State change: degraded -> joined. The loop ends by simply never
-            // arming a successor.
-            LoggerFactory::get(LogChannels::RELAY)->info(
-                'Relay proxy: HTTP worker channel broker connect recovered',
-                ['attempts' => $attempt, 'host' => $channelHost, 'port' => $channelPort],
+            // Still degraded: no new line, because the state has not changed —
+            // only the next tick, further out.
+            self::armBrokerConnectBackoff(
+                $channelHost,
+                $channelPort,
+                $connect,
+                $schedule,
+                $attempt + 1,
+                min($delay * 2.0, self::BROKER_CONNECT_RETRY_MAX_SECONDS),
+                $joined,
+                $onJoin,
             );
         };
 
         $schedule($delay, $tick);
+    }
+
+    /**
+     * r1 major: is the vendor's channel-broker link actually ESTABLISHED in
+     * this process?
+     *
+     * Reads `Channel\Client::$_remoteConnection` (a protected static) and asks
+     * its public `getStatus()` — the ONLY join truth the vendor exposes without
+     * a throw, since `connect()` returns silently on failure inside a loop.
+     * A null/absent link, or a vendor whose property shape changed, reads as
+     * "not established" (fail-safe: a tick that cannot confirm stays degraded
+     * and re-arms, rather than claiming a false recovery).
+     */
+    private static function brokerLinkEstablished(): bool
+    {
+        $conn = self::remoteBrokerConnection();
+
+        return $conn instanceof TcpConnection
+            && $conn->getStatus() === TcpConnection::STATUS_ESTABLISHED;
+    }
+
+    /**
+     * r1 major: clear the vendor's `$_remoteConnection` static when it holds a
+     * dead link, so the next `Channel\Client::connect()` re-dials instead of
+     * no-opping on its `if (self::$_remoteConnection) return;` guard.
+     *
+     * Only a link already in a terminal state (CLOSING/CLOSED/ENDING) is reaped
+     * — an ESTABLISHED or still-CONNECTING link is left alone. This is the cure
+     * for the Swoole-loop poisoning the reviewer measured: the vendor's own 1 s
+     * retry is defeated because `connect()` re-assigns the static after
+     * `onRemoteClose()` nulled it, so reaping here (before our re-dial) is what
+     * lets a backoff tick actually reach a broker that came back.
+     */
+    private static function reapDeadBrokerLink(): void
+    {
+        $conn = self::remoteBrokerConnection();
+        if (!$conn instanceof TcpConnection) {
+            return;
+        }
+
+        $status = $conn->getStatus();
+        if (
+            $status === TcpConnection::STATUS_CLOSED
+            || $status === TcpConnection::STATUS_CLOSING
+            || $status === TcpConnection::STATUS_ENDING
+        ) {
+            self::clearRemoteBrokerConnection();
+        }
+    }
+
+    /**
+     * Read the vendor's protected `Channel\Client::$_remoteConnection` static.
+     *
+     * @return TcpConnection|null the broker link, or null if absent/unreadable
+     *                            (a vendor shape change reads as "no link", the
+     *                            fail-safe answer for both callers).
+     */
+    private static function remoteBrokerConnection(): ?TcpConnection
+    {
+        try {
+            $property = new ReflectionProperty(ChannelClient::class, '_remoteConnection');
+        } catch (ReflectionException) {
+            return null;
+        }
+
+        $property->setAccessible(true);
+        /** @var mixed $conn */
+        $conn = $property->getValue();
+
+        return $conn instanceof TcpConnection ? $conn : null;
+    }
+
+    /**
+     * Null the vendor's protected `Channel\Client::$_remoteConnection` static.
+     */
+    private static function clearRemoteBrokerConnection(): void
+    {
+        try {
+            $property = new ReflectionProperty(ChannelClient::class, '_remoteConnection');
+        } catch (ReflectionException) {
+            return;
+        }
+
+        $property->setAccessible(true);
+        $property->setValue(null, null);
     }
 
     /**

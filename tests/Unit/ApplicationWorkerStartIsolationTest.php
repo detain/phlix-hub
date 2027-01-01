@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit;
 
 use Phlix\Hub\Application;
+use Channel\Client as ChannelClient;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Federation\FederationPushBridge;
@@ -70,6 +71,17 @@ final class ApplicationWorkerStartIsolationTest extends TestCase
     #[\Override]
     protected function tearDown(): void
     {
+        // r1 major made the seam WATCH the vendor's async signals: driving it
+        // here assigns ChannelClient::$onConnect/$onClose process-globally, and
+        // a stale closure pointing at this class's dead fakes must not leak
+        // into a later suite that boots the real client (mirrors the reset in
+        // ApplicationBrokerConnectBackoffTest).
+        /** @psalm-suppress InvalidPropertyAssignmentValue */
+        // @phpstan-ignore assign.propertyType
+        ChannelClient::$onConnect = null;
+        /** @psalm-suppress InvalidPropertyAssignmentValue */
+        // @phpstan-ignore assign.propertyType
+        ChannelClient::$onClose  = null;
         $this->stopLoggerCapture();
     }
 
