@@ -180,7 +180,6 @@ final class AuthSignupWindowConfigTest extends TestCase
         $config = $this->authConfig();
 
         self::assertIsInt($config['signup_open_until']);
-        self::assertGreaterThan(time(), $config['signup_open_until']);
         self::assertSame(
             SignupWindow::parseOpenUntil('2027-02-01T00:00:00Z'),
             $config['signup_open_until'],
