@@ -32,8 +32,8 @@
 -- pinned to the single-column shape 'owner_user_id', which is structurally
 -- incapable of matching idx_collaborator's shape, and NON_UNIQUE = 1 keeps it
 -- from ever aiming at a UNIQUE or at PRIMARY (id).
--- tests/Unit/Migrations/LibrarySharesOwnerIndexMigrationTest.php pins that
--- distinction, and MigrationFileTest's end-state census is what fails if a
+-- tests/Unit/Migrations/DropRedundantSecondaryIndexesMigrationTest.php pins
+-- that distinction, and MigrationFileTest's end-state census is what fails if a
 -- later edit retires the wrong name.
 --
 -- WHY A NEW FILE: 009 and 064 are applied and frozen by 041's checksum law,

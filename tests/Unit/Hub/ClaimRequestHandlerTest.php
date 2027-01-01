@@ -375,7 +375,14 @@ final class ClaimRequestHandlerTest extends TestCase
         $existingClaimId = 'claim-guard-1';
         $sharedJwk = $this->validEd25519Jwk();
 
+        // The capture happens through by-reference closure binds the analyzers
+        // cannot trace, so without these @var lines both vars stay typed null
+        // and psalm calls the assertions below dead code (NoValue, psalm.dev/179).
+        // The declarations state what the mock actually writes; the assertions
+        // still do all the checking.
+        /** @var string|null $rotationSql */
         $rotationSql = null;
+        /** @var array<string, mixed>|null $rotationParams */
         $rotationParams = null;
         $db = $this->createMock(Connection::class);
         $db->method('query')->willReturnCallback(

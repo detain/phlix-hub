@@ -3136,7 +3136,14 @@ final class RelayProxyManagerTest extends TestCase
             'headers' => $floodIp,
         ]));
         self::assertCount($baseSent + 2, $sent, 'the first two unattributed requests for the IP are admitted');
-        self::assertSame([], $this->published);
+        // assertCount(0), NOT assertSame([], ...): phpstan-phpunit type-specifies
+        // the literal, narrowing the property to array{} for the rest of the
+        // method, and the publisher closure's writes below are invisible to it —
+        // every later $this->published[...] read then dies as
+        // "Offset N does not exist on array{}". Count 0 uniquely means [] for an
+        // array, so the check is identical; this is the file's existing idiom
+        // (:2992).
+        self::assertCount(0, $this->published);
 
         $manager->onRequest($this->proxyPayload([
             'request_id' => 'req-ip-3',

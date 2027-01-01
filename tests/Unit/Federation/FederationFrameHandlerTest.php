@@ -684,6 +684,10 @@ final class FederationFrameHandlerTest extends TestCase
         $ackBytes = $egressCharges[0][1];
         $ackFrames = $this->textFramesOf($conn);
         self::assertNotSame([], $ackFrames);
+        // count()-1 types as int<-1,max> for psalm, which rejects it as an
+        // array offset even though the line above proves the list is non-empty.
+        // The native assert states that fact in a form both analyzers honour.
+        assert($ackFrames !== []);
         self::assertSame(
             strlen($ackFrames[count($ackFrames) - 1]),
             $ackBytes,
