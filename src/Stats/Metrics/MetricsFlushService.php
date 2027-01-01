@@ -54,6 +54,18 @@ final class MetricsFlushService
      */
     private const int PRUNE_BATCH_SIZE = 1000;
 
+    /**
+     * Upper bound on rows ONE multi-`VALUES` route upsert carries
+     * ([H-edge-012], server-parity FLUSH_BATCH_ROWS law): the route arm's
+     * per-bucket round trips become ceil(n/50) statements per tick. The
+     * registry caps route cardinality at 200 distinct routes per bucket, so
+     * a flush never exceeds a handful of chunk statements regardless of a
+     * scanner-traffic spike.
+     *
+     * @var int
+     */
+    private const int ROUTE_BATCH_ROWS = 50;
+
     /** @var MetricsCollector Owns the registry this service drains. */
     private MetricsCollector $collector;
 
@@ -372,10 +384,27 @@ final class MetricsFlushService
     }
 
     /**
-     * Upsert the drained per-route buckets.
+     * Upsert the drained per-route buckets in chunked multi-`VALUES` batches.
      *
-     * Consumed by reference: written rows are removed so a failure leaves only
-     * the undelivered remainder for the caller's restoreRollups() hand-back.
+     * One statement per {@see ROUTE_BATCH_ROWS}-row chunk replaces the old
+     * one-round-trip-per-bucket while-loop ([H-edge-012]): a route-cardinality
+     * spike (up to the registry's 200-route cap, scanner traffic) no longer
+     * stretches the flush across 200 serial statements per 5s tick. The ODKU
+     * accumulate expressions are byte-identical to the single-row form — a
+     * batch changes no row's outcome, because the drained set is already
+     * unique on the PRIMARY KEY (bucket+method+route; worker_id is the
+     * constant 'hub-relay' per tick).
+     *
+     * Bind names carry a FIXED-WIDTH zero-padded row suffix (`:bucket_00`,
+     * `:route_49`, …): under emulated prepares a placeholder that is a strict
+     * prefix of another mis-rewrites and throws HY093, and unpadded `:x_1`
+     * would be a prefix of `:x_10` (see {@see flushOverall()} for the same
+     * trap). Equal-width suffixes keep every name prefix-free of every other.
+     *
+     * Consumed by reference: a chunk is spliced out only AFTER its statement
+     * returns, so a failure leaves the whole undelivered tail (including the
+     * failed chunk) for the caller's restoreRollups() hand-back — the same
+     * merge-back law the single-row loop enforced.
      *
      * @param array<int, array{
      *     bucket_started_at: int,
@@ -398,32 +427,41 @@ final class MetricsFlushService
         $db = ConnectionPool::getConnection(self::CONNECTION);
 
         while ($routes !== []) {
-            $key = array_key_first($routes);
-            $r   = $routes[$key];
+            $chunk = array_slice($routes, 0, self::ROUTE_BATCH_ROWS);
+
+            $rowTuples = [];
+            $params    = [];
+            foreach ($chunk as $i => $r) {
+                $s = sprintf('%02d', $i);
+                $rowTuples[] = "(:bucket_$s, :worker_id_$s, :method_$s, :route_$s,"
+                    . " :request_count_$s, :error_count_$s, :duration_ms_sum_$s, :duration_ms_max_$s)";
+                $params["bucket_$s"]          = $this->datetime($r['bucket_started_at']);
+                $params["worker_id_$s"]       = 'hub-relay';
+                $params["method_$s"]          = $r['method'];
+                $params["route_$s"]           = $r['route'];
+                $params["request_count_$s"]   = $r['request_count'];
+                $params["error_count_$s"]     = $r['error_count'];
+                $params["duration_ms_sum_$s"] = $r['duration_ms_sum'];
+                $params["duration_ms_max_$s"] = $r['duration_ms_max'];
+            }
+
             $db->query(
                 UpsertSyntax::adapt("INSERT INTO metrics_route_rollup
                  (bucket_started_at, worker_id, method, route,
                   request_count, error_count, duration_ms_sum, duration_ms_max)
-                 VALUES (:bucket, :worker_id, :method, :route,
-                         :request_count, :error_count, :duration_ms_sum, :duration_ms_max)
+                 VALUES " . implode(', ', $rowTuples) . "
                  AS new_row
                  ON DUPLICATE KEY UPDATE
                      request_count   = metrics_route_rollup.request_count + new_row.request_count,
                      error_count     = metrics_route_rollup.error_count + new_row.error_count,
                      duration_ms_sum = metrics_route_rollup.duration_ms_sum + new_row.duration_ms_sum,
                      duration_ms_max = GREATEST(metrics_route_rollup.duration_ms_max, new_row.duration_ms_max)"),
-                [
-                    'bucket'          => $this->datetime($r['bucket_started_at']),
-                    'worker_id'       => 'hub-relay',
-                    'method'          => $r['method'],
-                    'route'           => $r['route'],
-                    'request_count'   => $r['request_count'],
-                    'error_count'     => $r['error_count'],
-                    'duration_ms_sum' => $r['duration_ms_sum'],
-                    'duration_ms_max' => $r['duration_ms_max'],
-                ]
+                $params
             );
-            unset($routes[$key]);
+
+            // Consume only after the statement returned: a throw leaves this
+            // chunk in $routes for the restoreRollups() redelivery path.
+            array_splice($routes, 0, self::ROUTE_BATCH_ROWS);
         }
     }
 

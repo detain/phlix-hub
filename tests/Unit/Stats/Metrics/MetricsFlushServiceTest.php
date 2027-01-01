@@ -161,12 +161,141 @@ final class MetricsFlushServiceTest extends TestCase
         $routes = $this->queriesMatching('INSERT INTO metrics_route_rollup');
         $this->assertCount(1, $routes);
 
+        // Single-row chunk: the batched shape binds fixed-width `_00`-suffixed
+        // placeholders (S-edge-012); the ODKU accumulate law is unchanged.
         $p = $routes[0]['params'];
-        $this->assertSame(date('Y-m-d H:i:s', 1000), $p['bucket']);
-        $this->assertSame('hub-relay', $p['worker_id']);
-        $this->assertSame('POST', $p['method']);
-        $this->assertSame('/api/v1/media', $p['route']);
-        $this->assertSame(1, $p['request_count']);
+        $this->assertSame(date('Y-m-d H:i:s', 1000), $p['bucket_00']);
+        $this->assertSame('hub-relay', $p['worker_id_00']);
+        $this->assertSame('POST', $p['method_00']);
+        $this->assertSame('/api/v1/media', $p['route_00']);
+        $this->assertSame(1, $p['request_count_00']);
+    }
+
+    public function testRouteFlushChunksIntoCeilOverFiftyStatements(): void
+    {
+        // [H-edge-012] acceptance: >50 route buckets must ride ceil(n/50)
+        // multi-VALUES statements, not n per-bucket round trips — with the
+        // accumulate-ODKU expressions byte-identical on every chunk.
+        $registry  = new MetricsRegistry(10);
+        $collector = new MetricsCollector($registry, true);
+        $this->mockConnectionPool($this->mockConnection());
+
+        // 51 distinct routes in ONE bucket (bucketSeconds=10, ts=1000).
+        for ($i = 1; $i <= 51; $i++) {
+            $registry->recordRequest('GET', '/r/' . $i, 200, 5.0, 1, 2, 1000);
+        }
+
+        $this->service($collector)->flush(1, 1000);
+
+        $routes = $this->queriesMatching('INSERT INTO metrics_route_rollup');
+        $this->assertCount(2, $routes, '51 route rows at 50/chunk -> ceil(51/50) = 2 statements');
+
+        // Chunk sizes: 50 rows then 1. Each row contributes 8 named binds.
+        $this->assertCount(50 * 8, $routes[0]['params']);
+        $this->assertCount(8, $routes[1]['params']);
+
+        // Identical accumulate-ODKU semantics on every chunk statement.
+        foreach ($routes as $q) {
+            $this->assertStringContainsString(
+                'request_count   = metrics_route_rollup.request_count + new_row.request_count',
+                $q['sql'],
+            );
+            $this->assertStringContainsString(
+                'duration_ms_max = GREATEST(metrics_route_rollup.duration_ms_max, new_row.duration_ms_max)',
+                $q['sql'],
+            );
+        }
+
+        // Row 0 of chunk 1 and the tail row of chunk 2 carry the right data.
+        $this->assertSame('/r/1', $routes[0]['params']['route_00']);
+        $this->assertSame('/r/50', $routes[0]['params']['route_49']);
+        $this->assertSame('/r/51', $routes[1]['params']['route_00']);
+        $this->assertSame(
+            date('Y-m-d H:i:s', 1000),
+            $routes[0]['params']['bucket_00'],
+        );
+    }
+
+    public function testNoSuffixedRouteBindNameIsAPrefixOfAnother(): void
+    {
+        // The fixed-width zero-padded suffix law, pinned mechanically: with
+        // >10 rows in one chunk, unpadded names would give :route_1 ⊂ :route_10
+        // — the HY093 emulated-prepares trap this file's guard family exists
+        // for. Drive 11 rows and run the pairwise prefix scan over the chunk.
+        $registry  = new MetricsRegistry(10);
+        $collector = new MetricsCollector($registry, true);
+        $this->mockConnectionPool($this->mockConnection());
+
+        for ($i = 1; $i <= 11; $i++) {
+            $registry->recordRequest('GET', '/p/' . $i, 200, 5.0, 0, 0, 1000);
+        }
+
+        $this->service($collector)->flush(1, 1000);
+
+        $routes = $this->queriesMatching('INSERT INTO metrics_route_rollup');
+        $this->assertCount(1, $routes);
+
+        $keys = array_keys($routes[0]['params']);
+        foreach ($keys as $a) {
+            foreach ($keys as $b) {
+                if ($a !== $b) {
+                    $this->assertStringStartsNotWith(
+                        $a,
+                        $b,
+                        "bind param '$a' is a prefix of '$b' — breaks emulated prepares"
+                    );
+                }
+            }
+        }
+    }
+
+    public function testFailedRouteChunkRedeliversWholeBatchExactlyOnce(): void
+    {
+        // Merge-back law under batching: the chunk is spliced out only AFTER
+        // its statement returns, so a throw on the FIRST chunk hands the whole
+        // 51-row set back; the retry re-sends it in ceil(51/50) statements and
+        // no route row is redelivered twice.
+        $registry  = new MetricsRegistry(10);
+        $collector = new MetricsCollector($registry, true);
+        $registry->recordRequest('GET', '/r/1', 200, 5.0, 3, 4, 1000);
+        for ($i = 2; $i <= 51; $i++) {
+            $registry->recordRequest('GET', '/r/' . $i, 200, 5.0, 0, 0, 1000);
+        }
+
+        $state = new \stdClass();
+        $state->fail = true;
+        $db = $this->createMock(Connection::class);
+        $db->method('query')->willReturnCallback(
+            function (string $sql, array $bindings = []) use ($state): array {
+                if ($state->fail && str_contains($sql, 'metrics_route_rollup')) {
+                    throw new \RuntimeException('route batch failed');
+                }
+                $this->queries[] = ['sql' => $sql, 'params' => $bindings];
+                return [];
+            }
+        );
+        $this->mockConnectionPool($db);
+        $svc = $this->service($collector);
+
+        try {
+            $svc->flush(1, 1000);
+            $this->fail('flush must rethrow so the worker flush-timer barrier can log');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('route batch failed', $e->getMessage());
+        }
+
+        $state->fail = false;
+        $svc->flush(1, 1005);
+
+        $routes = $this->queriesMatching('INSERT INTO metrics_route_rollup');
+        // The failed tick recorded nothing (it threw before recording); the
+        // retry delivers all 51 rows in exactly two chunk statements.
+        $this->assertCount(2, $routes);
+        $this->assertCount(50 * 8, $routes[0]['params']);
+        $this->assertCount(8, $routes[1]['params']);
+        $this->assertSame('/r/1', $routes[0]['params']['route_00']);
+        $this->assertSame(1, $routes[0]['params']['request_count_00']);
+        $this->assertSame('/r/51', $routes[1]['params']['route_00']);
     }
 
     public function testConnectionRateIsZeroOnFirstFlushAndDeltaOnSecond(): void
@@ -982,7 +1111,8 @@ final class MetricsFlushServiceTest extends TestCase
         // The failed section itself IS redelivered.
         $routes = $this->queriesMatching('INSERT INTO metrics_route_rollup');
         $this->assertCount(1, $routes);
-        $this->assertSame('/a', $routes[0]['params']['route']);
+        // Batched bind names carry the fixed-width row suffix (S-edge-012).
+        $this->assertSame('/a', $routes[0]['params']['route_00']);
     }
 
     public function testPartialOverallFailureRedeliversOnlyUndeliveredBuckets(): void
