@@ -76,19 +76,53 @@ final class UserRepositoryTest extends TestCase
         self::assertNull($repo->findByEmail('nobody@example.com'));
     }
 
+    /**
+     * hub-identity-003 (S-identity-003): the WHERE clause IS the admission
+     * predicate, so it is pinned verbatim exactly like the sibling
+     * {@see self::testFindByIdReturnsUserRecord()} pin above. Nothing else in
+     * the estate re-checks the flag — `AdminMiddleware`, the controllers' own
+     * requireAdmin reads and the health readiness gate all ask "is this id an
+     * admin?" of the RETURN VALUE alone — so an arm deleted here silently
+     * admits every signed-in user to every admin surface. The real-DB twin
+     * (`tests/Integration/Auth/AdminAdmissionPredicateRealDbTest`) proves the
+     * behaviour against seeded rows; this pin keeps the statement itself from
+     * being rewritten out from under that proof.
+     */
     public function testFindAdminByIdReturnsRowWhenAdmin(): void
     {
         $db = $this->createMock(Connection::class);
-        $db->method('query')->willReturn([['id' => 'u-4', 'is_admin' => 1]]);
+        $db->expects(self::once())
+            ->method('query')
+            ->with(
+                'SELECT id, username, email, password_hash, display_name, is_admin, created_at, updated_at '
+                 . 'FROM users WHERE id = :id AND is_admin = 1',
+                ['id' => 'u-4'],
+            )
+            ->willReturn([['id' => 'u-4', 'is_admin' => 1]]);
 
         $repo = new UserRepository($db);
-        self::assertNotNull($repo->findAdminById('u-4'));
+        $row = $repo->findAdminById('u-4');
+
+        self::assertIsArray($row);
+        self::assertSame('u-4', $row['id']);
     }
 
     public function testFindAdminByIdReturnsNullWhenNotAdmin(): void
     {
+        // The null arm is the refusal, and the refusal lives in the SQL, not in
+        // a caller-side filter: pin the same statement here so the negative
+        // answer cannot be re-explained by a row that was fetched and thrown
+        // away. Against a real table the same arm is proved by
+        // AdminAdmissionPredicateRealDbTest::testFindAdminByIdRefusesASeededNonAdminRow().
         $db = $this->createMock(Connection::class);
-        $db->method('query')->willReturn([]);
+        $db->expects(self::once())
+            ->method('query')
+            ->with(
+                'SELECT id, username, email, password_hash, display_name, is_admin, created_at, updated_at '
+                 . 'FROM users WHERE id = :id AND is_admin = 1',
+                ['id' => 'u-5'],
+            )
+            ->willReturn([]);
 
         $repo = new UserRepository($db);
         self::assertNull($repo->findAdminById('u-5'));
