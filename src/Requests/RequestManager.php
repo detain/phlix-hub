@@ -868,20 +868,93 @@ class RequestManager
     }
 
     /**
+     * Row ceiling every request list carries (S-edge-031, finding
+     * phlix-hub-edge-038). No list arm and not the periodic availability
+     * sweep had a LIMIT, so every admin queue click and every sweep loaded
+     * the whole `requests` table into PHP — a table that only grows. 200 is
+     * not a new number: it is the ceiling
+     * {@see \Phlix\Hub\Hub\AuditLogRepository::find()} already clamps its
+     * `limit` filter to, so one figure governs every truncated hub list
+     * instead of each surface inventing its own.
+     */
+    public const int LIST_LIMIT_MAX = 200;
+
+    /**
+     * Page ceiling behind {@see self::LIST_LIMIT_MAX}. The OFFSET a page
+     * addresses is `page * limit`, so the page — not the product — is what
+     * gets clamped: 100 000 pages of 200 rows is twenty million rows of
+     * queue, far past any deployment this table will hold, and it keeps the
+     * multiplication a plain int instead of an overflow candidate.
+     */
+    public const int LIST_PAGE_MAX = 100_000;
+
+    /**
+     * Rows the availability sweep pulls per batch (S-edge-031). The sweep
+     * still has to see EVERY approved row, so it walks a keyset cursor in
+     * batches of this size rather than trading the finding for a silent
+     * truncation of the queue.
+     */
+    private const int SWEEP_BATCH_SIZE = 200;
+
+    /**
+     * Clamp a caller-supplied page size into `1..LIST_LIMIT_MAX`.
+     *
+     * Public because the HTTP surface must echo the EFFECTIVE page size in
+     * its envelope; one clamp shared by both sides of the seam is what keeps
+     * the advertised ceiling and the enforced one from drifting apart.
+     */
+    public static function clampListLimit(?int $limit): int
+    {
+        return $limit === null ? self::LIST_LIMIT_MAX : max(1, min(self::LIST_LIMIT_MAX, $limit));
+    }
+
+    /**
+     * Clamp a caller-supplied page index into `0..LIST_PAGE_MAX`.
+     */
+    public static function clampListPage(?int $page): int
+    {
+        return $page === null ? 0 : max(0, min(self::LIST_PAGE_MAX, $page));
+    }
+
+    /**
+     * The bounded tail every list arm ends with (S-edge-031).
+     *
+     * `%d` over two clamped ints is the whole contract: nothing
+     * caller-supplied reaches this fragment as SQL text — the same law
+     * {@see \Phlix\Hub\Hub\AuditLogRepository::find()} pins with
+     * `testLimitAndOffsetAreIntLiteralsOnly()`.
+     */
+    private static function pageClause(?int $page, ?int $limit): string
+    {
+        $rows = self::clampListLimit($limit);
+
+        return sprintf(' LIMIT %d OFFSET %d', $rows, self::clampListPage($page) * $rows);
+    }
+
+    /**
      * List pending requests, optionally restricted to one user.
      *
+     * S-edge-031: both arms are bounded. The unscoped arm is the admin queue,
+     * which was the entire pending set per click; `page`/`limit` walk the cap
+     * instead of leaving the caller to hope the table stays small.
+     *
      * @param string|null $userId Optional user UUID filter.
+     * @param int|null    $page   0-based page index; null is the first page.
+     * @param int|null    $limit  Rows to fetch, clamped to 1..LIST_LIMIT_MAX.
      *
      * @return list<RequestRow>
      */
-    public function listPendingRequests(?string $userId = null): array
+    public function listPendingRequests(?string $userId = null, ?int $page = null, ?int $limit = null): array
     {
+        $clause = self::pageClause($page, $limit);
+
         if ($userId !== null) {
             /** @var mixed $rows */
             $rows = $this->db->query(
                 'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, rejection_reason, '
                  . 'arr_item_id, created_at, updated_at FROM requests WHERE user_id = :user_id AND status = \'pending\''
-                 . "\n                 ORDER BY created_at DESC",
+                 . "\n                 ORDER BY created_at DESC"
+                 . $clause,
                 ['user_id' => $userId]
             );
         } else {
@@ -891,6 +964,7 @@ class RequestManager
                 . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests '
                 . 'WHERE status = \'pending\' ORDER BY '
                 . 'created_at DESC'
+                . $clause
             );
         }
         return $this->hydrateRequests($rows);
@@ -905,19 +979,28 @@ class RequestManager
      * fulfilled titles; the admin queue keeps the unscoped view by calling
      * with null.
      *
+     * S-edge-031: both arms carry the bounded page tail, the `available`
+     * admin queue most of all — it was the whole fulfilled history of every
+     * member on one click.
+     *
      * @param string|null $userId Optional user UUID filter.
+     * @param int|null    $page   0-based page index; null is the first page.
+     * @param int|null    $limit  Rows to fetch, clamped to 1..LIST_LIMIT_MAX.
      *
      * @return list<RequestRow>
      */
-    public function listAvailableRequests(?string $userId = null): array
+    public function listAvailableRequests(?string $userId = null, ?int $page = null, ?int $limit = null): array
     {
+        $clause = self::pageClause($page, $limit);
+
         if ($userId !== null) {
             /** @var mixed $rows */
             $rows = $this->db->query(
                 'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
                  . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests'
                  . "\n             WHERE user_id = :user_id AND status = 'available'"
-                 . "\n             ORDER BY updated_at DESC",
+                 . "\n             ORDER BY updated_at DESC"
+                 . $clause,
                 ['user_id' => $userId]
             );
 
@@ -929,6 +1012,7 @@ class RequestManager
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
             . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests '
             . 'WHERE status = \'available\' ORDER BY updated_at DESC'
+            . $clause
         );
         return $this->hydrateRequests($rows);
     }
@@ -940,14 +1024,20 @@ class RequestManager
      * this boundary, so the SQL below only ever interpolates a trusted literal
      * and the caller cannot inject an arbitrary predicate.
      *
+     * S-edge-031: the `all` arm was the worst of the family — no predicate at
+     * all, so one admin click over the whole queue read the entire table. It
+     * is bounded on the same page tail as its filtered siblings.
+     *
      * @param string $status One of 'pending', 'approved', 'available',
      *                       'rejected', 'unknown', or 'all' (no status filter).
+     * @param int|null $page  0-based page index; null is the first page.
+     * @param int|null $limit Rows to fetch, clamped to 1..LIST_LIMIT_MAX.
      *
      * @return list<RequestRow>
      *
      * @throws \InvalidArgumentException On an unknown status value.
      */
-    public function listRequestsByStatus(string $status): array
+    public function listRequestsByStatus(string $status, ?int $page = null, ?int $limit = null): array
     {
         $where = match ($status) {
             'pending', 'approved', 'available', 'rejected', 'unknown' => " WHERE status = '" . $status . "'",
@@ -960,24 +1050,70 @@ class RequestManager
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
              . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests'
              . $where . ' ORDER BY created_at DESC'
+             . self::pageClause($page, $limit)
         );
         return $this->hydrateRequests($rows);
+    }
+
+    /**
+     * One capped batch of APPROVED requests, walked by keyset cursor.
+     *
+     * This is the sweep's fetch (S-edge-031) and deliberately NOT
+     * {@see self::listRequestsByStatus()}: an OFFSET walk would let a row an
+     * earlier batch promoted out of `approved` shift the window under the
+     * next batch, so the same id could be read twice or a neighbour skipped.
+     * Ordering by the primary key and resuming at `id > :cursor` cannot: the
+     * cursor is a stored value, not a count of rows that may vanish.
+     *
+     * `id` is CHAR(36) hex, so its byte order is a total order over the set —
+     * stable, and every row is visited exactly once per walk.
+     *
+     * @param string|null $afterId Last id of the previous batch; null starts
+     *                             the walk.
+     * @param int         $limit   Rows per batch, clamped to 1..LIST_LIMIT_MAX.
+     *
+     * @return list<RequestRow>
+     */
+    public function listApprovedRequestsBatch(?string $afterId, ?int $limit = null): array
+    {
+        $rows = self::clampListLimit($limit);
+
+        $sql = 'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
+             . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests'
+             . "\n             WHERE status = 'approved'";
+        $params = [];
+
+        if ($afterId !== null) {
+            $sql .= "\n               AND id > :after_id";
+            $params['after_id'] = $afterId;
+        }
+
+        /** @var mixed $result */
+        $result = $this->db->query(
+            $sql . "\n             ORDER BY id ASC" . sprintf(' LIMIT %d', $rows),
+            $params
+        );
+
+        return $this->hydrateRequests($result);
     }
 
     /**
      * List every request belonging to a single user, regardless of status.
      *
      * @param string $userId User UUID.
+     * @param int|null $page  0-based page index; null is the first page.
+     * @param int|null $limit Rows to fetch, clamped to 1..LIST_LIMIT_MAX.
      *
      * @return list<RequestRow>
      */
-    public function listUserRequests(string $userId): array
+    public function listUserRequests(string $userId, ?int $page = null, ?int $limit = null): array
     {
         /** @var mixed $rows */
         $rows = $this->db->query(
             'SELECT id, user_id, type, tmdb_id, title, poster_url, season, episode, status, '
             . 'rejection_reason, arr_item_id, created_at, updated_at FROM requests WHERE user_id = :user_id ORDER BY '
-            . 'created_at DESC',
+            . 'created_at DESC'
+            . self::pageClause($page, $limit),
             ['user_id' => $userId]
         );
         return $this->hydrateRequests($rows);
@@ -1083,33 +1219,58 @@ class RequestManager
      */
     public function checkAvailableRequests(): array
     {
-        $approved = $this->listRequestsByStatus('approved');
-        if ($approved === []) {
+        // S-edge-031: the sweep no longer reads the approved queue into PHP in
+        // one unbounded statement. It walks {@see self::SWEEP_BATCH_SIZE} rows
+        // at a time by keyset cursor, so the whole queue is still examined —
+        // bounding the fetch must not silently truncate what the sweep sees.
+        //
+        // The batch is read BEFORE the arr backends are dialed, so the
+        // pre-existing short circuit survives: nothing approved still means
+        // no vendor call at all.
+        $batch = $this->listApprovedRequestsBatch(null, self::SWEEP_BATCH_SIZE);
+        if ($batch === []) {
             return [];
         }
 
+        // One vendor snapshot per run, not per batch: the import state is the
+        // same answer for every page and re-dialing Radarr/Sonarr per batch
+        // would turn a queue of N into N/200 round trips.
         $importedMovies = $this->importedMovieTmdbIds();
         $importedSeries = $this->importedSeriesTmdbIds();
 
         $transitioned = [];
-        foreach ($approved as $request) {
-            $tmdbId = $request['tmdb_id'];
-            if ($tmdbId <= 0) {
-                continue;
+
+        while ($batch !== []) {
+            foreach ($batch as $request) {
+                $tmdbId = $request['tmdb_id'];
+                if ($tmdbId <= 0) {
+                    continue;
+                }
+
+                $pool = match ($request['type']) {
+                    'movie' => $importedMovies,
+                    'series' => $importedSeries,
+                    default => null,
+                };
+                if ($pool === null || !isset($pool[$tmdbId])) {
+                    continue;
+                }
+
+                if ($this->markAvailable($request['id'])) {
+                    $transitioned[] = $request['id'];
+                }
             }
 
-            $pool = match ($request['type']) {
-                'movie' => $importedMovies,
-                'series' => $importedSeries,
-                default => null,
-            };
-            if ($pool === null || !isset($pool[$tmdbId])) {
-                continue;
+            // A short batch is the end of the table: the walk stops on the
+            // fetch that could not fill its LIMIT, which is what makes the
+            // cursor loop terminate without a COUNT up front.
+            if (count($batch) < self::SWEEP_BATCH_SIZE) {
+                break;
             }
 
-            if ($this->markAvailable($request['id'])) {
-                $transitioned[] = $request['id'];
-            }
+            /** @var RequestRow $lastRow */
+            $lastRow = $batch[count($batch) - 1];
+            $batch = $this->listApprovedRequestsBatch($lastRow['id'], self::SWEEP_BATCH_SIZE);
         }
 
         if ($transitioned !== []) {

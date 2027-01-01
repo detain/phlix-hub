@@ -113,7 +113,10 @@ final class RequestControllerTest extends TestCase
     {
         $this->manager->expects(self::once())
             ->method('listUserRequests')
-            ->with('u1')
+            // S-edge-031: every arm now carries the window; with no `?page`
+            // or `?limit` on the wire the controller sends the default first
+            // page at the hub ceiling.
+            ->with('u1', 0, RequestManager::LIST_LIMIT_MAX)
             ->willReturn([$this->row(['id' => 'r1', 'user_id' => 'u1'])]);
 
         $req = $this->request('GET', '/api/v1/me/requests', userId: 'u1');
@@ -134,7 +137,7 @@ final class RequestControllerTest extends TestCase
     {
         $this->manager->expects(self::once())
             ->method('listAvailableRequests')
-            ->with('u1')
+            ->with('u1', 0, RequestManager::LIST_LIMIT_MAX)
             ->willReturn([$this->row(['id' => 'r-a', 'user_id' => 'u1', 'status' => 'available'])]);
 
         $req = $this->request('GET', '/api/v1/me/requests', userId: 'u1', query: ['status' => 'available']);

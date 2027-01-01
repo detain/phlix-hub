@@ -228,6 +228,11 @@ final class RequestController
      * dialed the unscoped queue, leaking every other member's fulfilled
      * titles — it now passes the user id, the same posture as `pending`.
      *
+     * `?page=` (0-based) and `?limit=` (clamped to 1..200) select the window
+     * (S-edge-031); both are echoed back so the envelope states which page it
+     * is holding. A page that comes back with `count === limit` is not the
+     * end of the list — ask for the next one.
+     *
      * @param array<string, string> $params Path params (unused).
      */
     public function listMyRequests(Request $request, array $params): Response
@@ -241,15 +246,20 @@ final class RequestController
         $statusRaw = $request->query['status'] ?? null;
         $status = is_string($statusRaw) ? $statusRaw : null;
 
+        $page  = RequestManager::clampListPage(self::intQuery($request, 'page'));
+        $limit = RequestManager::clampListLimit(self::intQuery($request, 'limit'));
+
         $requests = match ($status) {
-            'pending'   => $this->manager->listPendingRequests($userId),
-            'available' => $this->manager->listAvailableRequests($userId),
-            default     => $this->manager->listUserRequests($userId),
+            'pending'   => $this->manager->listPendingRequests($userId, $page, $limit),
+            'available' => $this->manager->listAvailableRequests($userId, $page, $limit),
+            default     => $this->manager->listUserRequests($userId, $page, $limit),
         };
 
         return (new Response())->json([
             'requests' => $requests,
             'count'    => count($requests),
+            'page'     => $page,
+            'limit'    => $limit,
         ]);
     }
 
@@ -322,6 +332,10 @@ final class RequestController
      * (S-hub-edge-04): the admin works the whole queue; the member-facing
      * scope lives only on the `/me` routes.
      *
+     * `?page=` (0-based) and `?limit=` (clamped to 1..200) are the window
+     * (S-edge-031) and are echoed in the envelope. The `all` arm used to be a
+     * full-table read on every click; it now cannot exceed the page ceiling.
+     *
      * @param array<string, string> $params Path params (unused).
      */
     public function listAdminRequests(Request $request, array $params): Response
@@ -335,19 +349,24 @@ final class RequestController
         $statusRaw = $request->query['status'] ?? 'pending';
         $status = is_string($statusRaw) ? $statusRaw : 'pending';
 
+        $page  = RequestManager::clampListPage(self::intQuery($request, 'page'));
+        $limit = RequestManager::clampListLimit(self::intQuery($request, 'limit'));
+
         // Honour the advertised filter set: unknown values fall back to the
         // documented default (pending), every other value is executed truthfully
         // by the manager's whitelisted status lister.
         $requests = match ($status) {
-            'pending'   => $this->manager->listPendingRequests(),
-            'available' => $this->manager->listAvailableRequests(),
-            'approved', 'rejected', 'all' => $this->manager->listRequestsByStatus($status),
-            default     => $this->manager->listPendingRequests(),
+            'pending'   => $this->manager->listPendingRequests(null, $page, $limit),
+            'available' => $this->manager->listAvailableRequests(null, $page, $limit),
+            'approved', 'rejected', 'all' => $this->manager->listRequestsByStatus($status, $page, $limit),
+            default     => $this->manager->listPendingRequests(null, $page, $limit),
         };
 
         return (new Response())->json([
             'requests' => $requests,
             'count'    => count($requests),
+            'page'     => $page,
+            'limit'    => $limit,
         ]);
     }
 
@@ -498,6 +517,23 @@ final class RequestController
             return (new Response())->error(403, 'admin_required', 'Forbidden');
         }
         return null;
+    }
+
+    /**
+     * Read one query parameter as an int, or null when it is absent or not
+     * numeric (S-edge-031).
+     *
+     * Null — not zero — is the "not supplied" answer: 0 is a legitimate page
+     * index, so a coercion of a junk value to 0 would silently re-read the
+     * first page for a caller who mistyped `?page=`. The callers hand what
+     * comes back to the manager's clamps, which treat null as the default.
+     */
+    private static function intQuery(Request $request, string $key): ?int
+    {
+        /** @var mixed $raw */
+        $raw = $request->query[$key] ?? null;
+
+        return is_numeric($raw) ? (int) $raw : null;
     }
 
     /**

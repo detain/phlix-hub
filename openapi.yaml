@@ -681,6 +681,11 @@ paths:
         Admin queue. `?status=` selects the rows returned; unknown values fall
         back to `pending` (the default). `all` returns every request regardless
         of status.
+
+        The queue is PAGINATED (S-edge-031): `?page=` (0-based) and `?limit=`
+        (clamped to 1-200) select the window, and the envelope echoes the
+        effective pair beside `count`. `count === limit` means the page was
+        full, not that the queue ends there — ask for the next page.
       x-phlix-middleware: [AuthMiddleware, AdminMiddleware]
       parameters:
         - name: "status"
@@ -691,6 +696,23 @@ paths:
             type: string
             enum: ["pending", "approved", "available", "rejected", "all"]
             default: "pending"
+        - name: "page"
+          in: query
+          required: false
+          description: "0-based page index. Non-numeric or absent reads the first page."
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: "limit"
+          in: query
+          required: false
+          description: "Rows per page, clamped to 1-200 (the hub list ceiling)."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 200
       security:
         - bearerAuth: []
       responses:
@@ -3115,6 +3137,27 @@ paths:
       tags: ["Media Requests"]
       summary: "List my media requests"
       x-phlix-middleware: [AuthMiddleware]
+      parameters:
+        - name: "page"
+          in: query
+          required: false
+          description: |-
+            0-based page index (S-edge-031). Non-numeric or absent reads the
+            first page. Every arm is scoped to the caller, so the window is
+            over that member's own rows.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: "limit"
+          in: query
+          required: false
+          description: "Rows per page, clamped to 1-200 (the hub list ceiling)."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 200
       security:
         - bearerAuth: []
       responses:
@@ -6873,6 +6916,18 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/MediaRequest"
+        count:
+          type: integer
+          description: "Rows in THIS page — not the size of the whole queue."
+        page:
+          type: integer
+          minimum: 0
+          description: "The 0-based page index actually served (S-edge-031)."
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 200
+          description: "The effective page size after the 1-200 clamp."
       additionalProperties: true
     LibraryShare:
       type: object
