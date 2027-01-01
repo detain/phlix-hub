@@ -316,6 +316,7 @@
         "tests/Unit/Mcp/PlaybackControlToolTest.php": 0.047,
         "tests/Unit/Mcp/WorkermanStreamTimersTest.php": 0.001,
         "tests/Unit/Migrations/AuthTokenSessionsCleanupMigrationTest.php": 0.002,
+        "tests/Unit/Migrations/DropRedundantSecondaryIndexesMigrationTest.php": 0.002,
         "tests/Unit/Migrations/DropSharedLibrariesMigrationTest.php": 0.011,
         "tests/Unit/Migrations/DropVestigialDeadColumnsMigrationTest.php": 0.022,
         "tests/Unit/Migrations/FederationSessionReapIndexMigrationTest.php": 0.002,

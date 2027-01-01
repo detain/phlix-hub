@@ -12,6 +12,53 @@ date. Deviations already in the history below are recorded, not rewritten, in th
 
 ## [Unreleased]
 
+### Fixed [S-edge-008] — Guarded DROP INDEX migrations retire four redundant secondary keys — 2027-01-01
+
+- Findings phlix-hub-edge-008 / -034 / -035. Three forward migrations drop
+  secondary indexes that duplicate a left prefix of a key they sit beside, or
+  serve no query at all — each under the 054/058 replay-safe shape guard
+  (probe `information_schema.STATISTICS` for the column set under
+  `NON_UNIQUE = 1`, DROP under whatever real name answers to the shape, else a
+  `SELECT 0` no-op), so a fresh install and a migrated database reach the same
+  end state and a checksum-repair re-run never dies on errno 1091.
+- **075 — the two 033 telemetry rollups.** `idx_metrics_rollup_bucket` sits
+  under `PRIMARY KEY (bucket_started_at, worker_id)` and
+  `idx_metrics_route_rollup_bucket` under `PRIMARY KEY (bucket_started_at,
+  worker_id, method, route)`. Both are strict left prefixes, so every 5-second
+  `MetricsFlushService` upsert and every `pruneRollupsBounded` DELETE maintains
+  a second copy of the bucket key for a read plan the clustered PK already
+  serves. `MetricsVocabularyParityTest` reads 033's DDL TEXT (the names stay
+  what the chain creates) and the live retention/window queries ride the PK
+  prefix — both proven by `DropRedundantSecondaryIndexesRealDbTest`.
+- **076 — `library_shares.idx_owner`.** 064's
+  `uk_library_share_server_scoped (owner_user_id, …)` starts at `owner_user_id`,
+  so 009's standalone `idx_owner` is now a redundant prefix and its FK
+  requirement is met by the unique key. `idx_collaborator` is explicitly NOT
+  dropped — `collaborator_user_id` is the unique's SECOND column, so no prefix
+  orders it and the "shared with me" listing genuinely needs its own key; the
+  probe is pinned to the single-column `owner_user_id` shape, structurally
+  incapable of matching the collaborator key.
+- **077 — `audit_logs.idx_session_id`.** A ~1020-byte VARCHAR(255) key no
+  reader uses: `AuditLogRepository::find()` filters only
+  event/user_id/resource/action/success/created_at (its `FILTER_FRAGMENTS`
+  allow-list has no `session_id` predicate), and the retention sweep deletes on
+  `created_at`. The `session_id` COLUMN stays as provenance — only the index
+  goes.
+- **Census rotated 7→6.** `MigrationFileTest`'s grandfathered generic-name list
+  drops `009_library_shares.sql → idx_owner`, and the mechanism that lets a
+  frozen file's legacy key leave the count without editing the file is a new
+  `LEGACY_GENERIC_INDEX_RETIREMENTS` roster: a name cannot leave the census by
+  assertion — `testEveryRecordedIndexRetirementIsBackedByAForwardDrop` checks
+  each retirement names a real later migration whose probe targets exactly that
+  table + `NON_UNIQUE = 1` + column shape and carries a `DROP INDEX`.
+- Tests: `DropRedundantSecondaryIndexesMigrationTest` (static pins on all three
+  files' headers, both guard arms, the least-privilege envelope, the
+  idx_collaborator carve-out and the audit-column-stays/reader-doesn't-exist
+  proofs) and `DropRedundantSecondaryIndexesRealDbTest` (migrated + fresh
+  end-state absence, both replay arms, EXPLAIN prefix-plan assertions, the
+  surviving keys and the satisfied FK). `test-durations.json` hand-blessed for
+  the new Unit file per the S468 DurationCacheTracksSuiteTest law.
+
 ### Fixed [S-identity-009] — The reset log line is a correlation handle; the operator's fetch moves to `bin/phlix reset:peek` — 2026-12-31
 
 - Finding hub-identity-009. The delivery path of a self-service reset secret

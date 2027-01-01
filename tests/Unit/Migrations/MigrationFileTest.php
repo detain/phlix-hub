@@ -31,14 +31,26 @@ final class MigrationFileTest extends TestCase
      * The applied files cannot be fixed: 041 froze every migration's checksum,
      * so the cure is a closed grandfather list — these exact (file, name) pairs
      * pass; everything else must follow the convention. The list SHRINKS only
-     * when a cleanup migration renames a legacy index on a table it touches
-     * anyway (delete the entry in the same commit and lower the census), and is
-     * NEVER extended for a new migration.
+     * when a cleanup migration renames a legacy index forward, or drops it
+     * outright behind an information_schema shape probe (delete the entry in
+     * the same commit and lower the census), and is NEVER extended for a new
+     * migration.
+     *
+     * A DROP leaves the creating file byte-frozen, so the name is still there
+     * in the file's own DDL: what the list and the census count is the names
+     * the chain's END STATE still carries. The pair is recorded in
+     * {@see LEGACY_GENERIC_INDEX_RETIREMENTS}, and a name cannot leave the
+     * census by assertion — the retirement must name a real later migration
+     * that probes and drops that column shape, which
+     * {@see self::testEveryRecordedIndexRetirementIsBackedByAForwardDrop}
+     * checks. The roster is keyed by CREATING file, so a retirement excuses the
+     * legacy name that file shipped and nothing else: a fresh migration minting
+     * a bare generic name is still an unlisted violation in the per-file guard.
      *
      * @var array<string, list<string>>
      */
     private const LEGACY_GENERIC_INDEX_NAMES = [
-        '009_library_shares.sql' => ['idx_collaborator', 'idx_owner'],
+        '009_library_shares.sql' => ['idx_collaborator'],
         '010_invite_links.sql' => ['idx_owner'],
         '011_media_requests.sql' => ['idx_status'],
         '028_federation.sql' => ['idx_status', 'idx_user'],
@@ -46,12 +58,39 @@ final class MigrationFileTest extends TestCase
     ];
 
     /**
-     * Total number of grandfathered names above. Fixed census: any movement is
-     * loud in review. Downward only, in lockstep with a rename cleanup — a new
-     * generic name landing (with or without an allow-list edit) reddens the
-     * census and the per-file guard.
+     * Generic names the chain RETIRES forward, keyed by the file that creates
+     * them, each entry naming the migration that drops the index plus the exact
+     * column shape that migration probes.
+     *
+     * This is how a grandfathered name dies without touching a frozen file.
+     * The library_shares case (phlix-hub-edge-034): 064's server-scoped UNIQUE
+     * starts at owner_user_id, so 009's standalone `idx_owner` is a strict left
+     * prefix of it and 076 drops it under the 054/058 shape guard. Keyed by
+     * creating file on purpose — a retirement excuses the name THAT file
+     * shipped and nothing else, so a fresh `idx_owner` minted by some later
+     * migration is still an unlisted violation.
+     *
+     * @var array<string, array<string, array{by: string, table: string, columns: string}>>
      */
-    private const LEGACY_GENERIC_INDEX_CENSUS = 7;
+    private const LEGACY_GENERIC_INDEX_RETIREMENTS = [
+        '009_library_shares.sql' => [
+            'idx_owner' => [
+                'by' => '076_drop_redundant_library_shares_owner_index.sql',
+                'table' => 'library_shares',
+                'columns' => 'owner_user_id',
+            ],
+        ],
+    ];
+
+    /**
+     * Total number of grandfathered names the chain still carries. Fixed
+     * census: any movement is loud in review. Downward only, in lockstep with a
+     * rename or a shape-probed drop recorded in
+     * {@see LEGACY_GENERIC_INDEX_RETIREMENTS} — a new generic name landing
+     * (with or without an allow-list edit) reddens the census and the per-file
+     * guard.
+     */
+    private const LEGACY_GENERIC_INDEX_CENSUS = 6;
 
     /**
      * @return list<array{0: string}>
@@ -132,6 +171,9 @@ final class MigrationFileTest extends TestCase
             '072_drop_vestigial_dead_columns.sql',
             '073_identity_index_sweep.sql',
             '074_users_is_admin_index.sql',
+            '075_drop_redundant_rollup_bucket_indexes.sql',
+            '076_drop_redundant_library_shares_owner_index.sql',
+            '077_drop_redundant_audit_session_index.sql',
         ];
 
         $files = array_map('basename', glob(self::MIGRATIONS_DIR . '/*.sql') ?: []);
@@ -320,18 +362,42 @@ final class MigrationFileTest extends TestCase
         $name = basename($file);
         $unscoped = self::unscopedIndexNames($contents);
         $grandfathered = self::LEGACY_GENERIC_INDEX_NAMES[$name] ?? [];
+        $carried = self::carriedGenericNames($name, $unscoped);
 
         self::assertSame(
             $grandfathered,
-            $unscoped,
-            $name . ' un-scoped index-name set ' . json_encode($unscoped)
+            $carried,
+            $name . ' un-scoped index-name set ' . json_encode($carried)
                 . ' does not match the closed grandfather list ' . json_encode($grandfathered)
                 . ' — index names must carry their table (idx_<table>_<cols>, uq_<table>_<cols>; '
                 . 'see the ix_/uk_ shapes in 002-005). A listed name missing on disk means a rename '
                 . 'cleanup forgot to delete the entry; a name not listed means a generic name '
-                . 'landed — only a cleanup migration that renames a grandfathered index forward '
-                . 'may move the list (entry + census together).',
+                . 'landed — only a cleanup migration that renames or shape-drops a grandfathered '
+                . 'index forward may move the list (entry + census together, and a shape-drop must '
+                . 'be recorded in LEGACY_GENERIC_INDEX_RETIREMENTS).',
         );
+    }
+
+    /**
+     * The generic names a file still puts the chain on the hook for: everything
+     * it mints un-scoped, minus the ones a forward migration retires. A retired
+     * name is EXCUSED from the allow-list and the census (that is how a frozen
+     * file's legacy key leaves the count without the file being touched), but
+     * only while {@see self::testEveryRecordedIndexRetirementIsBackedByAForwardDrop}
+     * proves a real later migration probes and drops exactly that shape.
+     *
+     * @param list<string> $unscoped names this file mints that fail the convention
+     *
+     * @return list<string>
+     */
+    private static function carriedGenericNames(string $creatingFile, array $unscoped): array
+    {
+        $retired = array_keys(self::LEGACY_GENERIC_INDEX_RETIREMENTS[$creatingFile] ?? []);
+
+        return array_values(array_filter(
+            $unscoped,
+            static fn (string $n): bool => !in_array($n, $retired, true),
+        ));
     }
 
     /**
@@ -346,7 +412,7 @@ final class MigrationFileTest extends TestCase
         foreach (self::migrationFileProvider() as [$file]) {
             $contents = file_get_contents($file);
             self::assertNotFalse($contents);
-            $found += count(self::unscopedIndexNames($contents));
+            $found += count(self::carriedGenericNames(basename($file), self::unscopedIndexNames($contents)));
         }
 
         self::assertSame(
@@ -354,8 +420,85 @@ final class MigrationFileTest extends TestCase
             $found,
             'grandfathered generic index-name census moved: ' . $found . ' names on disk vs '
                 . self::LEGACY_GENERIC_INDEX_CENSUS . ' pinned. Shrink-only — a cleanup migration '
-                . 'that renames a legacy index forward lowers both the list and this number in the '
-                . 'same commit; any other movement means a new generic name landed.',
+                . 'that renames or shape-drops a legacy index forward lowers both the list and this '
+                . 'number in the same commit (a shape-drop also gains a '
+                . 'LEGACY_GENERIC_INDEX_RETIREMENTS row); any other movement means a new generic '
+                . 'name landed.',
+        );
+    }
+
+    /**
+     * A grandfathered name may leave the census by a forward DROP only when a
+     * real later migration actually performs that drop, behind an
+     * information_schema shape probe aimed at exactly the retired column set.
+     *
+     * This is the anti-fabrication guard for the retirement mechanism: without
+     * it, deleting an allow-list entry and bumping the census DOWN would look
+     * like a legitimate cleanup while the legacy index stayed on every live
+     * database. Each retirement row is checked against the named migration's
+     * text — the probe's TABLE_NAME, its NON_UNIQUE = 1 filter, and its
+     * GROUP_CONCAT column shape must all match what the row claims to drop.
+     */
+    public function testEveryRecordedIndexRetirementIsBackedByAForwardDrop(): void
+    {
+        $diskNames = [];
+        foreach (self::migrationFileProvider() as [$file]) {
+            $contents = file_get_contents($file);
+            self::assertNotFalse($contents);
+            $diskNames[basename($file)] = self::unscopedIndexNames($contents);
+        }
+
+        foreach (self::LEGACY_GENERIC_INDEX_RETIREMENTS as $creatingFile => $retirements) {
+            self::assertArrayHasKey(
+                $creatingFile,
+                $diskNames,
+                'a retirement is recorded for ' . $creatingFile . ' which is not a migration on disk',
+            );
+
+            foreach ($retirements as $indexName => $drop) {
+                self::assertContains(
+                    $indexName,
+                    $diskNames[$creatingFile],
+                    $creatingFile . ' carries no generic name ' . $indexName
+                        . ' to retire — the retirement row is stale and must be deleted',
+                );
+
+                $dropPath = self::MIGRATIONS_DIR . '/' . $drop['by'];
+                $dropSql = file_get_contents($dropPath);
+                self::assertNotFalse(
+                    $dropSql,
+                    'retirement ' . $indexName . ' names a missing migration: ' . $drop['by'],
+                );
+
+                self::assertStringContainsString(
+                    "AND TABLE_NAME = '" . $drop['table'] . "'",
+                    $dropSql,
+                    $drop['by'] . ' retires ' . $indexName . ' but never probes table ' . $drop['table'],
+                );
+                self::assertStringContainsString(
+                    'AND NON_UNIQUE = 1',
+                    $dropSql,
+                    $drop['by'] . ' retires ' . $indexName . ' without the NON_UNIQUE = 1 filter'
+                        . ' that keeps the probe from ever aiming at a UNIQUE or the PRIMARY key',
+                );
+                self::assertStringContainsString(
+                    "GROUP_CONCAT(COLUMN_NAME ORDER BY COLUMN_NAME) = '" . $drop['columns'] . "'",
+                    $dropSql,
+                    $drop['by'] . ' retires ' . $indexName . ' but its shape probe is not exactly ('
+                        . $drop['columns'] . ')',
+                );
+                self::assertMatchesRegularExpression(
+                    '/DROP INDEX/i',
+                    $dropSql,
+                    $drop['by'] . ' is recorded as retiring ' . $indexName . ' but contains no DROP INDEX',
+                );
+            }
+        }
+
+        self::assertNotSame(
+            [],
+            self::LEGACY_GENERIC_INDEX_RETIREMENTS,
+            'the retirement roster must not be vacuously empty',
         );
     }
 
