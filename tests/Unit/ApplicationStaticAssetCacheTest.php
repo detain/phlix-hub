@@ -450,11 +450,66 @@ final class ApplicationStaticAssetCacheTest extends TestCase
         }
     }
 
+    /**
+     * phlix-hub-once-091 (S-once-021): Vite hashes IMPORTED images with the
+     * same dash-glued 7-8 char tail as chunks (`logo-DeZOGC0--DAyU1OvF.svg`),
+     * but the classifier's extension set stopped at js/css/fonts, so every
+     * content-hashed icon fell to the revalidating shape — a conditional
+     * round-trip per repeat visit. The image set now shares the immutable
+     * class; a hand-named image (no hash tail) and the {7,8} boundary stay
+     * revalidatable exactly as before.
+     */
+    public function testIsHashedAssetPathMatchesContentHashedImageNames(): void
+    {
+        $hashed = [
+            '/assets/app/assets/logo-DeZOGC0--DAyU1OvF.svg',
+            '/assets/app/assets/icon-6fWv1k7M.png',
+            '/assets/app/assets/photo-aB3dE5gF.jpeg',
+            '/assets/app/assets/hero-ZYXWVUTS.jpg',
+            '/assets/app/assets/spinner-abcdefgh.gif',
+            '/assets/app/assets/field-Ab3Cd5Ef.webp',
+            '/assets/app/assets/bg-xY7wP3qR.avif',
+        ];
+        foreach ($hashed as $path) {
+            $this->assertTrue(Application::isHashedAssetPath($path), $path);
+        }
+
+        $plain = [
+            // Hand-named image, no hash tail — must keep revalidating.
+            '/assets/app/logo.png',
+            // Final dash segment is 10 chars — outside the {7,8} boundary.
+            '/assets/app/assets/photo-abcdefghij.png',
+            // The map arm refuses: an image `.map` is not a cacheable icon.
+            '/assets/app/assets/logo-DeZOGC0--DAyU1OvF.svg.map',
+        ];
+        foreach ($plain as $path) {
+            $this->assertFalse(Application::isHashedAssetPath($path), $path);
+        }
+    }
+
     public function testHashedAssetPathCensusOverCommittedBundle(): void
     {
         $publicRoot = dirname(__DIR__, 2) . '/public';
         $assetsDir = $publicRoot . '/assets/app/assets';
-        $hashedExtensions = ['js', 'mjs', 'css', 'woff', 'woff2', 'ttf', 'otf'];
+        // S-once-021: images join the census — a future regen that emits
+        // hashed .svg/.png/... output is enforced immutable, and a plain-
+        // named image slipping into the build dir is convicted here.
+        $hashedExtensions = [
+            'js',
+            'mjs',
+            'css',
+            'woff',
+            'woff2',
+            'ttf',
+            'otf',
+            'svg',
+            'png',
+            'jpg',
+            'jpeg',
+            'gif',
+            'webp',
+            'avif',
+        ];
 
         $walked = 0;
         $iterator = new \RecursiveIteratorIterator(
@@ -597,6 +652,136 @@ final class ApplicationStaticAssetCacheTest extends TestCase
         $this->assertStringContainsString('Cache-Control: public, max-age=31536000, immutable', $wire);
         $this->assertStringNotContainsString('ETag:', $wire);
         $this->assertStringContainsString('Content-Type: application/javascript', $wire);
+    }
+
+    /**
+     * S-once-021: the wire shape for a content-hashed image. No .svg/.png is
+     * committed under public/assets/app/ today (the S253 gate pins the
+     * bundle to a fresh `npm run build`, so the lane must NOT add files
+     * there), which is why the proof runs on temp files through the real
+     * fast-path builder: immutable Cache-Control, image MIME, no validators.
+     */
+    public function testHashedImageWireCarriesImmutableClassAndImageMime(): void
+    {
+        $tmpDir = $this->makeTempAssetDir();
+
+        try {
+            foreach (['svg' => 'image/svg+xml', 'png' => 'image/png'] as $ext => $mime) {
+                $name = 'icon-DeZOGC0--DAyU1OvF.' . $ext;
+                $file = $this->tempAssetShape($tmpDir . '/' . $name, str_repeat('x', 2048));
+                $wire = (string) Application::buildStaticFastPathResponse(
+                    'body',
+                    '/assets/app/assets/' . $name,
+                    $file,
+                    null,
+                    null,
+                );
+
+                $this->assertStringContainsString('HTTP/1.1 200 OK', $wire);
+                $this->assertStringContainsString(
+                    'Cache-Control: public, max-age=31536000, immutable',
+                    $wire,
+                );
+                $this->assertStringNotContainsString('ETag:', $wire);
+                $this->assertStringContainsString('Content-Type: ' . $mime . "\r\n", $wire);
+                // The identity leg is file-backed, and Workerman's withFile()
+                // appends its own Last-Modified at encode time — so the
+                // validator-free law is pinned at the pure decision seam (the
+                // gzip tier pins it on the wire in the HUB-S40 test).
+                $decision = Application::computeStaticCacheDecision(
+                    $mime,
+                    true,
+                    $file['mtime'],
+                    $file['size'],
+                    null,
+                    null,
+                );
+                $this->assertSame(200, $decision['status']);
+                $this->assertArrayNotHasKey('Last-Modified', $decision['headers']);
+                $this->assertArrayNotHasKey('ETag', $decision['headers']);
+            }
+        } finally {
+            $this->removeTempAssetDir($tmpDir);
+        }
+    }
+
+    /**
+     * The gzip tier follows the extension law, not the cache class: a hashed
+     * .svg is text-typed and compresses; a hashed .png is already packed and
+     * must stay identity with no `Vary` fork (HUB-39 posture).
+     */
+    public function testHashedSvgIsGzippedWhileHashedPngStaysIdentity(): void
+    {
+        $tmpDir = $this->makeTempAssetDir();
+
+        try {
+            $svgName = 'logo-DeZOGC0--DAyU1OvF.svg';
+            $svg = $this->tempAssetShape(
+                $tmpDir . '/' . $svgName,
+                '<svg>' . str_repeat('<rect/>', 300) . '</svg>',
+            );
+            $wire = (string) Application::buildStaticFastPathResponse(
+                'body',
+                '/assets/app/assets/' . $svgName,
+                $svg,
+                null,
+                null,
+                'gzip',
+            );
+            $this->assertStringContainsString("Content-Encoding: gzip\r\n", $wire);
+            $this->assertStringContainsString("Vary: Accept-Encoding\r\n", $wire);
+            $this->assertStringContainsString('immutable', $wire);
+
+            $pngName = 'logo-DeZOGC0--DAyU1OvF.png';
+            $png = $this->tempAssetShape($tmpDir . '/' . $pngName, str_repeat('x', 2048));
+            $wire = (string) Application::buildStaticFastPathResponse(
+                'body',
+                '/assets/app/assets/' . $pngName,
+                $png,
+                null,
+                null,
+                'gzip',
+            );
+            $this->assertStringNotContainsString('Content-Encoding', $wire);
+            $this->assertStringNotContainsString('Vary:', $wire);
+            $this->assertStringContainsString(
+                'Cache-Control: public, max-age=31536000, immutable',
+                $wire,
+            );
+        } finally {
+            $this->removeTempAssetDir($tmpDir);
+        }
+    }
+
+    private function makeTempAssetDir(): string
+    {
+        $dir = sys_get_temp_dir() . '/phlix_once021_' . uniqid('', true);
+        $this->assertTrue(mkdir($dir));
+
+        return $dir;
+    }
+
+    /**
+     * @return array{real: string, mtime: int, size: int}
+     */
+    private function tempAssetShape(string $real, string $body): array
+    {
+        $this->assertIsInt(file_put_contents($real, $body));
+        clearstatcache();
+        $size = filesize($real);
+        $mtime = filemtime($real);
+        $this->assertIsInt($size);
+        $this->assertIsInt($mtime);
+
+        return ['real' => $real, 'mtime' => $mtime, 'size' => $size];
+    }
+
+    private function removeTempAssetDir(string $dir): void
+    {
+        foreach (glob($dir . '/*') ?: [] as $f) {
+            $this->assertTrue(unlink($f));
+        }
+        $this->assertTrue(rmdir($dir));
     }
 
     public function testConditionalGetStillAnswers304OnNonHashedAsset(): void

@@ -495,6 +495,10 @@ final class Application
      * segment is exactly 7-8 chars classifies immutable too; the assets/
      * tree is Vite-owned by the SPA-rebuild law, and the misclassification
      * cost is revalidation latency on a name a human would have made longer.
+     * S-once-021 (phlix-hub-once-091): Vite hashes imported IMAGES with the
+     * same dash-glued tail, so svg/png/jpg/jpeg/gif/webp/avif join the
+     * immutable class; the boundary note above applies to image names
+     * identically.
      */
     public static function isHashedAssetPath(string $path): bool
     {
@@ -502,7 +506,9 @@ final class Application
             return true;
         }
 
-        return preg_match('/-[A-Za-z0-9_-]{7,8}\.(?:js|mjs|css|woff2?|ttf|otf)$/', $path) === 1;
+        $viteHashedExts = 'js|mjs|css|woff2?|ttf|otf|svg|png|jpe?g|gif|webp|avif';
+
+        return preg_match('/-[A-Za-z0-9_-]{7,8}\.(?:' . $viteHashedExts . ')$/', $path) === 1;
     }
 
     /**
