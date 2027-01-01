@@ -229,6 +229,36 @@ printf '%s\n' 'HUB_HTTP_HEADER_TIMEOUT_SECONDS=15' 'HUB_RELAY_SESSION_RETENTION_
 sudo systemctl restart phlix-hub
 ```
 
+## 6. Maintenance worker: bounded re-arm, then a visible death
+
+The reaper/timer subsystem (`phlix-hub-maintenance`) runs as its own worker
+child. At child start it builds its container and arms its timers; if that
+arm throws, the child now re-tries up to **3 attempts, 2 s apart**, inside
+the same process — a DB blip or a half-restored `/etc` during a deploy
+clears with no re-fork at all.
+
+A spent budget is **fatal on purpose**: the child logs the give-up and dies
+non-zero, Workerman's master logs `worker[phlix-hub-maintenance:…] exit with
+status …` and re-forks it, and each new child gets a fresh budget. (Before
+this posture the child warned once and idled forever with the reapers dead —
+alive to every supervisor, dead to the work.) The visibility net stays too:
+`/health` answers 503 once no sweep completes inside 180 s (S312).
+
+Grep the death, not the noise:
+
+```bash
+journalctl -u phlix-hub | grep 'Maintenance worker failed to start'   # per-attempt warning
+journalctl -u phlix-hub | grep 'arm budget exhausted'                  # the give-up (child dies after this)
+journalctl -u phlix-hub | grep 'exit with status'                      # the master's re-fork line
+curl -fsS localhost:8800/health | grep -A4 maintenance                 # live sweep status
+```
+
+**Recovery command:** the child self-heals by re-fork as soon as the arm
+dependency returns; nothing to run. If the give-up keeps repeating, fix the
+cause the warning names (usually the DB) and `sudo systemctl restart
+phlix-hub` to re-arm the whole set immediately instead of waiting for the
+next re-fork cycle.
+
 ## Reading the posture back
 
 ```bash

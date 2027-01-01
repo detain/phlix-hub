@@ -151,6 +151,26 @@ final class Application
     private const int MAINTENANCE_RETRY_AFTER_SECONDS = 60;
 
     /**
+     * phlix-hub-once-087 (S-once-030): how many times a maintenance-worker
+     * child may attempt its arm (container build + timer start) before it
+     * gives up and dies non-zero so Workerman's master re-forks it (and the
+     * death is visible: `monitorWorkersForLinux()` only logs children whose
+     * wait status is non-zero). Three covers the transient shape — a DB
+     * blip or a half-restored /etc during a deploy clears inside seconds —
+     * while bounding the worst-case re-fork period at
+     * (MAX-1) x RETRY + arm time per child.
+     */
+    private const int MAINTENANCE_ARM_MAX_ATTEMPTS = 3;
+
+    /**
+     * phlix-hub-once-087 (S-once-030): seconds to wait between re-arm
+     * attempts inside the one child. A plain blocking sleep is correct
+     * here: this child has no event loop yet worth sharing — the arm that
+     * failed is the only thing it was going to run.
+     */
+    private const int MAINTENANCE_ARM_RETRY_SECONDS = 2;
+
+    /**
      * Extensions the static-file fast path must NEVER serve (R20-03).
      *
      *  - `php`  — never hand out raw script sources through the static leg;
@@ -3217,26 +3237,32 @@ final class Application
                     $serverConfig
                 ): void {
                     // R14-01/R16-01: FIRST statement, outside the best-effort
-                    // try below — an undelivered hook mask must kill this child
+                    // arm below — an undelivered hook mask must kill this child
                     // loudly, never idle behind 'Maintenance worker failed to
                     // start' (mirrors the server S433 rethrow-before-warning law).
                     CoroutineHooks::apply($serverConfig);
-                    try {
-                        // Built inside the fork so the child owns its own DB/HTTP state.
-                        $container = \Phlix\Hub\Common\Container\ContainerFactory::create($serverConfig);
-                        /** @var \Phlix\Hub\MaintenanceWorker|null $maintenance */
-                        $maintenance = $container->get(\Phlix\Hub\MaintenanceWorker::class);
-                        if ($maintenance instanceof \Phlix\Hub\MaintenanceWorker) {
-                            $maintenance->start($container);
-                        }
-                    } catch (\Throwable $e) {
-                        // Guard the fork: log and idle rather than exit, so a build
-                        // failure can't put the worker into a tight re-fork loop.
-                        trigger_error(
-                            'Maintenance worker failed to start: ' . $e->getMessage(),
-                            E_USER_WARNING,
-                        );
-                    }
+                    // phlix-hub-once-087 (S-once-030): this used to be one
+                    // try/catch that warned once and let the child idle forever.
+                    // The retry budget and the exit now live behind
+                    // {@see self::armMaintenanceWorker()} — bounded in-process
+                    // re-arms, then exit(1) so a supervisor can act.
+                    self::armMaintenanceWorker(
+                        static function () use ($serverConfig): void {
+                            // Built inside the fork so the child owns its own DB/HTTP state.
+                            $container = \Phlix\Hub\Common\Container\ContainerFactory::create($serverConfig);
+                            /** @var \Phlix\Hub\MaintenanceWorker|null $maintenance */
+                            $maintenance = $container->get(\Phlix\Hub\MaintenanceWorker::class);
+                            if ($maintenance instanceof \Phlix\Hub\MaintenanceWorker) {
+                                $maintenance->start($container);
+                            }
+                        },
+                        static function (int $attempt, string $error): void {
+                            trigger_error(
+                                'Maintenance worker failed to start: ' . $error,
+                                E_USER_WARNING,
+                            );
+                        },
+                    );
                 };
                 \Phlix\Hub\Common\Database\ConnectionPool::armWorkerStopCleanup($maintenanceWorker);
             }
@@ -3455,6 +3481,114 @@ final class Application
         CoroutineHooks::wrap($syncplayWorker->start(), $this->config);
 
         Worker::runAll();
+    }
+
+    /**
+     * Arm the maintenance worker with a bounded re-try budget; die non-zero
+     * when the budget is spent (phlix-hub-once-087, S-once-030).
+     *
+     * ## The defect this closes
+     *
+     * The maintenance child's `onWorkerStart` used to catch every arm
+     * failure, `trigger_error` ONE warning, and then idle — forever, with
+     * the process alive and the reapers dead. Workerman's master only
+     * re-forks on a child DEATH, and `monitorWorkersForLinux()` logs a dead
+     * child only when its wait status is non-zero, so the one-warning shape
+     * left a permanently dead subsystem that neither the master's log, the
+     * Workerman monitor, nor a `Restart=on-failure` supervisor could see
+     * (the S312 `/health` 503 is the visibility net underneath, not a
+     * recovery). "Log and idle so a build failure can't put the worker into
+     * a tight re-fork loop" traded a bounded, visible re-fork storm for an
+     * unbounded, silent outage.
+     *
+     * ## The posture now
+     *
+     * Up to {@see self::MAINTENANCE_ARM_MAX_ATTEMPTS} arms inside the one
+     * child, {@see self::MAINTENANCE_ARM_RETRY_SECONDS} apart — transient
+     * failures (DB blip, half-restored /etc) clear in-process with no
+     * re-fork at all. A spent budget logs the give-up LOUD and exits(1):
+     * the master logs `worker[phlix-hub-maintenance:…] exit with status 1`
+     * and re-forks, and every re-forked child gets a fresh budget, so
+     * recovery is automatic while the failure stays visible in the log.
+     *
+     * ⚠ On the hub's pinned Swoole loop, Workerman dispatches
+     * `onWorkerStart` inside a coroutine (Worker::run()'s
+     * `Coroutine::create($callback)` branch), and PHP's `exit()` there
+     * THROWS `Swoole\ExitException` instead of terminating the process
+     * (measured 2026-12-31, Swoole 6.3.0). Letting that escape would be
+     * worse than the defect: Workerman catches it, calls `stopAll(250)`,
+     * and the child lands on the graceful `exit(0)` epilogue — invisible
+     * again, exactly the S312-mechanism class. The default exit arm
+     * therefore mirrors the vendor's own remedy (Worker::stopAll()'s
+     * "Ignore Swoole ExitException" block): try the exact-status exit
+     * first (it lands on the Select loop and in CLI/tests), and on the
+     * Swoole throw, stop the event loop WITHOUT marking STATUS_SHUTDOWN so
+     * Workerman's child epilogue itself exits non-zero (250, logged and
+     * re-forked) from the main process context. Either loop: the child
+     * dies with a non-zero status the master reports.
+     *
+     * Public + injectable seams per the {@see self::probeDbMaxConnections()}
+     * precedent: the boot-time exit stays with the caller, this method
+     * decides WHEN, and the tests drive the decision without killing the
+     * suite process.
+     *
+     * @param callable(): void                $arm       Builds the container and starts the worker; throws on failure.
+     * @param callable(int, string): void     $onFailure Logs one failed arm: (1-based attempt, error text).
+     * @param (callable(int): void)|null      $sleep     Inter-attempt backoff seam; null = blocking sleep.
+     * @param (callable(int): void)|null      $exit      Give-up seam; null = the production exit arm above.
+     */
+    public static function armMaintenanceWorker(
+        callable $arm,
+        callable $onFailure,
+        ?callable $sleep = null,
+        ?callable $exit = null,
+    ): void {
+        $sleep ??= static function (int $seconds): void {
+            sleep($seconds);
+        };
+        $exit ??= static function (int $code): void {
+            try {
+                exit($code);
+                /** @phpstan-ignore-next-line */
+            } catch (Throwable) {
+                // Swoole loop: exit() THREW Swoole\ExitException instead of
+                // terminating (it runs inside a coroutine — see the docblock).
+                // The Throwable catch and the ignore above are the vendor's
+                // own shape (Worker::stopAll()'s "Ignore Swoole ExitException"
+                // block): PHPStan models exit() as never throwing, so the arm
+                // reads dead even though it is the LIVE branch on this
+                // runtime. Stopping the loop (WITHOUT STATUS_SHUTDOWN) makes
+                // Worker::run()'s child epilogue take its `event-loop exited`
+                // branch — a real non-zero exit from the main context.
+                Worker::$globalEvent?->stop();
+            }
+        };
+
+        for ($attempt = 1; $attempt <= self::MAINTENANCE_ARM_MAX_ATTEMPTS; $attempt++) {
+            try {
+                $arm();
+
+                return;
+            } catch (Throwable $e) {
+                $onFailure($attempt, $e->getMessage());
+                if ($attempt < self::MAINTENANCE_ARM_MAX_ATTEMPTS) {
+                    $sleep(self::MAINTENANCE_ARM_RETRY_SECONDS);
+                }
+            }
+        }
+
+        // Budget spent. The give-up line is a distinct token from the
+        // per-attempt warning so an operator greps the death, not the noise.
+        try {
+            LoggerFactory::get(LogChannels::RELAY)->error(
+                'Maintenance worker: arm budget exhausted, exiting for supervisor restart',
+                ['attempts' => self::MAINTENANCE_ARM_MAX_ATTEMPTS],
+            );
+        } catch (Throwable) {
+            // The logging substrate may itself be the broken thing; the
+            // exit must not depend on it.
+        }
+        $exit(1);
     }
 
     /**
