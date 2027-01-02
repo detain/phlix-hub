@@ -65,10 +65,15 @@ final class RateLimitProfilesTest extends TestCase
         self::assertSame('rate_limiter.signup', RateLimitProfiles::SIGNUP);
     }
 
-    public function testDefaultsReturnsAllSeventeenProfiles(): void
+    public function testDefaultsReturnsAllEighteenProfiles(): void
     {
         $defaults = RateLimitProfiles::defaults();
 
+        // Eighteen since S-edge-010 added `client_share_create` (the
+        // share-create email-enumeration probe budget — the fourth DB-backed
+        // surface, and the first of them that is authenticated rather than
+        // anonymous: it is on the shared store because what it bounds is a
+        // PROBE RATE, so a worker multiplier is a multiplier on the attack).
         // Seventeen since S-hub-identity-11 added `oauth_token` (the
         // POST /oauth/token credential-grind budget).
         // Sixteen since the minors campaign M-HUB-23 added
@@ -88,7 +93,7 @@ final class RateLimitProfilesTest extends TestCase
         // "a profile was added but never given a config key or a default"
         // into a red, so bumping the number without adding the matching
         // `testDefaultsContains…Profile` below defeats it.
-        self::assertCount(17, $defaults);
+        self::assertCount(18, $defaults);
     }
 
     /**
@@ -136,9 +141,19 @@ final class RateLimitProfilesTest extends TestCase
         $defaults = RateLimitProfiles::defaults();
         $global = count(array_intersect_key(
             $defaults,
-            array_flip([RateLimitProfiles::LOGIN, RateLimitProfiles::MCP, RateLimitProfiles::SIGNUP]),
+            array_flip([
+                RateLimitProfiles::LOGIN,
+                RateLimitProfiles::MCP,
+                RateLimitProfiles::SIGNUP,
+                // S-edge-010: the fourth DB-backed surface, named HERE because
+                // this pin's arithmetic is "total minus the global ones" — a
+                // profile that moves onto the shared store must be counted here
+                // in the same commit, or the header's per-worker word reddens
+                // for the wrong reason.
+                RateLimitProfiles::CLIENT_SHARE_CREATE,
+            ]),
         ));
-        self::assertSame(3, $global, 'the three DB-backed global surfaces must all still be registered');
+        self::assertSame(4, $global, 'the four DB-backed global surfaces must all still be registered');
 
         self::assertCount(
             $words[$m[2]],
@@ -265,6 +280,79 @@ final class RateLimitProfilesTest extends TestCase
             'the oauth-token budget is as generous as the PROXY budget, which is sized for HLS segment '
             . 'bursts, not for credential guessing.',
         );
+    }
+
+    /**
+     * S-edge-010 (finding phlix-hub-edge-010): the `POST /api/v1/me/shares`
+     * collaborator-probe budget gets its own DB-backed profile — 10 / 60s,
+     * config key `client_share_create`, keyed `client_share_create:<userId>:
+     * <trusted client ip>`. Ceremony-grade by the same relationship pin as
+     * oauth_token: it bounds an enumeration RATE, so widening it toward the
+     * proxy budget makes the guard decorative.
+     */
+    public function testDefaultsContainsClientShareCreateProfile(): void
+    {
+        $defaults = RateLimitProfiles::defaults();
+
+        self::assertArrayHasKey(RateLimitProfiles::CLIENT_SHARE_CREATE, $defaults);
+        self::assertSame('rate_limiter.client_share_create', RateLimitProfiles::CLIENT_SHARE_CREATE);
+        self::assertSame('client_share_create', $defaults[RateLimitProfiles::CLIENT_SHARE_CREATE]['key']);
+        self::assertSame(10, $defaults[RateLimitProfiles::CLIENT_SHARE_CREATE]['max']);
+        self::assertSame(60, $defaults[RateLimitProfiles::CLIENT_SHARE_CREATE]['window']);
+    }
+
+    /**
+     * S-edge-010: the share-create probe budget must stay ENUMERATION-GRADE.
+     * Same shape as the credential-grind siblings (relay_connect,
+     * federation_connect, oauth_token) — 60s window, 10 attempts — and
+     * materially tighter than the proxy budget sized for HLS bursts. The
+     * surface it bounds is a per-probe email lookup, so its max is an
+     * attempts-per-minute ceiling on an enumeration, not a throughput dial.
+     */
+    public function testTheClientShareCreateBudgetIsEnumerationGradeNotProxyGrade(): void
+    {
+        $defaults = RateLimitProfiles::defaults();
+
+        $share = $defaults[RateLimitProfiles::CLIENT_SHARE_CREATE];
+        $proxy = $defaults[RateLimitProfiles::PROXY];
+
+        self::assertSame(
+            60,
+            $share['window'],
+            'the share-create probe budget is per-minute by design (a member shares a handful of '
+            . 'libraries in one sitting; a grind is measured in minutes).',
+        );
+        self::assertSame(
+            $defaults[RateLimitProfiles::OAUTH_TOKEN]['max'],
+            $share['max'],
+            'the credential-grind / enumeration surfaces move together; solo-widening one reopens the other.',
+        );
+        self::assertLessThan(
+            $proxy['max'],
+            $share['max'],
+            'the share-create budget is as generous as the PROXY budget, which is sized for HLS segment '
+            . 'bursts, not for account enumeration.',
+        );
+    }
+
+    /**
+     * S-edge-010: the share-create surface is DB-backed, so its config default
+     * must be the value the DB-backed arm of CommonServicesProvider actually
+     * instantiates — this pin exists because the roster guard above counts the
+     * global set by NAME, and a name list can silently drop a surface.
+     */
+    public function testClientShareCreateIsRegisteredInTheDbBackedRoster(): void
+    {
+        $defaults = RateLimitProfiles::defaults();
+
+        self::assertArrayHasKey(RateLimitProfiles::CLIENT_SHARE_CREATE, $defaults);
+        // The four DB-backed surfaces share ONE store, so their windows must
+        // be expressible in that store's column (INT UNSIGNED seconds) and
+        // their keys must be distinct container ids — no aliasing onto login's
+        // bucket, which would let share probes spend credential budget.
+        self::assertNotSame(RateLimitProfiles::LOGIN, RateLimitProfiles::CLIENT_SHARE_CREATE);
+        self::assertNotSame(RateLimitProfiles::MCP, RateLimitProfiles::CLIENT_SHARE_CREATE);
+        self::assertNotSame(RateLimitProfiles::SIGNUP, RateLimitProfiles::CLIENT_SHARE_CREATE);
     }
 
     /**

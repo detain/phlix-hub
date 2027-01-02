@@ -255,8 +255,19 @@ final class LibrarySharingHandlerTest extends TestCase
      * lookup misses) and the present-but-unshareable arm (the grant targets
      * the owner themselves) must throw the SAME refusal — identical message
      * and code — so the grant API is no longer an email existence oracle.
-     * The controller maps that one code to the one `user_not_found` 404
-     * frame, so status AND body are identical on the wire by construction.
+     *
+     * Rotated by phlix-hub__edge::S-edge-010, which retired the frame this
+     * pin used to describe: the controller no longer maps this code to a
+     * `user_not_found` 404 at all. Every existence-bearing arm of share
+     * create (this 404, the 403, the invalid-permission 400) now folds into
+     * the single `invalid_request` 400 frame carrying the constant sentence
+     * LibraryShareController::REFUSAL_SENTENCE, so status AND body are
+     * identical on the wire by construction — a stronger equality than the
+     * one this docblock used to claim, and the reason the handler-level
+     * sameness pinned here is what actually matters now: the controller
+     * cannot re-discriminate arms that arrive identical, and it no longer
+     * tries. The wire-level byte-identity is pinned in
+     * tests/Unit/Http/Controllers/LibraryShareControllerTest.php.
      */
     public function testShareLibraryRefusalIsIdenticalForAbsentAndUnshareableUsers(): void
     {

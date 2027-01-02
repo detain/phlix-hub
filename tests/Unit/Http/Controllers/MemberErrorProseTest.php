@@ -105,6 +105,11 @@ final class MemberErrorProseTest extends TestCase
      * no longer answers 403 on these surfaces. 999 is this suite's marker
      * for an unroutable throw, answered by the controller's 500 generic
      * arm. Every other code passes through unchanged.
+     *
+     * SCOPE (S-edge-010): this maps the delete/patch/invite arms only.
+     * createShare carries its own wire status per case now, because the
+     * email-enumeration fold answers those arms with a constant 400 rather
+     * than the old 404 — a shared helper could not express both laws.
      */
     private static function wireStatus(int $throwCode): int
     {
@@ -185,33 +190,43 @@ final class MemberErrorProseTest extends TestCase
         );
     }
 
+    /**
+     * S-edge-010 (findings phlix-hub-edge-010/-041) rotation: the three
+     * existence-dependent arms (absent collaborator 404, not-server-owner 403,
+     * invalid permission 400) fold into ONE constant 400 `invalid_request`
+     * frame whose sentence is spelled out HERE rather than read from the
+     * controller, so editing the shipped constant reddens this pin. The wire
+     * status is carried per case because the fold breaks the old
+     * {@see self::wireStatus()} mapping for these arms: a handler 403/404 now
+     * answers 400, not 404.
+     */
     public function testCreateShareHandlerArmsSpeakHuman(): void
     {
+        $constantRefusal = 'Request cannot be completed';
+
         $cases = [
             [
                 'SERVER_SHARE_CAP_REACHED',
+                409,
                 409,
                 'quota.exceeded',
                 'This server has reached its collaborator limit',
                 ['quota_kind' => 'collaborators', 'quota_reset' => 'on_release'],
             ],
-            ['no such user', 404, 'user_not_found', 'No user found with that email address'],
-            // S-hub-edge-22 fix1 fold: the handler's single 403 (unknown OR
-            // foreign server) now answers the uniform byte-identical 404 —
-            // no existence oracle; `not_server_owner` stays registered.
-            ['not yours', 403, 'server.not_found', 'That server no longer exists'],
-            ['already shared', 409, 'share_exists', 'This library is already shared with that user'],
-            [
-                'Permission must be read, write, or admin',
-                400,
-                'invalid_request',
-                'Permission must be read, write, or admin',
-            ],
-            ['unrouted boom', 999, 'unknown_error', self::GENERIC_PROBLEM],
+            // The oracle this step kills: `user_not_found` is off the wire and
+            // the arm is indistinguishable from every other refusal.
+            ['no such user', 404, 400, 'invalid_request', $constantRefusal],
+            // And its sibling: the S-hub-edge-22 fold answered 404
+            // `server.not_found`, which told the same existence story.
+            ['not yours', 403, 400, 'invalid_request', $constantRefusal],
+            ['already shared', 409, 409, 'share_exists', 'This library is already shared with that user'],
+            // edge-041: the handler's 400 prose no longer rides the wire.
+            ['Permission must be read, write, or admin', 400, 400, 'invalid_request', $constantRefusal],
+            ['unrouted boom', 999, 500, 'unknown_error', self::GENERIC_PROBLEM],
         ];
 
         foreach ($cases as $case) {
-            [$throw, $throwCode, $code, $error] = $case;
+            [$throw, $throwCode, $wireStatus, $code, $error] = $case;
             $handler = $this->createMock(LibrarySharingHandler::class);
             $handler->method('shareLibrary')
                 ->willThrowException(new InvalidArgumentException($throw, $throwCode));
@@ -219,17 +234,21 @@ final class MemberErrorProseTest extends TestCase
 
             self::assertEnvelope(
                 $controller->createShare(self::request('POST', '/api/v1/me/shares', 'owner-1', self::shareBody())),
-                self::wireStatus($throwCode),
+                $wireStatus,
                 ['code' => $code, 'error' => $error],
-                $case[4] ?? [],
+                $case[5] ?? [],
             );
         }
     }
 
-    public function testCreateSharePassthroughNormalizesEmptyExceptionMessage(): void
+    /**
+     * S-edge-010 rotation of the passthrough pin: there is no pass-through left
+     * on this arm, so a blank handler message answers the SAME constant frame
+     * as a verbose one — the empty-string class the old pin existed to
+     * normalize cannot reach the wire at all now.
+     */
+    public function testCreateShareBlankHandlerMessageAnswersTheConstantRefusal(): void
     {
-        // The client's `typeof === 'string'` check renders "" verbatim, so an
-        // empty pass-through message must be normalized, never shipped.
         $handler = $this->createMock(LibrarySharingHandler::class);
         $handler->method('shareLibrary')
             ->willThrowException(new InvalidArgumentException('   ', 400));
@@ -238,7 +257,7 @@ final class MemberErrorProseTest extends TestCase
         self::assertEnvelope(
             $controller->createShare(self::request('POST', '/api/v1/me/shares', 'owner-1', self::shareBody())),
             400,
-            ['code' => 'invalid_request', 'error' => self::GENERIC_PROBLEM],
+            ['code' => 'invalid_request', 'error' => 'Request cannot be completed'],
         );
     }
 
@@ -326,6 +345,14 @@ final class MemberErrorProseTest extends TestCase
         );
     }
 
+    /**
+     * S-edge-010 (finding phlix-hub-edge-041) rotation: the invalid_permission
+     * arm spoke the handler's exception prose verbatim. The arm carries no
+     * oracle (the handler validates the permission before any lookup here), but
+     * the pass-through shape was one future throw-message away from an
+     * internals disclosure, so the sentence is now constant and the exception
+     * text is logged-side only.
+     */
     public function testUpdateShareHandlerArmsSpeakHuman(): void
     {
         $cases = [
@@ -338,7 +365,15 @@ final class MemberErrorProseTest extends TestCase
                 'Permission must be read, write, or admin',
                 400,
                 'invalid_permission',
-                'Permission must be read, write, or admin',
+                'Choose a permission level for this share',
+            ],
+            // The constancy claim: a DIFFERENT 400 prose answers the SAME
+            // frame, so the wire cannot echo anything.
+            [
+                'column permission_level cannot be null',
+                400,
+                'invalid_permission',
+                'Choose a permission level for this share',
             ],
             ['unrouted boom', 999, 'unknown_error', self::GENERIC_PROBLEM],
         ];

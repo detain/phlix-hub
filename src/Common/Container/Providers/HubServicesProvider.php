@@ -1166,9 +1166,18 @@ final class HubServicesProvider implements ServiceProviderInterface
 
             LibraryShareController::class => factory(static function (
                 LibrarySharingHandler $handler,
+                RateLimiterInterface $createLimiter,
             ): LibraryShareController {
-                return new LibraryShareController($handler);
-            })->parameter('handler', get(LibrarySharingHandler::class)),
+                return new LibraryShareController($handler, $createLimiter);
+            })->parameter('handler', get(LibrarySharingHandler::class))
+                // S-edge-010 (finding phlix-hub-edge-010): the share-create
+                // probe budget. Passed EXPLICITLY — the closure form bypasses
+                // autowiring and PHP-DI skips the defaulted parameter, so a
+                // missing line here would ship the enumeration surface with no
+                // budget at all while every hand-wired unit test stayed green
+                // (the RequestCreateLimiterWiringTest law, pinned in
+                // LibraryShareControllerTest).
+                ->parameter('createLimiter', get(RateLimitProfiles::CLIENT_SHARE_CREATE)),
 
             InviteLinkHandler::class => factory(static function (
                 Connection $db,

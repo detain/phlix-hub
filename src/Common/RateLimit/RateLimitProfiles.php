@@ -18,7 +18,7 @@ namespace Phlix\Hub\Common\RateLimit;
  * Each surface (login / proxy / heartbeat / JWKS / relay-connect / client-mount /
  * mcp / alexa / signup / server-claims / federation-connect / federation-frame /
  * invite-redeem / syncplay-mount / client-relay-token / client-request-create /
- * oauth-token)
+ * oauth-token / client-share-create)
  * gets its OWN limiter instance registered
  * under the matching `rate_limiter.<surface>` container id — a single shared
  * login-grade limiter is wrong for everything but login (HB-4.6).
@@ -31,9 +31,11 @@ namespace Phlix\Hub\Common\RateLimit;
  * — a profile added without a matching header update goes red the same commit
  * (this prose rotted silently twice before the pin existed).
  *
- * Thresholds are PER-WORKER for fourteen of the seventeen surfaces (count rotated
- * by S-hub-identity-11, which added `oauth_token`). `proxy`, `heartbeat`,
- * `jwks`, `alexa`, `server_claims`, `invite_redeem`, `client_relay_token`,
+ * Thresholds are PER-WORKER for fourteen of the eighteen surfaces (count
+ * rotated by S-edge-010, which added the DB-backed `client_share_create`
+ * surface, and by S-hub-identity-11, which added `oauth_token`).
+ * `proxy`, `heartbeat`, `jwks`, `alexa`, `server_claims`, `invite_redeem`,
+ * `client_relay_token`,
  * `client_request_create` and `oauth_token` are enforced on the
  * `HUB_WORKERS` HTTP
  * workers, so each keeps an INDEPENDENT per-worker counter and the effective
@@ -44,14 +46,19 @@ namespace Phlix\Hub\Common\RateLimit;
  * `FederationWorker`, both roles) run on count=1 surfaces where per-worker ==
  * global.
  *
- * ✅ `login`, `mcp` and `signup` are the EXCEPTIONS — all genuinely global; all
- * bound to the shared DB-backed {@see DbRateLimiter}. The `login` reasoning
+ * ✅ `login`, `mcp`, `signup` and `client_share_create` are the EXCEPTIONS —
+ * all genuinely global; all bound to the shared DB-backed {@see DbRateLimiter}.
+ * The `login` reasoning
  * follows; `mcp` (S62) is the same threat (guessing a bearer credential) reached
  * through {@see \Phlix\Hub\Http\Controllers\McpController} and keyed
  * `mcp:auth:<ip>`; `signup` (auth audit fix 3) caps the ANONYMOUS account-
  * creation surface — every attempt costs a 64 MiB Argon2id hash, so a
  * per-worker multiplier would multiply both the account-farm budget and the
- * DoS amplification.
+ * DoS amplification; `client_share_create` (S-edge-010, finding
+ * phlix-hub-edge-010) is here for a reason of its own: its counter is the one
+ * thing standing between a signed-in member and an unbounded probe rate
+ * against the collaborator email lookup, and a ×HUB_WORKERS multiplier on a
+ * probe budget is a multiplier on the enumeration attempt rate.
  *
  * `login` is enforced in
  * {@see \Phlix\Hub\Auth\AuthManager} on the HTTP workers, keyed on TWO
@@ -66,7 +73,8 @@ namespace Phlix\Hub\Common\RateLimit;
  * used the worker-local {@see RateLimiter} (HB-4.6 "Option B"). This closed the
  * one surface where per-worker weakening was a genuine brute-force concern; the
  * surfaces that stayed worker-local did so (soft-global) by design — and only
- * `login`, `mcp` and `signup` ended up on the DB-backed side (see the
+ * `login`, `mcp`, `signup` and `client_share_create` ended up on the DB-backed
+ * side (see the
  * EXCEPTIONS paragraph above; the live split is pinned by the prose test named
  * above).
  *
@@ -363,6 +371,49 @@ final class RateLimitProfiles
     public const string OAUTH_TOKEN = 'rate_limiter.oauth_token';
 
     /**
+     * Container id for the `POST /api/v1/me/shares` collaborator-probe budget
+     * (S-edge-010, finding phlix-hub-edge-010).
+     *
+     * ✅ The FOURTH genuinely global surface and the fourth bound to the shared
+     * DB-backed {@see DbRateLimiter}. The reason it could not stay worker-local
+     * is arithmetic, not rhetoric: the finding is an email-enumeration oracle,
+     * and an enumeration's cost is the NUMBER OF PROBES. A worker-local counter
+     * hands the prober `max × HUB_WORKERS` looks per window for free, which
+     * makes the budget a function of the deployment's thread count instead of a
+     * bound on the attack. One shared row per key makes 10 / 60s actually 10 /
+     * 60s.
+     *
+     * Keyed `client_share_create:<userId>:<trusted client ip>` — BOTH
+     * dimensions, per the seat: the member half makes the bucket attributable
+     * (this surface is authenticated; a bare IP key would collapse a whole
+     * CGNAT exit and let one neighbour's grind refuse everyone else's shares),
+     * and the IP half stops a compromised-or-shared account from being a
+     * zero-cost oracle against every address it signs in from. The IP is
+     * resolved through {@see \Phlix\Hub\Common\Http\TrustedProxyResolver} like
+     * every other IP leg here — the raw peer under the managed install is the
+     * HAProxy loopback.
+     *
+     * Counted EVERY attempt (the signup law, not the login/MCP failures-only
+     * one): the event being bounded is a collaborator email LOOKUP, which the
+     * hub pays for whether the grant then succeeds or is refused, so a success
+     * must not launder a spent window either.
+     *
+     * 10 / 60s: the legitimate shape is a member sharing a handful of libraries
+     * in one sitting — a real user adds a collaborator, maybe picks a second
+     * library, and stops. Ten grants a minute from one account at one address
+     * is already more than the portal can click, while an enumeration grind
+     * needs hundreds to be worth the effort. It is deliberately NOT invite-
+     * redeem-generous (20): redeem is a terminal user action, this is a lookup.
+     *
+     * The refusal envelope is the central 429 {@see
+     * \Phlix\Hub\Auth\RateLimitException} mapping in {@see
+     * \Phlix\Hub\Application} — the same frame every other surface trips, so
+     * the budget exposes nothing about which leg filled or whether the email
+     * exists.
+     */
+    public const string CLIENT_SHARE_CREATE = 'rate_limiter.client_share_create';
+
+    /**
      * S-hub-identity-01 (finding phlix-hub-identity-001) — the per-account
      * key prefix of the LOGIN budget's second leg.
      *
@@ -450,6 +501,7 @@ final class RateLimitProfiles
             self::CLIENT_RELAY_TOKEN  => ['key' => 'client_relay_token',  'max' => 10,  'window' => 60],
             self::CLIENT_REQUEST_CREATE => ['key' => 'client_request_create', 'max' => 20, 'window' => 60],
             self::OAUTH_TOKEN           => ['key' => 'oauth_token',           'max' => 10,  'window' => 60],
+            self::CLIENT_SHARE_CREATE   => ['key' => 'client_share_create',   'max' => 10,  'window' => 60],
         ];
     }
 }

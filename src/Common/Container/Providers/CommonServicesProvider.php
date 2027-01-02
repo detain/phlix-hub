@@ -111,19 +111,21 @@ final class CommonServicesProvider implements ServiceProviderInterface
                 $id === RateLimitProfiles::LOGIN
                 || $id === RateLimitProfiles::MCP
                 || $id === RateLimitProfiles::SIGNUP
+                || $id === RateLimitProfiles::CLIENT_SHARE_CREATE
             ) {
-                // HB-4.6 (Option B) + S62 + auth-audit fix 3: the three
+                // HB-4.6 (Option B) + S62 + auth-audit fix 3 + S-edge-010: the
                 // bearer-CREDENTIAL / ANONYMOUS-ABUSE surfaces — password login,
                 // MCP personal-access-token auth, and account signup — are the
                 // ones where per-worker weakening (~max × HUB_WORKERS) is a real
-                // concern, so all three are backed by the shared,
+                // concern, so all four are backed by the shared,
                 // DB-backed limiter (migration 040 `login_rate_limit`, whose
                 // `rate_key` column is an OPAQUE bucket key, not an IP, precisely
                 // so more than one surface can share the store) that unifies the
                 // counter across every HTTP worker. They keep SEPARATE profiles
-                // (`rate_limit.login` vs `rate_limit.mcp` vs `rate_limit.signup`)
+                // (`rate_limit.login` vs `rate_limit.mcp` vs `rate_limit.signup`
+                // vs `rate_limit.client_share_create`)
                 // so an operator can tune them apart; the mechanism is one, not
-                // three. The Connection is the
+                // four. The Connection is the
                 // pooled 'mysql' one (autowired via Connection::class — bound to
                 // ConnectionPool::getConnection('mysql') in CoreServicesProvider),
                 // NOT the dedicated 'txn' connection: these are single-statement
@@ -136,7 +138,9 @@ final class CommonServicesProvider implements ServiceProviderInterface
                 // (minors campaign M-HUB-21): authenticated, member-keyed.
                 // oauth_token (S-hub-identity-11) stays worker-local by the same
                 // FEDERATION_CONNECT law: its guard must not route through the
-                // DB it exists to protect.
+                // DB it exists to protect. client_share_create (S-edge-010)
+                // joins the DB-backed side for the opposite reason: its budget
+                // bounds a probe RATE, so the worker multiplier is the attack.
                 $definitions[$id] = factory(
                     static function (Connection $db) use ($spec, $rateLimit, $rateLimitOverride): DbRateLimiter {
                         /** @var array{max: int, window: int} $eff */

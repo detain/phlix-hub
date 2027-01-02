@@ -167,10 +167,17 @@ class LibrarySharingHandler
             // same code. The old distinct 400 made the grant API an email
             // existence oracle (`User not found` proved the account missing,
             // any other answer proved it registered). The controller maps
-            // this code to the single `user_not_found` 404 frame, so the
-            // wire cannot tell the two states apart either. No new limiter
-            // here: probing stays bounded by the existing per-user rate
-            // bucket, which this fold deliberately leaves untouched.
+            // this code (404) to its ONE constant share-create refusal frame
+            // (S-edge-010, finding phlix-hub-edge-010): the absent-user,
+            // not-server-owner (403) and invalid-permission (400) arms all
+            // fold to the same 400 `invalid_request` bytes, so the wire
+            // cannot tell any of these states apart — nor whether the
+            // submitted email is registered at all. The probe is additionally
+            // bounded by the DB-backed `client_share_create` budget
+            // (RateLimitProfiles::CLIENT_SHARE_CREATE) hit in
+            // LibraryShareController::assertCreateBudget() before this method
+            // runs; the fold alone would leave enumeration free, which is
+            // exactly what the pre-cure comment here claimed otherwise.
             throw new InvalidArgumentException('User not found', 404);
         }
 

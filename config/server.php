@@ -851,6 +851,21 @@ return [
                 'max'    => $envInt('PHLIX_HUB_RATELIMIT_OAUTH_TOKEN_MAX', 10),
                 'window' => $envInt('PHLIX_HUB_RATELIMIT_OAUTH_TOKEN_WINDOW', 60),
             ],
+            // POST /api/v1/me/shares collaborator-probe budget (S-edge-010,
+            // finding phlix-hub-edge-010): 10 / 60s keyed
+            // `client_share_create:<userId>:<trusted client ip>` in
+            // LibraryShareController::assertCreateBudget(). Shared DB-backed
+            // (DbRateLimiter, the same store as login/mcp/signup) so the
+            // budget is global across HTTP workers — the surface it bounds is
+            // an email-enumeration oracle whose cost IS the probe count, so a
+            // ×HUB_WORKERS multiplier would be a multiplier on the attack.
+            // Every attempt is counted (the signup law): the hub pays for the
+            // collaborator lookup whether the grant then lands or is refused.
+            // Full reasoning: RateLimitProfiles::CLIENT_SHARE_CREATE.
+            'client_share_create' => [
+                'max'    => $envInt('PHLIX_HUB_RATELIMIT_CLIENT_SHARE_CREATE_MAX', 10),
+                'window' => $envInt('PHLIX_HUB_RATELIMIT_CLIENT_SHARE_CREATE_WINDOW', 60),
+            ],
         ];
     })(),
 ];
