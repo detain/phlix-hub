@@ -458,6 +458,93 @@ jobs:
           api-token: ${{ secrets.CODACY_API_TOKEN }}
           coverage-reports: ./coverage.xml
 
+  permission-arms:
+    name: Privileged Permission Arms
+    runs-on: ubuntu-26.04
+    # hub-tunnel-054: six arms in three files skip by PROCESS POLARITY, not by venue
+    # luck. Three need a root euid — staging a loose Ed25519 key file owned by a
+    # FOREIGN uid is a root-only chown(). Three need a NON-root euid — root reads a
+    # mode-0000 file it owns, which is exactly the unreadable-material fixture those
+    # arms stage. One PHPUnit process has exactly one euid, so the `phpunit` job
+    # (always the unprivileged runner account) can never execute the root half: those
+    # three arms have skipped on every CI run since they were written, and two of them
+    # were never recorded in ALLOWED_SKIPS, which made the S173 zero-skip gate red the
+    # build and blame the MySQL service for a uid problem. This leg runs BOTH halves,
+    # one step per polarity, and gates each half against its own JUnit report —
+    # scripts/assert-permission-arms-ran.php, which fails when a named arm is ABSENT,
+    # SKIPPED, or asserted nothing.
+    #
+    # No `needs:` on purpose, for the reason SpaBundleCiWiringTest records for
+    # spa-bundle: GitHub reports a SKIPPED job as SUCCESS at the checks API without
+    # branch protection, so a dependent of `phpunit` would stop running the moment the
+    # suite goes red — the exact silence this leg exists to remove.
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@4424c9aab975b57bd706ee5a39c6b4334d6e4f60 # v2.40.0
+        with:
+          php-version: '8.3'
+          # S258: the same contract as the phpunit job. tests/Unit/Support/
+          # RequiredPhpExtensionsTest.php names this job in PHP_JOBS and reds if a
+          # required extension disappears from this list, or if the gate step below is
+          # deleted — so this job cannot be quietly demoted to a base-image accident.
+          # swoole + pcntl are here for parity with the phpunit job: the relay arms
+          # construct real Workerman Workers, and the venue must not be the variable.
+          # php-uv is deliberately NOT built here — it is an event-loop driver, and
+          # nothing in these six arms enters the loop.
+          extensions: json, pcntl, posix, swoole, openssl, curl, sodium, mbstring, hash, filter, ctype
+          coverage: pcov
+
+      # S258 — runs before `composer install` so a base image that lost an extension
+      # fails in seconds. Do NOT add continue-on-error or delete this step:
+      # tests/Unit/Support/RequiredPhpExtensionsTest.php parses this file and fails on
+      # either edit.
+      - name: Assert every security-path extension is loaded (S258)
+        run: php scripts/assert-required-extensions.php
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --prefer-dist
+
+      # ---- polarity 1: the arms that skip for a root process -----------------
+      #
+      # Deliberately FIRST: the sudo step below runs PHPUnit as root, so nothing that
+      # needs to write into the workspace may be scheduled after it.
+      #
+      # No sudo: the runner account is the only uid for which a mode-0000 file it owns
+      # is unreadable, which is the fixture all three of these arms stage.
+      - name: Run the non-root TLS-material and sidecar arms
+        run: |
+          ./vendor/bin/phpunit --testsuite Unit --do-not-cache-result --no-coverage \
+            --filter '/::(testUnreadablePreviousKeySidecarWarnsRateLimited|testStartWithUnreadableKeyDegradesToLoudBootWarningNotThrow|testUnreadableMaterialDegradesToLoudBootWarningNotThrow)$/' \
+            --log-junit junit-unprivileged.xml
+
+      - name: Assert the non-root permission arms executed (hub-tunnel-054)
+        # `if: always()` for the same reason as the S173 and S329 gates: a red run is
+        # exactly when "did the named arms run at all?" is most informative, and this
+        # step reads only the report the step above wrote.
+        if: always()
+        run: php scripts/assert-permission-arms-ran.php unprivileged junit-unprivileged.xml
+
+      # ---- polarity 2: the arms that skip for a non-root process -------------
+      - name: Run the root-only strict key-file-mode arms
+        # The interpreter is passed to sudo as an absolute path because sudoers
+        # `secure_path` would otherwise resolve whichever php is on the root PATH, not
+        # the one setup-php just configured — and a silent interpreter swap in a
+        # privileged step is how a green leg tests the wrong runtime.
+        run: |
+          PHP_BIN="$(command -v php)"
+          sudo -E "$PHP_BIN" ./vendor/bin/phpunit --testsuite Unit --do-not-cache-result --no-coverage \
+            --filter '/::(testStrictKeyFileModeRefusesAdoptionWhenRepairImpossible|testStrictDefaultRefusesAdoptionWhenRepairImpossible|testOptOutResumesWarnAndContinueWithLoudDatedLine)$/' \
+            --log-junit junit-root.xml
+
+      - name: Assert the root-only permission arms executed (hub-tunnel-054)
+        if: always()
+        run: php scripts/assert-permission-arms-ran.php root junit-root.xml
+
   composer-audit:
     name: Security Audit
     runs-on: ubuntu-26.04

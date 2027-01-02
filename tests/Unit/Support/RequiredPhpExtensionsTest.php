@@ -90,10 +90,12 @@ final class RequiredPhpExtensionsTest extends TestCase
 
     /**
      * Every workflow job that sets PHP up and then puts hub source in front of a
-     * PHP process — by execution (`phpunit`) or by reflection (`phpstan`,
-     * `psalm`) or by tokenisation (`phpcs`). All four already declare an
-     * `extensions:` key; the rule is that a job which configures extensions at
-     * all configures every extension the code needs.
+     * PHP process — by execution (`phpunit`, `permission-arms`) or by reflection
+     * (`phpstan`, `psalm`) or by tokenisation (`phpcs`). Every job in the list
+     * declares an `extensions:` key; the rule is that a job which configures
+     * extensions at all configures every extension the code needs — so a new
+     * PHP-executing job belongs here the day it is added, not after the next
+     * base-image change quietly drops `posix`.
      *
      * `composer-validate`, `composer-audit` and `openapi` are excluded because
      * they never load hub source, so requiring the list there would be the noisy
@@ -101,7 +103,7 @@ final class RequiredPhpExtensionsTest extends TestCase
      *
      * @var list<string>
      */
-    private const PHP_JOBS = ['phpcs', 'phpstan', 'psalm', 'phpunit'];
+    private const PHP_JOBS = ['phpcs', 'phpstan', 'psalm', 'phpunit', 'permission-arms'];
 
     // -----------------------------------------------------------------------
     // 1. The extensions are actually here. No skips, no guards.

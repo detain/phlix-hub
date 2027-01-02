@@ -55,7 +55,7 @@ the release tag from a trunk read without ever installing trunk.
      The standing law is unchanged for everything else: a release commit
      deletes and re-heads nothing in recorded history — the CHANGELOG's header
      keeps deviations already in the history "recorded, not rewritten."
-3. **Gate the commit**: full CI at the exact release-commit SHA — all twelve
+3. **Gate the commit**: full CI at the exact release-commit SHA — all thirteen
    `ci.yml` jobs AND the `docker.yml` chain (`docker-boot-gate` boots the image,
    `docker-build` publishes the per-sha tag). A release is a commit that BOOTED.
 4. **Cut the annotated tag from that exact commit**:

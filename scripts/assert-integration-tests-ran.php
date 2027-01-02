@@ -109,9 +109,20 @@ const ALLOWED_SKIPS = [
     . 'of the missing-service lie this gate hunts.',
 
     // Pinned exactly as the JUnit report assembles it (same convention as the
-    // entries above): the root-only arm of the strict-key-mode refuse test
-    // (phlix-hub tunnel-18 era). The full `Class::method` key string fits
-    // within 120 characters unsplit.
+    // entries above): the three root-only arms of the strict-key-mode law
+    // (phlix-hub tunnel-18 era, then tunnel-041, then hub-tunnel-054). Each full
+    // `Class::method` key string fits within 120 characters unsplit.
+    //
+    // hub-tunnel-054 rewrote the first entry's justification and added the other
+    // two. Before it, only ONE of the three was allowed here, so the phpunit job —
+    // which runs the whole Unit suite as the non-root runner account — reds this
+    // gate over two skips that are pure process polarity, and blamed the MySQL
+    // service for a uid problem. The allowance was therefore unreachable in
+    // practice, and the arms had no CI evidence anywhere: an allowed skip is still
+    // a skip. What changed is not the number of allowances, it is that the
+    // `permission-arms` job now EXECUTES them under sudo and proves it arm by arm
+    // (scripts/assert-permission-arms-ran.php), so this allowance means "covered by
+    // a named leg of this same workflow" rather than "nobody ever runs it".
     'Phlix\\Hub\\Tests\\Unit\\Hub\\Ed25519KeyManagerTest::testStrictKeyFileModeRefusesAdoptionWhenRepairImpossible'
     => 'Unavoidable BY BRANCH REACHABILITY, not by venue luck: the case pins the '
     . 'REFUSE-adoption arm of Ed25519KeyManager::enforceKeyFileMode(), which needs a '
@@ -119,11 +130,29 @@ const ALLOWED_SKIPS = [
     . 'root may perform, so the test skips itself unless posix_geteuid() === 0 (its '
     . 'own markTestSkipped message says so). The CI PHPUnit job always runs as the '
     . 'non-root runner account, where a foreign-owned key file cannot be staged at '
-    . 'all; the arm executes fully on root venues, the only place the refuse law can '
-    . 'be observed. The strict-mode admission path of the same class is covered by '
-    . 'testStrictKeyFileModeStillRepairsOwnedLooseKey, which really runs on CI. '
+    . 'all. It DOES run in CI: the `permission-arms` job executes it under sudo and '
+    . 'its gate step fails the build when it skips (hub-tunnel-054). The strict-mode '
+    . 'admission path of the same class is covered by '
+    . 'testStrictKeyFileModeStillRepairsOwnedLooseKey, which runs in this job. '
     . 'Note the polarity: this skip means the process is NOT root — the opposite of '
     . 'the missing-service lie this gate hunts.',
+
+    'Phlix\\Hub\\Tests\\Unit\\Hub\\Ed25519KeyManagerTest::testStrictDefaultRefusesAdoptionWhenRepairImpossible'
+    => 'Same root-only fixture as the entry above (phlix-hub-tunnel-041): it pins '
+    . 'that a loose, foreign-owned key is refused with NO env set at all, which needs '
+    . 'chown() to uid 1 and so skips unless posix_geteuid() === 0. Executed under '
+    . 'sudo by the `permission-arms` job, arm-gated by '
+    . 'scripts/assert-permission-arms-ran.php (hub-tunnel-054); the no-env polarity '
+    . 'itself is additionally pinned here without root by '
+    . 'testStrictKeyFileModeIsDefaultOnWithExplicitOptOutOnly.',
+
+    'Phlix\\Hub\\Tests\\Unit\\Hub\\Ed25519KeyManagerTest::testOptOutResumesWarnAndContinueWithLoudDatedLine'
+    => 'Same root-only fixture as the two entries above: the opt-out path adopts a '
+    . 'key this process cannot secure, so the file must be handed to a foreign owner '
+    . '— root-only chown() again, and the case skips unless posix_geteuid() === 0. '
+    . 'Executed under sudo by the `permission-arms` job and arm-gated there '
+    . '(hub-tunnel-054). The opt-out VOCABULARY is additionally pinned here without '
+    . 'root by testStrictKeyFileModeIsDefaultOnWithExplicitOptOutOnly.',
 ];
 
 $reportPath = $argv[1] ?? (dirname(__DIR__) . '/junit.xml');

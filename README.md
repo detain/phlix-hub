@@ -2260,7 +2260,7 @@ a drop-and-re-apply), and each test only gets a cheap 0.02 s chain replay plus
 a data reset on top. Budget seconds for the suite, not minutes per test.
 
 CI runs on every push and pull request via [GitHub Actions](.github/workflows/ci.yml) —
-**twelve jobs** — and the image pair ships in a second workflow
+**thirteen jobs** — and the image pair ships in a second workflow
 ([docker.yml](.github/workflows/docker.yml)). The full set, honestly enumerated (M-HUB-20:
 this list previously claimed eight checks and omitted four jobs, the whole Docker workflow,
 and the nightly trigger):
@@ -2280,13 +2280,30 @@ and the nightly trigger):
   to it, and runs **both** suites through the S458 parallel runner (coverage uploaded to
   Codecov). The suite output then faces the **S173 zero-skip gate** —
   `scripts/assert-integration-tests-ran.php` reads PHPUnit's JUnit report and fails the
-  build if any test skipped without an explicit, justified `ALLOWED_SKIPS` entry (to date
-  exactly one: the no-swoole no-op case in `CoroutineHooksTest`, whose branch is unreachable
-  on the swoole-loading CI environment), or if fewer than 31 real-database tests executed — 31 is
-  the enforced MIN floor, not the suite size (the current real-DB count is printed by the
-  gate itself). ⚠ A skipped test is not a neutral absence: PHPUnit exits `0` with *"OK, but
-  some tests were skipped!"*, so before this gate a missing MySQL service made every
+  build if any test skipped without an explicit, justified `ALLOWED_SKIPS` entry, or if fewer
+  than 31 real-database tests executed — 31 is the enforced MIN floor, not the suite size (the
+  current real-DB count is printed by the gate itself). Every current allowance is a skip forced
+  by *branch reachability* rather than by a missing service: the two no-swoole cases
+  (`CoroutineHooksTest`, `ConnectionResponseSinkThrottleLoadTest`), whose branches are
+  unreachable on the swoole-loading CI environment, and the three root-only
+  `Ed25519KeyManagerTest` arms below — which the **Privileged Permission Arms** job actually
+  executes, so an allowance there means "covered by a named leg of this workflow", never
+  "nobody ever runs it". ⚠ A skipped test is not a neutral absence: PHPUnit exits `0` with
+  *"OK, but some tests were skipped!"*, so before this gate a missing MySQL service made every
   integration test — 31 at the time — skip on every run while the check stayed green.
+- **Privileged Permission Arms** (`permission-arms`, hub-tunnel-054) — one PHPUnit step per
+  process polarity, because one process has exactly one euid. The three strict-key-mode
+  refuse-adoption arms need uid 0 (handing a loose key file to a foreign owner is a root-only
+  `chown()`), so they had NEVER run in the `phpunit` job; the three unreadable-material arms
+  (Ed25519 previous-key sidecar, relay TLS boot, `WsTlsBoot`) need a NON-root euid (root reads
+  its own mode-0000 file) and run there as they always did. Each half is gated by
+  `scripts/assert-permission-arms-ran.php`, which fails when a named arm is ABSENT, SKIPPED or
+  asserted nothing — the S329 shape applied to polarity arms, so "the leg went green" can no
+  longer mean "the privileged law was never attempted". The arm list is one SSOT,
+  `tests/Support/Permission/PermissionArms.php`, reconciled against the real methods, their own
+  polarity guards and the steps' `--filter` by `tests/Unit/Support/PermissionArmsCiWiringTest.php`.
+  Declares no `needs:` — a SKIPPED job reads as SUCCESS at the checks API, so chaining it to
+  `phpunit` would stop the evidence running exactly when the suite is broken.
 - **Security Audit** (`composer-audit`) — Composer dependency audit.
 - **Real MCP client SSE session** (`mcp-e2e`, S329) — boots the real hub on `:8800` against
   the MySQL service, mints PATs through the real `McpTokenService`, and drives the official
@@ -2299,12 +2316,12 @@ and the nightly trigger):
   sibling consumers resolved to. Because pins go stale on OTHER repositories' clocks, this
   workflow additionally runs on a **nightly `schedule`** (`17 3 * * *`) — a check that only
   fires when this repo moves misses its own defect class. The schedule is workflow-level, so
-  a nightly run re-executes all twelve jobs unchanged.
+  a nightly run re-executes all thirteen jobs unchanged.
 - **SPA Bundle Build + Compare Gate** (`spa-bundle`, S253) — a fresh build of `web-ui/` on
   the pinned Node must byte-match the committed `public/assets/app/` tree. This is the gate
   that makes "what you serve is what's in git" true.
 
-The enumeration above is the twelve. One further build posture sits under the
+The enumeration above is the thirteen. One further build posture sits under the
 same heading by habit but is not a CI job — the **browser floor** (M-HUB-10):
 the portal bundle targets `build.target: 'baseline-widely-available'`
 (≈Chrome/Edge 107+, Safari 16+, Firefox 104+), DECLARED in
