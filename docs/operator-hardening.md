@@ -49,6 +49,19 @@ sudo systemctl restart phlix-hub
 - [ ] All four binds narrowed to loopback/private, **or** you have positively
       identified every interface you are exposing.
 
+**Why the binds still default to `0.0.0.0` (S-edge-003 adjudication).** The
+WS surfaces were secured by arming the `*_require_tls` mandates (§2), not by
+flipping these bind defaults to `127.0.0.1`: an estate-wide bind default
+change is an owner call (recorded in `config/server.php`), and an armed
+mandate already prevents a public bind from ever serving cleartext WS —
+without TLS material the listener refuses the bind outright. What the armed
+mandate does **not** cover: plaintext HTTP on the `:8800` front door, and
+any surface whose mandate you explicitly opted out of (§2.1) — those bind
+cleartext wherever you point them, so narrowing the bind remains your
+decision, and the `BOOT-POSTURE` line names every one of them until you
+make it. The choice is pinned executably by
+`tests/Unit/Config/WsTlsMandateDefaultsTest.php`.
+
 ## 2. The four WS surfaces: TLS trios and `require_tls` mandates
 
 Each WS listener shares one shape: an opt-in `*_tls` trio (flag + cert + key)
