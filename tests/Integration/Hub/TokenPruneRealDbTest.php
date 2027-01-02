@@ -57,6 +57,9 @@ final class TokenPruneRealDbTest extends RealDatabaseTestCase
         // e: expired 2 days ago AND revoked                → arm A deletes (once)
         // Migration 063 added FK client_relay_tokens.user_id -> users(id): the
         // five token rows below are owned by self::USER_ID, so seed that parent.
+        // Migration 079 added the sibling FK on server_id -> servers(id), so the
+        // scope's server row must exist too — the prune law being measured is
+        // unchanged, only the graph it sits on got honest.
         $this->db->query(
             'INSERT INTO users (id, username, email, password_hash)'
                 . ' VALUES (:id, :username, :email, :pwd)',
@@ -67,6 +70,7 @@ final class TokenPruneRealDbTest extends RealDatabaseTestCase
                 'pwd' => password_hash('irrelevant', PASSWORD_ARGON2ID),
             ],
         );
+        $this->insertServerRow(self::SERVER_ID, self::USER_ID);
         $this->insertClientToken('aaaaaaaa-0000-4000-8000-00000000000a', -2 * 86400, null);
         $this->insertClientToken('aaaaaaaa-0000-4000-8000-00000000000b', -12 * 3600, null);
         $this->insertClientToken('aaaaaaaa-0000-4000-8000-00000000000c', 3600, -60);
@@ -159,6 +163,44 @@ final class TokenPruneRealDbTest extends RealDatabaseTestCase
             'INSERT INTO client_relay_tokens (id, token_hash, user_id, server_id, expires_at, revoked_at)
              VALUES (:id, :hash, :uid, :sid, NOW() + INTERVAL :exp SECOND, NOW() + INTERVAL :revoked SECOND)',
             $params + ['revoked' => $revokedOffset],
+        );
+    }
+
+    /**
+     * Seed the `servers` row the five client_relay_tokens rows are scoped to.
+     *
+     * Migration 079 put a FOREIGN KEY (server_id) -> servers(id) ON DELETE
+     * CASCADE on that table, so an insert naming a server the database has
+     * never heard of is rejected with errno 1452 — which is precisely the
+     * point of the constraint, and why every pre-079 fixture that invented a
+     * bare server uuid now has to mint the parent. The prune law measured
+     * here is untouched by it.
+     */
+    private function insertServerRow(string $serverId, string $userId): void
+    {
+        $now = date('Y-m-d H:i:s');
+        $this->db->query(
+            'INSERT INTO servers
+                (id, user_id, server_name, version, public_key_jwk, last_seen_at, status,
+                 hostname_candidates_json, created_at)
+             VALUES
+                (:id, :user_id, :server_name, :version, :public_key_jwk, :last_seen_at,
+                 :status, :hostname_candidates_json, :created_at)',
+            [
+                'id' => $serverId,
+                'user_id' => $userId,
+                'server_name' => 'token-prune-server',
+                'version' => '1.0.0',
+                'public_key_jwk' => json_encode([
+                    'kty' => 'OKP',
+                    'crv' => 'Ed25519',
+                    'x' => rtrim(strtr(base64_encode(str_repeat("\x01", 32)), '+/', '-_'), '='),
+                ], JSON_THROW_ON_ERROR),
+                'last_seen_at' => $now,
+                'status' => 'online',
+                'hostname_candidates_json' => json_encode(['token-prune.example.com'], JSON_THROW_ON_ERROR),
+                'created_at' => $now,
+            ],
         );
     }
 

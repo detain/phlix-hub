@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Http\Controllers;
 
+use Phlix\Hub\Hub\ClientRelayTokenService;
 use Phlix\Hub\Hub\ServerInfoHandler;
 use Phlix\Hub\Http\ControllerErrorFrames;
 use Phlix\Hub\Http\ControllerRequests;
@@ -38,10 +39,21 @@ final class ServerManageController
     /**
      * @param ServerInfoHandler $serverInfo Used to fetch server info and verify ownership.
      * @param Connection        $db         Used to delete or rename the server row.
+     * @param ClientRelayTokenService|null $tokens Credential-sever leg for the
+     *                                     DELETE (hub-tunnel-008, S-tunnel-008):
+     *                                     the scope whose relay tokens die with
+     *                                     the server. Null is the test/unwired
+     *                                     posture and skips the leg; the
+     *                                     container always passes the bound
+     *                                     instance, which
+     *                                     ServerManageTokenSeverWiringTest pins
+     *                                     at the DEFINITION because PHP-DI skips
+     *                                     a defaulted parameter.
      */
     public function __construct(
         private readonly ServerInfoHandler $serverInfo,
         private readonly Connection $db,
+        private readonly ?ClientRelayTokenService $tokens = null,
     ) {
     }
 
@@ -73,6 +85,18 @@ final class ServerManageController
         if ($server === null || $server->userId !== $userId) {
             return (new Response())->error(404, 'server.not_found', 'Not Found');
         }
+
+        // phlix-hub-tunnel-008 (S-tunnel-008): sever the credentials before the
+        // anchor they name, so a completed delete can never sit on top of a
+        // token that still validates. The ownership gate above already resolved
+        // `server.userId === $userId`, so the scope is known without a second
+        // read. This is not a best-effort leg: a revocation that cannot run
+        // aborts the delete (the row survives, the member retries) rather than
+        // succeeding and leaving the credential live. Migration 079 (FK ...
+        // ON DELETE CASCADE on server_id) and the server join in
+        // ClientRelayTokenService::validate() are the other two depths of the
+        // same rule.
+        $this->tokens?->revokeForUserServer($userId, $serverId);
 
         $this->db->query(
             'DELETE FROM servers WHERE id = :id AND user_id = :user_id',

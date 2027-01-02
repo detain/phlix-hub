@@ -229,10 +229,26 @@ final class ClientRelayTokenService
      * not revoked) and returns the bound identity. Returns null for unknown,
      * expired, or revoked tokens so callers fail closed.
      *
+     * S-tunnel-008: ACTIVE is not enough. The lookup JOINs the bound
+     * `servers` row on BOTH halves of the binding (`s.id = t.server_id AND
+     * s.user_id = t.user_id`), so a token whose server row is gone — or
+     * belongs to somebody else — is dead here, without the caller having to
+     * remember to re-check. Before that join, a `servers` DELETE (voluntary
+     * deregistration, the /me delete surface, an admin prune) left every
+     * token minted for that server_id an ACTIVE, resolvable identity, and the
+     * refusal lived only in each mount's own ownership recheck: a surface
+     * that omitted the recheck inherited nothing. One law in one query now
+     * covers every consumer, present and future.
+     *
+     * The mount-side rechecks stay as the belt (and carry the lean-status
+     * signal they exist for); migration 079 makes the database itself refuse
+     * the orphan. All three are the same rule at three depths.
+     *
      * @param string $token The plaintext token presented by the client.
      *
      * @return array{user_id: string, server_id: string}|null The bound
-     *         identity, or null when the token is invalid.
+     *         identity, or null when the token is invalid — unknown, expired,
+     *         revoked, or no longer backed by a server row owned by its user.
      *
      * @since S2a
      */
@@ -246,10 +262,11 @@ final class ClientRelayTokenService
 
         /** @var mixed $rows */
         $rows = $this->db->query(
-            'SELECT user_id, server_id FROM client_relay_tokens'
-                . ' WHERE token_hash = :token_hash'
-                . ' AND revoked_at IS NULL'
-                . ' AND expires_at > NOW()'
+            'SELECT t.user_id, t.server_id FROM client_relay_tokens t'
+                . ' JOIN servers s ON s.id = t.server_id AND s.user_id = t.user_id'
+                . ' WHERE t.token_hash = :token_hash'
+                . ' AND t.revoked_at IS NULL'
+                . ' AND t.expires_at > NOW()'
                 . ' LIMIT 1',
             ['token_hash' => $hash],
         );
@@ -392,7 +409,11 @@ final class ClientRelayTokenService
      * instead. Same active-row law as {@see self::validate()} — revoked and
      * expired hashes simply do not appear in the result, so absence IS the
      * revocation signal (rotation mints a new row and revokes the old one,
-     * which means the retired hash stops matching too).
+     * which means the retired hash stops matching too). S-tunnel-008 carries
+     * the join to the bound `servers` row here as well, so a hash whose
+     * server row is gone (or has left its owner) is absent for the same
+     * reason: the sweep needs no per-surface re-derivation of that law to
+     * sever the mount.
      *
      * Absence vs presence is deliberately not split into finer reasons: the
      * workers answer with one bundled 4401 for every auth-class loss (the
@@ -407,8 +428,10 @@ final class ClientRelayTokenService
      * @param list<string> $tokenHashes SHA-256 hex digests to check.
      *
      * @return array<string, array{user_id: string, server_id: string}> Map of
-     *         hash => bound identity for every hash with an ACTIVE row; a
-     *         missing key means the token is revoked/expired/unknown.
+     *         hash => bound identity for every hash with an ACTIVE row whose
+     *         bound server row still exists and still names that user; a
+     *         missing key means the token is revoked/expired/unknown, or the
+     *         server it was scoped to is gone.
      */
     public function validateActiveHashes(array $tokenHashes): array
     {
@@ -434,10 +457,11 @@ final class ClientRelayTokenService
 
             /** @var mixed $rows */
             $rows = $this->db->query(
-                'SELECT token_hash, user_id, server_id FROM client_relay_tokens'
-                    . ' WHERE token_hash IN (' . implode(', ', $placeholders) . ')'
-                    . ' AND revoked_at IS NULL'
-                    . ' AND expires_at > NOW()',
+                'SELECT t.token_hash, t.user_id, t.server_id FROM client_relay_tokens t'
+                    . ' JOIN servers s ON s.id = t.server_id AND s.user_id = t.user_id'
+                    . ' WHERE t.token_hash IN (' . implode(', ', $placeholders) . ')'
+                    . ' AND t.revoked_at IS NULL'
+                    . ' AND t.expires_at > NOW()',
                 $params,
             );
 

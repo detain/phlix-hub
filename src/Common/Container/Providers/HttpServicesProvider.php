@@ -18,6 +18,7 @@ use Phlix\Hub\Auth\SignupWindow;
 use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Container\ServiceProviderInterface;
+use Phlix\Hub\Hub\ClientRelayTokenService;
 use Phlix\Hub\Hub\CookiePolicy;
 use Phlix\Hub\Hub\ServerInfoHandler;
 use Phlix\Hub\Common\Logger\AuditLogger;
@@ -149,9 +150,15 @@ final class HttpServicesProvider implements ServiceProviderInterface
             ServerManageController::class => factory(static function (
                 ServerInfoHandler $serverInfo,
                 Connection $db,
+                ClientRelayTokenService $tokens,
             ): ServerManageController {
-                return new ServerManageController($serverInfo, $db);
-            }),
+                // hub-tunnel-008 (S-tunnel-008): $tokens is the credential-sever
+                // leg of DELETE /api/v1/me/servers/{id}. It is NULLABLE on the
+                // constructor (the test posture) and so is exactly the parameter
+                // PHP-DI would skip — pinned at the definition by
+                // ServerManageTokenSeverWiringTest (the S62 law).
+                return new ServerManageController($serverInfo, $db, $tokens);
+            })->parameter('tokens', get(ClientRelayTokenService::class)),
 
             // CP-029 (D-1a hub twin): the middleware gains the session-family
             // store so an access token carrying a `sid` claim can be checked

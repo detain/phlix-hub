@@ -31,6 +31,19 @@ use Workerman\MySQL\Connection;
  * {@see \Phlix\Hub\Relay\TunnelManager::closeTunnel()} for the server, and
  * (belt for broker-down) closes the `relay_sessions` row directly.
  *
+ * Severing credentials (phlix-hub-tunnel-008 / S-tunnel-008): the same
+ * one-row DELETE used to strand every {@see ClientRelayTokenService} token
+ * minted for that server — an ACTIVE, unrevoked row whose `server_id` named
+ * nothing. Deregistration revokes that scope BEFORE the row goes: unlike the
+ * two best-effort sever legs above (a broker outage must not fail a completed
+ * deregistration), a credential leg that cannot run ABORTS the teardown,
+ * because the failure it prevents — a live token outliving its server — is
+ * exactly what the other legs exist to make impossible. Migration 079 makes
+ * the database refuse the residue too (FK ... ON DELETE CASCADE on server_id)
+ * and {@see ClientRelayTokenService::validate()} joins the bound server row,
+ * so the three layers — revoke here, cascade in the schema, join in the read —
+ * are one rule at three depths, and no single layer's failure reopens it.
+ *
  * The default sever leg is guarded on the process-local broker marker: the
  * vendor publish outside a Workerman event loop degrades to a blocking
  * stream_socket_client() probe (S-tunnel-19 r1 Major-1), which would emit
@@ -70,6 +83,20 @@ class DeregisterHandler
      *                                               file-log only; the
      *                                               container always passes
      *                                               the bound instance.
+     * @param ClientRelayTokenService|null $tokens   Credential-sever leg
+     *                                               (hub-tunnel-008,
+     *                                               S-tunnel-008): the scope
+     *                                               whose relay tokens are
+     *                                               revoked with the row. Null
+     *                                               is the test/unwired posture
+     *                                               and skips the leg (and its
+     *                                               owner read) entirely — the
+     *                                               container always passes the
+     *                                               bound instance, which
+     *                                               DeregisterTokenSeverWiringTest
+     *                                               pins at the DEFINITION
+     *                                               because PHP-DI skips a
+     *                                               defaulted parameter.
      */
     public function __construct(
         private readonly Connection $db,
@@ -78,6 +105,7 @@ class DeregisterHandler
         private readonly ?RelaySessionManager $sessionManager = null,
         ?callable $tunnelSeverer = null,
         private readonly ?AuditLogger $audit = null,
+        private readonly ?ClientRelayTokenService $tokens = null,
     ) {
         $this->tunnelSeverer = Closure::fromCallable($tunnelSeverer ?? function (string $serverId) use ($logger): void {
             if (!RelayProxyProtocol::brokerConnected()) {
@@ -116,6 +144,36 @@ class DeregisterHandler
 
         if (($payload['server_id'] ?? '') !== $serverId) {
             throw new InvalidArgumentException('SERVER_NOT_FOUND');
+        }
+
+        // phlix-hub-tunnel-008 (S-tunnel-008): sever the CREDENTIALS before the
+        // anchor they name. The scope is keyed on (user_id, server_id) and the
+        // DELETE below removes the only row that answers "who owns this
+        // server", so the owner is resolved first — and revocation runs first,
+        // so a deregistration can never complete on top of a live token. That
+        // ordering is deliberate and NOT the best-effort shape of the two legs
+        // below it: a failed revocation aborts here (the row survives, the
+        // member can retry) rather than stranding credentials whose server is
+        // already gone. Nothing to revoke on a refusal either — an unresolved
+        // owner means no row, which the affected-row check below reports as
+        // SERVER_NOT_FOUND, so refusals still leave no side effects.
+        //
+        // Paid only when the leg is wired: an unwired handler issues no extra
+        // read (and DeregisterTokenSeverWiringTest pins that wiring).
+        if ($this->tokens !== null) {
+            /** @var mixed $ownerRows */
+            $ownerRows = $this->db->query(
+                'SELECT user_id FROM servers WHERE id = :id LIMIT 1',
+                ['id' => $serverId],
+            );
+            /** @var mixed $ownerRow */
+            $ownerRow = is_array($ownerRows) ? ($ownerRows[0] ?? null) : null;
+            /** @var mixed $ownerUserId */
+            $ownerUserId = is_array($ownerRow) ? ($ownerRow['user_id'] ?? null) : null;
+
+            if (is_string($ownerUserId) && $ownerUserId !== '') {
+                $this->tokens->revokeForUserServer($ownerUserId, $serverId);
+            }
         }
 
         // MySQL has no `DELETE ... RETURNING` (that is PostgreSQL syntax and

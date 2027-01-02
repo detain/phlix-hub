@@ -509,7 +509,7 @@ final class ClientRelayTokenServiceTest extends TestCase
                 if (str_contains($sql, 'SELECT id FROM client_relay_tokens')) {
                     return [];
                 }
-                if (str_contains($sql, 'SELECT user_id, server_id FROM client_relay_tokens')) {
+                if (str_contains($sql, 'SELECT t.user_id, t.server_id FROM client_relay_tokens t')) {
                     foreach ($rows as $row) {
                         if ($row['token_hash'] === (string) $params['token_hash']) {
                             return [['user_id' => $row['user_id'], 'server_id' => $row['server_id']]];

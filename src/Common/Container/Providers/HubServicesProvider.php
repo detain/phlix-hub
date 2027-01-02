@@ -644,11 +644,18 @@ final class HubServicesProvider implements ServiceProviderInterface
                 EnrollmentJwtService $jwtService,
                 RelaySessionManager $sessions,
                 AuditLogger $audit,
+                ClientRelayTokenService $tokens,
             ): DeregisterHandler {
                 // hub-tunnel-069 (S-tunnel-049): the deregister success path
                 // writes its durable audit row through this AuditLogger —
                 // passed explicitly because the closure form bypasses PHP-DI
                 // autowiring (the S269 lesson in the AuditLogger docblock).
+                //
+                // hub-tunnel-008 (S-tunnel-008): $tokens is the credential-sever
+                // leg. It is NULLABLE on the constructor (the test posture) and
+                // so is exactly the parameter PHP-DI would skip — pinned at the
+                // definition by DeregisterTokenSeverWiringTest, the same S62 law
+                // that governs the mint limiter below.
                 return new DeregisterHandler(
                     $db,
                     $jwtService,
@@ -656,11 +663,13 @@ final class HubServicesProvider implements ServiceProviderInterface
                     $sessions,
                     null,
                     $audit,
+                    $tokens,
                 );
             })->parameter('db', get(Connection::class))
                 ->parameter('jwtService', get(EnrollmentJwtService::class))
                 ->parameter('sessions', get(RelaySessionManager::class))
-                ->parameter('audit', get(AuditLogger::class)),
+                ->parameter('audit', get(AuditLogger::class))
+                ->parameter('tokens', get(ClientRelayTokenService::class)),
 
             RenewHandler::class => factory(static function (
                 Connection $db,

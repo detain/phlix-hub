@@ -122,8 +122,14 @@ final class RelayIdentityFkRealDbTest extends RealDatabaseTestCase
     {
         $ghostId = $this->uuid();
 
+        // Seed a LEGAL server (real owner) so the only thing wrong with the
+        // token row below is its user_id — otherwise 079's server FK would
+        // reject the row first and this would measure the wrong constraint.
+        $ownerId = $this->insertUser();
+        $serverId = $this->insertServer($ownerId);
+
         try {
-            $this->insertRelayToken($ghostId);
+            $this->insertRelayToken($ghostId, $serverId);
         } catch (Throwable $throwable) {
             $message = $throwable->getMessage();
             self::assertStringContainsString('1452', $message);
@@ -246,9 +252,16 @@ final class RelayIdentityFkRealDbTest extends RealDatabaseTestCase
         return $id;
     }
 
-    private function insertRelayToken(string $userId): string
+    private function insertRelayToken(string $userId, ?string $serverId = null): string
     {
         $id = $this->uuid();
+        // Migration 079 added FK client_relay_tokens.server_id -> servers(id),
+        // so the scope's server must be a real row owned by this user (063's
+        // user FK is already satisfied by $userId). The relay-token rows this
+        // suite measures are still minted against a fresh uuid per call; only
+        // the server half stopped being invented. A caller that needs a
+        // specific server (to keep one constraint the ONLY wrong thing about a
+        // row) passes it explicitly.
         $this->db->query(
             'INSERT INTO client_relay_tokens (id, token_hash, user_id, server_id, expires_at)'
                 . ' VALUES (:id, :token_hash, :user_id, :server_id, :expires_at)',
@@ -256,8 +269,42 @@ final class RelayIdentityFkRealDbTest extends RealDatabaseTestCase
                 'id' => $id,
                 'token_hash' => hash('sha256', $id),
                 'user_id' => $userId,
-                'server_id' => $this->uuid(),
+                'server_id' => $serverId ?? $this->insertServer($userId),
                 'expires_at' => date('Y-m-d H:i:s', time() + 3600),
+            ],
+        );
+
+        return $id;
+    }
+
+    /**
+     * Seed a `servers` row owned by $userId and return its id.
+     */
+    private function insertServer(string $userId): string
+    {
+        $id = $this->uuid();
+        $now = date('Y-m-d H:i:s');
+        $this->db->query(
+            'INSERT INTO servers
+                (id, user_id, server_name, version, public_key_jwk, last_seen_at, status,
+                 hostname_candidates_json, created_at)
+             VALUES
+                (:id, :user_id, :server_name, :version, :public_key_jwk, :last_seen_at,
+                 :status, :hostname_candidates_json, :created_at)',
+            [
+                'id' => $id,
+                'user_id' => $userId,
+                'server_name' => 'tunnel008-server',
+                'version' => '1.0.0',
+                'public_key_jwk' => json_encode([
+                    'kty' => 'OKP',
+                    'crv' => 'Ed25519',
+                    'x' => rtrim(strtr(base64_encode(str_repeat("\x01", 32)), '+/', '-_'), '='),
+                ], JSON_THROW_ON_ERROR),
+                'last_seen_at' => $now,
+                'status' => 'online',
+                'hostname_candidates_json' => json_encode(['tunnel008.example.com'], JSON_THROW_ON_ERROR),
+                'created_at' => $now,
             ],
         );
 
