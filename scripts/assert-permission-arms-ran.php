@@ -210,10 +210,10 @@ $wallClock = 0.0;
 $demanded = 0;
 
 foreach (PermissionArms::armsFor($venue) as $class => $required) {
-    $lines[] = (string) $class;
+    $lines[] = $class;
     foreach ($required as $method) {
         $demanded++;
-        $case = $findCase($xpath, (string) $class, $method);
+        $case = $findCase($xpath, $class, $method);
         if ($case === null) {
             $missing[] = $class . '::' . $method;
             continue;
@@ -280,7 +280,7 @@ if ($wereSkipped !== []) {
 
 if ($assertedNothing !== []) {
     $fail(sprintf(
-        "%d of the %d `%s` arms executed but recorded ZERO assertions:\n  %s\nA case that asserts "
+        "%d of the %d `%s` arms executed but recorded ZERO assertions in %s:\n  %s\nA case that asserts "
         . 'nothing proves exactly as much as one that skipped. (If the run is red for another '
         . 'reason, read the PHPUnit output first: a case that errors before its first assertion '
         . 'also lands here.)',

@@ -161,7 +161,7 @@ final class PermissionArmsCiWiringTest extends TestCase
     }
 
     /**
-     * @return array<string, array{0: string, 1: string, 2: string}>
+     * @return array<string, array{0: string, 1: class-string, 2: string}>
      */
     public static function armProvider(): array
     {
@@ -169,7 +169,7 @@ final class PermissionArmsCiWiringTest extends TestCase
         foreach (PermissionArms::venues() as $venue) {
             foreach (PermissionArms::armsFor($venue) as $class => $methodList) {
                 foreach ($methodList as $method) {
-                    $cases[$venue . '::' . $class . '::' . $method] = [$venue, (string) $class, $method];
+                    $cases[$venue . '::' . $class . '::' . $method] = [$venue, $class, $method];
                 }
             }
         }
@@ -180,6 +180,7 @@ final class PermissionArmsCiWiringTest extends TestCase
     #[DataProvider('armProvider')]
     public function testEveryNamedArmExistsOnItsRealClass(string $venue, string $class, string $method): void
     {
+        /** @var class-string $class — armProvider declares it, but PHPStan does not follow PHPUnit data providers. */
         $reflection = new ReflectionClass($class);
         self::assertTrue(
             $reflection->hasMethod($method),
@@ -196,6 +197,7 @@ final class PermissionArmsCiWiringTest extends TestCase
     #[DataProvider('armProvider')]
     public function testEveryArmCarriesThePolarityGuardOfItsVenue(string $venue, string $class, string $method): void
     {
+        /** @var class-string $class — see the note in testEveryNamedArmExistsOnItsRealClass. */
         $body = self::methodSource($class, $method);
 
         self::assertStringContainsString(
@@ -795,6 +797,8 @@ final class PermissionArmsCiWiringTest extends TestCase
 
     /**
      * The source of one method, from its signature to the next one at class depth.
+     *
+     * @param class-string $class
      */
     private static function methodSource(string $class, string $method): string
     {
