@@ -999,22 +999,24 @@ class AuthManager
      * hashing path (Argon2ID minted inside the repository), so this method
      * never touches a hash itself.
      *
-     * Scope note (S-hub-identity-21): a successful change cuts EVERY
-     * device family of the account through the bulk primitive
-     * {@see TokenSessionRepository::revokeAllForUser()} (reason
-     * 'password_changed') — the acting device's family included. Full-cut
+     * Scope note (S-hub-identity-21 + S-identity-005): a successful change
+     * darkens EVERY credential the account ever minted — OAuth grants, MCP
+     * personal access tokens and every device family — through the one
+     * revoke-all SSOT the delete seam already runs,
+     * {@see UserRepository::revokeAllCredentialsForUser()} (reason
+     * 'password_changed'; the session leg inside it is the bulk primitive
+     * {@see TokenSessionRepository::revokeAllForUser()}). Full-cut
      * posture, deliberately: the self-service door carries no acting
      * session id that could be spared, and sparing the caller's own
      * family would let a stolen-token caller keep the device that issued
-     * the change. The reset-token path cuts the same account-wide scope
-     * (reason 'password_reset'), and since S-edge-015 so does the ADMIN
-     * reset (reason 'admin_reset'): an admin rotates a secret precisely
-     * when the account is suspect, so the imposed-secret door no longer
-     * lets the attacker's live families ride out the rotation through the
-     * shared seam {@see self::revokeAllSessionsForUser()} — one primitive,
-     * three doors, differing only in the reason vocabulary. Honest scope
-     * limit unchanged: already-minted access JWTs ride out their short TTL
-     * (no per-user carrier watermark).
+     * the change. The reset-token path cuts the same complete scope
+     * through the same primitive (reason 'password_reset'); the ADMIN
+     * reset (reason 'admin_reset', since S-edge-015) still fires the
+     * session-only cut through the shared seam
+     * {@see self::revokeAllSessionsForUser()} — that door is outside this
+     * seat, so its reason vocabulary stands beside the two member doors.
+     * Honest scope limit unchanged: already-minted access JWTs ride out
+     * their short TTL (no per-user carrier watermark).
      *
      * Audit: the failure rides `logFailedAuth` with reason
      * 'password_change_current_invalid' (auth-failure family, like logins);
@@ -1056,15 +1058,17 @@ class AuthManager
 
         $this->userRepository->update($userId, ['password' => $newPassword]);
 
-        // S-hub-identity-21: the rotation takes every surviving family with
-        // it — one bulk cut, account-wide, acting device included (full-cut
-        // posture, documented on the scope note above). Ordered AFTER the
-        // credential write: a write failure must never sign anyone out.
-        // Unwired store is the honest no-capability case (the complete-
-        // reset door's null-guard idiom): the write stands, the sweep no-ops.
-        if ($this->tokenSessions !== null) {
-            $this->tokenSessions->revokeAllForUser($userId, 'password_changed');
-        }
+        // S-hub-identity-21 + S-identity-005: the rotation takes every
+        // credential the account ever minted with it — OAuth grants, MCP
+        // tokens and every surviving session family — through the ONE
+        // revoke-all SSOT the delete seam already runs
+        // ({@see UserRepository::revokeAllCredentialsForUser()}), reason
+        // 'password_changed'. Ordered AFTER the credential write: a write
+        // failure must never sign anyone out. The primitive is unguarded
+        // by design: the repository builds its own stores over the same
+        // connection, so there is no unwired no-capability arm left on
+        // this door.
+        $this->userRepository->revokeAllCredentialsForUser($userId, 'password_changed');
 
         $this->auditLogger->logAdminAction($userId, 'user.password_changed', $userId, [
             'self_service' => true,
@@ -1079,12 +1083,17 @@ class AuthManager
      * the first caller — an admin rotates a secret precisely when the
      * account is suspect, so the imposed-secret door no longer lets the
      * attacker's live families ride out the rotation; it fires the same
-     * primitive the member-facing doors fire inline (changePassword()
-     * reason 'password_changed', completePasswordReset() reason
-     * 'password_reset'), with reason 'admin_reset'. The store guard here
-     * is the honest no-capability case (those doors' null-guard idiom):
-     * an unwired store no-ops the sweep while the credential write
-     * stands. The cut is the user-keyed bulk UPDATE of
+     * session leg the member-facing doors fire, with reason 'admin_reset'.
+     * Since S-identity-005 the member doors go wider than this seam —
+     * changePassword() (reason 'password_changed') and
+     * completePasswordReset() (reason 'password_reset') run the complete
+     * credential cut through {@see
+     * UserRepository::revokeAllCredentialsForUser()}, OAuth and MCP
+     * included — while this session-only seam stays the admin door's
+     * shape, which is that step's scope, not this one's. The store guard
+     * here is the honest no-capability case (the null-guard idiom): an
+     * unwired store no-ops the sweep while the credential write stands.
+     * The cut is the user-keyed bulk UPDATE of
      * {@see TokenSessionRepository::revokeAllForUser()} — cap-free by
      * construction, so no family beyond any listed page survives it.
      *
@@ -1230,17 +1239,23 @@ class AuthManager
      *  5. the write itself goes through {@see UserRepository::update()} so
      *     the Argon2id SSOT hashes it (this manager never touches hashes);
      *  6. retirement sweep — every OTHER outstanding token of the account is
-     *     spent and every active device session is revoked (reason
-     *     'password_reset'). changePassword performs the same account-wide
-     *     cut (reason 'password_changed', S-hub-identity-21) and since
-     *     S-edge-015 so does the admin reset (reason 'admin_reset', fired
-     *     through revokeAllSessionsForUser() by AdminUserController): every
-     *     rotation door now cuts the whole family set, because a reset is
-     *     exactly what an operator reaches for when an account is
-     *     compromised — a stolen logged-in session must die with the
-     *     rotation on every door. In-flight access JWTs ride their short
-     *     TTL — the hub has no per-user bulk carrier cut, the honest scope
-     *     limit all three rotation doors document;
+     *     spent and every credential the account minted is darkened
+     *     (reason 'password_reset') through the one revoke-all SSOT the
+     *     delete seam runs, {@see
+     *     UserRepository::revokeAllCredentialsForUser()}: OAuth grants,
+     *     MCP personal access tokens and every active device session
+     *     (S-identity-005, widening the S-identity-002 session bulk cut).
+     *     changePassword performs the same complete cut through the same
+     *     primitive (reason 'password_changed', S-hub-identity-21); the
+     *     admin reset (reason 'admin_reset', fired through
+     *     revokeAllSessionsForUser() by AdminUserController since
+     *     S-edge-015) still cuts the session set only — that door is
+     *     another step's scope. Every rotation door cuts the whole family
+     *     set, because a reset is exactly what an operator reaches for
+     *     when an account is compromised — a stolen logged-in session must
+     *     die with the rotation on every door. In-flight access JWTs ride
+     *     their short TTL — the hub has no per-user bulk carrier cut, the
+     *     honest scope limit all three rotation doors document;
      *  7. audit 'user.reset_password' marked self_service/reset_token, then
      *     the logger line (changePassword's idiom).
      *
@@ -1286,15 +1301,19 @@ class AuthManager
         $this->userRepository->update($userId, ['password' => $newPassword]);
 
         $this->resets()->revokeOutstandingFor($userId);
-        // S-identity-002: the sweep is the user-keyed bulk UPDATE, symmetric
-        // with changePassword() — one statement, no LIMIT, whole account dies.
-        // This used to drain listActiveSessions() row-by-row, but that read is
-        // SQL-capped at the newest MAX_LISTED_SESSIONS page, so every family
-        // beyond the cap silently outlived a "completed" reset. The bulk
-        // primitive is cap-free by construction (see revokeAllForUser()).
-        if ($this->tokenSessions !== null) {
-            $this->tokenSessions->revokeAllForUser($userId, 'password_reset');
-        }
+        // S-identity-002 + S-identity-005: the sweep is the ONE revoke-all
+        // SSOT the delete seam runs
+        // ({@see UserRepository::revokeAllCredentialsForUser()}) — OAuth
+        // grants, MCP tokens and every session family, the session leg the
+        // user-keyed bulk UPDATE, one statement, no LIMIT, whole account
+        // dies. This used to drain listActiveSessions() row-by-row, but
+        // that read is SQL-capped at the newest MAX_LISTED_SESSIONS page,
+        // so every family beyond the cap silently outlived a "completed"
+        // reset; the bulk primitive is cap-free by construction. The
+        // primitive is unguarded by design: the repository builds its own
+        // stores over the same connection, so there is no unwired
+        // no-capability arm left on this door.
+        $this->userRepository->revokeAllCredentialsForUser($userId, 'password_reset');
 
         $this->auditLogger->logAdminAction($userId, 'user.reset_password', $userId, [
             'self_service' => true,

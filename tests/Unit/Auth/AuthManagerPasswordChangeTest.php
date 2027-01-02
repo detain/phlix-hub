@@ -24,11 +24,17 @@ use PHPUnit\Framework\TestCase;
  * budget exactly like failed logins. The messages pinned here are the wire
  * text of the 400/401 frames — byte-stable.
  *
- * S-hub-identity-21 extends the contract with the FAMILY law: a successful
- * change cuts every surviving device family of the account — the FULL-CUT
- * posture documented on {@see AuthManager::changePassword()} (acting
- * device included; the door carries no session id to spare) — and no
- * refusal path cuts anything.
+ * S-hub-identity-21 extends the contract with the FAMILY law and
+ * S-identity-005 widens it to the COMPLETE-CUT law: a successful change
+ * darkens every credential the account minted — OAuth grants, MCP tokens
+ * and every device family — through the ONE revoke-all SSOT on the
+ * repository ({@see UserRepository::revokeAllCredentialsForUser()}). The
+ * FULL-CUT posture documented on {@see AuthManager::changePassword()} is
+ * unchanged (acting device included; the door carries no session id to
+ * spare) and no refusal path cuts anything. The primitive's own three-leg
+ * firing is pinned at its source in UserDeletionCredentialTeardownTest;
+ * the law pinned here is the door's handoff: the SSOT call, the door's
+ * reason, ordered strictly after the credential write.
  *
  * @package Phlix\Hub\Tests\Unit\Auth
  */
@@ -227,10 +233,12 @@ final class AuthManagerPasswordChangeTest extends TestCase
     }
 
     /**
-     * S-hub-identity-21, the success cut: exactly one BULK revokeAllForUser
-     * with reason 'password_changed', strictly AFTER the credential write —
-     * and no per-family revokeSession (the bulk primitive is the full-cut
-     * shape: acting family included, nothing spared).
+     * S-hub-identity-21 + S-identity-005, the success cut: exactly one
+     * handoff to the revoke-all SSOT on the repository
+     * (revokeAllCredentialsForUser) with reason 'password_changed', strictly
+     * AFTER the credential write — and no per-family revokeSession (the
+     * primitive is the full-cut shape: acting family included, nothing
+     * spared, and OAuth + MCP ride the same call).
      */
     public function testPasswordChangeFamilyRevocationSuccessCutsAllFamiliesOnceAfterTheWrite(): void
     {
@@ -246,19 +254,15 @@ final class AuthManagerPasswordChangeTest extends TestCase
                 }
             );
 
-        $store = $this->createMock(TokenSessionRepository::class);
-        $store->expects(self::once())->method('revokeAllForUser')
+        $repo->expects(self::once())->method('revokeAllCredentialsForUser')
             ->with('u-1', 'password_changed')
             ->willReturnCallback(
-                static function (string $id, string $reason) use (&$order): int {
+                static function (string $id, string $reason) use (&$order): void {
                     $order[] = 'cut';
-
-                    return 2;
                 }
             );
-        $store->expects(self::never())->method('revokeSession');
 
-        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl, tokenSessions: $store);
+        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
 
         $mgr->changePassword('u-1', 'current-secret', 'brand-new-secret', '203.0.113.7');
 
@@ -275,11 +279,9 @@ final class AuthManagerPasswordChangeTest extends TestCase
 
         $repo->method('verifyPassword')->willReturn(false);
         $repo->expects(self::never())->method('update');
+        $repo->expects(self::never())->method('revokeAllCredentialsForUser');
 
-        $store = $this->createMock(TokenSessionRepository::class);
-        $store->expects(self::never())->method('revokeAllForUser');
-
-        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl, tokenSessions: $store);
+        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
 
         try {
             $mgr->changePassword('u-1', 'wrong', 'brand-new-secret', '203.0.113.7');
@@ -291,7 +293,7 @@ final class AuthManagerPasswordChangeTest extends TestCase
 
     /**
      * Same law on the policy gate: a rejected NEW secret never reaches the
-     * write, so no family may die either.
+     * write, so no credential may die either.
      */
     public function testPasswordChangeFamilyRevocationSkippedOnPolicyFailure(): void
     {
@@ -299,11 +301,9 @@ final class AuthManagerPasswordChangeTest extends TestCase
 
         $repo->method('verifyPassword')->willReturn(true);
         $repo->expects(self::never())->method('update');
+        $repo->expects(self::never())->method('revokeAllCredentialsForUser');
 
-        $store = $this->createMock(TokenSessionRepository::class);
-        $store->expects(self::never())->method('revokeAllForUser');
-
-        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl, tokenSessions: $store);
+        $mgr = new AuthManager($repo, $jwt, $audit, $logger, $rl);
 
         try {
             $mgr->changePassword('u-1', 'current-secret', 'short');
@@ -318,9 +318,10 @@ final class AuthManagerPasswordChangeTest extends TestCase
      * device's still-valid refresh token is refused — and refused through
      * the family decision table's revoked-session arm (audit reason
      * 'token_session_revoked', with the findById pre-gate stubbed alive),
-     * collapsing to the hub's historical wire text. The store mock shares a
-     * live family ledger with the assertions: revokeAllForUser flips EVERY
-     * family (both devices) exactly as the account-wide UPDATE does.
+     * collapsing to the hub's historical wire text. The repository mock
+     * shares a live family ledger with the assertions: the SSOT handoff
+     * (revokeAllCredentialsForUser) flips EVERY family (both devices) via
+     * its session leg exactly as the account-wide UPDATE does.
      */
     public function testPasswordChangeFamilyRevocationMakesSiblingDeviceRefreshRefuse(): void
     {
@@ -342,6 +343,18 @@ final class AuthManagerPasswordChangeTest extends TestCase
         // refresh()'s account gate PASSES — the refusal below can only be
         // the family table speaking, not a gone-user early exit.
         $repo->method('findById')->with('u-1')->willReturn(['id' => 'u-1']);
+        // S-identity-005: the door cuts through the repository SSOT; the
+        // callback stands in for the primitive's session leg (its real
+        // three-leg firing is pinned in UserDeletionCredentialTeardownTest),
+        // flipping the whole family set the way the bulk UPDATE does.
+        $repo->method('revokeAllCredentialsForUser')
+            ->willReturnCallback(
+                static function (string $id, string $reason) use (&$families): void {
+                    foreach (array_keys($families) as $family) {
+                        $families[$family] = 'revoked';
+                    }
+                }
+            );
 
         $store = $this->createMock(TokenSessionRepository::class);
         $store->method('findGrant')
@@ -359,16 +372,6 @@ final class AuthManagerPasswordChangeTest extends TestCase
                         'consumed' => false,
                         'withinGrace' => false,
                     ];
-                }
-            );
-        $store->method('revokeAllForUser')
-            ->willReturnCallback(
-                static function (string $id, string $reason) use (&$families): int {
-                    foreach (array_keys($families) as $family) {
-                        $families[$family] = 'revoked';
-                    }
-
-                    return count($families);
                 }
             );
 

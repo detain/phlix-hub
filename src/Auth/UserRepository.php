@@ -49,10 +49,11 @@ class UserRepository
     /**
      * Lazily built over the SAME connection as the user rows, so a
      * credential revoke issued through it joins the transaction the caller
-     * already has open (S-hub-identity-03/03b). The trio behind the delete
-     * seam's teardown ({@see self::revokeCredentialsFor()}); never
-     * constructed for readers and non-deleting writers — repositories that
-     * never delete cost zero.
+     * already has open (S-hub-identity-03/03b). The trio behind the
+     * revoke-all SSOT ({@see self::revokeAllCredentialsForUser()}) — the
+     * delete seam and both password doors (S-identity-005); never
+     * constructed for pure readers — repositories that never revoke cost
+     * zero.
      */
     private ?OAuthTokenService $oauthTokenService = null;
 
@@ -554,7 +555,7 @@ class UserRepository
      * deleting the last admin — or racing a concurrent demote against the
      * same admin set — is impossible, and no user ever dies with its OAuth
      * grants, MCP tokens, or login families still live
-     * (S-hub-identity-03/03b, {@see self::revokeCredentialsFor()}).
+     * (S-hub-identity-03/03b, {@see self::revokeAllCredentialsForUser()}).
      * Refusal by the guard writes nothing, including no revoke; a failing
      * persist rolls the whole teardown back with the DELETE. The DELETE
      * leg carries the signup-guard release
@@ -570,33 +571,48 @@ class UserRepository
             // Revoke first, delete second — one transaction makes the order
             // immaterial to atomicity, but the order is what the recorder
             // tests pin as the shape of the teardown: credentials go dark
-            // before the identity that minted them disappears.
-            $this->revokeCredentialsFor($id);
+            // before the identity that minted them disappears. The revoke
+            // is the same SSOT primitive both password doors fire
+            // (S-identity-005); 'user_deleted' is this seam's reason.
+            $this->revokeAllCredentialsForUser($id, 'user_deleted');
             $this->delete($id);
         });
     }
 
     /**
-     * Darken EVERY credential family the user minted, on the caller's open
-     * transaction (S-hub-identity-03 + the 03b widening):
+     * Darken EVERY credential family the user minted — the single
+     * revoke-all SSOT (S-hub-identity-03 + the 03b widening, made the one
+     * door-shared primitive by S-identity-005):
      *
      *  1. OAuth grants across all clients — {@see OAuthTokenService::revokeForUser()},
      *     the ghost-30-day-rotation cure;
      *  2. MCP personal access tokens — {@see McpTokenService::revokeAllForUser()},
      *     the ghost-90-day-PAT cure (044 gives `mcp_tokens` no users FK, so
      *     nothing else ever touches these rows on deletion);
-     *  3. login session families — {@see TokenSessionRepository::revokeAllForUser()},
-     *     the service-level first cut over the tables whose 055 FK CASCADE
-     *     stays as the storage-level belt.
+     *  3. login session families — {@see TokenSessionRepository::revokeAllForUser()}
+     *     with the caller's $reason, the service-level first cut over the
+     *     tables whose 055 FK CASCADE stays as the storage-level belt.
      *
-     * MUST run on the transaction the caller has open: the whole point of
-     * this leg is that a user row and its credentials cannot be observed in
-     * a half-deleted state by any other connection, and a rollback must
-     * discard every revoke exactly as it discards the DELETE. This is the
-     * single teardown seam; callers outside a transaction must open one
-     * first rather than call any leg raw.
+     * $reason is the door's audit vocabulary — 'user_deleted' from the
+     * delete seam, 'password_changed' and 'password_reset' from the two
+     * password doors ({@see AuthManager::changePassword()} and {@see
+     * AuthManager::completePasswordReset()}); it rides the session leg's
+     * revoke_reason column, the OAuth and MCP legs darken reason-free by
+     * construction. Every leg is a user-keyed bulk UPDATE, cap-free and
+     * idempotent, which is what makes the primitive safe on both caller
+     * shapes: the delete seam runs it INSIDE its BEGIN → LOCK → guard →
+     * REVOKE → WRITE → COMMIT so a user row and its credentials can never
+     * be observed half-deleted and a rollback discards every revoke
+     * exactly as it discards the DELETE; the password doors run it
+     * standalone, strictly after the credential write, so a write failure
+     * never signs anyone out. This is the single teardown seam; no caller
+     * — door or delete — may call any leg raw instead.
+     *
+     * @param string $userId Owner whose credentials all die.
+     * @param string $reason Audit context carried into revoke_reason —
+     *                       free-form, never a wire code.
      */
-    private function revokeCredentialsFor(string $userId): void
+    public function revokeAllCredentialsForUser(string $userId, string $reason): void
     {
         if ($this->oauthTokenService === null) {
             $this->oauthTokenService = new OAuthTokenService($this->db);
@@ -612,7 +628,7 @@ class UserRepository
 
         $this->oauthTokenService->revokeForUser($userId);
         $this->mcpTokenService->revokeAllForUser($userId);
-        $this->tokenSessions->revokeAllForUser($userId, 'user_deleted');
+        $this->tokenSessions->revokeAllForUser($userId, $reason);
     }
 
     /**

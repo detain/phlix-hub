@@ -4,8 +4,15 @@ declare(strict_types=1);
 
 namespace Phlix\Hub\Tests\Unit\Auth;
 
+use Phlix\Hub\Auth\AuthManager;
+use Phlix\Hub\Auth\JwtHandler;
+use Phlix\Hub\Auth\PasswordHasher;
+use Phlix\Hub\Auth\PasswordResetService;
 use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
+use Phlix\Hub\Common\Logger\AuditLogger;
+use Phlix\Hub\Common\Logger\StructuredLogger;
+use Phlix\Hub\Common\RateLimit\RateLimiter;
 use Phlix\Hub\Console\Commands\UserDeleteCommand;
 use Phlix\Hub\Mcp\McpScopes;
 use Phlix\Hub\Mcp\McpTokenService;
@@ -32,10 +39,15 @@ use Workerman\MySQL\Connection;
  * dark through the 055 FK CASCADE, invisible to the service-level law. The
  * cure rides the S-hub-identity-07 transaction: the delete arms of
  * {@see UserRepository::deleteGuardingLastAdmin()} run
- * {@see UserRepository::revokeCredentialsFor()} — OAuth revoke, MCP revoke,
- * family revoke — as the persist's first legs, so BEGIN → LOCK → guard →
- * REVOKE × 3 → DELETE → COMMIT makes identity and credentials go dark
- * together, or neither does.
+ * {@see UserRepository::revokeAllCredentialsForUser()} — OAuth revoke, MCP
+ * revoke, family revoke — as the persist's first legs, so BEGIN → LOCK →
+ * guard → REVOKE × 3 → DELETE → COMMIT makes identity and credentials go
+ * dark together, or neither does. S-identity-005 promoted that trio from a
+ * private delete-only helper to the estate's one revoke-all SSOT and made
+ * the reason a parameter, so both password doors now run the identical
+ * primitive with their own reason; the two cases at the end of this file
+ * pin the primitive standalone and the delete path's zero-behavior
+ * delegation to it.
  *
  * Unlike {@see LastAdminAtomicGuardTest} — whose store models `users` only
  * and pins the transaction SHAPE — this recorder keeps live `oauth_tokens`,
@@ -80,6 +92,12 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         . ', created_at, updated_at FROM users WHERE username = :username';
     private const SQL_FIND_BY_EMAIL = 'SELECT id, username, email, password_hash, display_name, is_admin'
         . ', created_at, updated_at FROM users WHERE email = :email';
+    private const SQL_FIND_BY_ID = 'SELECT id, username, email, password_hash, display_name, is_admin'
+        . ', created_at, updated_at FROM users WHERE id = :id';
+    // The rotation write both password doors run before the revoke handoff
+    // (verbatim src/Auth/UserRepository.php::update() for a password-only
+    // payload, S-identity-005).
+    private const SQL_UPDATE_PASSWORD = 'UPDATE users SET password_hash = :password_hash WHERE id = :id';
 
     // --- oauth-side SQL (verbatim src/OAuth/OAuthTokenService.php) --------
     private const SQL_REVOKE_USER = 'UPDATE oauth_tokens SET revoked_at = NOW()'
@@ -545,7 +563,262 @@ final class UserDeletionCredentialTeardownTest extends TestCase
         self::assertNotNull($service->validate($livePat));
     }
 
+    /**
+     * S-identity-005, the SSOT law: the trio that used to be a private
+     * delete-only helper is now the ONE public primitive
+     * {@see UserRepository::revokeAllCredentialsForUser()}, and the reason
+     * is a parameter so both password doors run the identical code with
+     * their own vocabulary. Driving it directly over the recorder proves
+     * the primitive fires ALL THREE legs — OAuth revokeForUser, MCP
+     * revokeAllForUser, session revokeAllForUser — in that order, and the
+     * session leg carries the CALLER's reason (not a hardcoded
+     * 'user_deleted'), which is exactly the widening the doors depend on.
+     */
+    public function testRevokeAllCredentialsPrimitiveFiresAllThreeLegsWithTheCallersReason(): void
+    {
+        $this->seedUser('u-3', 'carol', 0);
+        $this->seedUser('u-9', 'dave', 0);
+        [$carolAccess, $carolRefresh] = $this->seedGrant('u-3', 'client-1');
+        [$daveAccess, ] = $this->seedGrant('u-9', 'client-1');
+        [$carolPat, ] = $this->seedMcpToken('u-3');
+        [$davePat, ] = $this->seedMcpToken('u-9');
+        $this->seedSession('s-carol-1', 'u-3');
+        $this->seedSession('s-dave-1', 'u-9');
+
+        $repo = new UserRepository($this->db);
+
+        // A door reason, not the delete reason — the primitive is the door's
+        // tool now, so the session leg must stamp THIS word.
+        $repo->revokeAllCredentialsForUser('u-3', 'password_changed');
+
+        self::assertSame(
+            ['REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE'],
+            $this->events,
+            'the primitive is the whole trio in the delete order — dropping or reordering a leg is caught here',
+        );
+
+        // All three families of carol go dark, each through its real service
+        // leg (the recorder serves the real UPDATE SQL).
+        $oauth = new OAuthTokenService($this->db);
+        $mcp = new McpTokenService($this->db);
+        self::assertNull($oauth->validateAccess($carolAccess), 'OAuth leg fired');
+        self::assertNull($oauth->consumeRefresh($carolRefresh), 'OAuth leg fired across the refresh door too');
+        self::assertNull($mcp->validate($carolPat), 'MCP leg fired');
+        self::assertSame('revoked', $this->sessions['s-carol-1']['status'], 'session leg fired');
+        self::assertSame(
+            'password_changed',
+            $this->sessions['s-carol-1']['revoke_reason'],
+            'the session leg carries the caller reason, not the delete reason — the door widening is load-bearing',
+        );
+
+        // Surgical: dave shares client-1 and lives on across all three stores.
+        self::assertNotNull($oauth->validateAccess($daveAccess));
+        self::assertNotNull($mcp->validate($davePat));
+        self::assertSame('active', $this->sessions['s-dave-1']['status']);
+    }
+
+    /**
+     * S-identity-005, the zero-behavior differential: the delete seam now
+     * DELEGATES to the primitive instead of holding its own inline trio, so
+     * the legs it fires must be byte-identical to a direct primitive call —
+     * same three events, same order, and the session leg still stamped
+     * 'user_deleted' (the delete seam's reason is unchanged by the
+     * extraction). A delegation that dropped a leg, reordered one, or lost
+     * the delete reason reddens this against the shape the primitive alone
+     * produces above.
+     */
+    public function testDeletePathDelegatesToThePrimitiveWithZeroBehaviorChange(): void
+    {
+        // Arm B first: a direct primitive call over a fresh recorder captures
+        // the exact trio the primitive emits. setUp() rebuilds the recorder
+        // and every store, so the two arms never share a ledger.
+        $this->seedUser('u-3', 'carol', 0);
+        $this->seedSession('s-carol-direct', 'u-3');
+        $this->seedGrant('u-3', 'client-1');
+        $this->seedMcpToken('u-3');
+        (new UserRepository($this->db))->revokeAllCredentialsForUser('u-3', 'user_deleted');
+        $directLegs = $this->events;
+        self::assertSame(['REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE'], $directLegs);
+
+        // Arm A: the delete seam (guarded path) on a clean recorder — reason
+        // must stay 'user_deleted' and the revoke legs must be the same trio.
+        $this->setUp();
+        $this->seedUser('u-1', 'alice', 1);
+        $this->seedUser('u-3', 'carol', 0);
+        $this->seedSession('s-carol-del', 'u-3');
+        $this->seedGrant('u-3', 'client-1');
+        $this->seedMcpToken('u-3');
+        (new UserRepository($this->db))->deleteGuardingLastAdmin('u-3');
+
+        $deleteRevokeLegs = array_values(array_filter(
+            $this->events,
+            static fn (string $e): bool => in_array($e, ['REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE'], true),
+        ));
+
+        self::assertSame(
+            $directLegs,
+            $deleteRevokeLegs,
+            'the delete path fires the primitive trio exactly — the extraction is zero-behavior',
+        );
+        self::assertSame('user_deleted', $this->sessions['s-carol-del']['revoke_reason']);
+    }
+
+    /**
+     * S-identity-005 (relocated from the door): the primitive's session leg
+     * is cap-free by construction — the user-keyed bulk UPDATE carries no
+     * LIMIT — so a 201-family account dies whole. The doors depend on this
+     * because they now route through the primitive; the end-state proof
+     * lives here (real SQL over the recorder) rather than behind a mocked
+     * store, so a capped predicate reintroduced into the primitive is caught
+     * at its source.
+     */
+    public function testPrimitiveSessionLegIsCapFreeAcrossTheWholeAccount(): void
+    {
+        $this->seedUser('u-3', 'carol', 0);
+        for ($n = 1; $n <= 201; $n++) {
+            $this->seedSession('s-' . $n, 'u-3');
+        }
+
+        (new UserRepository($this->db))->revokeAllCredentialsForUser('u-3', 'password_reset');
+
+        $survivors = array_keys(array_filter(
+            $this->sessions,
+            static fn (array $row): bool => ($row['user_id'] ?? null) === 'u-3' && $row['status'] === 'active',
+        ));
+        self::assertSame([], $survivors, 'no family may outlive the primitive — the 201st included');
+        self::assertCount(201, array_filter(
+            $this->sessions,
+            static fn (array $row): bool => ($row['user_id'] ?? null) === 'u-3' && $row['status'] === 'revoked',
+        ));
+    }
+
     // ------------------------------------------------------------------ //
+
+    /**
+     * S-identity-005 acceptance, the changePassword door end-to-end: drive
+     * the REAL {@see AuthManager::changePassword()} over a REAL
+     * {@see UserRepository} on the recorder, so the pin judges the whole
+     * chain — after a successful change, OAuth revokeForUser, MCP
+     * revokeAllForUser AND session revokeAllForUser all fired (all three
+     * legs in the delete order) with THIS door's reason 'password_changed',
+     * and the credentials really went dark while another user's stay live.
+     * This is the door-side twin of the primitive test above: it proves the
+     * door hands off to the SSOT rather than firing a lone session leg.
+     */
+    public function testChangePasswordDoorFiresAllThreeLegsWithItsReasonEndToEnd(): void
+    {
+        $this->seedUserWithPassword('u-3', 'carol', 0, 'current-secret');
+        $this->seedUser('u-9', 'dave', 0);
+        [$access, $refresh] = $this->seedGrant('u-3', 'client-1');
+        [$daveAccess, ] = $this->seedGrant('u-9', 'client-1');
+        [$pat, ] = $this->seedMcpToken('u-3');
+        [$davePat, ] = $this->seedMcpToken('u-9');
+        $this->seedSession('s-carol-1', 'u-3');
+        $this->seedSession('s-dave-1', 'u-9');
+
+        $manager = $this->managerOverRecorder();
+
+        $manager->changePassword('u-3', 'current-secret', 'brand-new-secret', '203.0.113.50');
+
+        self::assertSame(
+            ['WRITE', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE'],
+            $this->events,
+            'the change door runs the write then the whole trio through the SSOT',
+        );
+
+        $oauth = new OAuthTokenService($this->db);
+        $mcp = new McpTokenService($this->db);
+        self::assertNull($oauth->validateAccess($access), 'OAuth leg fired on the change door');
+        self::assertNull($oauth->consumeRefresh($refresh), 'OAuth refresh door dark on the change door');
+        self::assertNull($mcp->validate($pat), 'MCP leg fired on the change door');
+        self::assertSame('revoked', $this->sessions['s-carol-1']['status'], 'session leg fired on the change door');
+        self::assertSame('password_changed', $this->sessions['s-carol-1']['revoke_reason']);
+
+        // Surgical: dave untouched.
+        self::assertNotNull($oauth->validateAccess($daveAccess));
+        self::assertNotNull($mcp->validate($davePat));
+        self::assertSame('active', $this->sessions['s-dave-1']['status']);
+    }
+
+    /**
+     * S-identity-005 acceptance, the completePasswordReset door
+     * end-to-end: the same three-leg SSOT handoff with THIS door's reason
+     * 'password_reset'. The reset-token store is mocked (its spend/retire
+     * legs are PasswordResetService's own contract); everything downstream —
+     * the rotation write and the complete credential cut — runs over the
+     * recorder, so the pin judges the door's real teardown shape.
+     */
+    public function testCompletePasswordResetDoorFiresAllThreeLegsWithItsReasonEndToEnd(): void
+    {
+        $this->seedUser('u-3', 'carol', 0);
+        $this->seedUser('u-9', 'dave', 0);
+        [$access, $refresh] = $this->seedGrant('u-3', 'client-1');
+        [$daveAccess, ] = $this->seedGrant('u-9', 'client-1');
+        [$pat, ] = $this->seedMcpToken('u-3');
+        [$davePat, ] = $this->seedMcpToken('u-9');
+        $this->seedSession('s-carol-1', 'u-3');
+        $this->seedSession('s-dave-1', 'u-9');
+
+        $resets = $this->createMock(PasswordResetService::class);
+        $resets->method('findByToken')->with('good-token')->willReturn(['id' => 'r-1', 'user_id' => 'u-3']);
+        $resets->method('consume')->with('r-1')->willReturn(true);
+        $resets->method('revokeOutstandingFor')->with('u-3');
+
+        $manager = $this->managerOverRecorder($resets);
+
+        $manager->completePasswordReset('good-token', 'brand-new-secret', '203.0.113.50');
+
+        self::assertSame(
+            ['WRITE', 'REVOKE', 'MCP_REVOKE', 'FAMILY_REVOKE'],
+            $this->events,
+            'the reset door runs the write then the whole trio through the SSOT',
+        );
+
+        $oauth = new OAuthTokenService($this->db);
+        $mcp = new McpTokenService($this->db);
+        self::assertNull($oauth->validateAccess($access), 'OAuth leg fired on the reset door');
+        self::assertNull($oauth->consumeRefresh($refresh), 'OAuth refresh door dark on the reset door');
+        self::assertNull($mcp->validate($pat), 'MCP leg fired on the reset door');
+        self::assertSame('revoked', $this->sessions['s-carol-1']['status'], 'session leg fired on the reset door');
+        self::assertSame('password_reset', $this->sessions['s-carol-1']['revoke_reason']);
+
+        self::assertNotNull($oauth->validateAccess($daveAccess));
+        self::assertNotNull($mcp->validate($davePat));
+        self::assertSame('active', $this->sessions['s-dave-1']['status']);
+    }
+
+    // ------------------------------------------------------------------ //
+
+    /**
+     * A real AuthManager over the recorder's UserRepository (audit + logger
+     * mocked; the login limiter is the in-memory profile the door suites
+     * use). tokenSessions is deliberately NOT injected — since S-identity-005
+     * the doors cut through the repository SSOT, which builds its own
+     * session store over the SAME recorder connection, so the revoke SQL
+     * still lands in the recorder.
+     */
+    private function managerOverRecorder(?PasswordResetService $resets = null): AuthManager
+    {
+        return new AuthManager(
+            new UserRepository($this->db),
+            new JwtHandler('an-extra-long-test-secret-with-32-bytes-min'),
+            $this->createMock(AuditLogger::class),
+            $this->createMock(StructuredLogger::class),
+            new RateLimiter(windowSeconds: 900, maxAttempts: 5, cap: 1000),
+            passwordResets: $resets,
+        );
+    }
+
+    /**
+     * Seed a user whose password_hash is a REAL canonical Argon2id mint of
+     * $password, so the change door's verifyPassword proof passes against
+     * the recorder and needsRehash stays false (no re-mint UPDATE leg).
+     */
+    private function seedUserWithPassword(string $id, string $username, int $isAdmin, string $password): void
+    {
+        $this->seedUser($id, $username, $isAdmin);
+        $this->committed[$username]['password_hash'] = PasswordHasher::hash($password);
+    }
 
     private function deleteTester(): CommandTester
     {
@@ -875,6 +1148,44 @@ final class UserDeletionCredentialTeardownTest extends TestCase
             }
 
             return [];
+        }
+
+        // The changePassword proof read (verifyPassword's findById leg,
+        // S-identity-005 end-to-end door pins).
+        if ($sql === self::SQL_FIND_BY_ID) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for id finder');
+            }
+            $id = self::paramString($params, 'id');
+            foreach ($this->committed as $row) {
+                if (self::rowString($row, 'id') === $id) {
+                    return [$row];
+                }
+            }
+
+            return [];
+        }
+
+        // The rotation write both password doors run before the revoke
+        // handoff (S-identity-005): password_hash re-minted on the committed
+        // row, staged like every other in-txn write.
+        if ($sql === self::SQL_UPDATE_PASSWORD) {
+            if (!is_array($params)) {
+                throw new RuntimeException('expected bound params for password update');
+            }
+            $id = self::paramString($params, 'id');
+            $hash = self::paramString($params, 'password_hash');
+            $this->stageWrite();
+            $this->applyWrite(function () use ($id, $hash): void {
+                foreach ($this->committed as $key => $row) {
+                    if (self::rowString($row, 'id') === $id) {
+                        $row['password_hash'] = $hash;
+                        $this->committed[$key] = $row;
+                    }
+                }
+            });
+
+            return true;
         }
 
         if ($sql === self::SQL_DELETE) {

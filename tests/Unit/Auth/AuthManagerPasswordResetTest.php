@@ -267,27 +267,39 @@ final class AuthManagerPasswordResetTest extends TestCase
 
     public function testConfirmLegRotatesSpendsAndRetiresOnTheWinningVerdict(): void
     {
-        // S-identity-002 re-pin: the retirement sweep is the user-keyed bulk
-        // revoke — ONE revokeAllForUser() with reason 'password_reset', the
-        // same call shape changePassword() uses — and ZERO row-by-row
-        // revokeSession()/listActiveSessions() traffic. The old drain was
-        // capped at the newest MAX_LISTED_SESSIONS page and silently spared
-        // every family beyond it (the end-state proof is
-        // testResetSweepRevokesEveryFamilyBeyondTheListedPageCap below).
-        $sessions = $this->createMock(TokenSessionRepository::class);
-        $sessions->expects(self::never())->method('revokeSession');
-        $sessions->expects(self::never())->method('listActiveSessions');
-        $sessions->expects(self::once())->method('revokeAllForUser')
-            ->with('u-1', 'password_reset')
-            ->willReturn(1);
-
+        // S-identity-002 re-pin, S-identity-005 widening: the retirement
+        // sweep is the ONE revoke-all SSOT the delete seam already runs —
+        // ONE UserRepository::revokeAllCredentialsForUser() with reason
+        // 'password_reset', the same handoff changePassword() makes, darkening
+        // OAuth + MCP + every session family — and ZERO row-by-row
+        // revokeSession()/listActiveSessions() traffic and no direct session-
+        // store call that would bypass the primitive. The old drain was capped
+        // at the newest MAX_LISTED_SESSIONS page and silently spared every
+        // family beyond it; the cap-free end-state proof moved to the
+        // primitive's source (UserDeletionCredentialTeardownTest::
+        // testPrimitiveSessionLegIsCapFreeAcrossTheWholeAccount), and the
+        // door's contract is now the handoff pinned below.
         $resets = $this->createMock(PasswordResetService::class);
         $resets->method('findByToken')->with('good-token')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
         $resets->expects(self::once())->method('consume')->with('r-1')->willReturn(true);
         $resets->expects(self::once())->method('revokeOutstandingFor')->with('u-1');
 
-        [$manager, $repo, $audit, $logger, $limiter] = $this->manager($resets, $sessions);
-        $repo->expects(self::once())->method('update')->with('u-1', ['password' => 'brand-new-secret']);
+        [$manager, $repo, $audit, $logger, $limiter] = $this->manager($resets, null);
+        $order = [];
+        $repo->expects(self::once())->method('update')
+            ->with('u-1', ['password' => 'brand-new-secret'])
+            ->willReturnCallback(
+                static function () use (&$order): void {
+                    $order[] = 'write';
+                }
+            );
+        $repo->expects(self::once())->method('revokeAllCredentialsForUser')
+            ->with('u-1', 'password_reset')
+            ->willReturnCallback(
+                static function () use (&$order): void {
+                    $order[] = 'cut';
+                }
+            );
         $audit->expects(self::once())->method('logAdminAction')->with(
             'u-1',
             'user.reset_password',
@@ -298,24 +310,31 @@ final class AuthManagerPasswordResetTest extends TestCase
 
         $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
 
+        self::assertSame(['write', 'cut'], $order, 'the SSOT handoff runs strictly AFTER the credential write');
         self::assertSame(0, $limiter->peek(self::BUCKET)->count, 'a successful recovery spends no budget');
     }
 
     /**
-     * S-identity-002 (hub-identity-002): the 201-family fixture.
+     * S-identity-002 (hub-identity-002) 201-family fixture, re-routed by
+     * S-identity-005 through the revoke-all SSOT.
      *
      * The old drain iterated {@see TokenSessionRepository::listActiveSessions()},
      * whose SELECT is SQL-capped at MAX_LISTED_SESSIONS (newest 200) — so on an
      * account with 201 live families the 201st survived a "completed" reset.
      * The cure is the user-keyed bulk UPDATE {@see
-     * TokenSessionRepository::revokeAllForUser()}, which carries no LIMIT.
+     * TokenSessionRepository::revokeAllForUser()}, which carries no LIMIT;
+     * S-identity-005 moved that leg inside {@see
+     * UserRepository::revokeAllCredentialsForUser()}, so the door's whole
+     * account-wide cut is now ONE handoff to that primitive.
      *
-     * The double below emulates each real method's SQL semantics over ONE
-     * live row set (active-only capped page, per-id flip, whole-account
-     * flip), so the verdict judges the END STATE a real store would hold —
-     * every family revoked — not merely the list of calls the manager made.
-     * Against the pre-fix loop the last assertion is RED: the capped page
-     * revokes 200 and family s-201 stays active.
+     * The repository double's revokeAllCredentialsForUser callback emulates
+     * the primitive's session leg over ONE live row set, so the verdict
+     * judges the END STATE a real store would hold — every family revoked —
+     * not merely the list of calls the manager made, and it can only reach
+     * that state through the SSOT handoff: a door that dropped the call (or
+     * went back to a capped drain of its own) leaves s-201 active and reddens
+     * the survivors assertion. The primitive's own cap-freeness is pinned at
+     * its source in UserDeletionCredentialTeardownTest.
      */
     public function testResetSweepRevokesEveryFamilyBeyondTheListedPageCap(): void
     {
@@ -325,60 +344,26 @@ final class AuthManagerPasswordResetTest extends TestCase
             $families['s-' . $n] = 'active';
         }
 
-        $sessions = $this->createMock(TokenSessionRepository::class);
-        $sessions->method('listActiveSessions')
-            ->willReturnCallback(static function () use (&$families): array {
-                // Faithful to the real SELECT: active-only, newest-first,
-                // capped at the page ceiling the drain used to inherit.
-                $page = [];
-                foreach ($families as $id => $status) {
-                    if ($status !== 'active') {
-                        continue;
-                    }
-                    $page[] = [
-                        'id' => $id,
-                        'created_at' => 'x',
-                        'last_used_at' => 'x',
-                        'device_type' => null,
-                        'device_name' => null,
-                    ];
-                    if (count($page) >= TokenSessionRepository::MAX_LISTED_SESSIONS) {
-                        break;
-                    }
-                }
-
-                return $page;
-            });
-        $sessions->method('revokeSession')
-            ->willReturnCallback(static function (string $sessionId) use (&$families): void {
-                // Faithful to the real UPDATE: id-keyed, active-only (an
-                // already-dark family keeps its original reason).
-                if (($families[$sessionId] ?? null) === 'active') {
-                    $families[$sessionId] = 'revoked';
-                }
-            });
-        $sessions->method('revokeAllForUser')
-            ->willReturnCallback(static function (string $userId) use (&$families): int {
-                // Faithful to the real UPDATE: user-keyed, NO LIMIT — the
-                // whole live account flips in one statement.
-                $count = 0;
-                foreach ($families as $id => $status) {
-                    if ($status === 'active') {
-                        $families[$id] = 'revoked';
-                        $count++;
-                    }
-                }
-
-                return $count;
-            });
-
         $resets = $this->createMock(PasswordResetService::class);
         $resets->method('findByToken')->with('good-token')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
         $resets->method('consume')->with('r-1')->willReturn(true);
         $resets->expects(self::once())->method('revokeOutstandingFor')->with('u-1');
 
-        [$manager, $repo] = $this->manager($resets, $sessions);
+        [$manager, $repo] = $this->manager($resets, null);
         $repo->expects(self::once())->method('update')->with('u-1', ['password' => 'brand-new-secret']);
+        $repo->expects(self::once())->method('revokeAllCredentialsForUser')
+            ->with('u-1', 'password_reset')
+            ->willReturnCallback(
+                static function (string $userId, string $reason) use (&$families): void {
+                    // Faithful to the primitive's session leg: user-keyed,
+                    // NO LIMIT — the whole live account flips in one
+                    // statement, and the reason rides through.
+                    self::assertSame('password_reset', $reason);
+                    foreach (array_keys($families) as $id) {
+                        $families[$id] = 'revoked';
+                    }
+                }
+            );
 
         $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
 
@@ -392,14 +377,17 @@ final class AuthManagerPasswordResetTest extends TestCase
     }
 
     /**
-     * S-identity-002, shell-017 law: the behavioral pins above cannot see a
-     * mutation that keeps the drain but renames or re-types it, and a
-     * comment-only "fix" cannot pass a code-shape grep. So the METHOD BODY
-     * itself is pinned after comment removal through PHP's own lexer: no
-     * row-by-row revoke, no capped-list read, exactly one bulk revoke with
-     * the literal reason string 'password_reset' (a variable laundered
-     * through the same value fails the literal), inside the same
-     * null-guard idiom changePassword() uses.
+     * S-identity-002, shell-017 law, re-pinned by S-identity-005: the
+     * behavioral pins above cannot see a mutation that keeps the drain but
+     * renames or re-types it, and a comment-only "fix" cannot pass a
+     * code-shape grep. So the METHOD BODY itself is pinned after comment
+     * removal through PHP's own lexer: no row-by-row revoke, no capped-list
+     * read, and exactly ONE handoff to the revoke-all SSOT with the literal
+     * reason string 'password_reset' (a variable laundered through the same
+     * value fails the literal). The door's own session-store call is gone by
+     * design — the body may not touch $this->tokenSessions at all, since the
+     * complete cut now runs through the repository primitive, and the
+     * unwired-store null-guard that call sat behind went with it.
      */
     public function testResetSweepSourceFormIsTheBulkRevokeNotTheCappedDrain(): void
     {
@@ -427,13 +415,13 @@ final class AuthManagerPasswordResetTest extends TestCase
         );
         self::assertSame(
             1,
-            preg_match('/revokeAllForUser\(\s*\$userId\s*,\s*\'password_reset\'\s*\)/', $body),
-            'exactly one bulk revoke with the literal reason string, symmetric with changePassword\'s call shape',
+            preg_match('/revokeAllCredentialsForUser\(\s*\$userId\s*,\s*\'password_reset\'\s*\)/', $body),
+            'exactly one SSOT handoff with the literal reason string, symmetric with changePassword\'s call shape',
         );
-        self::assertSame(
-            1,
-            preg_match('/\$this->tokenSessions\s*!==\s*null/', $body),
-            'the bulk revoke keeps the null-guard idiom (unwired store = honest no-capability case)',
+        self::assertStringNotContainsString(
+            '$this->tokenSessions',
+            $body,
+            'the door no longer cuts sessions on its own — the complete cut rides the repository primitive',
         );
     }
 
@@ -600,10 +588,19 @@ final class AuthManagerPasswordResetTest extends TestCase
         self::assertSame(1, $limiter->peek(self::BUCKET)->count);
     }
 
-    public function testRevokeSweepIsSkippedWhenNoSessionStoreIsWired(): void
+    /**
+     * S-identity-005 re-pin of the old "sweep skipped when no session store
+     * is wired" law: the door no longer owns the store, so there is no
+     * AuthManager-level null arm left to skip. The complete credential cut
+     * rides the repository SSOT ({@see
+     * UserRepository::revokeAllCredentialsForUser()}), which builds its own
+     * OAuth/MCP/session stores over the connection the repository already
+     * holds — so the handoff fires even when NO TokenSessionRepository was
+     * injected into AuthManager. The rotation write and the token-retirement
+     * leg stand as before; the sweep is now unconditional at the door.
+     */
+    public function testSweepHandsOffToTheSsotEvenWithNoSessionStoreInjectedInTheManager(): void
     {
-        // Sessions are optional (pre-055 wire); the token retirement still
-        // runs and the rotation still lands — no crash on a null store.
         $resets = $this->createMock(PasswordResetService::class);
         $resets->method('findByToken')->willReturn(['id' => 'r-1', 'user_id' => 'u-1']);
         $resets->method('consume')->willReturn(true);
@@ -611,6 +608,7 @@ final class AuthManagerPasswordResetTest extends TestCase
 
         [$manager, $repo] = $this->manager($resets, null);
         $repo->expects(self::once())->method('update')->with('u-1', ['password' => 'brand-new-secret']);
+        $repo->expects(self::once())->method('revokeAllCredentialsForUser')->with('u-1', 'password_reset');
 
         $manager->completePasswordReset('good-token', 'brand-new-secret', self::IP);
     }
