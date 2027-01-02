@@ -58,15 +58,29 @@ use SplFileInfo;
  * update 2, forced-old-timestamp same-value 2, same-second same-value 0
  * — identical in all three arms; log gates/FXHUB-diff-mysql.log). The
  * converted site is bytes-pinned below so it cannot silently drift.
+ *
+ * AUTHORED behind adapt() (1 site, S-tunnel-011): src/Federation/
+ * FederationAdminDelegationRequestRepository.php#ask-refresh — the pending
+ * admin-delegation ask upsert (migration 080). This is a NEW corpus member,
+ * not a conversion, so it enters the register with its own differential
+ * rather than borrowing the heartbeat one: the same real MySQL 8.0.46
+ * throwaway, the same three arms (authored `AS new_row` alias, the kernel's
+ * MariaDB `VALUES(action)` rewrite, and the bound legacy form) compared BY
+ * VALUE on this table's own UNIQUE KEY (peer_id, user_id) — fresh insert
+ * affectedRows 1, re-push same value 0, re-push changed value 2, re-push
+ * same value again 0, rowCount 1 and the original id preserved in all three
+ * arms, and a hostile `action` refused with errno 1265 in all three, so the
+ * ENUM bound survives every rewrite the kernel can apply (log
+ * FXHUB-diff-mysql.log). Zero drift: yes. Pinned verbatim below.
  */
 #[Group('unit')]
 final class UpsertSyntaxStatementLawTest extends TestCase
 {
     /** Total ON DUPLICATE statements in src/ (token census, string tokens only). */
-    private const EXPECTED_TOTAL_STATEMENTS = 18;
+    private const EXPECTED_TOTAL_STATEMENTS = 19;
 
     /** src/ callsites of UpsertSyntax::adapt (token-sequence census). */
-    private const EXPECTED_ADAPT_CALLSITES = 17;
+    private const EXPECTED_ADAPT_CALLSITES = 18;
 
     /**
      * Verbatim legacy pins for the adjudicated KEEP sites: each raw
@@ -86,8 +100,10 @@ final class UpsertSyntaxStatementLawTest extends TestCase
     ];
 
     /**
-     * Verbatim pin for the statement converted behind adapt() in this
-     * wave (the fidelity arm of the differential above, as authored).
+     * Verbatim pin for each statement that rides adapt() at tip — the one
+     * converted in the heartbeat wave and the one AUTHORED behind adapt() by
+     * S-tunnel-011 (a new corpus member, not a conversion, so it enters with
+     * its own differential evidence; see the class docblock).
      *
      * @var array<string, array{0: string, 1: string}>
      */
@@ -98,6 +114,14 @@ final class UpsertSyntaxStatementLawTest extends TestCase
                  VALUES (:server_id, :hash, NOW())
                   AS new_row
                  ON DUPLICATE KEY UPDATE hash = new_row.hash, updated_at = NOW()'",
+        ],
+        'src/Federation/FederationAdminDelegationRequestRepository.php#ask-refresh' => [
+            'src/Federation/FederationAdminDelegationRequestRepository.php',
+            "'INSERT INTO federation_admin_delegation_requests
+             (id, peer_id, user_id, action)
+             VALUES (:id, :peer_id, :user_id, :action)
+             AS new_row
+             ON DUPLICATE KEY UPDATE action = new_row.action'",
         ],
     ];
 
@@ -149,8 +173,8 @@ final class UpsertSyntaxStatementLawTest extends TestCase
         self::assertSame(
             self::EXPECTED_TOTAL_STATEMENTS,
             self::countStatementsInSrc(),
-            'The src/ ON DUPLICATE statement census moved. 18 statements are verified at tip: '
-            . '17 kernel-adopted behind adapt(), one adjudicated KEEP (DbRateLimiter '
+            'The src/ ON DUPLICATE statement census moved. 19 statements are verified at tip: '
+            . '18 kernel-adopted behind adapt(), one adjudicated KEEP (DbRateLimiter '
             . 'IF()-increment, FR-SSOT.md). '
             . 'A new upsert statement must join the corpus with differential evidence or land '
             . 'as a designed KEEP with a verbatim pin — never a silent addition.',
@@ -200,7 +224,7 @@ final class UpsertSyntaxStatementLawTest extends TestCase
             . 'accept-set change with both-arm re-proof',
         );
         self::assertCount(
-            1,
+            2,
             self::CONVERTED_STATEMENT_SLICES,
             'the converted-site fidelity table moved — rotate only with the wave that changes a converted site',
         );
