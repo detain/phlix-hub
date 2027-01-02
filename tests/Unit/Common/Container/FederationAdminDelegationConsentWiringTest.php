@@ -12,7 +12,11 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Common\Container;
 
 use Closure;
+use DI\ContainerBuilder;
+use DI\Definition\FactoryDefinition;
+use DI\Definition\Reference;
 use Phlix\Hub\Common\Container\ContainerFactory;
+use Phlix\Hub\Common\Container\Providers\HubServicesProvider;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Federation\FederationAdminDelegationConsent;
 use Phlix\Hub\Federation\FederationAdminDelegationRequestRepository;
@@ -300,5 +304,107 @@ final class FederationAdminDelegationConsentWiringTest extends TestCase
             (new ReflectionProperty($consent, 'requests'))->getValue($consent),
             'the door must claim from the SAME store the peer manager writes to',
         );
+    }
+
+    /**
+     * The wiring ITSELF, not the resolved slot.
+     *
+     * PHP-DI autowires the factory's typed `$delegationRequests` parameter to
+     * the same container entry the explicit `->parameter(...)` line names, so
+     * deleting that line is behaviour-preserving at resolve time: the slot is
+     * still filled and every slot-level leg above stays green (reviewer
+     * mutation M6 reproduced exactly that). The disclosed hole is that the
+     * removal of the binding is then undetectable by any test. This leg closes
+     * it at the one venue that can see the difference — the definition — by
+     * reading the provider's factory definition WITHOUT building a container
+     * (the same `definitionSources` reflection idiom as
+     * RequestCreateLimiterWiringTest and
+     * HubServicesProviderTest::factoryParameterNamesFor) and asserting the
+     * explicit Reference is present. It answers 1 at HEAD and 0 under M6, so
+     * it bites precisely where resolution cannot.
+     */
+    public function testTheProviderDefinitionCarriesTheExplicitDelegationRequestsBinding(): void
+    {
+        $params = self::peerManagerFactoryParameters();
+
+        // Non-vacuity: a lookup that silently returns [] would make the pin
+        // below measure nothing. hubRepo is a required binding that predates
+        // this step, so its presence proves we are reading the real definition.
+        self::assertArrayHasKey(
+            'hubRepo',
+            $params,
+            'Could not read the FederationPeerManager factory definition from HubServicesProvider '
+                . '— either the binding moved or PHP-DI internals changed. Fix the lookup, do not delete this leg.',
+        );
+
+        self::assertArrayHasKey(
+            'delegationRequests',
+            $params,
+            'S-tunnel-011: the peer-manager definition MUST carry an explicit'
+                . " ->parameter('delegationRequests', ...) binding. PHP-DI autowires the typed"
+                . ' constructor parameter to the same entry, so a green resolved-slot guard does'
+                . ' NOT prove the line exists — deleting it must redden here.',
+        );
+
+        $binding = $params['delegationRequests'];
+
+        // instanceof guard, not PHPUnit::assertInstanceOf: psalm (tests at L5)
+        // does not carry the assertion's narrowing forward, and the guard states
+        // the same law with an early-exit while typing $binding for analysis —
+        // so the getTargetEntryName() call below is proven safe to both static
+        // analysers. This is the file's own idiom (see
+        // testTheContainerThreadsThePendingRequestStoreIntoThePeerManager).
+        if (!$binding instanceof Reference) {
+            self::fail(
+                'delegationRequests must be an explicit container Reference, not an inline value.',
+            );
+        }
+
+        self::assertSame(
+            FederationAdminDelegationRequestRepository::class,
+            $binding->getTargetEntryName(),
+            'delegationRequests must reference the pending-request store the door claims from — '
+                . 'an inline or mis-targeted binding would hand the peer manager a different store '
+                . 'than the one an admin handler resolves.',
+        );
+    }
+
+    /**
+     * Read the FederationPeerManager factory definition's explicit parameters
+     * straight out of the provider, without building a container. Resolving
+     * these services would need a live database, so we inspect the definition
+     * the provider registered and stop there.
+     *
+     * @return array<string, mixed> Parameter name => raw definition value.
+     */
+    private static function peerManagerFactoryParameters(): array
+    {
+        $builder = new ContainerBuilder();
+        (new HubServicesProvider())->register($builder, []);
+
+        $sources = new ReflectionProperty(ContainerBuilder::class, 'definitionSources');
+        /** @var mixed $rawSources */
+        $rawSources = $sources->getValue($builder);
+        if (!is_array($rawSources)) {
+            return [];
+        }
+
+        /** @var mixed $source */
+        foreach ($rawSources as $source) {
+            if (!is_array($source) || !isset($source[FederationPeerManager::class])) {
+                continue;
+            }
+            /** @var mixed $helper */
+            $helper = $source[FederationPeerManager::class];
+            if (!$helper instanceof \DI\Definition\Helper\FactoryDefinitionHelper) {
+                continue;
+            }
+            $definition = $helper->getDefinition(FederationPeerManager::class);
+            self::assertInstanceOf(FactoryDefinition::class, $definition);
+
+            return $definition->getParameters();
+        }
+
+        return [];
     }
 }
