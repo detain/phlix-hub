@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Http\Controllers;
 
 use Phlix\Hub\Auth\AuthManager;
+use Phlix\Hub\Auth\DuplicateUserFieldException;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Http\ControllerErrorFrames;
@@ -35,8 +36,10 @@ use Phlix\Hub\Http\Response;
  *    passes the plain password and calls {@see UserRepository::setAdmin()}
  *    afterwards when admin was requested;
  *  - both `username` and `email` carry a UNIQUE index, so create/update
- *    pre-check both (the hub repo does not catch the constraint violation,
- *    which would otherwise surface as a 500);
+ *    pre-check both, and `update()` additionally maps a collision that
+ *    survives the probe (the index is the real arbiter) onto the same
+ *    field-keyed frame at 409 instead of surfacing it as a 500
+ *    (hub-identity-011);
  *  - the hub has **no profiles table** (profiles are a media-server concept),
  *    so `GET /{id}/profiles` always returns an empty list — wired only so the
  *    shared Users page's "Profiles" action degrades to a clean empty state
@@ -71,6 +74,13 @@ final class AdminUserController
     private const USERNAME_MIN = 3;
     private const USERNAME_MAX = 50;
     private const GENERATED_PASSWORD_LENGTH = 12;
+
+    /**
+     * The taken-value copy, shared by the read-side probes and the write-side
+     * race arm ({@see self::takenCopy()}) so the two are byte-identical.
+     */
+    private const string USERNAME_TAKEN_COPY = 'This username is already taken';
+    private const string EMAIL_TAKEN_COPY = 'This email is already registered';
 
     /**
      * @param UserRepository $users Repository for user data access.
@@ -152,10 +162,10 @@ final class AdminUserController
         // slot already carries the format detail.
         if ($fieldErrors === []) {
             if ($this->users->emailExists($email)) {
-                $fieldErrors['email'] = 'This email is already registered';
+                $fieldErrors['email'] = self::takenCopy('email');
             }
             if ($this->users->usernameExists($username)) {
-                $fieldErrors['username'] = 'This username is already taken';
+                $fieldErrors['username'] = self::takenCopy('username');
             }
         }
 
@@ -218,7 +228,7 @@ final class AdminUserController
             } else {
                 $clash = $this->users->findByUsername($username);
                 if ($clash !== null && ControllerRequests::rowString($clash, 'id') !== $id) {
-                    $fieldErrors['username'] = 'This username is already taken';
+                    $fieldErrors['username'] = self::takenCopy('username');
                 } else {
                     $data['username'] = $username;
                 }
@@ -232,7 +242,7 @@ final class AdminUserController
             } else {
                 $clash = $this->users->findByEmail($email);
                 if ($clash !== null && ControllerRequests::rowString($clash, 'id') !== $id) {
-                    $fieldErrors['email'] = 'This email is already registered';
+                    $fieldErrors['email'] = self::takenCopy('email');
                 } else {
                     $data['email'] = $email;
                 }
@@ -253,7 +263,26 @@ final class AdminUserController
         }
 
         if ($data !== []) {
-            $this->users->update($id, $data);
+            try {
+                $this->users->update($id, $data);
+            } catch (DuplicateUserFieldException $race) {
+                // hub-identity-011: the probes above are TOCTOU by nature — a
+                // concurrent write can slip between the read and this UPDATE.
+                // The UNIQUE indexes are the real arbiters, and the repository
+                // now hands the loser a typed, statement-free exception
+                // instead of letting the vendor re-wrap (argon2id digest
+                // included) surface as an unmapped 500.
+                //
+                // The frame is the probe's own: ONE registered
+                // `validation_failed` code and the byte-identical per-field
+                // copy, so the shared client's code/field_errors surfacing
+                // needs no new vocabulary (the registry has no user-duplicate
+                // code, and a new one is owner-gated). What moves is the
+                // STATUS: a collision the index arbitrated is a conflict with
+                // the resource's current state, not a malformed request —
+                // SH-078's own law for this surface (self-delete, last-admin).
+                return $this->fieldErrors([$race->field => self::takenCopy($race->field)], 409);
+            }
             $this->audit->logAdminAction(
                 $request->userId ?? '',
                 'user.update',
@@ -487,7 +516,8 @@ final class AdminUserController
 
 
     /**
-     * 400 — field validation failure(s) (`{ error, code, field_errors }`).
+     * 400 (or 409) — field validation failure(s) (`{ error, code,
+     * field_errors }`).
      *
      * SH-078 (review hub__webux #6): ONE response carries EVERY failing field
      * (hub law, mirroring HubSettingsController's all-problems-at-once shape);
@@ -496,13 +526,33 @@ final class AdminUserController
      * unwraps `code`/`field_errors` unchanged; code stays registered
      * 'validation_failed'.
      *
+     * hub-identity-011 adds the `$status` dial so the duplicate-key RACE arm
+     * below can reuse this exact envelope at 409: the frame a client parses is
+     * the same whether the collision came from the probe (400, a malformed
+     * request against current state) or from the index that arbitrated it
+     * (409, a conflict with current state — SH-078's own law for this
+     * surface). Only the status moves; `code` and every `field_errors` string
+     * stay byte-ident to the probe path.
+     *
      * @param array<string, string> $fieldErrors
      */
-    private function fieldErrors(array $fieldErrors): Response
+    private function fieldErrors(array $fieldErrors, int $status = 400): Response
     {
-        return (new Response())->error(400, 'validation_failed', 'Validation failed', [
+        return (new Response())->error($status, 'validation_failed', 'Validation failed', [
             'field_errors' => $fieldErrors,
         ]);
+    }
+
+    /**
+     * The per-field copy for a taken username/email — the SSOT behind both
+     * arms, so a race loser reads byte-ident to the probe that would have
+     * caught it.
+     *
+     * @param 'username'|'email' $field
+     */
+    private static function takenCopy(string $field): string
+    {
+        return $field === 'username' ? self::USERNAME_TAKEN_COPY : self::EMAIL_TAKEN_COPY;
     }
 
     /**

@@ -721,10 +721,14 @@ class AuthManager
                 try {
                     $db->rollBackTrans();
                 } catch (Throwable $rollbackError) {
-                    $this->logger->error('Failed to roll back failed registration', [
-                        'username'       => $username,
-                        'rollback_error' => $rollbackError->getMessage(),
-                    ]);
+                    // hub-identity-011: the rollback failure rides the same
+                    // scrubbed sink as the original below — a rollback error
+                    // on a connection that just echoed a credential write can
+                    // carry the interpolated statement too.
+                    $this->logger->error('Failed to roll back failed registration', CredentialWriteError::logContext(
+                        $rollbackError,
+                        ['username' => $username],
+                    ));
                 }
             }
 
@@ -738,7 +742,7 @@ class AuthManager
             // path emits, so the signup endpoint answers the byte-identical
             // 400 validation frame and the wire stays enumeration-proof.
             // Nothing derived from the vendor message escapes this method.
-            $dupeKey = self::duplicateRegistrationKey($e);
+            $dupeKey = CredentialWriteError::duplicateRegistrationKey($e);
             if ($dupeKey !== null) {
                 $this->logger->info('Signup lost the unique-index race', [
                     'field' => $dupeKey,
@@ -749,10 +753,17 @@ class AuthManager
                 throw new InvalidArgumentException('Email already registered');
             }
 
-            $this->logger->error('User registration failed', [
-                'username' => $username,
-                'error'    => $e->getMessage(),
-            ]);
+            // hub-identity-011: the generic registration failure is a
+            // credential-write sink — the vendor handle embeds the fully
+            // interpolated statement (argon2id digest included) after a 'SQL:'
+            // marker, so the line records the failure's IDENTITY (exception
+            // class + SQLSTATE + driver errno) and never the statement. The
+            // raw message is what a log shipper would persist as a cracking
+            // target; the scrubbed identity is what an operator needs.
+            $this->logger->error('User registration failed', CredentialWriteError::logContext(
+                $e,
+                ['username' => $username],
+            ));
             throw $e;
         }
 
@@ -761,38 +772,6 @@ class AuthManager
         $this->dispatchUserCreated($userId, $username, $email);
 
         return $this->createAuthResponse($userId);
-    }
-
-    /**
-     * Recognise a unique-index violation on the `users` registration keys.
-     *
-     * The workerman/mysql handle re-wraps driver errors as a PDOException
-     * carrying SQLSTATE (23000) as its code and the full statement — digest
-     * included — in its message. We match on code + 'Duplicate entry' +
-     * the index name (message inspection, never an exception-class import
-     * of the PDO family, per hub doctrine) and return only which key
-     * collided. An unrecognised duplicate (some future third index) is
-     * deliberately NOT mapped — it fails loud as a server fault rather
-     * than laundering an unmodelled state into a 400.
-     *
-     * @return 'username'|'email'|null
-     */
-    private static function duplicateRegistrationKey(Throwable $e): ?string
-    {
-        if ((string) $e->getCode() !== '23000') {
-            return null;
-        }
-        $message = $e->getMessage();
-        if (!str_contains($message, 'Duplicate entry')) {
-            return null;
-        }
-        if (str_contains($message, 'uk_users_username')) {
-            return 'username';
-        }
-        if (str_contains($message, 'uk_users_email')) {
-            return 'email';
-        }
-        return null;
     }
 
     /**

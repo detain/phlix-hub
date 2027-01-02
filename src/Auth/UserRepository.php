@@ -283,8 +283,18 @@ class UserRepository
      * Column names are a fixed allow-list (never interpolated from user
      * input) and every value is bound through a named placeholder.
      *
+     * hub-identity-011: a UNIQUE collision that survives the caller's
+     * read-before-write probe is mapped here, exactly as `register()` maps it
+     * on the INSERT door. The callers that pre-check (AdminUserController)
+     * answer a collision as a 400 field error from their own probe, so this
+     * arm only ever fires on the race the probe cannot span — and the mapped
+     * type is what keeps that race from surfacing as an unmapped 500.
+     *
      * @param array<string, string> $data Recognised keys: `username`,
      *        `email`, `display_name`, and `password` (plain text).
+     *
+     * @throws DuplicateUserFieldException When the UPDATE loses a UNIQUE-index
+     *         race on `uk_users_username` / `uk_users_email`.
      */
     public function update(string $id, array $data): void
     {
@@ -308,10 +318,27 @@ class UserRepository
         }
 
         $params['id'] = $id;
-        $this->db->query(
-            'UPDATE users SET ' . implode(', ', $sets) . ' WHERE id = :id',
-            $params,
-        );
+
+        // hub-identity-011: this UPDATE can carry a fresh argon2id digest, and
+        // the vendor handle renders a failure as
+        // `'SQL:' . lastSQL() . ' ' . $driverMessage` — the statement with
+        // every bound value ALREADY interpolated. So the collision is
+        // adjudicated here from the exception's IDENTITY (code + index name),
+        // and nothing derived from the statement escapes: the typed exception
+        // carries only which field lost, never the message it came from.
+        try {
+            $this->db->query(
+                'UPDATE users SET ' . implode(', ', $sets) . ' WHERE id = :id',
+                $params,
+            );
+        } catch (Throwable $e) {
+            $dupeKey = CredentialWriteError::duplicateRegistrationKey($e);
+            if ($dupeKey !== null) {
+                throw new DuplicateUserFieldException($dupeKey);
+            }
+
+            throw $e;
+        }
     }
 
     /**
@@ -516,9 +543,16 @@ class UserRepository
             try {
                 $this->db->rollBackTrans();
             } catch (Throwable $rollbackError) {
+                // hub-identity-011: the secondary is recorded through the
+                // scrubbed credential-write sink. A ROLLBACK that dies on a
+                // connection which has just echoed an interpolated users-row
+                // write can carry that statement in its own rendering, and the
+                // AUTH channel is a durable store — the line keeps the
+                // failure's identity (class + SQLSTATE + driver code) and the
+                // driver's own words whenever no statement is echoed.
                 LoggerFactory::get(LogChannels::AUTH)->error(
                     'roll back of a failed last-admin mutation threw; original failure rethrown: {error}',
-                    ['error' => $rollbackError->getMessage()],
+                    CredentialWriteError::logContext($rollbackError),
                 );
             }
 

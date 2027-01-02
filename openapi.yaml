@@ -1181,6 +1181,13 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: "The write lost a UNIQUE-index race the read-before-write probe could not span (`uk_users_username` / `uk_users_email`). Same `validation_failed` + `field_errors` frame as the 400 arm — the field the index rejected is named, and nothing from the driver's interpolated statement reaches the wire (hub-identity-011)."
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
         "429":
           $ref: "#/components/responses/TooManyRequests"
   "/api/v1/admin/users/{id}/bandwidth":

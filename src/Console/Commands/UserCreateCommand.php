@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Phlix\Hub\Console\Commands;
 
 use Phlix\Hub\Auth\AuthManager;
+use Phlix\Hub\Auth\CredentialWriteError;
 use Phlix\Hub\Auth\PasswordHasher;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Logger\AuditLogger;
@@ -155,7 +156,21 @@ final class UserCreateCommand extends Command
                 'display_name' => $displayName,
             ]);
         } catch (Throwable $e) {
-            return $this->fail($input, $output, 'User creation failed: ' . $e->getMessage(), Command::FAILURE);
+            // hub-identity-011: operator stdout is a record — anything printed
+            // here survives in shell history, CI artefacts and every log
+            // shipper attached to stderr. A vendor query failure renders as
+            // `'SQL:' . lastSQL() . ' ' . $driverMessage`, and lastSQL() is the
+            // statement with the argon2id digest ALREADY interpolated, so the
+            // raw message may never be printed. `describe()` keeps the
+            // diagnostic that has no statement in it (`db down` stays
+            // `db down`) and replaces an echoed-statement rendering with the
+            // failure's identity.
+            return $this->fail(
+                $input,
+                $output,
+                'User creation failed: ' . CredentialWriteError::describe($e),
+                Command::FAILURE,
+            );
         }
 
         // S-hub-identity-09: the account exists now — record the mutation

@@ -359,6 +359,31 @@ final class ErrorCodesContractTest extends TestCase
             . ' passes a registered literal code, swept directly at challenge@2 in'
             . ' CODE_HELPER_SWEEPS, and the 401 frame bytes are pinned by'
             . ' \\Phlix\\Hub\\Tests\\Unit\\Http\\HttpEnvelopeAdoptionTest',
+        // hub-identity-011: these two sinks moved from an inline array literal
+        // at position 2 (excluded by construction) to a call result, so the
+        // opaque-feed census now sees them. Both are the PSR-3 logger seam,
+        // not the wire kit — enumerated here per the census's own doctrine.
+        'Auth/AuthManager.php::register::error@2' =>
+            'hop: the swept `error` token at this site is the PSR-3 seam'
+            . ' StructuredLogger::error(string $message, array $context = []) — position 2 is'
+            . ' typed `array` under strict_types=1, so this feed cannot structurally carry a'
+            . ' wire code (this is not a Response call). The opaque value is'
+            . ' CredentialWriteError::logContext()\'s scrubbed identity array (exception class,'
+            . ' SQLSTATE, driver errno, nothing from the interpolated `SQL:` statement onward),'
+            . ' pinned by \\Phlix\\Hub\\Tests\\Unit\\Auth\\CredentialWriteSinkScrubTest;'
+            . ' both error legs inside register() (the rollback-secondary arm and the'
+            . ' generic-catch arm) collapse into this one shape key per the residual-limits'
+            . ' note in the class docblock.',
+        'Auth/UserRepository.php::mutateRemovingAdmin::error@2' =>
+            'hop: the same PSR-3 logger seam —'
+            . ' LoggerFactory::get(LogChannels::AUTH)->error(string, array) at the'
+            . ' rollback-secondary arm; position 2 is typed `array` under strict_types=1 and can'
+            . ' never reach a wire code field. The opaque value is'
+            . ' CredentialWriteError::logContext()\'s scrubbed identity for the secondary'
+            . ' failure, pinned by'
+            . ' \Phlix\Hub\Tests\Unit\Auth\CredentialWriteSinkScrubTest'
+            . '::testRollbackSecondaryOnTheAdminMutationPathIsScrubbed'
+            . ' (hub-identity-011).',
     ];
 
     /**
