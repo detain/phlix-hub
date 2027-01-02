@@ -14,6 +14,7 @@ use Phlix\Hub\Http\Controllers\ServerListController;
 use Phlix\Hub\Http\Controllers\ServerProxyController;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Mcp\McpScopes;
+use Phlix\Hub\Mcp\McpSseConcurrencyGauge;
 use Phlix\Hub\Mcp\McpSseStream;
 use Phlix\Hub\Mcp\McpToken;
 use Phlix\Hub\Mcp\McpTokenService;
@@ -282,6 +283,7 @@ final class McpTrustedClientIpTest extends TestCase
             new RateLimiter(900, 10, 1000),
             $this->createMock(StructuredLogger::class),
             new McpSseStream(new RecordingStreamTimers()),
+            new McpSseConcurrencyGauge(),
         );
     }
 }

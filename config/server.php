@@ -340,6 +340,18 @@ return [
     'mcp_sse_keepalive_seconds' => $envInt('HUB_MCP_SSE_KEEPALIVE', 15),
     'mcp_sse_max_seconds'       => $envInt('HUB_MCP_SSE_MAX_SECONDS', 900),
 
+    // S-identity-008 (finding hub-identity-008): how many live `GET /mcp` SSE
+    // streams ONE token may hold open at once, PER WORKER (the gauge is
+    // resident-memory; with N workers the estate-wide bound is cap x N, which
+    // is the containment the finding asks for — see
+    // McpSseConcurrencyGauge's class docblock). Four: an honest MCP client
+    // opens one stream per session and the `retry:` hint means a reconnect can
+    // briefly overlap the stream it replaces, so this allows a few sessions
+    // plus overlap while a flood hits the wall after a handful of sockets.
+    // `0` is a legitimate kill switch (refuses every new stream), which is why
+    // the consumer clamps at 0 rather than treating non-positive as unlimited.
+    'mcp_sse_max_streams_per_token' => $envInt('HUB_MCP_SSE_MAX_STREAMS_PER_TOKEN', 4),
+
     // Reverse-tunnel relay tuning.
     'relay' => [
         // Grace window (seconds) an incumbent tunnel keeps draining in-flight

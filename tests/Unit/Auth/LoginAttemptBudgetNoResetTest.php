@@ -20,6 +20,7 @@ use Phlix\Hub\Http\Request;
 use Phlix\Hub\Hub\RelaySessionManager;
 use Phlix\Hub\Hub\ServerInfoHandler;
 use Phlix\Hub\Mcp\McpScopes;
+use Phlix\Hub\Mcp\McpSseConcurrencyGauge;
 use Phlix\Hub\Mcp\McpSseStream;
 use Phlix\Hub\Mcp\McpToken;
 use Phlix\Hub\Mcp\McpTokenService;
@@ -357,6 +358,7 @@ final class LoginAttemptBudgetNoResetTest extends TestCase
             $limiter,
             $this->createMock(StructuredLogger::class),
             new McpSseStream(new RecordingStreamTimers()),
+            new McpSseConcurrencyGauge(),
         );
     }
 

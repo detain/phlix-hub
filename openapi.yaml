@@ -5013,6 +5013,18 @@ paths:
         (`HUB_MCP_SSE_KEEPALIVE`); a hard close at 900 s (`HUB_MCP_SSE_MAX_SECONDS`) so an abandoned
         stream is reclaimed inside a resident-memory worker. A conformant client reconnects on the
         `retry:` hint, so the ceiling is invisible to it.
+
+        ## Concurrency admission (S-identity-008)
+
+        The ceiling bounds how LONG one stream lives; a per-token gauge bounds how MANY a single
+        token may hold open AT ONCE (`HUB_MCP_SSE_MAX_STREAMS_PER_TOKEN`, default 4, per worker;
+        `0` is a kill switch). The check runs after auth, protocol version and `Accept` are settled
+        and BEFORE the head is written — once the 200 is on the wire there is no status left to
+        answer with — so an over-cap `GET` is a plain buffered `503` and never becomes a stream.
+        `Retry-After` carries the lifetime ceiling: the latest moment a slot MUST free. The code is
+        the registered `stream.limit` (the hub's concurrent-stream-cap vocabulary, shared with the
+        relay proxy's per-user stream quota); a new machine code would need a `@phlix/contracts`
+        registry change, which is owner-gated.
       x-phlix-middleware: []
       security:
         - mcpToken: []
@@ -5073,6 +5085,21 @@ paths:
         "406":
           description: |-
             `Accept` did not list `text/event-stream` (`code: mcp.sse_not_acceptable`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: |-
+            This token already holds its maximum number of open streams (`code: stream.limit`,
+            S-identity-008). `Retry-After` is the stream lifetime ceiling — the latest moment a
+            slot must free. Live streams are untouched: the refusal is buffered and never opens
+            a stream.
+          headers:
+            Retry-After:
+              description: "Delta-seconds: the configured `HUB_MCP_SSE_MAX_SECONDS` ceiling."
+              schema:
+                type: integer
           content:
             application/json:
               schema:

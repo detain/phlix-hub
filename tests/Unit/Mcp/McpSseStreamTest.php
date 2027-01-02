@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace Phlix\Hub\Tests\Unit\Mcp;
 
 use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Hub\Mcp\McpSseConcurrencyGauge;
 use Phlix\Hub\Mcp\McpSseStream;
 use Phlix\Hub\Mcp\McpStreamTimers;
 use Phlix\Hub\Tests\Support\LoggerFactoryIsolation;
 use Phlix\Hub\Tests\Support\RecordingStreamTimers;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 use Workerman\Connection\TcpConnection;
 
 use function bin2hex;
@@ -65,6 +67,11 @@ final class McpSseStreamTest extends TestCase
     // process-global, so this class isolates them like every other suite that
     // touches the factory (see LoggerFactoryIsolation).
     use LoggerFactoryIsolation;
+
+    // The S-identity-008 release tests admit against a real gauge, so they need
+    // a token id to key it by. Any opaque string works — the gauge never parses
+    // it.
+    private const string TOKEN = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 
     // ------------------------------------------------------------------
     // Wire format
@@ -548,6 +555,189 @@ final class McpSseStreamTest extends TestCase
             substr($written, strlen($before)),
             'the containment did not run finish() — the client got a socket reset, not a terminating chunk.',
         );
+    }
+
+    // ------------------------------------------------------------------
+    // S-identity-008: the admission slot is returned on EVERY teardown path
+    // ------------------------------------------------------------------
+
+    /**
+     * A client hang-up releases the reserved slot.
+     *
+     * The release is driven from the REAL gauge rather than a counting closure:
+     * the once-guard that makes the finish()+onClose pair safe lives in
+     * {@see McpSseConcurrencyGauge::releaseOnce()}, and a test that handed
+     * `open()` an unguarded callback would be testing a shape the controller
+     * never produces. Asserting on `liveStreams()` therefore proves the whole
+     * admission/teardown seam, not just that something was called.
+     */
+    public function testAClientHangupReleasesTheAdmittedSlot(): void
+    {
+        $gauge = new McpSseConcurrencyGauge(2);
+        $timers = new RecordingStreamTimers();
+        $written = '';
+        $connection = $this->connection($written);
+
+        self::assertTrue($gauge->tryAdmit(self::TOKEN));
+        self::assertSame(1, $gauge->liveStreams(self::TOKEN));
+
+        (new McpSseStream($timers))->open($connection, $gauge->releaseOnce(self::TOKEN));
+        self::assertSame(1, $gauge->liveStreams(self::TOKEN), 'the slot was released before the stream ended.');
+
+        self::assertIsCallable($connection->onClose);
+        ($connection->onClose)($connection);
+
+        self::assertSame(0, $gauge->liveStreams(self::TOKEN), 'a hang-up did not return the reserved slot.');
+    }
+
+    /**
+     * The lifetime-ceiling expiry releases the slot exactly once.
+     *
+     * `finish()` releases, and the `close()` it triggers routes back through
+     * the chained onClose — a SECOND call for the same admission. The guard in
+     * `releaseOnce()` is what makes that inert; with a raw decrement the count
+     * would go to -1 (floored to 0 here, but the next admission would then be
+     * the one that silently frees nothing), which is the budget-inflation
+     * direction of the same bug a leak has in the other direction.
+     */
+    public function testTheDeadlineReleasesTheSlotExactlyOnce(): void
+    {
+        $gauge = new McpSseConcurrencyGauge(2);
+        $timers = new RecordingStreamTimers();
+        $written = '';
+        $connection = $this->connection($written);
+        $connection->method('close')->willReturnCallback(static function (): void {
+        });
+
+        self::assertTrue($gauge->tryAdmit(self::TOKEN));
+        self::assertTrue($gauge->tryAdmit(self::TOKEN));
+
+        (new McpSseStream($timers))->open($connection, $gauge->releaseOnce(self::TOKEN));
+
+        $deadlineId = $timers->firstLiveIdWithPersistence(false);
+        self::assertNotNull($deadlineId);
+        self::assertTrue($timers->fire($deadlineId));
+
+        self::assertSame(1, $gauge->liveStreams(self::TOKEN), 'the ceiling did not return exactly one slot.');
+
+        // Workerman's close() fires onClose; the stream's own chained handler
+        // runs and must find the guard already spent.
+        self::assertIsCallable($connection->onClose);
+        ($connection->onClose)($connection);
+
+        self::assertSame(
+            1,
+            $gauge->liveStreams(self::TOKEN),
+            'finish() and onClose each decremented — one admission released twice.',
+        );
+    }
+
+    /**
+     * A failed keep-alive write (the client vanished mid-stream) also returns
+     * the slot: that path runs `finish()`, and a release wired only to onClose
+     * would leak one slot per dead socket until the worker restarts.
+     */
+    public function testAFailedKeepaliveWriteReleasesTheSlot(): void
+    {
+        $gauge = new McpSseConcurrencyGauge(1);
+        $timers = new RecordingStreamTimers();
+        $sends = 0;
+        $connection = $this->createMock(TcpConnection::class);
+        $connection->method('send')->willReturnCallback(
+            static function () use (&$sends): bool {
+                $sends++;
+                return $sends <= 2;
+            },
+        );
+        $connection->method('close')->willReturnCallback(static function (): void {
+        });
+
+        self::assertTrue($gauge->tryAdmit(self::TOKEN));
+
+        (new McpSseStream($timers))->open($connection, $gauge->releaseOnce(self::TOKEN));
+
+        $keepaliveId = $timers->firstLiveIdWithPersistence(true);
+        self::assertNotNull($keepaliveId);
+        self::assertTrue($timers->fire($keepaliveId));
+
+        self::assertSame(0, $gauge->liveStreams(self::TOKEN), 'a dead socket left its admission reserved.');
+    }
+
+    /**
+     * The fail-closed deadline-refusal arm returns the slot too. The stream
+     * never became usable, so keeping its reservation would be a permanent leak
+     * caused by a refusal to serve. (LoggerFactory is isolated by this class's
+     * trait, exactly as the sibling fail-closed test does.)
+     */
+    public function testTheFailClosedDeadlineRefusalReleasesTheSlot(): void
+    {
+        LoggerFactory::reset();
+        $gauge = new McpSseConcurrencyGauge(1);
+        $timers = new RecordingStreamTimers(refuse: true);
+        $written = '';
+        $connection = $this->connection($written);
+        $connection->expects(self::once())->method('close');
+
+        self::assertTrue($gauge->tryAdmit(self::TOKEN));
+
+        (new McpSseStream($timers))->open($connection, $gauge->releaseOnce(self::TOKEN));
+
+        self::assertStringContainsString("0\r\n\r\n", $written);
+        self::assertSame(0, $gauge->liveStreams(self::TOKEN), 'a stream that closed itself fail-closed kept its slot.');
+    }
+
+    /**
+     * A stream opened with no release callable (the pre-S-identity-008 shape)
+     * still tears down cleanly — the parameter is genuinely optional and every
+     * existing lifecycle assertion above holds for that shape too.
+     */
+    public function testAStreamWithoutAReleaseStillTearsDown(): void
+    {
+        $timers = new RecordingStreamTimers();
+        $written = '';
+        $connection = $this->connection($written);
+
+        (new McpSseStream($timers))->open($connection);
+        self::assertStringStartsWith('HTTP/1.1 200 OK', $written);
+
+        self::assertIsCallable($connection->onClose);
+        ($connection->onClose)($connection);
+
+        self::assertSame([], $timers->live);
+    }
+
+    /**
+     * A throw WHILE THE HEAD IS BEING WRITTEN returns the slot and rethrows.
+     *
+     * This is the leak path the guard in {@see McpSseStream::open()} exists for.
+     * A client that resets between the admission and the first `send()` throws
+     * BEFORE the timers and the chained `onClose` are installed — so neither of
+     * the two teardown arms that release a slot exists yet, and the reservation
+     * would be stranded for the whole life of the worker. A flood of such
+     * clients is precisely the flood this gauge was added to bound, so the
+     * stranding is not a corner case: `cap` broken dials would take the token
+     * permanently offline. The error must still reach the producer's catch in
+     * `Application` (which force-closes the socket), so the guard rethrows
+     * rather than swallowing.
+     */
+    public function testAThrowWhileWritingTheHeadReleasesTheSlotAndRethrows(): void
+    {
+        $gauge = new McpSseConcurrencyGauge(1);
+        $timers = new RecordingStreamTimers();
+        $connection = $this->createMock(TcpConnection::class);
+        $connection->method('send')->willThrowException(new RuntimeException('client reset mid-dispatch'));
+
+        self::assertTrue($gauge->tryAdmit(self::TOKEN));
+
+        try {
+            (new McpSseStream($timers))->open($connection, $gauge->releaseOnce(self::TOKEN));
+            self::fail('the head-write failure was swallowed instead of rethrown to the producer catch.');
+        } catch (RuntimeException $failure) {
+            self::assertSame('client reset mid-dispatch', $failure->getMessage());
+        }
+
+        self::assertSame(0, $gauge->liveStreams(self::TOKEN), 'a stream that died writing its head kept its slot.');
+        self::assertSame([], $timers->live, 'a throw before the timers were installed scheduled one anyway.');
     }
 
     // ------------------------------------------------------------------

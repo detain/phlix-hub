@@ -111,6 +111,7 @@ use Phlix\Hub\Http\Controllers\McpController;
 use Phlix\Hub\Http\Controllers\McpTokenController;
 use Phlix\Hub\Http\Controllers\ServerListController;
 use Phlix\Hub\Http\Controllers\ServerProxyController;
+use Phlix\Hub\Mcp\McpSseConcurrencyGauge;
 use Phlix\Hub\Mcp\McpSseStream;
 use Phlix\Hub\Mcp\McpStreamTimers;
 use Phlix\Hub\Mcp\McpTokenService;
@@ -590,6 +591,22 @@ final class HubServicesProvider implements ServiceProviderInterface
                 return new McpSseStream($timers, $keepalive, $maxSeconds);
             })->parameter('timers', get(McpStreamTimers::class)),
 
+            // S-identity-008 (finding hub-identity-008): per-token live-stream
+            // gauge for `GET /mcp`. ONE shared instance, same resident-memory
+            // posture as the stream itself — the controller is built once per
+            // worker and memoised at boot, so a gauge on this graph counts
+            // every stream the worker admits. The cap is an operator dial
+            // (`HUB_MCP_SSE_MAX_STREAMS_PER_TOKEN`, default 4); `0` is a
+            // legitimate kill switch, so a non-int config value falls back to
+            // the documented default rather than silently disabling.
+            McpSseConcurrencyGauge::class => factory(static function () use ($appConfig): McpSseConcurrencyGauge {
+                $cap = is_int($appConfig['mcp_sse_max_streams_per_token'] ?? null)
+                    ? (int) $appConfig['mcp_sse_max_streams_per_token']
+                    : McpSseConcurrencyGauge::DEFAULT_MAX_STREAMS_PER_TOKEN;
+
+                return new McpSseConcurrencyGauge($cap);
+            }),
+
             // The MCP endpoint itself. It is handed the PRODUCTION
             // ServerProxyController and ServerListController — not copies, not
             // repositories — because their ownership and browse-scope gates are
@@ -602,6 +619,7 @@ final class HubServicesProvider implements ServiceProviderInterface
                 ServerListController $serverList,
                 RateLimiterInterface $rateLimiter,
                 McpSseStream $sse,
+                McpSseConcurrencyGauge $sseGauge,
             ): McpController {
                 return new McpController(
                     $tokens,
@@ -611,13 +629,15 @@ final class HubServicesProvider implements ServiceProviderInterface
                     $rateLimiter,
                     LoggerFactory::get(LogChannels::AUTH),
                     $sse,
+                    $sseGauge,
                 );
             })->parameter('tokens', get(McpTokenService::class))
                 ->parameter('registry', get(McpToolRegistry::class))
                 ->parameter('proxy', get(ServerProxyController::class))
                 ->parameter('serverList', get(ServerListController::class))
                 ->parameter('rateLimiter', get(RateLimitProfiles::MCP))
-                ->parameter('sse', get(McpSseStream::class)),
+                ->parameter('sse', get(McpSseStream::class))
+                ->parameter('sseGauge', get(McpSseConcurrencyGauge::class)),
 
             DeregisterHandler::class => factory(static function (
                 Connection $db,

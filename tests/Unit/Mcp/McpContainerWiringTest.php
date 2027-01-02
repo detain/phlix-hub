@@ -20,6 +20,7 @@ use Phlix\Hub\Http\Controllers\ServerListController;
 use Phlix\Hub\Http\Controllers\ServerProxyController;
 use Phlix\Hub\Http\Request;
 use Phlix\Hub\Mcp\McpScopes;
+use Phlix\Hub\Mcp\McpSseConcurrencyGauge;
 use Phlix\Hub\Mcp\McpSseStream;
 use Phlix\Hub\Mcp\McpTokenService;
 use Phlix\Hub\Mcp\McpToolRegistry;
@@ -258,6 +259,66 @@ final class McpContainerWiringTest extends TestCase
     }
 
     /**
+     * S-identity-008: the per-token stream cap reaches the gauge from config —
+     * the same silent-default trap `mcp_token_ttl` has. A factory that ignored
+     * `mcp_sse_max_streams_per_token` would leave every operator dial inert and
+     * every token at the code default, invisibly.
+     */
+    public function testTheConfiguredSseCapReachesTheGauge(): void
+    {
+        $gauge = $this->container(sseCap: 3)->get(McpSseConcurrencyGauge::class);
+        self::assertInstanceOf(McpSseConcurrencyGauge::class, $gauge);
+
+        self::assertSame(3, $gauge->maxStreamsPerToken());
+    }
+
+    /**
+     * Control for the test above: unconfigured, the documented default arrives —
+     * and `0` (the kill-switch arm) is passed through, not defaulted away,
+     * because the admission law treats a non-positive cap as refuse-all.
+     */
+    public function testTheSseCapFallsBackToTheDocumentedDefault(): void
+    {
+        $gauge = $this->container()->get(McpSseConcurrencyGauge::class);
+        self::assertInstanceOf(McpSseConcurrencyGauge::class, $gauge);
+
+        self::assertSame(
+            McpSseConcurrencyGauge::DEFAULT_MAX_STREAMS_PER_TOKEN,
+            $gauge->maxStreamsPerToken(),
+        );
+        self::assertNotSame(
+            3,
+            McpSseConcurrencyGauge::DEFAULT_MAX_STREAMS_PER_TOKEN,
+            'the fixture cap equals the default, so the configured test above proves nothing.',
+        );
+
+        $kill = $this->container(sseCap: 0)->get(McpSseConcurrencyGauge::class);
+        self::assertInstanceOf(McpSseConcurrencyGauge::class, $kill);
+        self::assertSame(0, $kill->maxStreamsPerToken(), '0 is a kill switch, not an unset value.');
+    }
+
+    /**
+     * S-identity-008: the endpoint resolves with the CONTAINER's gauge, not a
+     * hand-built one — the same "a factory that constructed its own would be
+     * invisible" law this file exists for.
+     */
+    public function testTheEndpointResolvesWithTheContainersGauge(): void
+    {
+        $container = $this->container();
+
+        $controller = $container->get(McpController::class);
+        self::assertInstanceOf(McpController::class, $controller);
+
+        $gauge = $container->get(McpSseConcurrencyGauge::class);
+        self::assertSame($gauge, self::privateValue($controller, 'sseGauge'));
+        self::assertSame(
+            $container->get(McpSseStream::class),
+            self::privateValue($controller, 'sse'),
+            'the controller must run the container SSE stream, not a second instance.',
+        );
+    }
+
+    /**
      * `config/server.php` really does resolve the flag to a bool, and really
      * does default it OFF.
      *
@@ -446,12 +507,14 @@ final class McpContainerWiringTest extends TestCase
      *        both are covered.
      * @param int|null $sseKeepalive    `mcp_sse_keepalive_seconds`, or null.
      * @param int|null $sseMax          `mcp_sse_max_seconds`, or null.
+     * @param int|null $sseCap          `mcp_sse_max_streams_per_token`, or null.
      */
     private function container(
         int|null $ttl = self::CONFIGURED_TTL,
         mixed $playbackControl = null,
         ?int $sseKeepalive = null,
         ?int $sseMax = null,
+        ?int $sseCap = null,
     ): Container {
         /** @var array<string, mixed> $appConfig */
         $appConfig = ['hub_base_url' => 'http://localhost:8800'];
@@ -468,6 +531,9 @@ final class McpContainerWiringTest extends TestCase
         }
         if ($sseMax !== null) {
             $appConfig['mcp_sse_max_seconds'] = $sseMax;
+        }
+        if ($sseCap !== null) {
+            $appConfig['mcp_sse_max_streams_per_token'] = $sseCap;
         }
 
         $builder = new ContainerBuilder();

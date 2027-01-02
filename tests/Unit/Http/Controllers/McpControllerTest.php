@@ -20,6 +20,7 @@ use Phlix\Hub\Http\Response;
 use Phlix\Hub\Mcp\JsonRpc;
 use Phlix\Hub\Mcp\McpProtocol;
 use Phlix\Hub\Mcp\McpScopes;
+use Phlix\Hub\Mcp\McpSseConcurrencyGauge;
 use Phlix\Hub\Mcp\McpSseStream;
 use Phlix\Hub\Mcp\McpToken;
 use Phlix\Hub\Mcp\McpTokenService;
@@ -43,11 +44,14 @@ use Workerman\MySQL\Connection;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 use function array_keys;
+use function array_shift;
+use function count;
 use function getenv;
 use function hash;
 use function implode;
 use function is_array;
 use function is_int;
+use function is_string;
 use function json_decode;
 use function json_encode;
 use function putenv;
@@ -70,6 +74,7 @@ final class McpControllerTest extends TestCase
     use DecodedJsonAssertions;
 
     private const string USER_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    private const string USER_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     private const string GOOD_TOKEN = 'phlix-mcp-0123456789abcdef';
 
     // ------------------------------------------------------------------
@@ -920,6 +925,289 @@ final class McpControllerTest extends TestCase
     }
 
     // ------------------------------------------------------------------
+    // S-identity-008: per-token SSE concurrency cap, enforced before the head
+    // ------------------------------------------------------------------
+
+    /**
+     * cap+1 concurrent opens for one token: the excess is refused 503 with
+     * Retry-After, and the streams already on the wire are untouched.
+     *
+     * "Untouched" is the half that matters. A cap that answers the flood by
+     * tearing down live streams trades one denial of service for another, so
+     * the refusal must be pure admission control: it writes nothing to any
+     * existing socket and cancels none of their timers.
+     */
+    public function testTheOverCapStreamIsRefusedWhileLiveStreamsAreUntouched(): void
+    {
+        $gauge = new McpSseConcurrencyGauge(2);
+        $timers = new RecordingStreamTimers();
+        $controller = $this->controller(gauge: $gauge, timers: $timers);
+
+        /** @var list<string> $written */
+        $written = [];
+        for ($i = 0; $i < 2; $i++) {
+            $sink = '';
+            $this->openStream($controller, $sink);
+            $written[] = $sink;
+        }
+
+        self::assertSame(2, $gauge->liveStreams('row-1'), 'the fixture admitted fewer than the cap.');
+
+        // The 3rd open — cap+1 — must be a plain buffered refusal.
+        $refusal = $controller->stream(
+            $this->getRequest(self::GOOD_TOKEN, ['ACCEPT' => 'text/event-stream']),
+        );
+
+        self::assertSame(503, $refusal->statusCode);
+        self::assertNull($refusal->getStreamProducer(), 'a refused GET must not carry a producer.');
+        self::assertSame('stream.limit', self::body($refusal)['code'] ?? null);
+        self::assertSame(
+            (string) McpSseStream::DEFAULT_MAX_SECONDS,
+            $refusal->headers['Retry-After'] ?? null,
+            'Retry-After must be the lifetime ceiling: the latest moment a slot must free.',
+        );
+
+        // The two live streams saw nothing: no new bytes, no teardown.
+        foreach ($written as $index => $bytes) {
+            self::assertNotEmpty($bytes, 'fixture stream ' . $index . ' wrote nothing — vacuous.');
+            self::assertStringNotContainsString(
+                "0\r\n\r\n",
+                $bytes,
+                'stream ' . $index . ' got a terminating chunk — the refusal tore down a live stream.',
+            );
+        }
+        self::assertCount(
+            4,
+            $timers->live,
+            'the refusal cancelled a live stream\'s timers (two streams x keep-alive + deadline).',
+        );
+        self::assertSame(2, $gauge->liveStreams('row-1'), 'the refusal must not consume a slot either.');
+    }
+
+    /**
+     * A refused stream frees nothing it never took, and an admitted one frees
+     * its slot when the client hangs up — the gauge decrements in onClose.
+     */
+    public function testClosingAStreamFreesASlot(): void
+    {
+        $gauge = new McpSseConcurrencyGauge(1);
+        $controller = $this->controller(gauge: $gauge);
+
+        $written = '';
+        $first = $this->openStream($controller, $written);
+        self::assertSame(1, $gauge->liveStreams('row-1'));
+
+        // cap+1 is refused while the first holds the slot.
+        $refusal = $controller->stream(
+            $this->getRequest(self::GOOD_TOKEN, ['ACCEPT' => 'text/event-stream']),
+        );
+        self::assertSame(503, $refusal->statusCode);
+
+        // The client hangs up: Workerman invokes the connection's onClose, and
+        // that is what hands the slot back.
+        self::assertIsCallable($first->onClose);
+        ($first->onClose)($first);
+
+        self::assertSame(0, $gauge->liveStreams('row-1'), 'hang-up did not free the slot.');
+
+        $again = '';
+        $this->openStream($controller, $again);
+        self::assertSame(1, $gauge->liveStreams('row-1'), 'the freed slot must admit again.');
+    }
+
+    /**
+     * The timer-ceiling expiry frees the slot too — not only a client hang-up.
+     *
+     * This is the arm a flood actually exercises: clients that open and never
+     * read are reclaimed by the deadline, and if only onClose decremented,
+     * every reclaimed stream would leak its slot for the life of the worker.
+     */
+    public function testTheLifetimeCeilingFreesTheSlot(): void
+    {
+        $gauge = new McpSseConcurrencyGauge(1);
+        $timers = new RecordingStreamTimers();
+        $controller = $this->controller(gauge: $gauge, timers: $timers);
+
+        $written = '';
+        $this->openStream($controller, $written);
+        self::assertSame(1, $gauge->liveStreams('row-1'));
+
+        $deadlineId = $timers->firstLiveIdWithPersistence(false);
+        self::assertNotNull($deadlineId, 'the stream scheduled no lifetime deadline.');
+        self::assertTrue($timers->fire($deadlineId));
+
+        self::assertSame(
+            0,
+            $gauge->liveStreams('row-1'),
+            'the ceiling reclaimed the stream but not its slot.',
+        );
+
+        // And the once-guard means Workerman's own close() that finished()
+        // triggers cannot double-decrement: a second release here (via the
+        // chained onClose the socket close invokes) must leave the count at 0,
+        // never negative, and the next admit still takes exactly one slot.
+        $again = '';
+        $second = $this->openStream($controller, $again);
+        self::assertSame(1, $gauge->liveStreams('row-1'));
+        self::assertIsCallable($second->onClose);
+        ($second->onClose)($second);
+        self::assertSame(0, $gauge->liveStreams('row-1'));
+    }
+
+    /**
+     * Two tokens do not contend for each other's slots: the cap is per token,
+     * so a flood on one credential cannot starve another agent of its stream.
+     */
+    public function testTheCapIsPerTokenNotGlobal(): void
+    {
+        $gauge = new McpSseConcurrencyGauge(1);
+        $controllerA = $this->controller(gauge: $gauge);
+
+        $writtenA = '';
+        $this->openStream($controllerA, $writtenA);
+
+        // Same gauge, different token id.
+        $controllerB = $this->controller(
+            gauge: $gauge,
+            validToken: new McpToken('row-2', self::USER_B, McpScopes::all()),
+        );
+        $writtenB = '';
+        $this->openStream($controllerB, $writtenB);
+
+        self::assertSame(1, $gauge->liveStreams('row-1'));
+        self::assertSame(1, $gauge->liveStreams('row-2'));
+        self::assertSame(2, $gauge->totalLiveStreams());
+    }
+
+    /**
+     * The flood leg: 60 open attempts against a cap of 3, with half the streams
+     * hung up as it goes. The gauge must end exactly where the live streams
+     * are — no drift from the refusals, no leak from the closes.
+     */
+    public function testTheGaugeStaysBoundedUnderAFlood(): void
+    {
+        $gauge = new McpSseConcurrencyGauge(3);
+        $controller = $this->controller(gauge: $gauge);
+
+        /** @var list<TcpConnection> $live */
+        $live = [];
+        $refused = 0;
+
+        for ($attempt = 0; $attempt < 60; $attempt++) {
+            $written = '';
+            $response = $controller->stream(
+                $this->getRequest(self::GOOD_TOKEN, ['ACCEPT' => 'text/event-stream']),
+            );
+
+            if ($response->statusCode === 503) {
+                $refused++;
+                self::assertNull($response->getStreamProducer());
+            } else {
+                self::assertSame(200, $response->statusCode, 'only admission and 503 are possible here');
+                $producer = $response->getStreamProducer();
+                self::assertNotNull($producer);
+
+                $connection = $this->createMock(TcpConnection::class);
+                $connection->method('send')->willReturnCallback(
+                    static function (mixed $payload) use (&$written): bool {
+                        if (is_string($payload)) {
+                            $written .= $payload;
+                        }
+                        return true;
+                    },
+                );
+                $connection->method('close')->willReturnCallback(
+                    static function (): void {
+                    },
+                );
+                $producer($connection);
+                $live[] = $connection;
+            }
+
+            self::assertLessThanOrEqual(
+                3,
+                $gauge->liveStreams('row-1'),
+                'the gauge crossed the cap on attempt ' . $attempt . '.',
+            );
+
+            // Every third attempt, a client hangs up.
+            if ($attempt % 3 === 2 && $live !== []) {
+                $gone = array_shift($live);
+                self::assertIsCallable($gone->onClose);
+                ($gone->onClose)($gone);
+            }
+        }
+
+        self::assertGreaterThan(0, $refused, 'the flood never hit the cap — vacuous.');
+        self::assertSame(
+            count($live),
+            $gauge->liveStreams('row-1'),
+            'the gauge drifted from the number of live streams after the flood.',
+        );
+    }
+
+    /**
+     * A stream opened with no release callable (the pre-S-identity-008 shape,
+     * and the shape any other caller may use) still works: the gauge is simply
+     * not involved. Pinning this keeps the new parameter from becoming a
+     * second mandatory contract.
+     */
+    public function testAStreamStillOpensWithoutAGauge(): void
+    {
+        $timers = new RecordingStreamTimers();
+        $stream = new McpSseStream($timers);
+
+        $written = '';
+        $connection = $this->createMock(TcpConnection::class);
+        $connection->method('send')->willReturnCallback(
+            static function (mixed $payload) use (&$written): bool {
+                if (is_string($payload)) {
+                    $written .= $payload;
+                }
+                return true;
+            },
+        );
+
+        $stream->open($connection);
+
+        self::assertStringStartsWith('HTTP/1.1 200 OK', $written);
+    }
+
+    /**
+     * Drive one `GET /mcp` through the controller and onto a connection, so a
+     * test holds a real admitted stream (with a real onClose) rather than a
+     * description of one.
+     *
+     * @param string $written Sink for everything the stream writes.
+     */
+    private function openStream(McpController $controller, string &$written): TcpConnection
+    {
+        $response = $controller->stream(
+            $this->getRequest(self::GOOD_TOKEN, ['ACCEPT' => 'text/event-stream']),
+        );
+        self::assertSame(200, $response->statusCode, 'the fixture stream was refused.');
+
+        $producer = $response->getStreamProducer();
+        self::assertNotNull($producer);
+
+        $connection = $this->createMock(TcpConnection::class);
+        $connection->method('send')->willReturnCallback(
+            static function (mixed $payload) use (&$written): bool {
+                if (is_string($payload)) {
+                    $written .= $payload;
+                }
+                return true;
+            },
+        );
+        $connection->method('close')->willReturnCallback(static function (): void {
+        });
+
+        $producer($connection);
+
+        return $connection;
+    }
+
+    // ------------------------------------------------------------------
     // MCP methods
     // ------------------------------------------------------------------
 
@@ -1548,6 +1836,7 @@ final class McpControllerTest extends TestCase
         ?RecordingMcpTool $extraTool = null,
         ?RecordingStreamTimers $timers = null,
         ?StructuredLogger $logger = null,
+        ?McpSseConcurrencyGauge $gauge = null,
     ): McpController {
         $resolved = $validToken === false
             ? new McpToken('row-1', self::USER_A, McpScopes::all())
@@ -1620,6 +1909,7 @@ final class McpControllerTest extends TestCase
             $limiter ?? new RateLimiter(900, 10, 1000),
             $logger ?? $this->createMock(StructuredLogger::class),
             new McpSseStream($timers ?? new RecordingStreamTimers()),
+            $gauge ?? new McpSseConcurrencyGauge(),
         );
     }
 

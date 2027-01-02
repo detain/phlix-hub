@@ -1368,6 +1368,7 @@ frontend fe_https
 | `HUB_AUDIT_RETENTION_DAYS` | `365` | Days of `audit_logs` the maintenance reaper retains (R19-11). Deliberately env-only, **not** a `hub_settings` key — an operator dial, not an admin-UI one. Must be ≥ 1: non-positive or oversized values are clamped back to `365` with a logged warning — a `0` here can never arm a wipe-everything sweep |
 | `HUB_MCP_PLAYBACK_CONTROL` | `false` | Registers the `playback_control` MCP tool — the only MCP tool that mutates server state. **Read the S261 review warning in [`config/server.php`](config/server.php) before enabling** (retroactively activates the scope on pre-existing tokens) |
 | `HUB_MCP_SSE_KEEPALIVE` / `HUB_MCP_SSE_MAX_SECONDS` | `15` / `900` | `GET /mcp` SSE keep-alive interval and hard stream-lifetime ceiling |
+| `HUB_MCP_SSE_MAX_STREAMS_PER_TOKEN` | `4` | `GET /mcp` SSE per-token concurrency cap, enforced before the head is written (over-cap ⇒ `503` + `Retry-After`). Per worker — the gauge is resident-memory. `0` is a kill switch (refuses every new stream) |
 | `HUB_RELAY_RECONNECT_DRAIN_GRACE` | `5.0` | Seconds an incumbent tunnel keeps draining in-flight requests after a validated server reconnect displaces it (`0` = hard displacement). Live twin: `server.relay.reconnect_drain_grace_seconds` |
 
 > The six listen-port envs were wired through `config/server.php` in R14-15 — before that the

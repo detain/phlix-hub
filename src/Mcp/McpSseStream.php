@@ -86,6 +86,22 @@ use const JSON_UNESCAPED_SLASHES;
  *    ceiling exists to prevent, so a refused deadline must never degrade to
  *    "keep serving without it".
  *
+ * ## Admission: this class bounds DURATION, the gauge bounds CONCURRENCY
+ *
+ * Everything above contains ONE stream. S-identity-008 (finding
+ * hub-identity-008) added the other axis: {@see \Phlix\Hub\Mcp\McpSseConcurrencyGauge},
+ * checked by {@see \Phlix\Hub\Http\Controllers\McpController::stream()} BEFORE
+ * the head is written, so an over-cap `GET` is refused as a plain buffered 503
+ * and never becomes a stream at all. The seam between the two halves is the
+ * `$onRelease` callable below: the controller reserves a slot at admission and
+ * hands {@see \Phlix\Hub\Mcp\McpSseConcurrencyGauge::releaseOnce()} down with
+ * the connection, and this class guarantees the reservation is returned on
+ * EVERY way a stream can end — client hang-up, failed write, lifetime ceiling,
+ * and the fail-closed deadline-refusal arm. A release callable that is not
+ * idempotent is a gauge leak waiting to happen; the controller hands out the
+ * once-guarded form precisely so the two teardown paths below (finish and the
+ * chained onClose, which can BOTH run for one stream) cannot double-decrement.
+ *
  * ## Revocation law: authorized once at open, safe only because it is silent
  *
  * The PAT is validated exactly once, by
@@ -146,6 +162,19 @@ final class McpSseStream
         private readonly int $keepaliveSeconds = self::DEFAULT_KEEPALIVE_SECONDS,
         private readonly int $maxSeconds = self::DEFAULT_MAX_SECONDS,
     ) {
+    }
+
+    /**
+     * The effective lifetime ceiling of streams this instance opens, in seconds
+     * (the configured value, not the constant). Read by
+     * {@see \Phlix\Hub\Http\Controllers\McpController::stream()} to put an
+     * honest upper bound on `Retry-After` in the over-cap refusal: a slot is
+     * guaranteed to free no later than a live stream's ceiling, whatever the
+     * clients do.
+     */
+    public function maxSeconds(): int
+    {
+        return $this->maxSeconds;
     }
 
     /**
@@ -245,9 +274,46 @@ final class McpSseStream
      * or a `retry:` hint. See the class docblock's revocation law —
      * server-initiated payloads require a per-write revocation check.
      *
-     * @param TcpConnection $connection The live browser/client connection.
+     * @param TcpConnection      $connection The live browser/client connection.
+     * @param callable|null      $onRelease  Slot-return handed down by
+     *        {@see \Phlix\Hub\Mcp\McpSseConcurrencyGauge::releaseOnce()} for an
+     *        ADMITTED stream: this class calls it on every way a stream ends
+     *        (hang-up, failed write, lifetime ceiling, fail-closed refusal) and
+     *        the once-guard makes the double call the finish+onClose pair can
+     *        produce inert. `null` means the stream owns no reservation (the
+     *        pre-S-identity-008 shape, still valid for any other caller).
      */
-    public function open(TcpConnection $connection): void
+    public function open(TcpConnection $connection, ?callable $onRelease = null): void
+    {
+        // A throw anywhere below BEFORE the teardown handlers are wired would
+        // strand the caller's reservation for the life of the worker — and the
+        // head writes at the top of runStream() are exactly where a client that
+        // reset mid-dispatch makes one, which is the flood this gauge exists to
+        // bound. The once-guard makes a release here inert whenever a wired
+        // handler already returned the slot, so releasing on EVERY escaped
+        // throwable is safe; the rethrow leaves the error where the HTTP
+        // worker's streaming backstop expects it (the producer catch in
+        // `Application`, which force-closes the connection).
+        try {
+            $this->runStream($connection, $onRelease);
+        } catch (Throwable $failure) {
+            if ($onRelease !== null) {
+                $onRelease();
+            }
+
+            throw $failure;
+        }
+    }
+
+    /**
+     * The stream body {@see open()} guards: writes the head, installs both
+     * timers and the chained close handler, and owns the socket from here on.
+     *
+     * Split from {@see open()} only so the reservation-return-on-throw above has
+     * somewhere to sit without re-indenting a hundred lines of lifecycle; the
+     * behaviour of this body is exactly the one the class docblock describes.
+     */
+    private function runStream(TcpConnection $connection, ?callable $onRelease): void
     {
         $connection->send((string) new WorkermanResponse(200, self::headers(), ''), true);
         $connection->send(self::opening(), true);
@@ -265,12 +331,19 @@ final class McpSseStream
             $timerIds = [];
         };
 
-        $finish = static function () use ($connection, &$closed, $cancel): void {
+        $finish = static function () use ($connection, &$closed, $cancel, $onRelease): void {
             if ($closed) {
                 return;
             }
             $closed = true;
             $cancel();
+            // The reservation goes back before the socket does: `$connection->close()`
+            // below fires `onClose`, whose release call is guarded inert by the
+            // once-wrapper, so THIS is the call that actually frees the slot on
+            // every self-initiated teardown.
+            if ($onRelease !== null) {
+                $onRelease();
+            }
             // Terminating zero-length chunk, then close: a client that sees the
             // terminator knows the response ENDED rather than that the socket
             // broke, and reconnects on the `retry:` hint instead of erroring.
@@ -337,10 +410,19 @@ final class McpSseStream
         $connection->onClose = static function (TcpConnection $conn) use (
             &$closed,
             $cancel,
+            $onRelease,
             $previousOnClose
         ): void {
             $closed = true;
             $cancel();
+            // The hang-up arm's release. When the stream ended through
+            // `$finish()` above, Workerman's own close() call routed here too
+            // and this second call is the inert half of the once-guard; when
+            // the CLIENT hung up, this is the only call and the slot is freed
+            // without waiting for a deadline that will never fire.
+            if ($onRelease !== null) {
+                $onRelease();
+            }
             if ($previousOnClose !== null) {
                 try {
                     $previousOnClose($conn);

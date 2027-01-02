@@ -23,6 +23,7 @@ use Phlix\Hub\Mcp\JsonRpc;
 use Phlix\Hub\Mcp\McpInvalidArgumentsException;
 use Phlix\Hub\Mcp\McpProtocol;
 use Phlix\Hub\Mcp\McpRequestValidator;
+use Phlix\Hub\Mcp\McpSseConcurrencyGauge;
 use Phlix\Hub\Mcp\McpSseStream;
 use Phlix\Hub\Mcp\McpToken;
 use Phlix\Hub\Mcp\McpTokenService;
@@ -163,6 +164,11 @@ final class McpController
      * @param StructuredLogger      $logger      Auth channel logger.
      * @param McpSseStream          $sse         The `GET /mcp` SSE transport
      *        (S63). One shared instance: it holds no per-stream state.
+     * @param McpSseConcurrencyGauge $sseGauge  Per-token live-stream gauge
+     *        (S-identity-008). One shared instance for the same reason as
+     *        `$sse` — the controller itself is constructed ONCE per worker
+     *        (`Application::boot()` memoises `resolveMcpController()`), so the
+     *        gauge's counts span every stream this worker admits.
      */
     public function __construct(
         private readonly McpTokenService $tokens,
@@ -172,6 +178,7 @@ final class McpController
         private readonly RateLimiterInterface $rateLimiter,
         private readonly StructuredLogger $logger,
         private readonly McpSseStream $sse,
+        private readonly McpSseConcurrencyGauge $sseGauge,
     ) {
     }
 
@@ -233,6 +240,27 @@ final class McpController
      * trip. (This is why a bare `curl http://…/mcp` — which sends a wildcard
      * `Accept` — is refused: pass `-H 'Accept: text/event-stream'`.)
      *
+     * ## Concurrency admission (S-identity-008, finding hub-identity-008)
+     *
+     * AFTER auth, protocol and `Accept` are settled and BEFORE the head is
+     * written, the per-token gauge gets its vote. The order is the whole point:
+     * a refusal below is a plain buffered JSON frame, which is only writable
+     * while no byte of the stream head has gone out — once
+     * {@see McpSseStream::open()} has written the 200 there is no status left
+     * to answer with, only a socket to reset. So the cap is enforced at
+     * admission, never after it.
+     *
+     * The over-cap answer is `503` + `Retry-After`, not `429`: this is not the
+     * auth budget (that is the shared `mcp:auth:<ip>` limiter, and it still
+     * 429s), it is capacity — and the recovery is genuinely bounded, because
+     * every live stream this worker admitted carries the {@see McpSseStream}
+     * lifetime ceiling. `Retry-After` therefore ships that ceiling verbatim: it
+     * is the latest moment a slot MUST free, whatever the clients do. The code
+     * is the registered `stream.limit` (the hub's concurrent-stream-cap
+     * vocabulary; {@see ServerProxyController} answers the same concept for
+     * relay streams) — a new machine code would mean a `@phlix/contracts`
+     * registry change, which is owner-gated, not a fix-lane dial.
+     *
      * Revocation law (finding phlix-hub-identity-020): the token validated
      * here authorizes OPENING the stream only. A PAT revoked afterwards keeps
      * its live socket until {@see McpSseStream::DEFAULT_MAX_SECONDS} — safe
@@ -245,7 +273,7 @@ final class McpController
      * @param Request               $request The inbound HTTP request.
      * @param array<string, string> $params  Unused; the route has no parameters.
      *
-     * @return Response A streaming response, or a 400/401/406.
+     * @return Response A streaming response, or a 400/401/406/503.
      *
      * @throws RateLimitException When the client IP has spent its PAT-auth budget.
      */
@@ -268,11 +296,42 @@ final class McpController
             ]);
         }
 
-        $sse = $this->sse;
+        // S-identity-008: concurrency admission, BEFORE the head. `tryAdmit()`
+        // reserves on success, so a refusal below never counted and an
+        // admission below always owns exactly one release.
+        if (!$this->sseGauge->tryAdmit($token->id)) {
+            $this->logger->info('MCP: refused SSE stream — per-token concurrency cap reached', [
+                'token_id' => $token->id,
+                'live_streams' => $this->sseGauge->liveStreams($token->id),
+                'max_streams' => $this->sseGauge->maxStreamsPerToken(),
+            ]);
 
-        return (new Response())->status(200)->stream(static function (TcpConnection $connection) use ($sse): void {
-            $sse->open($connection);
-        });
+            // `Retry-After` is set BEFORE the encode so it precedes the JSON
+            // defaults in the wire header order — the same ordering law the
+            // canonical 429 frame pins (EnvelopeWireCorpusTest).
+            return (new Response())
+                ->header('Retry-After', (string) $this->sse->maxSeconds())
+                ->error(503, 'stream.limit', 'Too many live MCP event streams for this token', [
+                    'message' => 'This token already holds the maximum number of open '
+                        . 'GET /mcp streams (' . $this->sseGauge->maxStreamsPerToken() . '). '
+                        . 'Close a stream, or wait for one to reach its lifetime ceiling.',
+                ]);
+        }
+
+        $sse = $this->sse;
+        // The once-guarded release rides DOWN with the connection: every
+        // teardown path in McpSseStream (hang-up, failed write, ceiling,
+        // fail-closed refusal) calls it, and the guard makes the finish+onClose
+        // pair that can both run for one stream decrement exactly once. It is
+        // handed out here — after admission — so a refused request can never
+        // release a slot it never took.
+        $release = $this->sseGauge->releaseOnce($token->id);
+
+        return (new Response())->status(200)->stream(
+            static function (TcpConnection $connection) use ($sse, $release): void {
+                $sse->open($connection, $release);
+            },
+        );
     }
 
     /**
