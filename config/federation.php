@@ -9,6 +9,10 @@ declare(strict_types=1);
  *   HUB_FEDERATION_ENABLED — "false"/"0"/"no"/"off" closes the federation
  *                            subsystem at boot (default true: hub federation
  *                            was always-on before this setting existed).
+ *   HUB_FEDERATION_ADMIN_DELEGATION_AUTO_CONSENT — opt out of the leaf-side
+ *                            admin-delegation consent gate (default false: an
+ *                            inbound grant is a pending request until a local
+ *                            admin confirms it). See the resolver below.
  *
  * Load-bearing twin: `federation.enabled` in
  * {@see \Phlix\Hub\Hub\HubSettingsRepository::ALLOWED_KEYS} resolves this
@@ -35,6 +39,26 @@ $federationEnabled = $federationRaw === false || $federationRaw === ''
     ? true
     : !in_array(strtolower(trim($federationRaw)), ['0', 'false', 'no', 'off'], true);
 
+// S-tunnel-011: leaf-side CONSENT for inbound admin delegations.
+//
+// HUB_FEDERATION_ADMIN_DELEGATION_AUTO_CONSENT — opt OUT of the consent gate by
+// setting it true; the shipped default is FALSE, which makes a master hub's
+// `admin_delegation` grant land as a pending REQUEST that no local privilege row
+// answers until an admin confirms it. The flag is read once at boot and is
+// deliberately NOT a `hub_settings` twin: it is a posture about who may hand this
+// hub admin rights, and an operator's answer should not be changeable over the
+// same settings API a delegated admin can reach.
+//
+// Why the default is the restrictive side (the estate HUB_ENVBOOL idiom, and the
+// inverse of `enabled` above): a federation peer that authenticates perfectly
+// still cannot make this hub an admin-granting machine without a local yes, and
+// an unset variable must never be the permissive answer.
+$federationAutoConsentRaw = getenv('HUB_FEDERATION_ADMIN_DELEGATION_AUTO_CONSENT');
+$federationAdminDelegationAutoConsent = $federationAutoConsentRaw !== false
+    && $federationAutoConsentRaw !== ''
+    && in_array(strtolower(trim($federationAutoConsentRaw)), ['1', 'true', 'yes', 'on'], true);
+
 return [
     'enabled' => $federationEnabled,
+    'admin_delegation_auto_consent' => $federationAdminDelegationAutoConsent,
 ];

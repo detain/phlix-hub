@@ -176,6 +176,7 @@ final class MigrationFileTest extends TestCase
             '077_drop_redundant_audit_session_index.sql',
             '078_requests_pending_unique.sql',
             '079_client_relay_server_fk.sql',
+            '080_federation_admin_delegation_consent.sql',
         ];
 
         $files = array_map('basename', glob(self::MIGRATIONS_DIR . '/*.sql') ?: []);

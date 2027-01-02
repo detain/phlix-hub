@@ -7,6 +7,7 @@ namespace Phlix\Hub\Tests\Unit\Federation;
 use Phlix\Hub\Common\Logger\AuditLogger;
 use Phlix\Hub\Common\Logger\LoggerFactory;
 use Phlix\Hub\Federation\FederationAdminDelegationRepository;
+use Phlix\Hub\Federation\FederationAdminDelegationRequestRepository;
 use Phlix\Hub\Federation\FederationFrameHandler;
 use Phlix\Hub\Federation\FederationHandshake;
 use Phlix\Hub\Federation\FederationHubRepository;
@@ -16,7 +17,10 @@ use Phlix\Hub\Federation\FederationSessionManager;
 use Phlix\Hub\Hub\Ed25519KeyManager;
 use Phlix\Hub\Relay\FrameDecoder;
 use Phlix\Hub\Relay\FrameEncoder;
+use Phlix\Hub\Tests\Support\Federation\InMemoryAdminDelegationRequestStore;
+use Phlix\Hub\Tests\Support\Federation\InMemoryAdminDelegationStore;
 use Phlix\Hub\Tests\Support\FederationFrameAssertions;
+use Phlix\Hub\Tests\Support\RecordingAuditLogger;
 use Phlix\Hub\Tests\Support\WorkermanTimerRuntimeControl;
 use Phlix\Shared\Relay\RelayFrameType;
 use PHPUnit\Framework\TestCase;
@@ -1001,25 +1005,274 @@ final class FederationPeerManagerTest extends TestCase
     /**
      * Gate-off control with a fully valid payload (R17-07 law): the wire
      * peer_id equals the channel's ceremony-bound hub uuid and the local user
-     * probe resolves the user — the grant is processed AND persisted under the
-     * LOCAL channel peer row id, never the frame-carried identity string.
+     * probe resolves the user — the push is PROCESSED, and under the shipped
+     * S-tunnel-011 consent posture "processed" means it lands as a pending
+     * request stamped with the LOCAL channel peer row id, never the
+     * frame-carried identity string, while the privilege table stays empty.
+     *
+     * (Pre-lane this leg asserted a direct `grant()` write. The law it pinned —
+     * a validated payload reaches the store and the write carries the local row
+     * id — is unchanged; only the destination table moved. The ungated
+     * pass-through is not lost: it is the auto-consent arm below.)
      */
     public function testDataFrameAfterVerificationIsProcessed(): void
     {
-        $this->verifiedChannel($this->knownUsersProbe());
+        $requests = new InMemoryAdminDelegationRequestStore();
+        $this->verifiedChannel($this->knownUsersProbe(), $requests);
         $this->boundPeerRow('master-hub-uuid');
 
-        $this->adminDel->expects(self::once())->method('grant')
-            ->with(self::isString(), 'peer-master-1', 'u-1');
+        $this->adminDel->expects(self::never())->method('grant');
         $this->audit->expects(self::never())->method('logFailedAuth');
-        $this->audit->expects(self::once())->method('logAdminDelegation')
-            ->with('peer-master-1', 'u-1', 'grant');
+        $this->audit->expects(self::never())->method('logAdminDelegation');
 
         $this->invokeHandleDataFrame(json_encode([
             'user_id' => 'u-1',
             'peer_id' => 'master-hub-uuid',
             'action' => 'grant',
         ], JSON_THROW_ON_ERROR));
+
+        self::assertSame(
+            'grant',
+            $requests->pendingActionFor('peer-master-1', 'u-1'),
+            'a validated push must land as an unanswered ask keyed by the LOCAL peer row id',
+        );
+    }
+
+    /**
+     * S-tunnel-011, the shipped default: an authentic grant is not a consented
+     * grant. The payload clears all four R17-07 checks and STILL writes no
+     * privilege row — the assertion is on the state a reader would consume
+     * (`isUserAdminOnPeer`), not merely on which method the manager called, so
+     * a future second write path cannot slip a privilege in under a green
+     * `expects(never())`.
+     */
+    public function testAdminDelegationGrantWithoutConsentWritesNoPrivilege(): void
+    {
+        $delegations = new InMemoryAdminDelegationStore();
+        $requests = new InMemoryAdminDelegationRequestStore();
+        $audit = new RecordingAuditLogger();
+        $this->manager = $this->managerWithDelegationSinks($delegations, $requests, $audit);
+        $this->setMasterPeerId('peer-master-1');
+        $verified = new ReflectionProperty($this->manager, 'channelVerified');
+        $verified->setValue($this->manager, true);
+        $this->boundPeerRow('master-hub-uuid');
+
+        self::assertFalse(
+            $delegations->isUserAdminOnPeer('peer-master-1', 'u-1'),
+            'precondition: this hub holds no delegation for the pair',
+        );
+
+        $this->invokeHandleDataFrame(json_encode([
+            'user_id' => 'u-1',
+            'peer_id' => 'master-hub-uuid',
+            'action' => 'grant',
+        ], JSON_THROW_ON_ERROR));
+
+        self::assertFalse(
+            $delegations->isUserAdminOnPeer('peer-master-1', 'u-1'),
+            'the privilege-bearing table an authorization decision reads must be untouched',
+        );
+        self::assertSame(0, $delegations->activeCount(), 'no delegation row of any shape');
+        self::assertSame([], $delegations->grantCalls, 'and none via the grant door either');
+        self::assertSame(1, $requests->pendingCount(), 'the ask is what landed instead');
+        self::assertSame([], $audit->failedAuthReasons(), 'a pending request is not a refusal');
+        self::assertSame(
+            [['peer_id' => 'peer-master-1', 'user_id' => 'u-1', 'requested_action' => 'grant']],
+            $audit->requestedLines,
+            'the ask is audited under the LOCAL peer row id',
+        );
+    }
+
+    /**
+     * The operator's explicit opt-in is the ONLY door from a peer's push to a
+     * privilege row without a local decision, and it restores the pre-lane
+     * write exactly (direct grant + the 'grant' audit line, no request row).
+     */
+    public function testAdminDelegationAutoConsentOptInWritesThePrivilegeDirectly(): void
+    {
+        $delegations = new InMemoryAdminDelegationStore();
+        $requests = new InMemoryAdminDelegationRequestStore();
+        $audit = new RecordingAuditLogger();
+        $this->manager = $this->managerWithDelegationSinks(
+            $delegations,
+            $requests,
+            $audit,
+            static fn (): bool => true,
+        );
+        $this->setMasterPeerId('peer-master-1');
+        $verified = new ReflectionProperty($this->manager, 'channelVerified');
+        $verified->setValue($this->manager, true);
+        $this->boundPeerRow('master-hub-uuid');
+
+        $this->invokeHandleDataFrame(json_encode([
+            'user_id' => 'u-1',
+            'peer_id' => 'master-hub-uuid',
+            'action' => 'grant',
+        ], JSON_THROW_ON_ERROR));
+
+        self::assertTrue($delegations->isUserAdminOnPeer('peer-master-1', 'u-1'));
+        self::assertSame(0, $requests->pendingCount(), 'an auto-consented grant never queues an ask');
+        self::assertSame(
+            [['peer_id' => 'peer-master-1', 'user_id' => 'u-1', 'action' => 'grant']],
+            $audit->delegationLines,
+        );
+    }
+
+    /**
+     * The consent flag is a LEAF fact, never a frame field: a payload that
+     * carries its own `auto_consent` (or any other truthy key) still cannot
+     * open the door — the resolver is the only input the gate reads.
+     */
+    public function testAdminDelegationFrameCannotTalkPastTheConsentGate(): void
+    {
+        $delegations = new InMemoryAdminDelegationStore();
+        $requests = new InMemoryAdminDelegationRequestStore();
+        $audit = new RecordingAuditLogger();
+        $this->manager = $this->managerWithDelegationSinks(
+            $delegations,
+            $requests,
+            $audit,
+            static fn (): bool => false,
+        );
+        $this->setMasterPeerId('peer-master-1');
+        $verified = new ReflectionProperty($this->manager, 'channelVerified');
+        $verified->setValue($this->manager, true);
+        $this->boundPeerRow('master-hub-uuid');
+
+        $this->invokeHandleDataFrame(json_encode([
+            'user_id' => 'u-1',
+            'peer_id' => 'master-hub-uuid',
+            'action' => 'grant',
+            'auto_consent' => true,
+            'consent' => 'granted',
+        ], JSON_THROW_ON_ERROR));
+
+        self::assertFalse($delegations->isUserAdminOnPeer('peer-master-1', 'u-1'));
+        self::assertSame(1, $requests->pendingCount());
+    }
+
+    /**
+     * Fail-closed wiring law, sibling of the `localUserProbe` one below: a
+     * construction site that forgets the request store must NOT fall back to
+     * the ungated write. "Nowhere honest to put the ask" means no privilege,
+     * with its own audit reason.
+     */
+    public function testAdminDelegationFailsClosedWhenConsentStoreUnwired(): void
+    {
+        $delegations = new InMemoryAdminDelegationStore();
+        $audit = new RecordingAuditLogger();
+        $this->manager = $this->managerWithDelegationSinks($delegations, null, $audit);
+        $this->setMasterPeerId('peer-master-1');
+        $verified = new ReflectionProperty($this->manager, 'channelVerified');
+        $verified->setValue($this->manager, true);
+        $this->boundPeerRow('master-hub-uuid');
+
+        $this->invokeHandleDataFrame(json_encode([
+            'user_id' => 'u-1',
+            'peer_id' => 'master-hub-uuid',
+            'action' => 'grant',
+        ], JSON_THROW_ON_ERROR));
+
+        self::assertFalse($delegations->isUserAdminOnPeer('peer-master-1', 'u-1'));
+        self::assertSame(0, $delegations->activeCount());
+        self::assertSame(
+            ['admin_delegation_consent_store_unwired'],
+            $audit->failedAuthReasons(),
+        );
+        self::assertSame([], $audit->requestedLines, 'nothing was recorded, so nothing is audited as asked');
+    }
+
+    /**
+     * A RE-_PUSH for the same (peer, user) pair refreshes the one ask rather
+     * than stacking a second — the ask is about a pair, not about an event, and
+     * a UI listing pending asks must not show the same request twice.
+     */
+    public function testAdminDelegationRePushRefreshesTheSinglePendingAsk(): void
+    {
+        $delegations = new InMemoryAdminDelegationStore();
+        $requests = new InMemoryAdminDelegationRequestStore();
+        $audit = new RecordingAuditLogger();
+        $this->manager = $this->managerWithDelegationSinks($delegations, $requests, $audit);
+        $this->setMasterPeerId('peer-master-1');
+        $verified = new ReflectionProperty($this->manager, 'channelVerified');
+        $verified->setValue($this->manager, true);
+        $this->boundPeerRow('master-hub-uuid');
+
+        $payload = json_encode([
+            'user_id' => 'u-1',
+            'peer_id' => 'master-hub-uuid',
+            'action' => 'grant',
+        ], JSON_THROW_ON_ERROR);
+        $this->invokeHandleDataFrame($payload);
+        $this->invokeHandleDataFrame($payload);
+
+        self::assertSame(1, $requests->pendingCount());
+        self::assertSame(0, $delegations->activeCount());
+        self::assertCount(2, $audit->requestedLines, 'each push is its own auditable event');
+    }
+
+    /**
+     * The asymmetry clause: a WITHDRAWAL is never consent-gated, because a gate
+     * that could block a removal is the attack. The revoke leg therefore still
+     * lands immediately on a verified channel — and it carries away the pending
+     * ask, so a master's "take it back" can never be answered by a stale
+     * "grant" applied afterwards.
+     */
+    public function testAdminDelegationRevokeLandsImmediatelyAndDropsThePendingAsk(): void
+    {
+        $delegations = new InMemoryAdminDelegationStore();
+        $delegations->grant('d-1', 'peer-master-1', 'u-1');
+        $requests = new InMemoryAdminDelegationRequestStore();
+        $requests->recordRequest('r-1', 'peer-master-1', 'u-1', 'grant');
+        $audit = new RecordingAuditLogger();
+        $this->manager = $this->managerWithDelegationSinks($delegations, $requests, $audit);
+        $this->setMasterPeerId('peer-master-1');
+        $verified = new ReflectionProperty($this->manager, 'channelVerified');
+        $verified->setValue($this->manager, true);
+        $this->boundPeerRow('master-hub-uuid');
+
+        $this->invokeHandleDataFrame(json_encode([
+            'user_id' => 'u-1',
+            'peer_id' => 'master-hub-uuid',
+            'action' => 'revoke',
+        ], JSON_THROW_ON_ERROR));
+
+        self::assertFalse($delegations->isUserAdminOnPeer('peer-master-1', 'u-1'), 'the privilege is gone');
+        self::assertSame(['d-1'], $delegations->revokeCalls);
+        self::assertSame(0, $requests->pendingCount(), 'the ask went with it');
+        self::assertSame([], $audit->failedAuthReasons());
+        self::assertSame(
+            [['peer_id' => 'peer-master-1', 'user_id' => 'u-1', 'action' => 'revoke']],
+            $audit->delegationLines,
+        );
+    }
+
+    /**
+     * A withdrawal with no privilege row still removes a pending ask: the
+     * master's word is "this pair must not hold a delegation", and leaving an
+     * unanswered grant standing would let a later confirm contradict it.
+     */
+    public function testAdminDelegationRevokeDropsAPendingAskWithNothingToRevoke(): void
+    {
+        $delegations = new InMemoryAdminDelegationStore();
+        $requests = new InMemoryAdminDelegationRequestStore();
+        $requests->recordRequest('r-1', 'peer-master-1', 'u-1', 'grant');
+        $audit = new RecordingAuditLogger();
+        $this->manager = $this->managerWithDelegationSinks($delegations, $requests, $audit);
+        $this->setMasterPeerId('peer-master-1');
+        $verified = new ReflectionProperty($this->manager, 'channelVerified');
+        $verified->setValue($this->manager, true);
+        $this->boundPeerRow('master-hub-uuid');
+
+        $this->invokeHandleDataFrame(json_encode([
+            'user_id' => 'u-1',
+            'peer_id' => 'master-hub-uuid',
+            'action' => 'revoke',
+        ], JSON_THROW_ON_ERROR));
+
+        self::assertSame(0, $requests->pendingCount());
+        self::assertSame([], $delegations->revokeCalls, 'nothing active to soft-revoke');
+        self::assertSame([], $audit->delegationLines, 'and therefore no effect line');
     }
 
     // --------------------------------- admin delegation validation (R17-07)
@@ -1599,10 +1852,18 @@ final class FederationPeerManagerTest extends TestCase
      * because the reflection targets live on $this->manager.
      *
      * @param (callable(string): bool)|null $userProbe null = unwired (fail-closed path)
+     * @param FederationAdminDelegationRequestRepository|null $requests
+     *        S-tunnel-011 pending-ask store; null = the fail-closed arm. Every
+     *        pre-lane caller passes nothing, so the delegation legs that only
+     *        pin a refusal (unknown user, peer-id mismatch, ...) need no edit —
+     *        they refuse long before the gate, and the ones that reach it are
+     *        the legs above that name their store explicitly.
      */
-    private function verifiedChannel(?callable $userProbe = null): void
-    {
-        $this->manager = $this->managerWithUserProbe($userProbe);
+    private function verifiedChannel(
+        ?callable $userProbe = null,
+        ?FederationAdminDelegationRequestRepository $requests = null,
+    ): void {
+        $this->manager = $this->managerWithUserProbe($userProbe, null, $requests);
         $this->setMasterPeerId('peer-master-1');
         $property = new ReflectionProperty($this->manager, 'channelVerified');
         $property->setValue($this->manager, true);
@@ -1636,9 +1897,14 @@ final class FederationPeerManagerTest extends TestCase
     /**
      * @param (callable(string): bool)|null $probe 8th/9th positional seams:
      *        tls probe stays null, the R17-07 user probe is the subject.
+     * @param (callable(): bool)|null $consentResolver 11th seam (S-tunnel-011).
+     * @param FederationAdminDelegationRequestRepository|null $requests 12th seam.
      */
-    private function managerWithUserProbe(?callable $probe): FederationPeerManager
-    {
+    private function managerWithUserProbe(
+        ?callable $probe,
+        ?callable $consentResolver = null,
+        ?FederationAdminDelegationRequestRepository $requests = null,
+    ): FederationPeerManager {
         return new FederationPeerManager(
             $this->hubRepo,
             $this->sessions,
@@ -1649,6 +1915,49 @@ final class FederationPeerManagerTest extends TestCase
             null,
             null,
             $probe,
+            null,
+            $consentResolver,
+            $requests,
+        );
+    }
+
+    /**
+     * Rebuild the manager on the row-holding delegation doubles (S-tunnel-011).
+     *
+     * The three seams a consent decision is made of — the privilege store, the
+     * pending-request store, the audit trail — are swapped together so a leg
+     * can read the END STATE of both tables plus the trail, which is the only
+     * way to assert "nothing was granted" as a fact about the database rather
+     * than about which method the manager happened to call.
+     *
+     * The R17-07 `localUserProbe` is wired to resolve 'u-1' (the fixture's
+     * local user) because the consent gate sits AFTER that check; a leg that
+     * never gets the user resolved never reaches the gate at all.
+     *
+     * @param FederationAdminDelegationRequestRepository|null $requests null = the fail-closed arm
+     * @param (callable(): bool)|null $consentResolver null = gated (shipped default)
+     */
+    private function managerWithDelegationSinks(
+        FederationAdminDelegationRepository $delegations,
+        ?FederationAdminDelegationRequestRepository $requests,
+        AuditLogger $audit,
+        ?callable $consentResolver = null,
+    ): FederationPeerManager {
+        $knownUsers = $this->knownUsersProbe();
+
+        return new FederationPeerManager(
+            $this->hubRepo,
+            $this->sessions,
+            $this->libraryShares,
+            $delegations,
+            $audit,
+            $this->leafKeyManager,
+            null,
+            null,
+            $knownUsers,
+            null,
+            $consentResolver,
+            $requests,
         );
     }
 

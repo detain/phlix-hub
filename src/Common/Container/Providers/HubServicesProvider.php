@@ -22,7 +22,9 @@ use Phlix\Hub\Auth\JwtHandler;
 use Phlix\Hub\Auth\TokenSessionRepository;
 use Phlix\Hub\Auth\UserRepository;
 use Phlix\Hub\Common\Http\CoroutineArrTransport;
+use Phlix\Hub\Federation\FederationAdminDelegationConsent;
 use Phlix\Hub\Federation\FederationAdminDelegationRepository;
+use Phlix\Hub\Federation\FederationAdminDelegationRequestRepository;
 use Phlix\Hub\Federation\FederationConnectionManager;
 use Phlix\Hub\Federation\FederationFrameHandler;
 use Phlix\Hub\Federation\FederationHubRepository;
@@ -223,6 +225,12 @@ final class HubServicesProvider implements ServiceProviderInterface
         /** @var array<string, mixed> $inviteBoot */
         $inviteBoot = require dirname(__DIR__, 4) . '/config/invite.php';
         $federationEnabledBoot = ($federationBoot['enabled'] ?? true) !== false;
+        /** @var mixed $federationAutoConsentRaw */
+        $federationAutoConsentRaw = $federationBoot['admin_delegation_auto_consent'] ?? null;
+        // S-tunnel-011: absent/garbage resolves to GATED (false), never to the
+        // permissive side — the same fail-closed reading the consumer applies
+        // to an unwired resolver.
+        $federationAdminDelegationAutoConsentBoot = $federationAutoConsentRaw === true;
         $autoApproveBoot = ($requestsBoot['auto_approve'] ?? false) === true;
         $inviteExpiryBoot = is_numeric($inviteBoot['default_expiry_seconds'] ?? null)
             ? max(0, min(31536000, (int) $inviteBoot['default_expiry_seconds']))
@@ -1591,6 +1599,27 @@ final class HubServicesProvider implements ServiceProviderInterface
                 return new FederationAdminDelegationRepository($db);
             })->parameter('db', get(Connection::class)),
 
+            // S-tunnel-011: the leaf-side consent store. An inbound master
+            // grant lands HERE (pending) and only a local confirm writes
+            // federation_admin_delegations.
+            FederationAdminDelegationRequestRepository::class => factory(static function (
+                Connection $db,
+            ): FederationAdminDelegationRequestRepository {
+                return new FederationAdminDelegationRequestRepository($db);
+            })->parameter('db', get(Connection::class)),
+
+            // S-tunnel-011: the confirm door itself — the only surface that
+            // turns a pending request into a privilege row.
+            FederationAdminDelegationConsent::class => factory(static function (
+                FederationAdminDelegationRequestRepository $requests,
+                FederationAdminDelegationRepository $delegations,
+                AuditLogger $audit,
+            ): FederationAdminDelegationConsent {
+                return new FederationAdminDelegationConsent($requests, $delegations, $audit);
+            })->parameter('requests', get(FederationAdminDelegationRequestRepository::class))
+                ->parameter('delegations', get(FederationAdminDelegationRepository::class))
+                ->parameter('audit', get(AuditLogger::class)),
+
             FederationConnectionManager::class => factory(static function (): FederationConnectionManager {
                 return new FederationConnectionManager();
             }),
@@ -1712,7 +1741,11 @@ final class HubServicesProvider implements ServiceProviderInterface
                 AuditLogger $audit,
                 Ed25519KeyManager $keyManager,
                 UserRepository $users,
-            ) use ($federationEnabledBoot): FederationPeerManager {
+                FederationAdminDelegationRequestRepository $delegationRequests,
+            ) use (
+                $federationEnabledBoot,
+                $federationAdminDelegationAutoConsentBoot,
+            ): FederationPeerManager {
                 return new FederationPeerManager(
                     $hubRepo,
                     $sessions,
@@ -1752,6 +1785,23 @@ final class HubServicesProvider implements ServiceProviderInterface
                     // across every leg). Production resolves through the
                     // class's own system resolver.
                     [FederationPeerManager::class, 'systemDialAddresses'],
+                    // S-tunnel-011 slot 11 (adminDelegationConsentResolver):
+                    // the LEAF's own posture on inbound grants. Boot-resolved
+                    // from config/federation.php and deliberately NOT a
+                    // hub_settings twin — who may hand this hub admin rights is
+                    // an operator decision, not something the settings API a
+                    // delegated admin can reach should flip. It rides the
+                    // resolver SHAPE (not the value) so a future lane can make
+                    // it editable without touching the consumer; reading
+                    // `federation.enabled` here would have been a bug — that key
+                    // gates whether federation dials at all, not whether this
+                    // leaf consents to a peer's grant.
+                    static fn (): bool => $federationAdminDelegationAutoConsentBoot,
+                    // S-tunnel-011 slot 12 (delegationRequests): production MUST
+                    // wire the store — the gated grant path fails closed without
+                    // it (refusal + audit reason), the same law R17-07 ratified
+                    // for the user probe above.
+                    $delegationRequests,
                 );
             })->parameter('hubRepo', get(FederationHubRepository::class))
                 ->parameter('sessions', get(FederationSessionManager::class))
@@ -1759,7 +1809,8 @@ final class HubServicesProvider implements ServiceProviderInterface
                 ->parameter('adminDel', get(FederationAdminDelegationRepository::class))
                 ->parameter('audit', get(AuditLogger::class))
                 ->parameter('keyManager', get(Ed25519KeyManager::class))
-                ->parameter('users', get(UserRepository::class)),
+                ->parameter('users', get(UserRepository::class))
+                ->parameter('delegationRequests', get(FederationAdminDelegationRequestRepository::class)),
 
             // Metrics API controller (S4). Read by Application::registerMetricsRoutes().
             MetricsController::class => factory(static function (

@@ -642,6 +642,18 @@ class FederationPeerManager
     private readonly ?\Closure $dialAddressResolver;
 
     /**
+     * S-tunnel-011: the leaf-local auto-consent flag in its stored form.
+     *
+     * @var (\Closure(): bool)|null
+     */
+    private readonly ?\Closure $adminDelegationConsentResolver;
+
+    /**
+     * S-tunnel-011: the pending-request store the consent gate needs.
+     */
+    private readonly ?FederationAdminDelegationRequestRepository $delegationRequests;
+
+    /**
      * @param FederationHubRepository            $hubRepo       Hub + peer repository.
      * @param FederationSessionManager           $sessions      Federation session manager.
      * @param FederationLibraryShareRepository $libraryShares Library shares repository.
@@ -682,6 +694,24 @@ class FederationPeerManager
      *        `?callable` rather than `mixed`: the engine validates callability
      *        once here and the seam is stored as a `?\Closure`
      *        (hub-tunnel-065).
+     * @param (callable(): bool)|null            $adminDelegationConsentResolver
+     *        S-tunnel-011 leaf-local consent flag: TRUE lets a master's
+     *        `grant` push write the delegation straight through (the pre-lane
+     *        posture, now an explicit opt-in); FALSE/null — the shipped
+     *        default — makes every inbound grant a PENDING request that no
+     *        local privilege row answers until an admin confirms it. Removals
+     *        are never gated: see handleAdminDelegation()'s asymmetry note.
+     *        Null reads the DENY side rather than the permissive one, so every
+     *        pre-lane construction site (and every unit test that injects
+     *        nothing) is gated by default — the inverse of the
+     *        {@see self::federationEnabled()} seam, whose null arm preserves
+     *        that feature's always-on history.
+     * @param FederationAdminDelegationRequestRepository|null $delegationRequests
+     *        S-tunnel-011 store the pending requests land in. The grant path
+     *        FAILS CLOSED without it (refusal + audit reason) rather than
+     *        falling back to the ungated write, so a construction site that
+     *        forgets the wiring degrades to "never grants", never to "always
+     *        grants".
      */
     public function __construct(
         private readonly FederationHubRepository $hubRepo,
@@ -722,6 +752,10 @@ class FederationPeerManager
         // the constructor @param. Null keeps the historical first-answer-only
         // dial; production wires systemDialAddresses().
         ?callable $dialAddressResolver = null,
+        // S-tunnel-011: leaf-local consent flag + the pending-request store —
+        // see the constructor @param and handleAdminDelegation()'s gate.
+        ?callable $adminDelegationConsentResolver = null,
+        ?FederationAdminDelegationRequestRepository $delegationRequests = null,
     ) {
         $this->decoder           = new FrameDecoder();
         $this->encoder           = new FrameEncoder();
@@ -737,6 +771,28 @@ class FederationPeerManager
         $this->dialAddressResolver = $dialAddressResolver === null
             ? null
             : \Closure::fromCallable($dialAddressResolver);
+        // The flag's null arm is the SECURITY default, not a passthrough: an
+        // unwired/unknown posture must never be the permissive one.
+        $this->adminDelegationConsentResolver = $adminDelegationConsentResolver === null
+            ? null
+            : \Closure::fromCallable($adminDelegationConsentResolver);
+        $this->delegationRequests = $delegationRequests;
+    }
+
+    /**
+     * Whether THIS leaf lets a master's grant push write a privilege directly.
+     *
+     * The question is a leaf-local fact and the answer defaults to NO: an
+     * unwired resolver keeps the consent gate shut, which is what makes the
+     * shipped posture the safe one on every construction site that never heard
+     * of this lane (mirrors the fail-closed law R17-07 ratified for
+     * `localUserProbe`).
+     */
+    private function adminDelegationAutoConsent(): bool
+    {
+        $resolver = $this->adminDelegationConsentResolver;
+
+        return $resolver !== null && $resolver();
     }
 
     /**
@@ -3580,7 +3636,13 @@ class FederationPeerManager
      *   3. identity — the frame peer_id must equal that bound hub uuid;
      *   4. user — user_id must resolve in THIS hub's `users` table via the
      *      localUserProbe seam (the column has no FK, so a dangling id would
-     *      otherwise persist silently; unwired probe fails closed).
+     *      otherwise persist silently; unwired probe fails closed);
+     *   5. CONSENT (S-tunnel-011) — steps 1-4 prove the frame is AUTHENTIC;
+     *      they never prove the LEAF agreed. A grant that clears them all is
+     *      still only a request unless this hub's own leaf-local auto-consent
+     *      flag is on, and the flag is not a field of the frame — a peer cannot
+     *      talk its way past it. See {@see
+     *      self::acceptAdminDelegationGrant()}.
      * Any refusal logs + audits a snake_case reason and persists nothing.
      *
      * Write-only feature today, honestly: the master-side producer of this
@@ -3686,11 +3748,23 @@ class FederationPeerManager
         // every write and audit stamp the local peer row id — the frame's
         // identity strings never reach the database.
         if ($action === 'grant') {
-            $this->adminDel->grant(Ids::uuidV4(), $this->masterPeerId, $userId);
-            $this->audit->logAdminDelegation($this->masterPeerId, $userId, 'grant');
+            $this->acceptAdminDelegationGrant($userId);
 
             return;
         }
+
+        // S-tunnel-011 asymmetry, stated because it is deliberate: a REMOVAL is
+        // never consent-gated. Consent is this hub refusing to let a peer give
+        // it a privilege; it is not a licence for a peer to leave one in place
+        // after withdrawing it. Gating `revoke` would make the gate itself the
+        // attack — a compromised master could freeze a delegation the honest
+        // side wanted gone — and the local admin keeps a door either way
+        // (`DELETE /api/v1/me/federation/admin-delegations/{id}`). So the
+        // withdrawal lands, and the request that was waiting to grant it goes
+        // with it: a decided-or-pending 'grant' for a delegation the master no
+        // longer wants would otherwise swallow the NEXT push for the same
+        // (peer, user) pair, since the upsert refreshes the payload only.
+        $this->delegationRequests?->dropRequestsFor($this->masterPeerId, $userId);
 
         $delegations = $this->adminDel->getActiveDelegationsForUser($userId);
         foreach ($delegations as $d) {
@@ -3704,6 +3778,50 @@ class FederationPeerManager
                 break;
             }
         }
+    }
+
+    /**
+     * Land an inbound grant request on the leaf's consent posture (S-tunnel-011).
+     *
+     * Two doors, and which one opens is a LEAF-local fact — never a field of
+     * the frame:
+     *
+     *  - auto-consent ON (the operator's explicit opt-in): the pre-lane
+     *    posture, the master's word writes the privilege row directly;
+     *  - auto-consent OFF (the shipped default): the payload becomes a PENDING
+     *    row in `federation_admin_delegation_requests` and an audit line, and
+     *    `federation_admin_delegations` — the table an authorization decision
+     *    reads — is not touched. {@see
+     *    \Phlix\Hub\Federation\FederationAdminDelegationConsent::confirm()} is
+     *    the only door to a privilege row.
+     *
+     * The store is a hard dependency of the gated path: unwired means the
+     * request has nowhere honest to go, and writing the privilege instead
+     * would be the exact fail-OPEN this step exists to close. So an unwired
+     * store refuses, with its own audit reason, the same fail-closed posture
+     * R17-07 ratified for an unwired `localUserProbe`.
+     */
+    private function acceptAdminDelegationGrant(string $userId): void
+    {
+        if ($this->adminDelegationAutoConsent()) {
+            $this->adminDel->grant(Ids::uuidV4(), $this->masterPeerId, $userId);
+            $this->audit->logAdminDelegation($this->masterPeerId, $userId, 'grant');
+
+            return;
+        }
+
+        $requests = $this->delegationRequests;
+        if ($requests === null) {
+            $this->refuseAdminDelegation('admin_delegation_consent_store_unwired', [
+                'peer_id' => $this->masterPeerId,
+                'user_id' => $userId,
+            ]);
+
+            return;
+        }
+
+        $requests->recordRequest(Ids::uuidV4(), $this->masterPeerId, $userId, 'grant');
+        $this->audit->logAdminDelegationRequested($this->masterPeerId, $userId, 'grant');
     }
 
     /**

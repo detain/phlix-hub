@@ -147,10 +147,16 @@ This README is the operator/API reference; those pages are the illustrated path.
   a library share to the signed-in hub account that redeems them; one use by default, more
   if the creator raises `max_uses`.
 - **Hub-to-hub federation** — federate with peer hubs to share libraries across hubs, with
-  per-peer sessions and admin delegation. Honest limit: delegation is currently local
-  bookkeeping only — `createAdminDelegation` writes the DB row plus an audit entry, but the
-  master-side wire push is not implemented, so no `admin_delegation` frame ever reaches the
-  peer today (the reserved envelope is documented as such on `:8805` in the OpenAPI spec).
+  per-peer sessions and admin delegation. Honest limits: delegation is still local
+  bookkeeping on the granting side — `createAdminDelegation` writes the DB row plus an audit
+  entry, but the master-side wire push is not implemented, so no `admin_delegation` frame
+  ever reaches the peer today (the reserved envelope is documented as such on `:8805` in the
+  OpenAPI spec). On the **receiving** side authentication is not treated as consent: an
+  inbound `grant` lands as a pending row in `federation_admin_delegation_requests` plus an
+  audit entry and writes no privilege until a local admin confirms it
+  (`FederationAdminDelegationConsent::confirm()`, which audits the admin state before and
+  after the decision). Set `HUB_FEDERATION_ADMIN_DELEGATION_AUTO_CONSENT=true` to opt out and
+  let a verified peer's word write the delegation directly; withdrawals are never gated.
 - **Watch Party (SyncPlay relay)** — watches in lockstep across devices: the hub carries the
   synchronized-playback messages (play/pause/seek) for viewers outside your home
   network, with a **Watch Party** page at `/app/watch-party` for hosting and joining watch parties.
@@ -1398,6 +1404,7 @@ the `PHLIX_HUB_RATELIMIT_*` envs below, so when it is set the env defaults are N
 | `HUB_RELAY_TLS` | `false` | Terminates TLS on the `:8802` server-tunnel listener (`wss://`) — what you must enable to pair servers over untrusted networks. Needs `HUB_RELAY_TLS_CERT` / `HUB_RELAY_TLS_KEY` (both default `null`) |
 | `HUB_RELAY_TLS_CERT` / `HUB_RELAY_TLS_KEY` | `null` | PEM paths for the `:8802` TLS context above. A missing path aborts boot (fail-fast); an unreadable one warns loudly and is guarded per connection (`TlsMaterialWatch`) — managed installs keep the key group-readable via the `phlix-tls` / mode `640` perms legs |
 | `HUB_RELAY_REQUIRE_TLS` | `true` | Fail-closed `:8802` bind mandate — the listen-side mirror of the server's `PHLIX_RELAY_REQUIRE_TLS`: `true` makes the relay worker REFUSE to boot when TLS is off, instead of binding a cleartext listener that carries enrollment JWTs. **Ships `true` since S-tunnel-003** (was `false`): a fresh config never binds the cleartext listener. A pre-existing file/env that pins `false` keeps the old warn-only behavior — a plaintext bind logs one loud `SECURITY` advisory on the relay channel at boot — and the decision says so once per boot on the dated `TLS-MANDATE-OPT-OUT` line |
+| `HUB_FEDERATION_ADMIN_DELEGATION_AUTO_CONSENT` | `false` | S-tunnel-011 leaf-side CONSENT gate for the inbound `admin_delegation` envelope. `false` (shipped): a master's `grant` that clears every R17-07 authenticity check still writes only a pending row in `federation_admin_delegation_requests` plus an `admin_delegation`/`requested` audit line — `federation_admin_delegations`, the table an authorization decision reads, is untouched until a local admin confirms the ask. `true`/`1`/`yes`/`on` opts out and restores the pre-lane posture (the peer's authenticated word writes the delegation directly). Read once at boot and deliberately **not** twin'd into `hub_settings`: who may hand this hub admin rights is an operator posture, not something a delegated admin should be able to flip over the settings API. `revoke` is never gated — a withdrawal lands immediately and takes any pending ask for that (peer, user) pair with it |
 | `HUB_FEDERATION_TLS` | `false` | Terminates TLS natively on the `:8805` hub-to-hub federation listener (`wss://`) — for masters reached WITHOUT a TLS-terminating upstream proxy. Needs `HUB_FEDERATION_TLS_CERT` / `HUB_FEDERATION_TLS_KEY` (both default `null`). A plaintext bind logs one loud `SECURITY` advisory on the relay channel at boot |
 | `HUB_FEDERATION_TLS_CERT` / `HUB_FEDERATION_TLS_KEY` | `null` | PEM paths for the `:8805` TLS context above |
 | `HUB_FEDERATION_REQUIRE_TLS` | `true` | Fail-closed `:8805` bind mandate, the federation sibling of `HUB_RELAY_REQUIRE_TLS` above: `true` makes `FederationWorker::start()` throw before constructing the listener when TLS is off — no cleartext federation socket is ever bound (federation inbound stays down, the hub serves the rest). **Ships `true` since S-tunnel-003** (was `false`); pin `=0` on managed installs, where HAProxy fronts `:8805` and terminates TLS upstream — warn-only then, announced once on the dated `TLS-MANDATE-OPT-OUT` line. The leaf-side DIAL honors the same flip (`FederationPeerManager` refuses a cleartext dial to a `ws://` peer) |
@@ -1589,7 +1596,7 @@ at boot per worker).
 Migrations live in [`migrations/`](migrations) and are applied in filename order.
 The numbering is historical, not contiguous — 013–026 were never used — and the
 ledger is keyed by filename, so the gap is harmless.
-The schema below is the complete inventory: the 38 tables the migrations create,
+The schema below is the complete inventory: the 39 tables the migrations create,
 grouped by subsystem, plus the `migrations` tracking table the runner creates
 for itself.
 
@@ -1641,6 +1648,7 @@ A deployment running a non-default sql_mode must re-verify both paths.
 | `federation_library_shares` | Outbound library shares to peers (read / readwrite; pending / active / revoked) |
 | `federation_incoming_share_offers` | Share offers received from a peer hub, awaiting accept or reject |
 | `federation_admin_delegations` | Users acting with delegated admin authority on behalf of a peer hub |
+| `federation_admin_delegation_requests` | Inbound `admin_delegation` grants awaiting a local decision (S-tunnel-011 consent gate) — a row here is an unanswered ask, never a privilege; deciding it consumes the row, so the durable record of who confirmed what rides `audit_logs` |
 | **Telemetry, webhooks, settings** | |
 | `metrics_rollup` | Time-bucketed hub metrics incl. relay gauges/counters (`relay_pending_requests`, `relay_reply_drops`, `relay_error_503`/`504`, `relay_cancels`, latency histogram) |
 | `metrics_route_rollup` | Per-route traffic rollups from the same in-RAM flush |

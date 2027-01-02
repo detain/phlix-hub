@@ -780,4 +780,92 @@ class AuditLogger
             action: $action,
         );
     }
+
+    /**
+     * Record that a PEER hub asked this hub for an admin delegation (S-tunnel-011).
+     *
+     * The leaf-side consent gate's inbound half: a verified master push is a
+     * REQUEST awaiting a local decision, never a granted privilege, and the
+     * request itself is an auditable event even though nothing was mutated.
+     * Same `admin_delegation` event vocabulary as {@see
+     * logAdminDelegation()} so the dashboards read one family; the action tag
+     * 'requested' is what distinguishes the ask from the effect.
+     *
+     * @param string $peerId          LOCAL federation_peers.id of the asking peer.
+     * @param string $userId          Local users.id the delegation names.
+     * @param string $requestedAction The effect the peer asked for ('grant'|'revoke').
+     */
+    public function logAdminDelegationRequested(string $peerId, string $userId, string $requestedAction): void
+    {
+        $this->logger->info('Admin delegation requested by peer', [
+            'event' => 'admin_delegation',
+            'peer_id' => $peerId,
+            'user_id' => $userId,
+            'action' => 'requested',
+            'requested_action' => $requestedAction,
+        ]);
+
+        $this->auditRepo?->log(
+            event: 'admin_delegation',
+            userId: $userId,
+            resource: $peerId,
+            action: 'requested',
+            context: ['requested_action' => $requestedAction],
+        );
+    }
+
+    /**
+     * Record a LOCAL admin's decision on an inbound admin-delegation request,
+     * with the privilege state on BOTH sides of it (S-tunnel-011).
+     *
+     * Why before/after is part of the record rather than an inference from the
+     * sequence: the confirm path is idempotent-by-upsert (re-confirming a
+     * delegation the hub already holds changes nothing), and a reject changes
+     * nothing at all — so "what was the state before, and what is it now" is
+     * the only audit question that distinguishes a decision that took effect
+     * from one that merely agreed with reality. `admin_before`/`admin_after`
+     * are read from the delegation table around the mutation, so they describe
+     * the database, not the caller's intent.
+     *
+     * @param string $peerId          LOCAL federation_peers.id the request came from.
+     * @param string $userId          Local users.id the delegation names.
+     * @param string $requestedAction The effect the peer asked for ('grant'|'revoke').
+     * @param string $decision        'confirmed'|'rejected'.
+     * @param bool   $adminBefore     Active delegation existed when the decision was made.
+     * @param bool   $adminAfter      Active delegation exists after it.
+     * @param string $decidedBy       Local users.id of the admin who decided.
+     */
+    public function logAdminDelegationConsent(
+        string $peerId,
+        string $userId,
+        string $requestedAction,
+        string $decision,
+        bool $adminBefore,
+        bool $adminAfter,
+        string $decidedBy,
+    ): void {
+        $this->logger->info('Admin delegation decision recorded', [
+            'event' => 'admin_delegation',
+            'peer_id' => $peerId,
+            'user_id' => $userId,
+            'action' => $decision,
+            'requested_action' => $requestedAction,
+            'admin_before' => $adminBefore,
+            'admin_after' => $adminAfter,
+            'decided_by' => $decidedBy,
+        ]);
+
+        $this->auditRepo?->log(
+            event: 'admin_delegation',
+            userId: $userId,
+            resource: $peerId,
+            action: $decision,
+            context: [
+                'requested_action' => $requestedAction,
+                'admin_before' => $adminBefore,
+                'admin_after' => $adminAfter,
+                'decided_by' => $decidedBy,
+            ],
+        );
+    }
 }
