@@ -76,6 +76,7 @@ use Phlix\Hub\Http\Controllers\ThemesController;
 use Phlix\Hub\Http\Controllers\UserPasswordController;
 use Phlix\Hub\Http\Controllers\UserQuotaController;
 use Phlix\Hub\Http\HeaderPhaseGuard;
+use Phlix\Hub\Http\IdleConnectionGuard;
 use Phlix\Hub\Http\Middleware\AdminMiddleware;
 use Phlix\Hub\Http\Middleware\AlexaSignatureMiddleware;
 use Phlix\Hub\Http\Middleware\AuthMiddleware;
@@ -3231,6 +3232,14 @@ final class Application
         // OVER the cap pin (inner runs first, every connection keeps the
         // declared bound whatever the deadline config parses to) — the WS
         // trio's HOST-3 deadline family, applied to the HTTP front door.
+        // S-hub-edge-36 (phlix-hub-edge-054): the header-phase deadline stops
+        // at the first complete request; the idle ceiling below is what bounds
+        // a connection from then on. Resolved once in the master from the same
+        // config block; armed per-child in onWorkerStart (the connection
+        // registry it sweeps is per-process).
+        $httpIdleCeilingSeconds = IdleConnectionGuard::resolveCeilingSeconds(
+            $this->config['http_idle_ceiling_seconds'] ?? null,
+        );
         $httpHeaderTimeoutSeconds = HeaderPhaseGuard::resolveTimeoutSeconds(
             $this->config['http_header_timeout_seconds'] ?? null,
         );
@@ -3273,17 +3282,33 @@ final class Application
         // the FIRST statement of every worker start.
         $bootConfig = $this->config;
 
-        $worker->onWorkerStart = static function () use (
+        // S-hub-edge-36 (phlix-hub-edge-054): the ceiling value is resolved ONCE
+        // in the master (above, beside the header-phase sibling) and armed
+        // PER-CHILD in onWorkerStart below — the connection registry the sweep
+        // scans is per-process, so a master-side arm would sweep an empty map.
+        $worker->onWorkerStart = static function (Worker $httpWorker) use (
             $bootConfig,
             $channelHost,
             $channelPort,
             $proxyContainer,
+            $httpIdleCeilingSeconds,
+            $port,
             &$sharedCollector,
         ): void {
             // Deliberately OUTSIDE the try below: a HookDeliveryException must
             // escape so the child dies loudly (crash-loop is the designed fail
             // mode for an undelivered SIGSEGV mitigation).
             CoroutineHooks::apply($bootConfig);
+            // S-hub-edge-36: arm THIS child's idle-connection sweep, inside
+            // the coroutine runtime the line above just installed and alongside
+            // the metrics flush timer armed below (same per-worker-timer
+            // locality). startSweep() contains its own arm failure — a missing
+            // ceiling is a degraded posture, never a dead front door.
+            IdleConnectionGuard::startSweep(
+                $httpWorker,
+                $httpIdleCeilingSeconds,
+                sprintf('http :%d', $port),
+            );
             // S-hub-edge-39 (phlix-hub-edge-050): the four broker legs used to
             // share ONE broad catch, so a throw in any of them skipped the
             // rest AND every failure reported under the same token. They now

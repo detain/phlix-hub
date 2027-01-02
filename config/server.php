@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use Phlix\Hub\Http\IdleConnectionGuard;
+
 $envStr = static fn (string $k, string $d): string => ($v = getenv($k)) !== false && $v !== '' ? $v : $d;
 $envInt = static fn (string $k, int $d): int => is_numeric($v = getenv($k)) ? (int) $v : $d;
 $envFloat = static fn (string $k, float $d): float => is_numeric($v = getenv($k)) ? (float) $v : $d;
@@ -65,6 +67,65 @@ return [
     // legitimate state and is deliberately NOT governed.
     // Consumer: \Phlix\Hub\Http\HeaderPhaseGuard via Application.
     'http_header_timeout_seconds' => $envFloat('HUB_HTTP_HEADER_TIMEOUT_SECONDS', 30.0),
+
+    // S-hub-edge-36 (phlix-hub-edge-054): connection-level IDLE CEILING
+    // (seconds) on the :8800 HTTP front door — the ceiling the HeaderPhaseGuard
+    // above deliberately does NOT provide. That guard runs accept → FIRST
+    // complete request and is cancelled by that dispatch; from then on nothing
+    // bounded how long an established-but-silent connection was held (a worker
+    // slot + a vendor reassembly buffer + an fd each, forever, for any peer
+    // that keeps a socket open without ever speaking again). Vendored
+    // Workerman 5.2.4 has no listener idle property to set — `maxIdleTime` /
+    // `idleTimeout` appear zero times in its src/ and Worker is
+    // #[AllowDynamicProperties], so the assignment that "looks like" the cure
+    // enforces nothing; the ceiling is therefore repo-owned
+    // (\Phlix\Hub\Http\IdleConnectionGuard: a periodic sweep of the owning
+    // worker's live connections, aged on the vendor's READ+WRITTEN byte
+    // counters, not on dispatched requests).
+    // Default 90 s — the same window the relay side documents
+    // (IdleReaper::DEFAULT_STALE_THRESHOLD_SECONDS), so "90 seconds of
+    // silence" means one thing across the hub. `0` disables the sweep (the
+    // family's "`0` = off" law); a negative value or non-numeric junk falls
+    // back to the default. The reader is this file's numeric-gated `$envInt`
+    // closure — the same shape the sibling `HUB_HTTP_HEADER_TIMEOUT_SECONDS`
+    // knob above uses — NOT `EnvConfig::integer`, because at this vendored
+    // HEAD that reader is a bare `(int)` cast, so a typo like `abc` collapses
+    // to `0` and `0` is the off-sentinel: it would DISARM the ceiling on a
+    // typo, the exact fail-open class this row exists to close. `$envInt`
+    // refuses the non-numeric value to the default, so the guard stays ON.
+    // ENFORCEMENT GRANULARITY, honestly: the ceiling acts ON THE SWEEP, so a
+    // connection dies no earlier than `ceiling` and no later than
+    // `ceiling + sweep interval` after its last byte. The interval is
+    // min(15 s, half the ceiling) — an operator who shortens the ceiling gets
+    // proportionately finer sweeps, never a coarser-than-half window.
+    // INTERPLAY WITH HAProxy KEEPALIVE POOLS (what this ceiling does and does
+    // NOT cut). Shipped managed shape, read from scripts/install.sh's fragment
+    // (measured on the file, not dialled against a live proxy — no socket is
+    // opened by this repo's tests): `timeout connect 5s`, `timeout client 1h`,
+    // `timeout server 1h`, `timeout tunnel 1h`, and NO `timeout
+    // http-keep-alive`, which per HAProxy's documented defaults falls back to
+    // `timeout connect` (5 s). So on a managed install the PROXY retires its
+    // own idle server-side keep-alive connection at ~5 s — two orders under
+    // this ceiling — and the hub's sweep is structurally invisible to healthy
+    // pool reuse: it never fires first on a connection HAProxy intends to
+    // hand another request. What the ceiling DOES bound is the class the
+    // proxy never tames for the hub: connections that reach :8800 directly
+    // (dev/localhost, health probes, non-proxied installs, `HUB_HOST`-only
+    // boxes) and any peer that holds a socket the proxy has already forgotten.
+    // Two limits stated plainly: (1) a mid-response connection is never
+    // reaped while it is moving bytes — but a stalled one whose peer stopped
+    // reading IS reaped once its counters freeze, by design (back-pressure
+    // death the hub has already agreed is a dead stream); (2) server-PUSHED
+    // streams survive only while they write: the `GET /mcp` SSE session is
+    // inbound-silent for its whole life and stays alive ONLY because
+    // `mcp_sse_keepalive_seconds` (default 15 s) pushes a comment that moves
+    // the counters — so a ceiling set BELOW that interval reaps live SSE
+    // sessions, and the two knobs must be tuned together.
+    // Consumer: \Phlix\Hub\Http\IdleConnectionGuard via Application.
+    'http_idle_ceiling_seconds' => $envInt(
+        'HUB_HTTP_IDLE_CEILING_SECONDS',
+        IdleConnectionGuard::DEFAULT_CEILING_SECONDS,
+    ),
 
     // R14-15 — auxiliary listener ports. Before this block these keys were
     // read at their call sites ONLY through `?? <default>` fallbacks that no
