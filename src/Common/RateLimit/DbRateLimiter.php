@@ -14,6 +14,8 @@ namespace Phlix\Hub\Common\RateLimit;
 use Closure;
 use Phlix\Hub\Common\Logger\LogChannels;
 use Phlix\Hub\Common\Logger\LoggerFactory;
+use Phlix\Shared\Database\WriteResult;
+use RuntimeException;
 use Throwable;
 use Workerman\MySQL\Connection;
 
@@ -45,11 +47,49 @@ use Workerman\MySQL\Connection;
  *   and keeps its `reset_at`. Returns the resulting {@see RateLimitState}
  *   (`limited` once `attempts >= max`). The counter mutation is an atomic
  *   `INSERT … ON DUPLICATE KEY UPDATE` so concurrent workers can't lose an
- *   increment (the shared-store race the in-memory version cannot have).
+ *   increment (the shared-store race the in-memory version cannot have), and
+ *   the mutation and the read-back are the SAME statement — see the
+ *   read-through wire protocol below.
  * - {@see peek()} inspects WITHOUT recording (read-only, no writes on the login
  *   hot path — it runs on every attempt); an absent or expired window reports
  *   an empty, unlimited state.
  * - {@see reset()} clears the bucket row after a successful auth.
+ *
+ * ## Read-through wire protocol (S-edge-005)
+ *
+ * `hit()` needs the POST-write window, and the obvious shape — upsert, then
+ * re-SELECT it — pays two round trips on the login hot path. The statement
+ * instead ships the window back on its own OK packet: the UPDATE clause ends
+ * with `attempts = LAST_INSERT_ID(attempts * 4294967296 + reset_at)
+ * DIV 4294967296`. MySQL evaluates the assignment list LEFT-TO-RIGHT, so that
+ * trailing term sees the post-`IF()` window: it packs `attempts` into the high
+ * 32 bits and `reset_at` into the low 32, and `LAST_INSERT_ID(expr)` both
+ * RETURNS the pack (the stored column then divides it back down to the
+ * untouched true `attempts`, so the column itself is never corrupted) and
+ * REMEMBERS it, which is what makes the statement's insert-id carry the whole
+ * bucket. {@see self::decodeSlot()} unpacks it. A fresh INSERT never evaluates
+ * the UPDATE clause, leaving the insert-id at `0` — which decodes to exactly
+ * `(1, :reset)` with no read-back either.
+ *
+ * This is the shape phlix-server has shipped since S-server-platform-13
+ * (`src/Common/RateLimit/DbRateLimiter.php`), ported here with the hub's NAMED
+ * param discipline (the server's own leg is positional). The leg is APPENDED
+ * after the two adjudicated `IF()` legs rather than woven into them, so the
+ * estate's one KEEP upsert keeps its pinned bytes verbatim
+ * ({@see \Phlix\Hub\Tests\Unit\Common\Database\UpsertSyntaxStatementLawTest})
+ * and the statement census does not move: the leg adds no `ON DUPLICATE` and
+ * no new statement.
+ *
+ * Bounds: both columns are `INT UNSIGNED`, so the pack reaches 2^64-1, but a
+ * decoded slot is trusted only while it round-trips through PHP's signed
+ * 64-bit int (`attempts` < 2^31 — more than 2.1 billion hits on one key in one
+ * window). `reset_at` lives in the low 32 unsigned bits, matching the column's
+ * own 2038 boundary exactly; the pack neither adds nor hides a date limit.
+ * Anything off-protocol that is NOT the fresh-insert zero (an unreadable
+ * driver shape, or a pack beyond the band) falls back to the shipped re-SELECT
+ * rather than to an assumed count — deliberately stricter than the server's
+ * blanket "window opened once" fallback, because under-reporting a login
+ * counter is precisely the failure this limiter exists to prevent.
  *
  * ## DB conventions (hub rules)
  *
@@ -76,6 +116,20 @@ use Workerman\MySQL\Connection;
  * hot path — mirroring the in-repo IdleReaper/ServerReaper exemplars rather
  * than phlix-server's request-path sweep.
  *
+ * ## Bounded backlog drain (S-edge-005)
+ *
+ * One `LIMIT :batch` DELETE reclaims at most {@see CLEANUP_BATCH_SIZE} rows, so
+ * a backlog — a long outage, or a surface that keys per attempt — needs SEVERAL
+ * passes to drain, and a single-pass sweep leaves the table growing while one
+ * exists. {@see sweepExpired()} therefore loops, bounded twice over: a
+ * wall-clock budget ({@see SWEEP_TIME_BUDGET_MS}) and a pass ceiling
+ * ({@see SWEEP_MAX_PASSES}). Both bounds exist because the drain runs inside a
+ * timer callback on the maintenance worker, where one arm that overruns its
+ * budget starves every other arm scheduled there. Whatever the budget did not
+ * reclaim stays for the next tick: the drain is a bounded limb, never a race to
+ * finish, and it stops the moment a pass comes back short of a full batch
+ * (nothing left to reclaim).
+ *
  * @package Phlix\Hub\Common\RateLimit
  */
 final class DbRateLimiter implements RateLimiterInterface
@@ -90,6 +144,43 @@ final class DbRateLimiter implements RateLimiterInterface
      * on one number.
      */
     public const int DEFAULT_SWEEP_INTERVAL_SECONDS = 60;
+
+    /**
+     * Wall-clock budget for ONE {@see sweepExpired()} drain (S-edge-005).
+     *
+     * The sweep is a maintenance-worker timer arm, so the cost of overrun is
+     * not a slow reclaim — it is every OTHER arm scheduled on that worker
+     * waiting behind it. 250 ms is well under the
+     * {@see DEFAULT_SWEEP_INTERVAL_SECONDS} tick and far over what a healthy
+     * batch of indexed `DELETE … LIMIT` calls costs, so it binds only when the
+     * database is already slow, which is exactly when the arm must yield.
+     */
+    private const int SWEEP_TIME_BUDGET_MS = 250;
+
+    /**
+     * Pass ceiling for ONE {@see sweepExpired()} drain (S-edge-005).
+     *
+     * The deterministic companion to the wall budget: the budget bounds
+     * elapsed TIME, this bounds WORK (at most this many ×
+     * {@see CLEANUP_BATCH_SIZE} rows per tick) so a backlog cannot be drained
+     * faster than the next tick's share by a run of cheap passes — and so a
+     * double that keeps reporting a full batch terminates on a count, not only
+     * on a clock.
+     */
+    private const int SWEEP_MAX_PASSES = 20;
+
+    /**
+     * Radix of the read-through pack (2^32): `attempts` occupies the high
+     * words, `reset_at` the low 32 bits — matching the columns' own ranges.
+     */
+    private const int PACK_BASE = 4294967296;
+
+    /**
+     * Largest digit-string {@see decodeSlot()} may trust ((int) must not
+     * saturate). Equals (string) PHP_INT_MAX on the 64-bit platforms this
+     * estate ships; a literal because PHP constant expressions forbid casts.
+     */
+    private const string PACK_MAX_DIGITS = '9223372036854775807';
 
     /** Validated window length in seconds (>= 1). */
     private readonly int $windowSeconds;
@@ -137,6 +228,15 @@ final class DbRateLimiter implements RateLimiterInterface
      * {@see self::hitBucket()} so the adjudicated KEEP upsert statement
      * keeps its pinned bytes (UpsertSyntaxStatementLawTest) untouched by
      * the wrap.
+     *
+     * DEAD-DB POLICY (S-edge-005, RATIFIED — not an open question): of the
+     * two decidable postures for a dead store, fail-open with a named log
+     * line is the one this repo ships; a defined 503 frame was considered
+     * and rejected, because refusing every login when the database is down
+     * converts a degraded throttle into a total auth outage. The posture is
+     * pinned by name by the `testDeadDbPolicyIsRatified...` case of
+     * {@see \Phlix\Hub\Tests\Unit\Common\RateLimit\DbRateLimiterTest};
+     * changing it is a designed decision, never a drive-by edit.
      */
     #[\Override]
     public function hit(string $key): RateLimitState
@@ -162,15 +262,21 @@ final class DbRateLimiter implements RateLimiterInterface
         $now = ($this->clock)();
         $reset = $now + $this->windowSeconds;
 
-        // Atomic increment/restart. A fresh or expired window restarts at 1 with
-        // a new reset_at; an active window increments and keeps its reset_at.
-        // Every repeated placeholder gets a DISTINCT key (no reused named params).
-        $this->db->query(
+        // Atomic increment/restart AND the post-write window, in ONE statement:
+        // a fresh or expired window restarts at 1 with a new reset_at; an active
+        // window increments and keeps its reset_at; the appended leg carries the
+        // resulting (attempts, reset_at) back on this statement's own insert-id
+        // (class docblock: read-through wire protocol) instead of a second
+        // re-SELECT. Every repeated placeholder gets a DISTINCT key (no reused
+        // named params), and the leg itself binds nothing.
+        /** @var mixed $slot the driver's insert-id shape the read-through protocol rides */
+        $slot = $this->db->query(
             'INSERT INTO login_rate_limit (rate_key, attempts, reset_at) '
             . 'VALUES (:rateKey, 1, :freshReset) '
             . 'ON DUPLICATE KEY UPDATE '
             . 'attempts = IF(reset_at <= :nowCheck, 1, attempts + 1), '
-            . 'reset_at = IF(reset_at <= :nowReset, :renewReset, reset_at)',
+            . 'reset_at = IF(reset_at <= :nowReset, :renewReset, reset_at)'
+            . ', attempts = LAST_INSERT_ID(attempts * 4294967296 + reset_at) DIV 4294967296',
             [
                 'rateKey'    => $key,
                 'freshReset' => $reset,
@@ -180,14 +286,83 @@ final class DbRateLimiter implements RateLimiterInterface
             ],
         );
 
+        $window = self::decodeSlot($slot);
+
+        if ($window !== null) {
+            return $this->stateFrom($window[0], $window[1]);
+        }
+
+        if (self::isFreshInsertSlot($slot)) {
+            // The UPDATE clause never ran, so this statement INSERTED the row:
+            // the window is exactly (1, :reset) by construction. No read-back.
+            return $this->stateFrom(1, $reset);
+        }
+
+        // An off-protocol slot we cannot attribute to a fresh insert — a driver
+        // shape that carries no pack, or a pack beyond the signed-int band. Do
+        // NOT assume a count here: read the row back and report what the shared
+        // store actually holds (the pre-protocol path), falling back to our own
+        // single hit only when the row raced away to a concurrent reset()/tick
+        // sweep. Assuming (1, :reset) would under-report a live counter, which
+        // is the one error a login limiter must not make.
         $row = $this->fetchBucket($key);
 
         if ($row === null) {
-            // Raced with a concurrent reset()/tick sweep — report our own single hit.
             return $this->stateFrom(1, $reset);
         }
 
         return $this->stateFrom($row['attempts'], $row['reset_at']);
+    }
+
+    /**
+     * True when the upsert's insert-id is the FRESH-INSERT zero — the one
+     * off-protocol slot that carries a provable meaning.
+     *
+     * `login_rate_limit` has no AUTO_INCREMENT column, so a statement that took
+     * the INSERT arm answers `0` (as int or as the digit-string `'0'`, both of
+     * which the driver can hand back); the UPDATE arm, which is the only thing
+     * that calls `LAST_INSERT_ID(expr)`, cannot have run.
+     */
+    private static function isFreshInsertSlot(mixed $slot): bool
+    {
+        return $slot === 0 || $slot === '0';
+    }
+
+    /**
+     * Unpack the read-through slot the upsert's OK-packet insert-id carries
+     * into the post-write `[attempts, reset_at]` window.
+     *
+     * Returns null whenever the value is OFF-PROTOCOL — the fresh-insert zero
+     * (handled by {@see self::isFreshInsertSlot()}), a driver return that is
+     * not an integer digit-string, or a pack beyond PHP's signed-int band.
+     *
+     * @return array{0: int, 1: int}|null
+     */
+    private static function decodeSlot(mixed $slot): ?array
+    {
+        if (is_int($slot)) {
+            $value = $slot;
+        } elseif (is_string($slot) && preg_match('/^\d{1,19}$/', $slot) === 1) {
+            if (strlen($slot) === strlen(self::PACK_MAX_DIGITS) && strcmp($slot, self::PACK_MAX_DIGITS) > 0) {
+                return null;
+            }
+            $value = (int) $slot;
+        } else {
+            return null;
+        }
+
+        if ($value < self::PACK_BASE) {
+            return null;
+        }
+
+        $attempts = intdiv($value, self::PACK_BASE);
+        $resetAt = $value % self::PACK_BASE;
+
+        if ($attempts < 1 || $resetAt < 1) {
+            return null;
+        }
+
+        return [$attempts, $resetAt];
     }
 
     /**
@@ -262,16 +437,64 @@ final class DbRateLimiter implements RateLimiterInterface
      * of every surface that shares the table. The `LIMIT` is a native int so
      * emulated prepares don't quote it (see class docblock), and a live row is
      * never touched (its reset_at > now).
+     *
+     * A single batch is a single PASS, not the whole drain: while a pass
+     * removes a FULL batch there is demonstrably more backlog behind it, so the
+     * sweep keeps going until a pass comes back short, until the wall budget is
+     * spent, or until the pass ceiling is reached — whichever first (class
+     * docblock: bounded backlog drain). Overrun is not a failure: what is left
+     * is reclaimed by the next tick.
+     *
+     * @param float|null $budgetMs Wall budget for this drain, in milliseconds.
+     *                             Defaults to {@see SWEEP_TIME_BUDGET_MS}; the
+     *                             override is the test seam that proves the
+     *                             budget actually gates a further pass without
+     *                             the pin having to sleep (a `0.0` budget must
+     *                             drain exactly one pass whatever the backlog).
      */
-    public function sweepExpired(): void
+    public function sweepExpired(?float $budgetMs = null): void
     {
-        $this->db->query(
-            'DELETE FROM login_rate_limit WHERE reset_at <= :threshold LIMIT :batch',
-            [
-                'threshold' => ($this->clock)(),
-                'batch'     => self::CLEANUP_BATCH_SIZE,
-            ],
-        );
+        $budgetNanos = (int) round(($budgetMs ?? (float) self::SWEEP_TIME_BUDGET_MS) * 1_000_000.0);
+        $deadlineNanos = self::monotonicNanos() + $budgetNanos;
+        $threshold = ($this->clock)();
+
+        for ($pass = 0; $pass < self::SWEEP_MAX_PASSES; $pass++) {
+            $removed = WriteResult::affectedRows($this->db->query(
+                'DELETE FROM login_rate_limit WHERE reset_at <= :threshold LIMIT :batch',
+                [
+                    'threshold' => $threshold,
+                    'batch'     => self::CLEANUP_BATCH_SIZE,
+                ],
+            ));
+
+            if ($removed < self::CLEANUP_BATCH_SIZE) {
+                // Short batch: the expired set is drained for now.
+                return;
+            }
+
+            if (self::monotonicNanos() >= $deadlineNanos) {
+                // Budget spent with backlog still behind us — hand the rest to
+                // the next tick rather than overrun this timer arm.
+                return;
+            }
+        }
+    }
+
+    /**
+     * Monotonic nanoseconds (hrtime(true)) — the estate idiom, shared with
+     * {@see \Phlix\Hub\Http\IdleConnectionGuard} and
+     * {@see \Phlix\Hub\Http\HeaderPhaseGuard}. Only differences of two readings
+     * are consumed, so the raw since-boot domain is safe and an NTP step cannot
+     * warp the sweep budget.
+     */
+    private static function monotonicNanos(): int
+    {
+        $nanos = hrtime(true);
+        if (!is_int($nanos)) {
+            throw new RuntimeException('hrtime() is unavailable; cannot bound the hub rate-limit sweep.');
+        }
+
+        return $nanos;
     }
 
     /**
